@@ -1,4 +1,5 @@
 import asyncio
+import uuid
 from typing import Optional
 
 import discord
@@ -8,7 +9,7 @@ from discord.ext import voice_recv
 from src.audio.audio import AudioManager
 from src.state.state import BotState, BotStateEnum
 from src.utils.logger import get_logger
-from src.websocket.events.events import EVENT_TYPE_MAPPING, SessionUpdatedEvent
+from src.websocket.events.events import EVENT_TYPE_MAPPING, SessionUpdateEvent
 from src.websocket.manager import WebSocketManager
 
 logger = get_logger(__name__)
@@ -25,21 +26,23 @@ class VoiceCog(commands.Cog):
         self._playback_task: Optional[asyncio.Task] = None
 
     async def _queue_session_update(self) -> None:
-        event = SessionUpdatedEvent(event_id="event_123", type="session.update", session={"turn_detection": None})
+        event = SessionUpdateEvent(event_id=f"event_{uuid.uuid4()}", type="session.update",
+                                   session={"turn_detection": None})
         await self.websocket_manager.send_event(event)
 
     async def _send_audio_events(self, base64_audio: str) -> None:
         """Helper function to send audio-related events to the server."""
 
-        append_event_data = {"event_id": "event_456", "type": "input_audio_buffer.append", "audio": base64_audio}
+        append_event_data = {"event_id": f"event_{uuid.uuid4()}", "type": "input_audio_buffer.append",
+                             "audio": base64_audio}
         append_event = EVENT_TYPE_MAPPING["input_audio_buffer.append"](**append_event_data)
         await self.websocket_manager.send_event(append_event)
 
-        commit_event_data = {"event_id": "event_789", "type": "input_audio_buffer.commit"}
+        commit_event_data = {"event_id": f"event_{uuid.uuid4()}", "type": "input_audio_buffer.commit"}
         commit_event = EVENT_TYPE_MAPPING["input_audio_buffer.commit"](**commit_event_data)
         await self.websocket_manager.send_event(commit_event)
 
-        response_create_data = {"event_id": "event_234", "type": "response.create"}
+        response_create_data = {"event_id": f"event_{uuid.uuid4()}", "type": "response.create"}
         response_create_event = EVENT_TYPE_MAPPING["response.create"](**response_create_data)
         await self.websocket_manager.send_event(response_create_event)
 
@@ -162,8 +165,8 @@ class VoiceCog(commands.Cog):
             try:
                 self.voice_client = await voice_channel.connect(cls=voice_recv.VoiceRecvClient)
                 await ctx.send(f"Connected to {voice_channel.name}")
-            except discord.ClientException:
-                await ctx.send("Already connected to a voice channel or failed to connect.")
+            except discord.DiscordException as e:
+                await ctx.send(f"Already connected to a voice channel or failed to connect: : {str(e)}")
                 return
             except Exception as e:
                 await ctx.send(f"An error occurred during connection: {str(e)}")
@@ -211,10 +214,15 @@ class VoiceCog(commands.Cog):
             await ctx.send("Bot is not in a voice channel.")
 
         if self.websocket_manager.connected:
-            await self.websocket_manager.stop()
-            await ctx.send("Disconnected from WebSocket server.")
+            try:
+                await self.websocket_manager.stop()
+                await ctx.send("Disconnected from WebSocket server.")
+            except Exception as e:
+                logger.error(f"Failed to disconnect from WebSocket server: {e}")
 
 
 async def setup(bot: commands.Bot):
-    # need to be defined if used as extension
-    pass
+    raise NotImplementedError(
+        "VoiceCog requires dependencies (audio_manager, bot_state_manager, websocket_manager) and cannot be loaded as a standard extension. "
+        "Instantiate and add it manually in your main script."
+    )
