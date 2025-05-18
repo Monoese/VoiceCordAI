@@ -139,30 +139,39 @@ class AudioManager:
         """
         self.response_buffer.clear()
 
-    @staticmethod
-    def process_audio(raw_pcm_data: ByteString) -> bytes:
+    async def ffmpeg_to_24k_mono(self, raw: bytes) -> bytes:
         """
-        Convert and process raw PCM data for transmission.
+        Executes FFmpeg to resample and convert raw audio input from 48kHz stereo
+        to 24kHz mono. Utilizes an asynchronous subprocess execution to call FFmpeg
+        with specified parameters. The input audio is received as raw bytes, processed
+        through FFmpeg, and the resulting audio output is returned as raw bytes.
 
-        This method:
-        1. Creates an AudioSegment from the raw PCM data with Discord's frame rate
-        2. Resamples the audio to the target frame rate for external services
-
-        Args:
-            raw_pcm_data: The raw PCM audio data to process
+        Parameters:
+        raw: bytes
+            Raw audio data to be processed by FFmpeg.
 
         Returns:
-            bytes: Processed PCM audio data at the target frame rate
+        bytes
+            The processed audio data converted to 24kHz mono.
+
+        Raises:
+        RuntimeError
+            If FFmpeg fails or returns a non-zero exit code.
         """
-        # Create AudioSegment from raw PCM data with Discord's frame rate
-        audio_segment = AudioSegment(data=raw_pcm_data, sample_width=Config.SAMPLE_WIDTH,
-                                     frame_rate=Config.DISCORD_FRAME_RATE, channels=Config.CHANNELS)
-
-        # Resample to target frame rate for external services
-        audio_segment = audio_segment.set_frame_rate(Config.TARGET_FRAME_RATE)
-        logger.debug(f"Processed audio sample rate: {audio_segment.frame_rate}")
-
-        return audio_segment.raw_data
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
+            "-f", "s16le", "-ar", "24000", "-ac", "1", "pipe:1"
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        out, err = await proc.communicate(raw)
+        if proc.returncode != 0:
+            raise RuntimeError("ffmpeg failed: " + err.decode().strip())
+        return out
 
     @staticmethod
     def encode_to_base64(pcm_data: ByteString) -> str:
@@ -182,31 +191,17 @@ class AudioManager:
 
     async def enqueue_audio(self, audio_buffer: ByteString) -> None:
         """
-        Process raw audio data and enqueue it for playback in Discord.
+        Enqueue raw PCM audio data for playback in Discord.
 
-        This method:
-        1. Converts raw PCM data to an AudioSegment
-        2. Resamples the audio to the configured output frame rate and channel count
-        3. Exports the audio to Opus format (required by Discord)
-        4. Adds the processed audio to the playback queue
+        This method puts the raw PCM audio in a buffer for FFmpegPCMAudio
+        to handle resampling and encoding on the fly.
 
         Args:
-            audio_buffer: Raw audio data to process and enqueue
+            audio_buffer: Raw PCM data (e.g. 24kHz mono s16le) to enqueue
         """
-        # Create an AudioSegment from the raw PCM data
-        audio_segment = AudioSegment(data=bytes(audio_buffer), sample_width=Config.SAMPLE_WIDTH,
-                                     frame_rate=Config.TARGET_FRAME_RATE, channels=Config.CHANNELS)
-
-        # Resample to the output frame rate and channel count
-        audio_segment = audio_segment.set_frame_rate(Config.OUTPUT_FRAME_RATE).set_channels(Config.OUTPUT_CHANNELS)
-
-        # Export to Opus format (required by Discord)
-        opus_buffer = BytesIO()
-        audio_segment.export(opus_buffer, format="ogg", codec="libopus")
-        opus_buffer.seek(0)  # Reset buffer position to beginning
-
-        # Add to playback queue
-        await self.output_queue.put(opus_buffer)
+        # Wrap raw PCM data in a buffer for FFmpegPCMAudio to read and resample
+        pcm_buffer = BytesIO(bytes(audio_buffer))
+        await self.output_queue.put(pcm_buffer)
 
     async def playback_loop(self, voice_client: voice_recv.VoiceRecvClient) -> None:
         """
@@ -223,13 +218,19 @@ class AudioManager:
         Args:
             voice_client: The Discord voice client to use for playback
         """
-        while True:
-            # Wait for an audio buffer to be available in the queue
-            audio_buffer = await self.output_queue.get()
-
-            try:
+        try:
+            while True:
+                # Wait for an audio buffer to be available in the queue
+                audio_buffer = await self.output_queue.get()
+                # Create an event that notifies the end of a playback
+                playback_done = asyncio.Event()
                 # Create an audio source from the buffer
-                audio_source = FFmpegPCMAudio(audio_buffer, pipe=True)
+                audio_source = FFmpegPCMAudio(
+                    audio_buffer,
+                    pipe=True,
+                    before_options="-f s16le -ar 24000 -ac 1",
+                    options="-ar 48000 -ac 2"  # resample to 48 kHz stereo for Discord
+                )
 
                 # Define callback for when playback finishes
                 def log_playback_finished(error: Optional[Exception]) -> None:
@@ -238,16 +239,16 @@ class AudioManager:
                         logger.error(f"Error during audio playback: {error}")
                     else:
                         logger.debug("Finished playing audio successfully")
+                    playback_done.set()
 
                 # Start playback
                 voice_client.play(audio_source, after=log_playback_finished)
 
                 # Wait for playback to complete
-                while voice_client.is_playing():
-                    await asyncio.sleep(0.1)
+                await playback_done.wait()
 
-            except Exception as e:
-                logger.error(f"Error during audio playback: {e}")
-            finally:
-                # Mark this item as processed
-                self.output_queue.task_done()
+        except Exception as e:
+            logger.error(f"Error during audio playback: {e}")
+        finally:
+            # Mark this item as processed
+            self.output_queue.task_done()
