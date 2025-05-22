@@ -1,28 +1,25 @@
 """
-WebSocket Manager module for handling WebSocket connections to external services.
+WebSocket Manager module for handling WebSocket events and coordinating with the connection layer.
 
 This module provides the WebSocketManager class which:
-- Establishes and maintains WebSocket connections
-- Handles reconnection with exponential backoff on connection failures
+- Coordinates with WebSocketConnection for low-level connection management
 - Sends events to the WebSocket server
 - Receives and processes events from the WebSocket server
-- Manages background tasks for sending and receiving data
+- Serializes events to JSON for transmission
+- Deserializes JSON messages to event objects
 
-The manager uses asyncio for asynchronous operation and provides a clean
-interface for other components to send events without worrying about
-the underlying connection details.
+The manager provides a clean interface for other components to send events
+without worrying about the underlying connection details, while delegating
+the actual connection management to the WebSocketConnection class.
 """
 
-import asyncio
 import json
-from typing import Optional
-
-import websockets
-from websockets.exceptions import ConnectionClosed
 
 from src.config.config import Config
-from src.websocket.events.events import BaseEvent
 from src.utils.logger import get_logger
+from src.websocket.connection import WebSocketConnection
+from src.websocket.connection_state import ConnectionState
+from src.websocket.events.events import BaseEvent
 
 # Configure logger for this module
 log = get_logger(__name__)
@@ -30,133 +27,241 @@ log = get_logger(__name__)
 
 class WebSocketManager:
     """
-    Manages WebSocket connections to external services.
+    Manages WebSocket events and coordinates with the connection layer.
 
     This class handles:
-    - Establishing and maintaining WebSocket connections
-    - Reconnecting automatically with exponential backoff on failures
-    - Sending events to the WebSocket server via a queue system
-    - Receiving events from the WebSocket server and dispatching them
-    - Managing background tasks for connection, sending, and receiving
+    - Coordinating with WebSocketConnection for low-level connection management
+    - Sending events to the WebSocket server
+    - Receiving and processing events from the WebSocket server
+    - Serializing events to JSON for transmission
+    - Deserializing JSON messages to event objects
 
     The manager provides a simple interface for other components to send events
     without having to worry about connection state or reconnection logic.
     """
+
     def __init__(self, event_handler_instance) -> None:
-        self._url: str = Config.WS_SERVER_URL
-        self._headers = {"Authorization": f"Bearer {Config.OPENAI_API_KEY}", "OpenAI-Beta": "realtime=v1", }
-        self.event_handler = event_handler_instance
+        """
+        Initialize the WebSocketManager with an event handler.
 
-        self._outgoing: asyncio.Queue[BaseEvent] = asyncio.Queue()
+        Args:
+            event_handler_instance: The event handler to use for processing events
+        """
+        self._event_handler = event_handler_instance
 
-        self._ws: Optional[websockets.ClientConnection] = None
-        self._receive_task: Optional[asyncio.Task] = None
-        self._send_task: Optional[asyncio.Task] = None
-        self._main_task: Optional[asyncio.Task] = None
+        # Configure WebSocket connection parameters
+        url: str = Config.WS_SERVER_URL
+        headers = {
+            "Authorization": f"Bearer {Config.OPENAI_API_KEY}",
+            "OpenAI-Beta": "realtime=v1",
+        }
 
-        self._running = asyncio.Event()
-        self._running.clear()
+        # Create the WebSocketConnection instance
+        self._connection = WebSocketConnection(
+            url=url,
+            headers=headers,
+            message_handler=self._handle_message
+        )
+
+    async def _handle_message(self, message: str) -> None:
+        """
+        Handle a message received from the WebSocket connection.
+
+        This method:
+        1. Parses the JSON message into an event object
+        2. Dispatches the event to the event handler
+        3. Logs any errors that occur during processing
+
+        Args:
+            message: The raw message received from the WebSocket
+        """
+        try:
+            event_dict = json.loads(message)
+            event = BaseEvent.from_json(event_dict)
+            if event:
+                await self._event_handler.dispatch_event(event)
+            else:
+                log.debug(f"Dropping unknown event type: {event_dict.get('type')}")
+        except json.JSONDecodeError as e:
+            log.error(f"Failed to decode JSON message: {e}")
+        except Exception as exc:
+            log.exception(f"Failed to process message: {exc}")
 
     async def start(self) -> None:
-        """Start the background-reconnecting task (idempotent)."""
-        if self._main_task and not self._main_task.done():
-            return
+        """
+        Start the WebSocket connection (idempotent).
 
-        self._running.set()
-        self._main_task = asyncio.create_task(self._connect_forever())
+        Delegates to the WebSocketConnection instance to start the connection.
+        """
+        await self._connection.start()
 
     async def stop(self) -> None:
-        """Signal all loops to finish and wait for a clean shutdown."""
-        self._running.clear()
+        """
+        Signal the WebSocket connection to stop and wait for a clean shutdown.
 
-        if self._ws:
-            await self._ws.close()
-
-        for task in (self._receive_task, self._send_task, self._main_task):
-            if task and not task.done():
-                task.cancel()
-
-        await asyncio.gather(*(t for t in (self._receive_task, self._send_task, self._main_task) if t),
-            return_exceptions=True, )
-
-        self._ws = None
-        self._receive_task = None
-        self._send_task = None
-        self._main_task = None
+        Delegates to the WebSocketConnection instance to stop the connection.
+        """
+        await self._connection.stop()
 
     async def close(self) -> None:
+        """Alias for stop() method."""
         await self.stop()
 
+    async def ensure_connected(self, timeout: float = 30.0) -> bool:
+        """
+        Ensure that the WebSocket connection is established.
+
+        This convenience method:
+        1. Starts the connection if it's not already started
+        2. Waits for the connection to reach the CONNECTED state
+        3. Returns True if connected successfully, False otherwise
+
+        Args:
+            timeout: Maximum time to wait for connection in seconds
+
+        Returns:
+            bool: True if connected successfully, False otherwise
+        """
+        # Start the connection if it's not already connected
+        if not self._connection.connected:
+            await self.start()
+
+        # If we're already connected, return immediately
+        if self._connection.connected:
+            return True
+
+        # Wait for the connection to be established
+        log.info("Waiting for WebSocket connection to be established...")
+        result = await self._connection.wait_for_state(ConnectionState.CONNECTED, timeout)
+
+        if result:
+            log.info("WebSocket connection established successfully")
+        else:
+            log.warning(
+                f"Failed to establish WebSocket connection within {timeout}s timeout"
+            )
+
+        return result
+
     async def send_event(self, event: BaseEvent) -> None:
-        """Queue an event to be sent to the server."""
-        await self._outgoing.put(event)
+        """
+        Send an event to the server.
+
+        This method serializes the event to JSON and sends it over the WebSocket connection.
+        Note: This method does not check if the connection is established.
+        Use safe_send_event() if you need to ensure the connection is established.
+
+        Args:
+            event: The event to send to the WebSocket server
+        """
+        try:
+            json_data = event.to_json()
+            await self._connection.send(json_data)
+            log.debug(f"Sent event: {event.type}")
+        except Exception as e:
+            log.error(f"Error sending event {event.type}: {e}")
+            # Re-raise to allow caller to handle the error
+            raise
+
+    async def safe_send_event(self, event: BaseEvent, timeout: float = 30.0) -> bool:
+        """
+        Ensure connection is established and then send an event.
+
+        This convenience method:
+        1. Ensures the WebSocket connection is established
+        2. Sends the event if connected
+        3. Returns True if the event was sent successfully, False otherwise
+
+        Args:
+            event: The event to send to the WebSocket server
+            timeout: Maximum time to wait for connection in seconds
+
+        Returns:
+            bool: True if the event was sent successfully, False otherwise
+        """
+        # Ensure the connection is established
+        if not await self.ensure_connected(timeout):
+            log.error(f"Failed to send event {event.type}: WebSocket not connected")
+            return False
+
+        # Send the event
+        try:
+            await self.send_event(event)
+            log.debug(f"Successfully sent event {event.type}")
+            return True
+        except Exception as e:
+            log.error(f"Error sending event {event.type}: {e}")
+            return False
 
     @property
     def connected(self) -> bool:
-        return self._ws is not None and not self._ws.closed
+        """
+        Check if the WebSocket connection is currently established.
+
+        Returns:
+            bool: True if the connection is in CONNECTED state, False otherwise
+        """
+        return self._connection.connected
 
     @property
-    def connection(self):
-        return self._ws
+    def state(self) -> ConnectionState:
+        """
+        Get the current connection state.
 
-    async def _connect_forever(self) -> None:
-        """Reconnect with exponential back‑off until ``stop`` is called."""
-        backoff = 1
-        while self._running.is_set():
-            try:
-                await self._connect_once()
-                backoff = 1
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                log.error("WebSocket error: %s – reconnecting in %ss", exc, backoff)
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 60)
+        Returns:
+            ConnectionState: The current state of the WebSocket connection
+        """
+        return self._connection.state
 
-    async def _connect_once(self) -> None:
-        """Open a single WebSocket session; returns when it closes."""
-        async with websockets.connect(self._url, additional_headers=self._headers) as ws:
-            log.info("Connected to WebSocket server → %s", self._url)
-            self._ws = ws
+    @property
+    def reconnect_attempts(self) -> int:
+        """
+        Get the number of reconnection attempts made.
 
-            self._receive_task = asyncio.create_task(self._receive_loop())
-            self._send_task = asyncio.create_task(self._send_loop())
+        This counter resets when a connection is successfully established.
 
-            done, pending = await asyncio.wait((self._receive_task, self._send_task),
-                return_when=asyncio.FIRST_EXCEPTION, )
+        Returns:
+            int: The number of reconnection attempts
+        """
+        return self._connection.reconnect_attempts
 
-            for task in pending:
-                task.cancel()
+    async def get_health_metrics(self) -> dict:
+        """
+        Get health metrics for the WebSocket connection.
 
-            for task in done:
-                task.result()
+        This method returns a dictionary with various metrics about the connection
+        health, which can be useful for monitoring and debugging.
 
-        self._ws = None
+        Returns:
+            dict: A dictionary containing health metrics
+        """
+        # Get connection metrics from the WebSocketConnection instance
+        connection_metrics = await self._connection.get_health_metrics()
 
-    async def _receive_loop(self) -> None:
-        """Background task: convert raw JSON → ``BaseEvent`` → queue."""
-        assert self._ws is not None
-        async for message in self._ws:
-            try:
-                event_dict = json.loads(message)
-                event = BaseEvent.from_json(event_dict)
-                if event:
-                    await self.event_handler.dispatch_event(event)
-                else:
-                    log.debug("Dropping unknown event type: %s", event_dict.get("type"))
-            except Exception as exc:
-                log.exception("Failed to parse message: %s", exc)
+        # Add manager-specific metrics
+        manager_metrics = {
+            "manager_type": "WebSocketManager",
+        }
 
-    async def _send_loop(self) -> None:
-        """Background task: pop events from queue and transmit."""
-        assert self._ws is not None
-        while True:
-            event: BaseEvent = await self._outgoing.get()
-            try:
-                await self._ws.send(event.to_json())
-                log.debug("Sent event: %s", event.type)
-            except ConnectionClosed as cexc:
-                log.warning("Connection closed while sending: %s", cexc)
-                raise
-            finally:
-                self._outgoing.task_done()
+        # Combine metrics
+        metrics = {**connection_metrics, **manager_metrics}
+
+        return metrics
+
+    async def wait_for_state(
+            self, target_state: ConnectionState, timeout: float = None
+    ) -> bool:
+        """
+        Wait for the connection to reach a specific state.
+
+        This method is useful for components that need to wait for the WebSocket
+        connection to reach a certain state before proceeding.
+
+        Args:
+            target_state: The state to wait for
+            timeout: Maximum time to wait in seconds (None for no timeout)
+
+        Returns:
+            bool: True if the target state was reached, False if timed out
+        """
+        return await self._connection.wait_for_state(target_state, timeout)
