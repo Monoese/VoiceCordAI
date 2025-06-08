@@ -21,8 +21,6 @@ from src.config.config import Config
 from src.state.state import BotState
 from src.utils.logger import get_logger
 
-# from src.websocket.event_handler import WebSocketEventHandler # Replaced by OpenAIEventHandlerAdapter
-# from src.websocket.manager import WebSocketManager # Replaced by OpenAIRealtimeManager
 from src.openai_adapter.manager import OpenAIRealtimeManager
 
 
@@ -30,7 +28,7 @@ from src.openai_adapter.manager import OpenAIRealtimeManager
 # root=False prevents it from reconfiguring the root logger we set up in src.utils.logger.
 discord.utils.setup_logging(
     level=Config.LOG_CONSOLE_LEVEL, root=False
-)  # Use configured console level for discord.py's loggers.
+)
 
 logger = get_logger(__name__)
 
@@ -41,8 +39,10 @@ bot_state_manager: BotState = BotState()
 # --- Set up OpenAI Realtime API Communication Layer ---
 # The OpenAIRealtimeManager internally creates its own event handler adapter (OpenAIEventHandlerAdapter)
 # and connection handler (OpenAIRealtimeConnection).
+
+# OpenAI service configuration is now sourced from Config.OPENAI_SERVICE_CONFIG
 openai_realtime_manager: OpenAIRealtimeManager = OpenAIRealtimeManager(
-    audio_manager=audio_manager
+    audio_manager=audio_manager, service_config=Config.OPENAI_SERVICE_CONFIG
 )
 
 # --- Configure Discord Bot ---
@@ -66,7 +66,7 @@ async def main():
             bot=bot,
             audio_manager=audio_manager,
             bot_state_manager=bot_state_manager,
-            openai_realtime_manager=openai_realtime_manager,
+            ai_service_manager=openai_realtime_manager,
         )
         await bot.add_cog(voice_cog_instance)
         logger.info("VoiceCog loaded and added to the bot.")
