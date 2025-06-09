@@ -12,13 +12,13 @@ The cog uses reaction-based controls to start and stop recording, making it user
 in Discord servers.
 """
 
-from typing import Optional, Union
-
+from typing import Optional, Union, Dict  # Added Dict
 import discord
 from discord.ext import commands, tasks
 
 from src.audio.audio import AudioManager
 from src.bot.voice_connection import VoiceConnectionManager
+from src.config.config import Config  # Added import
 from src.state.state import BotState, BotStateEnum
 from src.utils.logger import get_logger
 
@@ -56,7 +56,7 @@ class VoiceCog(commands.Cog):
         bot: commands.Bot,
         audio_manager: AudioManager,
         bot_state_manager: BotState,
-        ai_service_manager: IRealtimeAIServiceManager,
+        ai_service_managers: Dict[str, IRealtimeAIServiceManager],  # Changed parameter
     ):
         """
         Initialize the VoiceCog with required dependencies.
@@ -65,16 +65,43 @@ class VoiceCog(commands.Cog):
             bot: The Discord bot instance this cog is attached to
             audio_manager: Handles audio processing and playback
             bot_state_manager: Manages the bot's state transitions
-            ai_service_manager: Manages communication with the real-time AI service
+            ai_service_managers: A dictionary of available AI service managers,
+                                 keyed by provider name (e.g., "openai", "gemini").
         """
         self.bot = bot
         self.audio_manager = audio_manager
         self.bot_state_manager = bot_state_manager
-        self.ai_service_manager: IRealtimeAIServiceManager = ai_service_manager
+        self.all_ai_service_managers: Dict[str, IRealtimeAIServiceManager] = (
+            ai_service_managers
+        )
+
+        # Set the active AI service manager based on config
+        default_provider = Config.AI_SERVICE_PROVIDER
+        if default_provider not in self.all_ai_service_managers:
+            # This should ideally be caught in main.py, but as a safeguard
+            logger.error(
+                f"Default AI provider '{default_provider}' not found in provided managers. Falling back to first available or raising error."
+            )
+            # Fallback or raise, for now, let's assume main.py ensures it exists.
+            # If you want a more robust fallback:
+            # self.active_ai_service_manager = next(iter(self.all_ai_service_managers.values()))
+            # logger.warning(f"Using '{next(iter(self.all_ai_service_managers.keys()))}' as fallback AI provider.")
+            raise ValueError(
+                f"Default AI provider '{default_provider}' not found in available managers."
+            )
+
+        self.active_ai_service_manager: IRealtimeAIServiceManager = (
+            self.all_ai_service_managers[default_provider]
+        )
+        logger.info(f"VoiceCog initialized with active AI service: {default_provider}")
+
         self.voice_connection = VoiceConnectionManager(
             bot=bot,
             audio_manager=audio_manager,
+            bot_state_manager=self.bot_state_manager,
         )
+        # BotState.__init__ already sets the active_ai_provider_name from Config.
+        # No standby message exists here to update yet.
         self._connection_check_loop.start()  # Start the background task
 
     def cog_unload(self):
@@ -110,7 +137,7 @@ class VoiceCog(commands.Cog):
                 )
 
         # Check AI service connection if voice is okay (or not applicable) and bot is not already in error for it
-        if not issue_detected and not self.ai_service_manager.is_connected():
+        if not issue_detected and not self.active_ai_service_manager.is_connected():
             if current_bot_state != BotStateEnum.CONNECTION_ERROR:
                 issue_detected = True
                 issue_description = "AI service connection lost."  # Generic message
@@ -139,7 +166,9 @@ class VoiceCog(commands.Cog):
 
         return False  # No new issue detected that required a state change
 
-    async def _process_and_send_audio(self, pcm_data: bytes) -> None:
+    async def _process_and_send_audio(
+        self, pcm_data: bytes, channel: discord.TextChannel
+    ) -> None:
         """
         Processes recorded PCM audio and sends it to the AI service.
 
@@ -149,85 +178,26 @@ class VoiceCog(commands.Cog):
 
         Args:
             pcm_data: Raw PCM audio data captured from the user.
+            channel: The Discord text channel to send error messages to.
         """
-        if not await self.ai_service_manager.send_audio_chunk(pcm_data):
+        if not await self.active_ai_service_manager.send_audio_chunk(pcm_data):
             logger.error("Failed to send audio chunk to AI service.")
-            # Optionally, inform the user or change state
+            await channel.send(
+                "Sorry, I encountered an error sending your audio to the AI service. My systems might be temporarily unavailable."
+            )
+            await self.bot_state_manager.enter_connection_error_state()
             return
 
-        if not await self.ai_service_manager.finalize_input_and_request_response():
+        if not await self.active_ai_service_manager.finalize_input_and_request_response():
             logger.error(
                 "Failed to finalize input and request response from AI service."
             )
-            # Optionally, inform the user or change state
+            await channel.send(
+                "Sorry, I encountered an error requesting a response from the AI service. My systems might be temporarily unavailable."
+            )
+            await self.bot_state_manager.enter_connection_error_state()
             return
         logger.info("Successfully sent audio and requested response from AI service.")
-
-    async def _establish_voice_and_start_recording(
-        self, reaction: discord.Reaction, user: discord.User
-    ) -> bool:
-        """
-        Establishes voice connection and starts recording via voice_connection.
-
-        This method handles three scenarios:
-        1. Bot is already in a voice channel in the guild.
-        2. User is in a voice channel, and the bot needs to connect.
-        3. Neither the bot nor the user is in a voice channel.
-
-        It attempts to start recording using `self.voice_connection.start_recording()`.
-        Sends messages to the reaction's channel on failure.
-
-        Args:
-            reaction: The reaction that triggered the action.
-            user: The user who added the reaction.
-
-        Returns:
-            bool: True if voice connection was established and recording started successfully, False otherwise.
-        """
-        # Scenario 1: Bot is already in a voice channel in this guild
-        if reaction.message.guild and reaction.message.guild.voice_client:
-            self.voice_connection.voice_client = reaction.message.guild.voice_client
-            if not self.voice_connection.start_recording():
-                logger.warning("Failed to start recording with existing voice client.")
-                return False
-        # Scenario 2: User is in a voice channel, bot needs to connect
-        elif user.voice and user.voice.channel:
-            try:
-                logger.info(
-                    f"User {user.name} is in voice channel {user.voice.channel.name}. Bot connecting."
-                )
-                if not await self.voice_connection.connect_to_channel(
-                    user.voice.channel
-                ):
-                    logger.error("Failed to connect to voice channel.")
-                    await reaction.message.channel.send(
-                        "Could not join your voice channel to start recording."
-                    )
-                    return False
-
-                if not self.voice_connection.start_recording():
-                    logger.error("Failed to start recording after connecting.")
-                    await reaction.message.channel.send(
-                        "Could not start recording in your voice channel."
-                    )
-                    return False
-                logger.info("Connected to voice and started new recording session.")
-            except Exception as e:
-                logger.error(f"Error connecting to voice channel for recording: {e}")
-                await reaction.message.channel.send(
-                    "Could not join your voice channel to start recording."
-                )
-                return False
-        # Scenario 3: Neither bot nor user is in a voice channel
-        else:
-            logger.warning(
-                "Bot is not connected to a voice channel in this guild, and user is not in a voice channel."
-            )
-            await reaction.message.channel.send(
-                "You need to be in a voice channel, or the bot needs to be in one, to start recording."
-            )
-            return False
-        return True
 
     @commands.Cog.listener()
     async def on_reaction_add(
@@ -291,22 +261,35 @@ class VoiceCog(commands.Cog):
             logger.info(log_msg)
 
             # Use the new manager's method.
-            if not await self.ai_service_manager.cancel_ongoing_response():
+            if not await self.active_ai_service_manager.cancel_ongoing_response():
                 logger.error(
                     "Failed to send cancel_ongoing_response. Continuing with recording..."
                 )
 
-            if await self.bot_state_manager.start_recording(user):
-                # Attempt to establish voice connection and start recording
-                if not await self._establish_voice_and_start_recording(reaction, user):
-                    # If voice setup or initial recording start failed, roll back the recording state
-                    logger.info(
-                        "Rolling back to STANDBY state due to voice/recording setup failure."
-                    )
-                    await self.bot_state_manager.stop_recording()
-                    return  # Exit early as voice/recording setup failed
-                # If successful, recording is now active, and voice is connected.
-                # The state is already RECORDING, and the standby message has been updated.
+            # Attempt to begin recording (handles voice connection, state change, and sink activation)
+            if await self.voice_connection.begin_recording(user):
+                # begin_recording internally calls bot_state_manager.start_recording
+                # and updates the message. If successful, bot is now in RECORDING state.
+                logger.info(f"Successfully started recording for user {user.name} via reaction.")
+                # No explicit message needed here as begin_recording handles state and its UI updates.
+            else:
+                # begin_recording returned False, indicating failure.
+                # Reasons could be: user not in voice, bot couldn't connect, state transition failed, sink failed.
+                # begin_recording handles logging the specific reason and any necessary state rollback.
+                # The Cog should inform the user.
+                logger.warning(f"Failed to start recording for user {user.name} via reaction.")
+                await reaction.message.channel.send(
+                    f"Sorry {user.mention}, I couldn't start recording. "
+                    "Please ensure you are in a voice channel and that I have permissions to join and speak."
+                )
+                # Ensure state is consistent if begin_recording failed after a partial state change
+                # (though begin_recording aims to handle its own rollback).
+                # If bot_state_manager.start_recording was called by begin_recording and then failed,
+                # begin_recording should have called bot_state_manager.stop_recording.
+                # If the state is still RECORDING, it's an unexpected situation.
+                if self.bot_state_manager.current_state == BotStateEnum.RECORDING:
+                     logger.error("Bot state is RECORDING after begin_recording failed. Attempting to revert to STANDBY.")
+                     await self.bot_state_manager.stop_recording() # Attempt to revert to STANDBY
 
         # Handle ❌ reaction to cancel recording
         elif (
@@ -320,7 +303,7 @@ class VoiceCog(commands.Cog):
                     logger.info(
                         "Stopped listening due to cancellation. Attempting to cancel AI response."
                     )
-                    if not await self.ai_service_manager.cancel_ongoing_response():
+                    if not await self.active_ai_service_manager.cancel_ongoing_response():
                         logger.error(
                             "Failed to request cancellation of ongoing response during user cancellation."
                         )
@@ -383,8 +366,8 @@ class VoiceCog(commands.Cog):
             return
 
         if self.voice_connection.is_recording():
-            pcm_data = self.voice_connection.stop_recording()
-            logger.info("Stopped listening on reaction remove.")
+            pcm_data = await self.voice_connection.finish_recording()
+            logger.info("Finished recording on reaction remove via finish_recording().")
 
             if pcm_data:
                 # Process the raw PCM data from Discord (likely 48kHz stereo)
@@ -399,7 +382,9 @@ class VoiceCog(commands.Cog):
                     logger.debug(
                         f"Processed PCM data size: {len(processed_pcm_data)} bytes."
                     )
-                    await self._process_and_send_audio(processed_pcm_data)
+                    await self._process_and_send_audio(
+                        processed_pcm_data, reaction.message.channel
+                    )
                 except RuntimeError as e:
                     logger.error(f"Error processing audio with ffmpeg: {e}")
                     await reaction.message.channel.send(
@@ -408,9 +393,7 @@ class VoiceCog(commands.Cog):
             else:
                 await reaction.message.channel.send("No audio data was captured.")
 
-            await (
-                self.bot_state_manager.stop_recording()
-            )  # Transition state back to STANDBY
+            # self.bot_state_manager.stop_recording() is now called within self.voice_connection.finish_recording()
         else:
             # This case might occur if recording was stopped by other means before reaction removal
             logger.warning(
@@ -442,23 +425,29 @@ class VoiceCog(commands.Cog):
 
         voice_channel = ctx.author.voice.channel
 
-        # Attempt to connect to voice channel
-        if not await self.voice_connection.connect_to_channel(voice_channel):
-            await ctx.send("Failed to connect to the voice channel.")
-            # Even if voice connection fails, attempt to set error state
-            await self.bot_state_manager.enter_connection_error_state()
-            # Send a follow-up message if state changed and standby message exists
-            if self.bot_state_manager.standby_message:
-                await self.bot_state_manager.standby_message.channel.send(
-                    "Bot entered error state due to voice connection failure."
-                )
+        # Attempt to establish the session (connects to voice and initializes standby)
+        if not await self.voice_connection.establish_session(voice_channel, ctx):
+            # establish_session logs errors and BotState handles messages for existing activity.
+            # If connect_to_channel within establish_session fails, it returns False.
+            # If initialize_standby fails (e.g. already active), it returns False.
+            # We might want to send a generic failure message here if establish_session returns False
+            # for a reason other than "already active", which BotState would have messaged.
+            # For now, assume establish_session handles user feedback or logs sufficiently.
+            logger.info(f"Failed to establish session for {ctx.author.name} in {voice_channel.name}.")
+            # If establish_session failed due to voice connection, it doesn't transition to error state itself.
+            # If it failed due to initialize_standby (e.g. already active), that's not an error.
+            # Let's check voice connection explicitly here if establish_session failed.
+            if not self.voice_connection.is_connected():
+                await self.bot_state_manager.enter_connection_error_state()
+                await ctx.send("Failed to connect to the voice channel and establish session.")
+            # If it failed because it's already active, initialize_standby would have sent a message.
             return
 
         # Attempt to connect to AI Service
-        is_ai_service_connected = self.ai_service_manager.is_connected()
+        is_ai_service_connected = self.active_ai_service_manager.is_connected()
         if not is_ai_service_connected:
             logger.info("Attempting to establish AI service connection...")
-            is_ai_service_connected = await self.ai_service_manager.connect()
+            is_ai_service_connected = await self.active_ai_service_manager.connect()
 
         if not is_ai_service_connected:
             await ctx.send("Failed to establish AI service connection.")
@@ -475,16 +464,113 @@ class VoiceCog(commands.Cog):
 
         # Initial session update logic is now part of ai_service_manager.connect()
 
-        # Final check before initializing standby
+        # Final check after AI service connection attempt
         if await self._check_and_handle_connection_issues(ctx):
             # _check_and_handle_connection_issues already sends a message if ctx is provided
             return
 
-        if not await self.bot_state_manager.initialize_standby(ctx):
-            current_state_val = self.bot_state_manager.current_state.value
+        # If establish_session was successful, the bot is in STANDBY state and message is created.
+        # The active AI provider name is already set by BotState.__init__ or by set_provider_command.
+        # establish_session calls initialize_standby which uses the current active_ai_provider_name.
+        # No need to call initialize_standby or set_active_ai_provider_name here again.
+        logger.info(f"Connect command successful for {ctx.author.name}. Bot is in STANDBY.")
+
+    @commands.command(name="set")
+    async def set_provider_command(self, ctx: commands.Context, provider_name: str):
+        """
+        Command to dynamically switch the AI service provider.
+        Usage: /set <name> (e.g., openai, gemini)
+        """
+        provider_name = provider_name.lower()
+        if provider_name not in self.all_ai_service_managers:
+            valid_providers = ", ".join(self.all_ai_service_managers.keys())
             await ctx.send(
-                f"Bot is already active in state '{current_state_val}', but connection steps were performed if applicable."
+                f"Invalid provider name '{provider_name}'. Valid options are: {valid_providers}."
             )
+            return
+
+        if self.bot_state_manager.active_ai_provider_name == provider_name:
+            await ctx.send(
+                f"AI provider is already set to '{provider_name.upper()}'. No change made."
+            )
+            return
+
+        logger.info(f"Attempting to switch AI provider to '{provider_name}'.")
+
+        # 1. Handle current AI service state
+        if self.active_ai_service_manager.is_connected():
+            logger.info(
+                f"Disconnecting current AI provider: {self.bot_state_manager.active_ai_provider_name}"
+            )
+            # If recording, stop it first
+            if self.bot_state_manager.current_state == BotStateEnum.RECORDING:
+                if self.voice_connection.is_recording():
+                    self.voice_connection.stop_recording()  # Stop hardware recording
+                # No need to process audio, just stop the state
+                await (
+                    self.bot_state_manager.stop_recording()
+                )  # This resets authority and updates message (to standby)
+                logger.info("Stopped recording due to AI provider switch.")
+
+            # Cancel any ongoing response from the old service
+            await self.active_ai_service_manager.cancel_ongoing_response()
+            # Disconnect the old service
+            await self.active_ai_service_manager.disconnect()
+            logger.info(
+                f"Disconnected from {self.bot_state_manager.active_ai_provider_name}."
+            )
+
+        # 2. Switch to the new provider
+        self.active_ai_service_manager = self.all_ai_service_managers[provider_name]
+        await self.bot_state_manager.set_active_ai_provider_name(
+            provider_name
+        )  # This will update the message
+        logger.info(f"Switched active AI service manager to {provider_name}.")
+
+        # 3. Connect the new AI service if the bot is in a state that requires it
+        #    (e.g., STANDBY, or was RECORDING, or in voice channel)
+        #    The _connection_check_loop will also handle this, but we can be proactive.
+        #    We only attempt to connect if the bot is in a voice channel (implied by STANDBY or was RECORDING).
+        if self.bot_state_manager.current_state in [
+            BotStateEnum.STANDBY,
+            BotStateEnum.RECORDING,
+            BotStateEnum.CONNECTION_ERROR,
+        ]:
+            if (
+                self.voice_connection.is_connected()
+            ):  # Check if bot is in a voice channel
+                logger.info(f"Attempting to connect new AI provider: {provider_name}")
+                if await self.active_ai_service_manager.connect():
+                    logger.info(
+                        f"Successfully connected to new AI provider: {provider_name}."
+                    )
+                    # If previously in CONNECTION_ERROR, try to recover to STANDBY
+                    if (
+                        self.bot_state_manager.current_state
+                        == BotStateEnum.CONNECTION_ERROR
+                    ):
+                        if await self.bot_state_manager.recover_to_standby():
+                            logger.info(
+                                "Recovered to STANDBY state after AI provider switch."
+                            )
+                        else:
+                            logger.warning(
+                                "Could not recover to STANDBY after AI provider switch, standby message might be missing."
+                            )
+                else:
+                    logger.error(
+                        f"Failed to connect to new AI provider: {provider_name}."
+                    )
+                    await self.bot_state_manager.enter_connection_error_state()
+                    await ctx.send(
+                        f"Failed to connect to '{provider_name.upper()}'. Bot is in an error state."
+                    )
+            else:
+                logger.info(
+                    "Bot is not in a voice channel, new AI provider will connect when bot joins a channel."
+                )
+
+        # 4. Update standby message - This is now handled by set_active_ai_provider_name
 
     @commands.command(name="disconnect")
     async def disconnect_command(self, ctx: commands.Context) -> None:
@@ -499,24 +585,18 @@ class VoiceCog(commands.Cog):
         Args:
             ctx: The command context containing information about the invocation
         """
-        reset_success = await self.bot_state_manager.reset_to_idle()
-        if not reset_success:
-            await ctx.send("Bot was already in idle state or could not be reset.")
-        # else:
-            # await ctx.send("Bot state reset to idle.") # Removed as per user request
+        # Terminate session handles resetting bot state to idle and disconnecting voice.
+        await self.voice_connection.terminate_session()
+        # terminate_session logs its actions. We can send a confirmation if desired.
+        await ctx.send("Session terminated. Bot is now idle and disconnected from voice.")
 
-        disconnected_voice = await self.voice_connection.disconnect()
-        if not disconnected_voice:
-            await ctx.send("Bot was not in a voice channel or failed to disconnect.")
-        # else:
-            # await ctx.send("Disconnected from voice channel.") # Removed as per user request
-
+        # The logic for disconnecting the AI service remains in the cog.
         # If not in a voice channel, it might still be connected to the AI service.
         # Always attempt to stop if it's connected.
-        if self.ai_service_manager.is_connected():
+        if self.active_ai_service_manager.is_connected():
             try:
                 logger.info("Stopping AI service connection...")
-                await self.ai_service_manager.disconnect()
+                await self.active_ai_service_manager.disconnect()
                 # await ctx.send("AI service connection stopped.") # Removed as per user request
             except Exception as e:
                 logger.error(f"Failed to disconnect from AI service: {e}")
@@ -553,7 +633,7 @@ class VoiceCog(commands.Cog):
         if self.bot_state_manager.current_state == BotStateEnum.CONNECTION_ERROR:
             if (
                 self.voice_connection.is_connected()
-                and self.ai_service_manager.is_connected()  # Check AI service
+                and self.active_ai_service_manager.is_connected()  # Check AI service
             ):
                 logger.info(
                     "Connections appear to be restored while in CONNECTION_ERROR state. Attempting to recover to STANDBY."
