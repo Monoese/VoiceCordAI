@@ -2,12 +2,14 @@ import asyncio
 import os
 import base64
 import functools
+import io
 import subprocess
 from typing import Any, Optional, ByteString, Tuple
 from dataclasses import dataclass, field
 
 from discord import FFmpegPCMAudio, User
 from discord.ext import voice_recv
+from pydub import AudioSegment
 
 from src.config.config import Config
 from src.utils.logger import get_logger
@@ -58,6 +60,7 @@ class AudioManager:
         # *expecting* to receive chunks for or has been told to start.
         # This is set by start_new_audio_stream().
         self._current_stream_id: Optional[str] = None
+        self._current_response_format: Optional[Tuple[int, int]] = None
         self._eos_queued_for_streams: set[str] = (
             set()
         )  # Tracks streams for which EOS has been queued
@@ -135,75 +138,56 @@ class AudioManager:
         """
         return self.PCM16Sink()
 
-    def _blocking_resample(
-        self,
-        raw_audio_data: bytes,
-        target_sample_rate: int,
-        target_channels: int,
+    async def process_recorded_audio(
+        self, raw_audio_data: bytes, target_frame_rate: int, target_channels: int
     ) -> bytes:
         """
-        Synchronously executes FFmpeg to resample audio. This is a blocking, CPU-bound operation
-        intended to be run in an executor.
-        """
-        cmd = [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            Config.FFMPEG_PCM_FORMAT,
-            "-ar",
-            str(Config.DISCORD_AUDIO_FRAME_RATE),
-            "-ac",
-            str(Config.DISCORD_AUDIO_CHANNELS),
-            "-i",
-            "pipe:0",
-            "-f",
-            Config.FFMPEG_PCM_FORMAT,
-            "-ar",
-            str(target_sample_rate),
-            "-ac",
-            str(target_channels),
-            "pipe:1",
-        ]
-        try:
-            proc = subprocess.run(
-                cmd, input=raw_audio_data, capture_output=True, check=True
-            )
-            return proc.stdout
-        except subprocess.CalledProcessError as e:
-            # Raise a RuntimeError consistent with the previous implementation's error type.
-            raise RuntimeError("ffmpeg failed: " + e.stderr.decode().strip()) from e
+        Converts raw PCM audio from Discord's format into the format required by
+        AI services, using efficient in-memory processing.
 
-    async def resample_and_convert_audio(
-        self,
-        raw_audio_data: bytes,
-        target_sample_rate: int = Config.PROCESSING_AUDIO_FRAME_RATE,
-        target_channels: int = Config.PROCESSING_AUDIO_CHANNELS,
-    ) -> bytes:
-        """
-        Asynchronously resamples and converts raw audio by offloading the blocking
-        FFmpeg process to a thread pool executor.
+        This method uses `pydub` for all transcoding (resampling and channel mixing),
+        which happens within the Python process, reducing latency and CPU overhead.
 
         Args:
-            raw_audio_data: Raw audio data (bytes) to be processed.
-            target_sample_rate: The desired sample rate for the output audio.
-            target_channels: The desired number of channels for the output audio.
+            raw_audio_data: The raw S16LE PCM audio bytes from the Discord sink.
+            target_frame_rate: The target sample rate (e.g., 16000 for Gemini, 24000 for OpenAI).
+            target_channels: The target number of audio channels (e.g., 1 for mono).
 
         Returns:
-            bytes: The processed audio data in the target format.
+            bytes: The processed S16LE PCM audio bytes ready for the AI service.
 
         Raises:
-            RuntimeError: If the FFmpeg process fails.
+            RuntimeError: If the audio processing fails at any stage.
         """
-        loop = asyncio.get_running_loop()
-        blocking_task = functools.partial(
-            self._blocking_resample,
-            raw_audio_data,
-            target_sample_rate,
-            target_channels,
+        # 1. Load the raw PCM data into a pydub AudioSegment.
+        #    We must explicitly define the format of the incoming raw data using
+        #    the application's configuration settings.
+        try:
+            audio_segment = AudioSegment(
+                data=raw_audio_data,
+                sample_width=Config.SAMPLE_WIDTH,
+                frame_rate=Config.DISCORD_AUDIO_FRAME_RATE,
+                channels=Config.DISCORD_AUDIO_CHANNELS,
+            )
+        except Exception as e:
+            logger.error(f"Failed to load raw audio into pydub AudioSegment: {e}")
+            raise RuntimeError("Audio processing failed during data loading.") from e
+
+        # 2. Downmix to the number of channels required by the AI service.
+        processed_segment = audio_segment.set_channels(target_channels)
+
+        # 3. Resample to the sample rate required by the AI service.
+        processed_segment = processed_segment.set_frame_rate(target_frame_rate)
+
+        # 4. Export the processed audio back to raw PCM bytes.
+        buffer = io.BytesIO()
+        processed_segment.export(buffer, format="raw")  # "raw" corresponds to pcm_s16le
+
+        processed_bytes = buffer.getvalue()
+        logger.debug(
+            f"Audio processed via pydub: {len(raw_audio_data)} bytes -> {len(processed_bytes)} bytes"
         )
-        return await loop.run_in_executor(None, blocking_task)
+        return processed_bytes
 
     @staticmethod
     def encode_to_base64(pcm_data: ByteString) -> str:
@@ -232,10 +216,17 @@ class AudioManager:
                 return parts[0]
         return None
 
-    async def start_new_audio_stream(self, stream_id: str):
+    async def start_new_audio_stream(
+        self, stream_id: str, response_format: Tuple[int, int]
+    ):
         """
         Signals the playback_loop to prepare for a new audio stream.
         If another stream is active, an EOS marker is queued for it.
+
+        Args:
+            stream_id: A unique identifier for the new audio stream.
+            response_format: A tuple (frame_rate, channels) specifying the format
+                             of the incoming audio from the AI service.
         """
         previous_stream_id = self._current_stream_id
         if previous_stream_id is not None and previous_stream_id != stream_id:
@@ -249,8 +240,9 @@ class AudioManager:
             # and transition by cleaning up the old stream processor and starting a new one.
 
         self._current_stream_id = stream_id
+        self._current_response_format = response_format
         logger.info(
-            f"AudioManager: New target audio stream set to '{self._current_stream_id}'"
+            f"AudioManager: New target audio stream set to '{self._current_stream_id}' with format {response_format}"
         )
         self._playback_control_event.set()
 
@@ -310,11 +302,25 @@ class AudioManager:
 
         # FFmpegPCMAudio will read from the read-end of the pipe (r_pipe).
         # The _feed_audio_to_pipe task will write to the write-end (w_pipe).
+        # The audio coming from the AI service is in the format specified by
+        # self._current_response_format when the stream was started.
+        if not self._current_response_format:
+            # This is a fallback for safety, but should not be reached in normal operation
+            # as start_new_audio_stream now requires the format.
+            logger.error(
+                "Cannot prepare playback stream: response format not set. Falling back to 24kHz mono."
+            )
+            self._current_response_format = (24000, 1)
+
+        playback_input_frame_rate, playback_input_channels = (
+            self._current_response_format
+        )
+
         audio_source = FFmpegPCMAudio(
             os.fdopen(r_pipe, "rb"),  # Source for FFmpeg is the read-end of the pipe
             pipe=True,
-            # FFmpeg input options: raw PCM, from PROCESSING format
-            before_options=f"-f {Config.FFMPEG_PCM_FORMAT} -ar {Config.PROCESSING_AUDIO_FRAME_RATE} -ac {Config.PROCESSING_AUDIO_CHANNELS}",
+            # FFmpeg input options: raw PCM, from AI service's output format
+            before_options=f"-f {Config.FFMPEG_PCM_FORMAT} -ar {playback_input_frame_rate} -ac {playback_input_channels}",
             # FFmpeg output options (for Discord): to DISCORD format
             options=f"-ar {Config.DISCORD_AUDIO_FRAME_RATE} -ac {Config.DISCORD_AUDIO_CHANNELS}",
         )
@@ -474,6 +480,7 @@ class AudioManager:
                 f"AudioManager: Cleared _current_stream_id '{self._current_stream_id}' as its playback and cleanup finished."
             )
             self._current_stream_id = None
+            self._current_response_format = None
         else:
             logger.info(
                 f"AudioManager: Stream '{stream_id}' cleanup finished, but _current_stream_id is now '{self._current_stream_id}'. Not clearing _current_stream_id."
