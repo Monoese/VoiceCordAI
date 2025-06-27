@@ -22,7 +22,7 @@ class IRealtimeAIServiceManager(ABC):
     It also defines properties for retrieving service-specific audio formats.
     """
 
-    def __init__(self, audio_manager: AudioManager, service_config: Dict[str, Any]):
+    def __init__(self, audio_manager: AudioManager, service_config: Dict[str, Any]) -> None:
         """
         Initializes the AI service manager.
 
@@ -40,9 +40,6 @@ class IRealtimeAIServiceManager(ABC):
         """
         self._audio_manager: AudioManager = audio_manager
         self._service_config: Dict[str, Any] = service_config
-        self._is_connected_flag: bool = (
-            False  # Internal state managed by implementations
-        )
 
         # --- Audio Format Configuration ---
         # Directly access configuration keys. A KeyError will be raised if a key is
@@ -87,8 +84,7 @@ class IRealtimeAIServiceManager(ABC):
 
         Implementations should handle all necessary setup, including authentication
         and sending any initial configuration or session parameters derived from
-        `self._service_config`. Upon successful connection and session initialization,
-        `self._is_connected_flag` should be set to True.
+        `self._service_config`.
 
         Returns:
             True if the connection and session setup were successful, False otherwise.
@@ -101,22 +97,22 @@ class IRealtimeAIServiceManager(ABC):
         Closes the connection to the AI service and cleans up any associated resources.
 
         Implementations should ensure that all tasks related to the connection are
-        properly terminated and `self._is_connected_flag` is set to False.
+        properly terminated.
         """
         pass
 
+    @abstractmethod
     def is_connected(self) -> bool:
         """
         Checks if the manager is currently connected to the AI service.
 
-        This method relies on the `_is_connected_flag` which should be accurately
-        maintained by the `connect` and `disconnect` methods of the concrete
-        implementation.
+        Implementations should provide the logic to accurately report the
+        connection status of the underlying service.
 
         Returns:
-            True if connected (i.e., `_is_connected_flag` is True), False otherwise.
+            True if connected, False otherwise.
         """
-        return self._is_connected_flag
+        pass
 
     @abstractmethod
     async def send_audio_chunk(self, audio_data: bytes) -> bool:
@@ -133,27 +129,6 @@ class IRealtimeAIServiceManager(ABC):
         Returns:
             True if the audio chunk was successfully sent or queued for sending,
             False otherwise (e.g., if not connected, or an error occurred during sending).
-        """
-        pass
-
-    @abstractmethod
-    async def send_text_message(self, text: str, finalize_turn: bool) -> bool:
-        """
-        Sends a text message to the AI service.
-
-        This can be used for user text input or bot-generated text prompts.
-        The `finalize_turn` parameter indicates if this message should conclude
-        the current speaker's turn and prompt the AI for a response.
-
-        Args:
-            text: The text content to send.
-            finalize_turn: If True, signals that this text message concludes the
-                           current turn, and the AI should process and respond.
-                           (e.g., for Gemini, this maps to `turn_complete=True`).
-                           If False, the message is sent as part of an ongoing turn.
-
-        Returns:
-            True if the text message was successfully sent, False otherwise.
         """
         pass
 
@@ -187,8 +162,6 @@ class IRealtimeAIServiceManager(ABC):
         Attempts to cancel any AI response that is currently being generated or streamed.
 
         Implementations should send the appropriate cancellation command to the AI service.
-        This method should also coordinate with the `AudioManager` (via `self._audio_manager`)
-        to stop any local playback of audio from the AI service if a cancellation is initiated.
         For services where a direct client-side cancellation API is not available or limited,
         this method should perform a best-effort cancellation (e.g., stop local playback,
         cease sending further data if applicable).

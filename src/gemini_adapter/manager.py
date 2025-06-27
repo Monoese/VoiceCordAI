@@ -107,24 +107,14 @@ class GeminiRealtimeManager(IRealtimeAIServiceManager):
         self,
     ) -> Optional[genai.live.AsyncSession]:
         """Helper to get the active session object from the connection handler."""
-        if not self._is_connected_flag or not self.connection_handler:
-            logger.debug(
-                "_get_active_session: Not connected or connection_handler not initialized."
-            )
-            return None
-
-        if self.connection_handler.is_connected():
+        if self.is_connected():
             session = self.connection_handler.get_active_session()
             if session:
                 return session
             else:
                 logger.warning(
-                    "_get_active_session: _is_connected_flag is True, but connection_handler.get_active_session returned None."
+                    "_get_active_session: is_connected() is True, but get_active_session() returned None."
                 )
-        else:
-            logger.warning(
-                "_get_active_session: _is_connected_flag is True, but connection_handler.is_connected is False. State inconsistency."
-            )
         return None
 
     async def connect(self) -> bool:
@@ -132,7 +122,7 @@ class GeminiRealtimeManager(IRealtimeAIServiceManager):
         Establishes a connection to the Gemini Live API via the connection handler.
         """
         logger.info("GeminiRealtimeManager: Attempting to connect...")
-        if self._is_connected_flag:
+        if self.is_connected():
             logger.info("GeminiRealtimeManager: Already connected.")
             return True
 
@@ -159,25 +149,20 @@ class GeminiRealtimeManager(IRealtimeAIServiceManager):
         await self.connection_handler.connect(self.event_handler_adapter.dispatch_event)
 
         timeout = self._service_config.get("connection_timeout", 30.0)
-        wait_interval = 0.1
-        max_attempts = int(timeout / wait_interval)
-
-        for attempt in range(max_attempts):
-            if self.connection_handler.is_connected():
-                logger.info(
-                    "GeminiRealtimeManager: Connection successfully established with handler."
-                )
-                self._is_connected_flag = True
-                return True
-            if attempt < max_attempts - 1:
-                await asyncio.sleep(wait_interval)
-
-        logger.warning(
-            f"GeminiRealtimeManager: Failed to establish connection within {timeout}s timeout."
-        )
-        await self.connection_handler.disconnect()  # Ensure cleanup
-        self._is_connected_flag = False
-        return False
+        try:
+            await asyncio.wait_for(
+                self.connection_handler.wait_until_connected(), timeout=timeout
+            )
+            logger.info(
+                "GeminiRealtimeManager: Connection successfully established with handler."
+            )
+            return True
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"GeminiRealtimeManager: Failed to establish connection within {timeout}s timeout."
+            )
+            await self.connection_handler.disconnect()  # Ensure cleanup
+            return False
 
     async def disconnect(self) -> None:
         """
@@ -186,8 +171,16 @@ class GeminiRealtimeManager(IRealtimeAIServiceManager):
         logger.info("GeminiRealtimeManager: Attempting to disconnect...")
         if self.connection_handler:
             await self.connection_handler.disconnect()
-        self._is_connected_flag = False
         logger.info("GeminiRealtimeManager: Disconnected.")
+
+    def is_connected(self) -> bool:
+        """
+        Checks if the manager is currently connected by delegating to the connection handler.
+        """
+        # connection_handler could be None if initialization failed.
+        if not self.connection_handler:
+            return False
+        return self.connection_handler.is_connected()
 
     async def send_audio_chunk(self, audio_data: bytes) -> bool:
         """
@@ -220,61 +213,6 @@ class GeminiRealtimeManager(IRealtimeAIServiceManager):
             )
             return False
 
-    async def send_text_message(self, text: str, finalize_turn: bool) -> bool:
-        """
-        Sends a text message to the Gemini Live API.
-        This is a placeholder for now, as the primary focus is audio.
-        If `finalize_turn` is True, it could signal activity_end or audio_stream_end.
-        """
-        session = await self._get_active_session()
-        if (
-            not session
-        ):  # Check if session is None, implying not connected or session not available
-            logger.error(
-                "GeminiRealtimeManager: Cannot send text message, not connected or session not available."
-            )
-            return False
-
-        logger.debug(
-            f"send_text_message called with text: '{text}', finalize_turn: {finalize_turn}. This is a placeholder for Gemini audio focus."
-        )
-
-        # The `doc.md` suggests `send_client_content` for non-realtime turn-based content,
-        # or `send_realtime_input(text=...)` for realtime text.
-        # Since this interface method is generic, and our focus is audio,
-        # we'll keep it minimal. If `finalize_turn` is true, we can mimic
-        # ending the audio stream as if text was the final part of a spoken turn.
-        if finalize_turn:
-            try:
-                # Option 2: If text is just a signal to finalize, and no actual text content is expected by Gemini
-                # in this audio-centric flow, just send audio_stream_end.
-                # This aligns with the idea that text might be a secondary signal.
-                # For now, let's assume text itself isn't sent, but finalize_turn is honored.
-                if text:  # Log if text was provided but not sent
-                    logger.info(
-                        f"Text content '{text}' provided to send_text_message but not sent to Gemini in this audio-focused placeholder."
-                    )
-
-                await session.send_realtime_input(
-                    audio_stream_end=True
-                )  # Or activity_end=True
-                logger.info(
-                    "GeminiRealtimeManager: Sent audio_stream_end=True due to send_text_message with finalize_turn=True."
-                )
-                return True
-            except Exception as e:
-                logger.error(
-                    f"GeminiRealtimeManager: Error in send_text_message (finalizing turn): {e}",
-                    exc_info=True,
-                )
-                return False
-        else:
-            # If not finalizing turn, and we are not sending text, this is a no-op.
-            if text:
-                logger.info(
-                    f"Text content '{text}' provided to send_text_message (finalize_turn=False) but not sent to Gemini in this audio-focused placeholder."
-                )
-            return True  # Successfully did nothing as per placeholder nature.
 
     async def finalize_input_and_request_response(self) -> bool:
         """

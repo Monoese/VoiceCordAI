@@ -63,22 +63,14 @@ class OpenAIRealtimeManager(IRealtimeAIServiceManager):
 
     async def _get_active_conn(self) -> Optional[AsyncRealtimeConnection]:
         """Helper to get the active connection object if connected."""
-        if not self._is_connected_flag:
-            logger.debug("_get_active_conn: Not connected based on internal flag.")
-            return None
-
-        if self.connection_handler.is_connected():
+        if self.is_connected():
             conn = self.connection_handler.get_active_connection()
             if conn:
                 return conn
             else:
                 logger.warning(
-                    "_get_active_conn: _is_connected_flag is True, but connection_handler.get_active_connection returned None."
+                    "_get_active_conn: is_connected() is True, but get_active_connection() returned None."
                 )
-        else:
-            logger.warning(
-                "_get_active_conn: _is_connected_flag is True, but connection_handler.is_connected is False. State inconsistency."
-            )
         return None
 
     async def connect(self) -> bool:
@@ -86,58 +78,51 @@ class OpenAIRealtimeManager(IRealtimeAIServiceManager):
         Establishes a connection to the OpenAI Realtime API and initializes the session.
         """
         logger.info("OpenAIRealtimeManager: Attempting to connect...")
-        if self._is_connected_flag:
+        if self.is_connected():
             logger.info("OpenAIRealtimeManager: Already connected.")
             return True
 
         await self.connection_handler.connect(self.event_handler_adapter.dispatch_event)
 
         timeout = self._service_config.get("connection_timeout", 30.0)
-        wait_interval = 0.1
-        max_attempts = int(timeout / wait_interval)
+        try:
+            await asyncio.wait_for(
+                self.connection_handler.wait_until_connected(), timeout=timeout
+            )
+            logger.info(
+                "OpenAIRealtimeManager: Connection successfully established with handler."
+            )
 
-        for attempt in range(max_attempts):
-            if self.connection_handler.is_connected():
-                logger.info(
-                    "OpenAIRealtimeManager: Connection successfully established with handler."
-                )
-
-                initial_session_data = self._service_config.get("initial_session_data")
-                if initial_session_data:
-                    conn_obj = self.connection_handler.get_active_connection()
-                    if conn_obj:
-                        try:
-                            await conn_obj.session.update(session=initial_session_data)
-                            logger.info(
-                                f"Sent initial session.update: {initial_session_data}"
-                            )
-                        except Exception as e:
-                            logger.error(
-                                f"Error sending initial session.update: {e}",
-                                exc_info=True,
-                            )
-                            await self.connection_handler.disconnect()
-                            self._is_connected_flag = False
-                            return False
-                    else:
+            initial_session_data = self._service_config.get("initial_session_data")
+            if initial_session_data:
+                conn_obj = self.connection_handler.get_active_connection()
+                if conn_obj:
+                    try:
+                        await conn_obj.session.update(session=initial_session_data)
+                        logger.info(
+                            f"Sent initial session.update: {initial_session_data}"
+                        )
+                    except Exception as e:
                         logger.error(
-                            "Failed to get active connection object from connection_handler for session update, though handler reported connected."
+                            f"Error sending initial session.update: {e}",
+                            exc_info=True,
                         )
                         await self.connection_handler.disconnect()
-                        self._is_connected_flag = False
                         return False
+                else:
+                    logger.error(
+                        "Failed to get active connection object from connection_handler for session update, though handler reported connected."
+                    )
+                    await self.connection_handler.disconnect()
+                    return False
 
-                self._is_connected_flag = True
-                return True
-            if attempt < max_attempts - 1:
-                await asyncio.sleep(wait_interval)
-
-        logger.warning(
-            f"OpenAIRealtimeManager: Failed to establish connection within {timeout}s timeout."
-        )
-        await self.connection_handler.disconnect()
-        self._is_connected_flag = False
-        return False
+            return True
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"OpenAIRealtimeManager: Failed to establish connection within {timeout}s timeout."
+            )
+            await self.connection_handler.disconnect()
+            return False
 
     async def disconnect(self) -> None:
         """
@@ -145,8 +130,13 @@ class OpenAIRealtimeManager(IRealtimeAIServiceManager):
         """
         logger.info("OpenAIRealtimeManager: Attempting to disconnect...")
         await self.connection_handler.disconnect()
-        self._is_connected_flag = False
         logger.info("OpenAIRealtimeManager: Disconnected.")
+
+    def is_connected(self) -> bool:
+        """
+        Checks if the manager is currently connected by delegating to the connection handler.
+        """
+        return self.connection_handler.is_connected()
 
     async def send_audio_chunk(self, audio_data: bytes) -> bool:
         """
@@ -170,41 +160,6 @@ class OpenAIRealtimeManager(IRealtimeAIServiceManager):
             logger.error(f"Error sending input_audio_buffer.append: {e}", exc_info=True)
             return False
 
-    async def send_text_message(self, text: str, finalize_turn: bool) -> bool:
-        """
-        Sends a text message. OpenAI's real-time API might not directly support
-        this in the same way as audio. This is a placeholder or needs specific mapping.
-        Using conversation.item.create for now if text is provided.
-        The `finalize_turn` parameter is not directly used by OpenAI's `conversation.item.create`
-        in the same way as Gemini's `turn_complete`.
-        """
-        conn = await self._get_active_conn()
-        if not conn:
-            logger.error("Cannot send text message: Not connected.")
-            return False
-
-        if not text:
-            logger.warning("send_text_message called with empty text.")
-            return False
-
-        item_data = {
-            "type": "message",
-            "role": "user",
-            "content": [{"type": "input_text", "text": text}],
-        }
-        try:
-            await conn.conversation.item.create(item=item_data)
-            logger.info(
-                f"Sent conversation.item.create for text message: {text} (finalize_turn: {finalize_turn})"
-            )
-            if finalize_turn:
-                return await self.finalize_input_and_request_response()
-            return True
-        except Exception as e:
-            logger.error(
-                f"Error sending conversation.item.create for text: {e}", exc_info=True
-            )
-            return False
 
     async def finalize_input_and_request_response(self) -> bool:
         """
@@ -248,12 +203,6 @@ class OpenAIRealtimeManager(IRealtimeAIServiceManager):
             await conn.send(payload)
             logger.info(f"Sent response.cancel (payload: {payload})")
             return True
-        except AttributeError:
-            logger.error(
-                "The 'send' method is not available on the connection object. "
-                "This method for cancelling responses might need updating based on library capabilities."
-            )
-            return False
         except Exception as e:
             logger.error(f"Error sending response.cancel: {e}", exc_info=True)
             return False
