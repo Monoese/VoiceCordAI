@@ -11,7 +11,7 @@ validation for required settings.
 import logging
 import os
 from pathlib import Path
-from typing import Optional, Union, Dict, Any
+from typing import Optional, Union
 
 from dotenv import load_dotenv
 
@@ -81,6 +81,9 @@ class Config:
         This method checks that all critical configuration variables are set
         and have valid values. It is called automatically when the module
         is imported.
+
+        Returns:
+            None.
 
         Raises:
             ConfigError: If a required configuration is missing or invalid.
