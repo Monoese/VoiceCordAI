@@ -12,14 +12,33 @@ prevents conflicting operations from occurring simultaneously.
 """
 
 import asyncio
+from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
+from typing import List, Callable, Awaitable, Union
 
 import discord
 from src.config.config import Config
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+@dataclass
+class StateChangedEvent:
+    """Event fired when the bot's state changes."""
+
+    old_state: "BotStateEnum"
+    new_state: "BotStateEnum"
+
+
+@dataclass
+class ProviderChangedEvent:
+    """Event fired when the AI provider changes."""
+
+    new_provider_name: str
+
+
+StateEvent = Union[StateChangedEvent, ProviderChangedEvent]
 
 
 class BotStateEnum(Enum):
@@ -59,11 +78,10 @@ class BotState:
         """
         self._lock = asyncio.Lock()
         self._current_state: BotStateEnum = BotStateEnum.IDLE
-        self._authority_user_id: Optional[str] = "anyone"  # User ID or "anyone"
-        self._authority_user_name: Optional[str] = "anyone"  # User display name
-        self._active_ai_provider_name: str = (
-            Config.AI_SERVICE_PROVIDER
-        )  # Initialize with default
+        self._authority_user_id: Union[str, int] = "anyone"
+        self._authority_user_name: str = "anyone"
+        self._active_ai_provider_name: str = Config.AI_SERVICE_PROVIDER
+        self._listeners: List[Callable[[StateEvent], Awaitable[None]]] = []
 
     @property
     def current_state(self) -> BotStateEnum:
@@ -76,12 +94,12 @@ class BotState:
         return self._current_state
 
     @property
-    def authority_user_id(self) -> str:
+    def authority_user_id(self) -> Union[str, int]:
         """
         Get the ID of the user who currently has authority to control the bot.
 
         Returns:
-            str: The user ID or "anyone" if no specific user has authority
+            Union[str, int]: The user ID (int) or "anyone" (str).
         """
         return self._authority_user_id
 
@@ -102,6 +120,30 @@ class BotState:
         """
         return self._authority_user_name
 
+    def subscribe_to_state_changes(
+        self, callback: Callable[[StateEvent], Awaitable[None]]
+    ) -> None:
+        """Subscribe a listener to be called on state changes."""
+        self._listeners.append(callback)
+
+    async def _notify_listeners(self, event: StateEvent) -> None:
+        """Notifies all listeners of a given event."""
+        for listener in self._listeners:
+            asyncio.create_task(listener(event))
+
+    async def _set_state(self, new_state: BotStateEnum) -> bool:
+        """Atomically sets a new state and notifies listeners."""
+        if self._current_state == new_state:
+            return False
+
+        old_state = self._current_state
+        self._current_state = new_state
+
+        event = StateChangedEvent(old_state=old_state, new_state=new_state)
+        await self._notify_listeners(event)
+
+        return True
+
     async def set_active_ai_provider_name(self, provider_name: str) -> None:
         """
         Set the name of the active AI service provider.
@@ -110,15 +152,27 @@ class BotState:
             provider_name: The name of the provider (e.g., "openai", "gemini").
         """
         async with self._lock:
+            if self._active_ai_provider_name == provider_name:
+                return
             self._active_ai_provider_name = provider_name
+            event = ProviderChangedEvent(new_provider_name=provider_name)
+            await self._notify_listeners(event)
 
     def _reset_authority(self) -> None:
-        """Atomically resets the authority user to 'anyone'."""
+        """
+        Resets the authority user to 'anyone'.
+
+        This is a helper method and must be called from within a locked context.
+        """
         self._authority_user_id = "anyone"
         self._authority_user_name = "anyone"
 
     def _set_authority(self, user: discord.User) -> None:
-        """Atomically sets the authority user's ID and name."""
+        """
+        Sets the authority user's ID and name.
+
+        This is a helper method and must be called from within a locked context.
+        """
         self._authority_user_id = user.id
         self._authority_user_name = user.name
 
@@ -134,8 +188,7 @@ class BotState:
                 # Only allow transition from IDLE state to prevent unexpected state changes.
                 return False
 
-            self._current_state = BotStateEnum.STANDBY
-            return True
+            return await self._set_state(BotStateEnum.STANDBY)
 
     async def start_recording(self, user: discord.User) -> bool:
         """
@@ -156,12 +209,12 @@ class BotState:
                 # Only allow transition from STANDBY state.
                 return False
 
-            self._current_state = BotStateEnum.RECORDING
-            self._set_authority(
-                user
-            )  # Assign control to the user who started recording
-
-            return True
+            if await self._set_state(BotStateEnum.RECORDING):
+                self._set_authority(
+                    user
+                )  # Assign control to the user who started recording
+                return True
+            return False
 
     async def stop_recording(self) -> bool:
         """
@@ -179,10 +232,10 @@ class BotState:
                 # Only allow transition from RECORDING state.
                 return False
 
-            self._current_state = BotStateEnum.STANDBY
-            self._reset_authority()  # Release specific user control
-
-            return True
+            if await self._set_state(BotStateEnum.STANDBY):
+                self._reset_authority()  # Release specific user control
+                return True
+            return False
 
     async def reset_to_idle(self) -> bool:
         """
@@ -200,10 +253,10 @@ class BotState:
                 # Already idle, no action needed.
                 return False
 
-            self._current_state = BotStateEnum.IDLE
-            self._reset_authority()  # Reset authority
-            # No UI message to update in IDLE state.
-        return True
+            if await self._set_state(BotStateEnum.IDLE):
+                self._reset_authority()  # Reset authority
+                return True
+            return False
 
     def is_authorized(self, user: discord.User) -> bool:
         """
@@ -237,10 +290,10 @@ class BotState:
             if self._current_state == BotStateEnum.CONNECTION_ERROR:
                 return False  # Already in the error state
 
-            self._current_state = BotStateEnum.CONNECTION_ERROR
-            self._reset_authority()  # Reset authority
-
-            return True
+            if await self._set_state(BotStateEnum.CONNECTION_ERROR):
+                self._reset_authority()  # Reset authority
+                return True
+            return False
 
     async def recover_to_standby(self) -> bool:
         """
@@ -256,6 +309,7 @@ class BotState:
             if self._current_state != BotStateEnum.CONNECTION_ERROR:
                 return False  # Can only recover from connection error state
 
-            self._current_state = BotStateEnum.STANDBY
-            self._reset_authority()
-            return True
+            if await self._set_state(BotStateEnum.STANDBY):
+                self._reset_authority()
+                return True
+            return False
