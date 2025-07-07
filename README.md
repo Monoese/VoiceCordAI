@@ -7,6 +7,7 @@ A Discord bot that enables real-time voice chat with AI from providers like Open
 - Real-time voice conversations with AI in Discord voice channels.
 - Support for multiple providers (OpenAI GPT-4, Google Gemini).
 - Simple, reaction-based controls for push-to-talk style interaction.
+- Privacy-focused with an opt-in consent model for voice recording.
 - Switch between AI providers on-the-fly with a command.
 
 ## Getting Started
@@ -120,11 +121,12 @@ python main.py
 
 ### Voice Controls
 
-After using `/connect`, the bot posts a status message. Use reactions on that message to control it. The 🎙️ reaction acts like a push-to-talk button.
+After using `/connect`, the bot posts a status message. Use reactions on that message to control it.
 
-- **Add 🎙️ Reaction:** Start recording your voice.
+- **Add 🎙️ Reaction:** Start recording your voice. This makes you the session leader.
 - **Remove 🎙️ Reaction:** Stop recording and send your audio to the AI.
-- **Add ❌ Reaction:** Cancel the current recording and discard the audio.
+- **Add ✋ Reaction:** Give consent for your voice to be recorded in sessions started by other users.
+- **Add ❌ Reaction:** Cancel the current recording and discard the audio (only works if you are the session leader).
 
 ## Troubleshooting
 
