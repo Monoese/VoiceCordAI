@@ -9,8 +9,10 @@ responsible for processing raw audio from users according to its mode's logic.
 import asyncio
 import audioop
 import os
+import threading
+import time
 from abc import ABC, abstractmethod
-from typing import Awaitable, Callable, Dict, List, Optional, Set
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 
 import discord
 import numpy as np
@@ -23,6 +25,50 @@ from src.config.config import Config
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+class CleanupMetrics:
+    """Tracks cleanup operations and race condition prevention."""
+    
+    def __init__(self):
+        self.comprehensive_cleanups = 0
+        self.race_conditions_prevented = 0
+        self.cleanup_errors = 0
+        self.zero_byte_recordings_prevented = 0
+        self.successful_interactions = 0
+        self.last_successful_cleanup = time.time()
+        
+    def record_comprehensive_cleanup(self, stats: Dict[str, int]):
+        """Record results of comprehensive cleanup operation."""
+        self.comprehensive_cleanups += 1
+        self.cleanup_errors += stats.get('errors', 0)
+        self.last_successful_cleanup = time.time()
+        
+        if stats.get('buffers_cleared', 0) > 0:
+            logger.info(f"Comprehensive cleanup cleared stale data: {stats}")
+            
+    def record_race_condition_prevention(self, captured_id, current_id):
+        """Track when race condition would have occurred but was prevented."""
+        if captured_id != current_id:
+            self.race_conditions_prevented += 1
+            logger.warning(f"Race condition prevented: captured={captured_id}, current={current_id}")
+            
+    def record_successful_interaction(self, audio_size: int):
+        """Track successful audio interactions."""
+        self.successful_interactions += 1
+        if audio_size > 0:
+            logger.debug(f"Successful interaction recorded: {audio_size} bytes")
+            
+    def export_health_report(self) -> Dict[str, Any]:
+        """Export comprehensive health metrics for monitoring."""
+        return {
+            'total_cleanups': self.comprehensive_cleanups,
+            'race_conditions_prevented': self.race_conditions_prevented,
+            'cleanup_error_rate': self.cleanup_errors / max(1, self.comprehensive_cleanups),
+            'successful_interactions': self.successful_interactions,
+            'time_since_last_cleanup': time.time() - self.last_successful_cleanup,
+            'health_status': 'healthy' if self.cleanup_errors == 0 else 'degraded'
+        }
 
 
 class AudioSink(voice_recv.AudioSink, ABC):
@@ -362,6 +408,18 @@ class ManualControlSink(AudioSink):
         self._ww_resample_state: Dict[int, Optional[any]] = {}
         self._ww_resampled_buffers: Dict[int, bytearray] = {}
         self._vad_resample_state = None
+
+        # Thread-safe synchronization primitives for TOCTOU fix
+        self._authority_buffer_lock = (
+            threading.Lock()
+        )  # Protects authority audio buffer operations
+        self._ww_buffer_locks: Dict[
+            int, threading.Lock
+        ] = {}  # Per-user wake word buffer protection
+        self._vad_flag_lock = threading.Lock()  # Protects VAD flag updates
+        self._user_data_lock = (
+            threading.Lock()
+        )  # CONCURRENCY FIX: Protects all user data dictionaries
         self._is_vad_enabled = False
         self._vad_grace_period_frames = (
             Config.VAD_GRACE_PERIOD_MS // 20
@@ -384,6 +442,9 @@ class ManualControlSink(AudioSink):
             asyncio.Lock()
         )  # Prevents race conditions between real audio and silence
 
+        # Add cleanup metrics tracking
+        self._cleanup_metrics = CleanupMetrics()
+
         for user_id in initial_consented_users:
             self.add_user(user_id)
 
@@ -394,13 +455,18 @@ class ManualControlSink(AudioSink):
             return
         logger.info(f"Adding user {user_id} to ManualControlSink detectors.")
         try:
-            self._detectors[user_id] = Model(
-                wakeword_models=[Config.WAKE_WORD_MODEL_PATH],
-                vad_threshold=Config.WAKE_WORD_VAD_THRESHOLD,
-            )
-            self._user_audio_buffers[user_id] = bytearray()
-            self._ww_resampled_buffers[user_id] = bytearray()
-            self._ww_resample_state[user_id] = None
+            # CONCURRENCY FIX: Use dedicated lock for all user data operations
+            with self._user_data_lock:
+                self._detectors[user_id] = Model(
+                    wakeword_models=[Config.WAKE_WORD_MODEL_PATH],
+                    vad_threshold=Config.WAKE_WORD_VAD_THRESHOLD,
+                )
+                self._user_audio_buffers[user_id] = bytearray()
+                self._ww_resampled_buffers[user_id] = bytearray()
+                self._ww_resample_state[user_id] = None
+                self._ww_buffer_locks[user_id] = (
+                    threading.Lock()
+                )  # Create per-user lock
         except Exception as e:
             logger.error(
                 f"Failed to initialize wake word model for user {user_id}: {e}",
@@ -411,10 +477,17 @@ class ManualControlSink(AudioSink):
         if user_id not in self._detectors:
             return
         logger.info(f"Removing user {user_id} from ManualControlSink detectors.")
-        self._detectors.pop(user_id, None)
-        self._user_audio_buffers.pop(user_id, None)
-        self._ww_resample_state.pop(user_id, None)
-        self._ww_resampled_buffers.pop(user_id, None)
+
+        # CONCURRENCY FIX: Use dedicated lock for all user data operations
+        with self._user_data_lock:
+            # Clean up all user data atomically
+            self._detectors.pop(user_id, None)
+            self._user_audio_buffers.pop(user_id, None)
+            self._ww_resample_state.pop(user_id, None)
+            self._ww_resampled_buffers.pop(user_id, None)
+            self._ww_buffer_locks.pop(
+                user_id, None
+            )  # Safe to delete after data cleanup
 
     def cleanup(self) -> None:
         logger.info("Cleaning up ManualControlSink.")
@@ -435,6 +508,62 @@ class ManualControlSink(AudioSink):
             self._vad_monitor_task = asyncio.create_task(self._vad_monitor_loop())
             logger.info("ManualControlSink VAD monitor task started.")
 
+    def _clear_all_wake_word_buffers(self) -> None:
+        """
+        Comprehensive cleanup method to clear all wake word buffers for all users.
+        
+        This method ensures a complete "clean slate" state between recording interactions,
+        eliminating any possibility of stale audio data corruption. It's more robust than
+        individual user cleanup as it handles edge cases like non-authority user state
+        corruption.
+        
+        Thread Safety: Uses _user_data_lock to ensure atomic cleanup operations.
+        """
+        logger.debug("Starting comprehensive wake word buffer cleanup for all users")
+        
+        cleanup_stats = {
+            'models_reset': 0,
+            'buffers_cleared': 0,
+            'states_reset': 0,
+            'errors': 0
+        }
+        
+        with self._user_data_lock:
+            # Reset all wake word models
+            for user_id, model in self._detectors.items():
+                try:
+                    model.reset()
+                    cleanup_stats['models_reset'] += 1
+                    logger.debug(f"Reset wake word model for user {user_id}")
+                except Exception as e:
+                    cleanup_stats['errors'] += 1
+                    logger.error(f"Failed to reset wake word model for user {user_id}: {e}")
+            
+            # Clear all user audio buffers
+            for user_id in list(self._user_audio_buffers.keys()):
+                buffer_size = len(self._user_audio_buffers[user_id])
+                self._user_audio_buffers[user_id].clear()
+                cleanup_stats['buffers_cleared'] += 1
+                if buffer_size > 0:
+                    logger.debug(f"Cleared {buffer_size} bytes from user {user_id} audio buffer")
+                
+            # Clear all resampled buffers
+            for user_id in list(self._ww_resampled_buffers.keys()):
+                buffer_size = len(self._ww_resampled_buffers[user_id])
+                self._ww_resampled_buffers[user_id].clear()
+                if buffer_size > 0:
+                    logger.debug(f"Cleared {buffer_size} bytes from user {user_id} resampled buffer")
+                
+            # Reset all resample states
+            for user_id in list(self._ww_resample_state.keys()):
+                self._ww_resample_state[user_id] = None
+                cleanup_stats['states_reset'] += 1
+        
+        logger.info(f"Comprehensive wake word cleanup completed: {cleanup_stats}")
+
+        # Track cleanup success for monitoring
+        self._cleanup_metrics.record_comprehensive_cleanup(cleanup_stats)
+
     def enable_vad(self, enabled: bool):
         """
         Controls VAD processing for the current recording session.
@@ -453,45 +582,95 @@ class ManualControlSink(AudioSink):
 
     def stop_and_get_audio(self) -> bytes:
         """
-        Immediately stops recording and returns captured audio data.
-
-        Used for push-to-talk interactions where the user explicitly controls
-        recording duration by releasing the reaction. This method ensures clean
-        state reset and prevents wake word re-triggering from buffered audio.
-
-        CLEANUP SEQUENCE:
-        1. Disable VAD (not used for PTT anyway)
-        2. Capture current authority buffer contents
-        3. Clear wake word detection state for authority user
-        4. Reset all recording-related buffers and state
-
+        Stop PTT recording and return captured audio with race condition protection.
+        
+        Uses comprehensive cleanup to ensure complete clean state for next interaction.
+        
         Returns:
             bytes: The captured audio data in Discord's native PCM format
         """
+        # Capture authority user ID for logging purposes
+        captured_authority_id = self._bot_state.authority_user_id
+        
         self.enable_vad(False)
-        audio_data = bytes(self._authority_buffer)
 
-        # Clear the wake-word buffer for the user who was just speaking
-        # to prevent immediate re-triggering from latent audio.
-        authority_user_id = self._bot_state.authority_user_id
-        if isinstance(authority_user_id, int):
-            if authority_user_id in self._detectors:
-                self._detectors[authority_user_id].reset()
-            if authority_user_id in self._user_audio_buffers:
-                self._user_audio_buffers[authority_user_id].clear()
-            if authority_user_id in self._ww_resampled_buffers:
-                self._ww_resampled_buffers[authority_user_id].clear()
-            if authority_user_id in self._ww_resample_state:
-                self._ww_resample_state[authority_user_id] = None
+        # TOCTOU Fix: Atomic authority buffer capture and clear
+        with self._authority_buffer_lock:
+            audio_data = bytes(self._authority_buffer)
+            self._authority_buffer.clear()
+            
+            # Clear VAD-specific state
+            self._vad_raw_buffer.clear()
+            self._vad_resampled_buffer.clear()
+            self._vad_resample_state = None
+            if self._vad_analyzer:
+                self._vad_analyzer.reset()
 
-        self._authority_buffer.clear()
-        self._vad_raw_buffer.clear()
-        self._vad_resampled_buffer.clear()
-        self._vad_resample_state = None
-        if self._vad_analyzer:
-            self._vad_analyzer.reset()
-        logger.info(f"PTT recording stopped, returning {len(audio_data)} bytes.")
+        # SIMPLIFIED CLEANUP: Comprehensive cleanup for all users
+        # Ensures complete clean state for next interaction
+        self._clear_all_wake_word_buffers()
+
+        # Enhanced logging for debugging
+        logger.debug(f"PTT recording stopped: user_id={captured_authority_id}, "
+                    f"audio_size={len(audio_data)}, buffers_cleared=all_users")
+
+        # Track successful interaction
+        self._cleanup_metrics.record_successful_interaction(len(audio_data))
+
         return audio_data
+
+    async def validate_sink_health(self) -> Dict[str, Any]:
+        """
+        Comprehensive health check for the audio sink.
+        
+        Returns:
+            Dict containing health status and metrics
+        """
+        health_report = {
+            'timestamp': time.time(),
+            'overall_status': 'healthy',
+            'issues': []
+        }
+        
+        try:
+            # Check buffer states
+            authority_buffer_size = len(self._authority_buffer)
+            if authority_buffer_size > 1024 * 1024:  # 1MB threshold
+                health_report['issues'].append(f"Authority buffer unusually large: {authority_buffer_size} bytes")
+                health_report['overall_status'] = 'warning'
+                
+            # Check wake word model states
+            corrupted_models = []
+            for user_id, model in self._detectors.items():
+                try:
+                    # Basic sanity check - ensure model has required methods
+                    if not hasattr(model, 'predict') or not hasattr(model, 'reset'):
+                        corrupted_models.append(user_id)
+                except Exception as e:
+                    corrupted_models.append(user_id)
+                    logger.error(f"Wake word model health check failed for user {user_id}: {e}")
+                    
+            if corrupted_models:
+                health_report['issues'].append(f"Corrupted wake word models: {corrupted_models}")
+                health_report['overall_status'] = 'critical'
+                
+            # Check background task status
+            if self._vad_monitor_task and self._vad_monitor_task.done():
+                exception = self._vad_monitor_task.exception()
+                if exception:
+                    health_report['issues'].append(f"VAD monitor task failed: {exception}")
+                    health_report['overall_status'] = 'critical'
+                    
+            # Add cleanup metrics
+            health_report['metrics'] = self._cleanup_metrics.export_health_report()
+            
+            return health_report
+            
+        except Exception as e:
+            logger.error(f"Sink health check failed: {e}")
+            health_report['overall_status'] = 'critical'
+            health_report['issues'].append(f"Health check exception: {str(e)}")
+            return health_report
 
     def wants_opus(self) -> bool:
         """
@@ -529,10 +708,12 @@ class ManualControlSink(AudioSink):
                 if not self._is_vad_enabled:
                     continue
 
-                if self._has_received_audio_for_vad:
-                    # Audio was received in the last interval, reset flag and wait.
-                    self._has_received_audio_for_vad = False
-                else:
+                # VAD flag race fix: Thread-safe flag check and reset
+                with self._vad_flag_lock:
+                    has_received_audio = self._has_received_audio_for_vad
+                    self._has_received_audio_for_vad = False  # Reset atomically
+
+                if not has_received_audio:
                     # No audio received, inject silence into the VAD process.
                     await self._process_vad_async(self._silence_chunk_vad)
         except asyncio.CancelledError:
@@ -566,51 +747,49 @@ class ManualControlSink(AudioSink):
 
     async def _handle_vad_speech_end(self):
         """
-        Handles the completion of a VAD-detected speech segment.
-
-        CRITICAL TIMING:
-        This method is called by VADAnalyzer when speech end is detected.
-        It must immediately reset all recording state to prevent audio loss
-        or contamination for the next interaction.
-
-        SEQUENCE:
-        1. Disable VAD to stop further processing
-        2. Capture current audio buffer contents
-        3. Clear wake word buffers for authority user (prevents re-triggering)
-        4. Reset all VAD-related state and buffers
-        5. Schedule background processing task for captured audio
-
-        The callback is scheduled as a background task rather than awaited
-        to ensure the sink becomes available immediately for the next interaction.
-        This prevents blocking and maintains responsiveness.
+        Handle VAD-detected speech end with race condition protection.
+        
+        RACE CONDITION FIX: Captures authority_user_id immediately to prevent
+        race condition where concurrent state changes cause cleanup to fail.
+        
+        SIMPLIFIED CLEANUP: Uses comprehensive cleanup instead of individual
+        user cleanup for better robustness and maintainability.
         """
+        # ATOMIC CAPTURE: Prevent race condition by capturing state for logging
+        authority_user_id_at_speech_end = self._bot_state.authority_user_id
+        
         self.enable_vad(False)
-        audio_data = bytes(self._authority_buffer)
+        
+        # TOCTOU Fix: Atomic buffer capture and clear
+        with self._authority_buffer_lock:
+            if not self._authority_buffer:
+                # If there's no audio, still perform cleanup to ensure clean state
+                self._clear_all_wake_word_buffers()
+                logger.debug(f"VAD cleanup with no audio: user_id={authority_user_id_at_speech_end}")
+                return
+                
+            audio_data = bytes(self._authority_buffer)
+            self._authority_buffer.clear()
+            
+            # Clear VAD-specific buffers
+            self._vad_raw_buffer.clear()
+            self._vad_resampled_buffer.clear()
+            self._vad_resample_state = None
+            if self._vad_analyzer:
+                self._vad_analyzer.reset()
 
-        # Clear the wake-word buffer for the user who was just speaking
-        # to prevent immediate re-triggering from latent audio.
-        # This is done before the callback to ensure we have the correct user ID.
-        authority_user_id = self._bot_state.authority_user_id
-        if isinstance(authority_user_id, int):
-            if authority_user_id in self._detectors:
-                self._detectors[authority_user_id].reset()
-            if authority_user_id in self._user_audio_buffers:
-                self._user_audio_buffers[authority_user_id].clear()
-            if authority_user_id in self._ww_resampled_buffers:
-                self._ww_resampled_buffers[authority_user_id].clear()
-            if authority_user_id in self._ww_resample_state:
-                self._ww_resample_state[authority_user_id] = None
+        # SIMPLIFIED CLEANUP: Comprehensive cleanup instead of individual + comprehensive
+        # This is more robust and eliminates redundant logic
+        self._clear_all_wake_word_buffers()
 
-        # Immediately clear all recording-related buffers and state.
-        self._authority_buffer.clear()
-        self._vad_raw_buffer.clear()
-        self._vad_resampled_buffer.clear()
-        self._vad_resample_state = None
-        if self._vad_analyzer:
-            self._vad_analyzer.reset()
+        # Enhanced logging for race condition debugging
+        logger.debug(f"VAD speech end cleanup completed: user_id={authority_user_id_at_speech_end}, "
+                    f"audio_size={len(audio_data)}, buffers_cleared=all_users")
 
-        # Schedule the callback to run in the background instead of awaiting it.
-        # This prevents blocking the sink and avoids state inconsistencies.
+        # Track successful interaction
+        self._cleanup_metrics.record_successful_interaction(len(audio_data))
+
+        # Schedule the callback with captured audio
         if audio_data:
             asyncio.create_task(self._on_vad_speech_end(audio_data))
 
@@ -680,49 +859,56 @@ class ManualControlSink(AudioSink):
 
     def write(self, user: discord.User, data: voice_recv.VoiceData):
         """
-        Main entry point for all audio data from Discord.
-
+        Enhanced write method with comprehensive race condition diagnostics.
+        
         This method is called from Discord's audio thread for every 20ms audio frame
         from each user in the voice channel. It must be fast, non-blocking, and
         thread-safe since it's not running on the main event loop.
-
-        ROUTING LOGIC:
-        - RECORDING state: Route authority user's audio to recording pipeline
-        - STANDBY state: Route all consented users' audio to wake word detection
-        - Invalid users or states: Ignore audio data
-
-        PERFORMANCE NOTES:
-        - Wake word processing is synchronous (typically <1ms per chunk)
-        - VAD processing is scheduled asynchronously to avoid blocking
-        - State capture is atomic to prevent race conditions
-        - Extensive debug logging available for troubleshooting
         """
         if not user:
             return
 
+        # Capture state atomically for consistent logging
+        current_state = self._bot_state.current_state
+        authority_id = self._bot_state.authority_user_id
+        recording_method = self._bot_state.recording_method
+        is_authorized = self._bot_state.is_authorized(user)
+        
+        # Enhanced logging for race condition debugging
         logger.debug(
-            f"Sink Write: user={user.id}, size={len(data.pcm)}, state={self._bot_state.current_state.value}, "
-            f"method={self._bot_state.recording_method}, auth_user={self._bot_state.authority_user_id}"
+            f"Audio write: user={user.id}, size={len(data.pcm)}, "
+            f"state={current_state.value}, method={recording_method}, "
+            f"auth_user={authority_id}, is_authorized={is_authorized}, "
+            f"buffer_size={len(self._authority_buffer)}"
         )
 
-        if self._bot_state.current_state == BotStateEnum.RECORDING:
-            if self._bot_state.is_authorized(user):
-                # Always buffer audio when in any recording state
-                self._authority_buffer.extend(data.pcm)
-                logger.debug(f"Authority buffer size: {len(self._authority_buffer)}")
+        # Use captured state for consistent behavior
+        if current_state == BotStateEnum.RECORDING:
+            if is_authorized:
+                # TOCTOU Fix: Atomic check-and-write operation
+                with self._authority_buffer_lock:
+                    # Re-check state inside the lock to ensure atomicity
+                    if (
+                        self._bot_state.current_state == BotStateEnum.RECORDING
+                        and self._bot_state.is_authorized(user)
+                    ):
+                        self._authority_buffer.extend(data.pcm)
+                        logger.debug(f"Authority buffer updated: size={len(self._authority_buffer)}")
 
-                # Conditionally process VAD only for wake word recordings
-                if (
-                    self._bot_state.recording_method == RecordingMethod.WakeWord
-                    and self._is_vad_enabled
-                ):
-                    self._has_received_audio_for_vad = True
-                    # Schedule VAD processing on the event loop to avoid race conditions
-                    asyncio.run_coroutine_threadsafe(
-                        self._process_vad_async(data.pcm), self._loop
-                    )
+                        # Conditionally process VAD only for wake word recordings
+                        if (
+                            recording_method == RecordingMethod.WakeWord
+                            and self._is_vad_enabled
+                        ):
+                            # VAD flag race fix: Thread-safe flag update
+                            with self._vad_flag_lock:
+                                self._has_received_audio_for_vad = True
+                            # Schedule VAD processing on the event loop
+                            asyncio.run_coroutine_threadsafe(
+                                self._process_vad_async(data.pcm), self._loop
+                            )
         elif (
-            self._bot_state.current_state == BotStateEnum.STANDBY
+            current_state == BotStateEnum.STANDBY
             and user.id in self._detectors
         ):
             self._process_standby_audio(user, data)
@@ -736,13 +922,18 @@ class ManualControlSink(AudioSink):
         - Processing audio through openWakeWord models for detection
         - Handling wake word detection events and state cleanup
         """
-        self._user_audio_buffers[user.id].extend(data.pcm)
-        buffer = self._user_audio_buffers[user.id]
-        logger.debug(f"User {user.id} buffer size: {len(buffer)}")
-        # Process in chunks large enough for at least one resample operation
-        # 7680 bytes of 48kHz stereo -> 1920 frames -> 640 frames @ 16kHz mono -> 1280 bytes
-        min_raw_bytes = 7680
-        if len(buffer) >= min_raw_bytes:
+        # CONCURRENCY FIX: Use dedicated lock for all user data access
+        with self._user_data_lock:
+            # Check if user was removed during processing
+            if user.id not in self._detectors:
+                return  # User was removed, skip processing
+            self._user_audio_buffers[user.id].extend(data.pcm)
+            buffer = self._user_audio_buffers[user.id]
+            logger.debug(f"User {user.id} buffer size: {len(buffer)}")
+
+            # Process in chunks large enough for at least one resample operation
+            # 7680 bytes of 48kHz stereo -> 1920 frames -> 640 frames @ 16kHz mono -> 1280 bytes
+            min_raw_bytes = 7680
             processed_bytes = 0
             resampled_buffer = self._ww_resampled_buffers[user.id]
             while len(buffer) - processed_bytes >= min_raw_bytes:
