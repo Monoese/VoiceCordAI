@@ -16,6 +16,7 @@ from discord.ext import commands
 
 from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotModeEnum
+from src.exceptions import SessionError, StateTransitionError
 from src.utils.logger import get_logger
 
 
@@ -80,6 +81,42 @@ class VoiceCog(commands.Cog):
         self._sessions.clear()
         logger.info("All active sessions cleaned up.")
 
+    async def _handle_connect_command(self, ctx: commands.Context, mode: BotModeEnum) -> None:
+        """
+        Shared logic for connecting the bot in different modes.
+
+        Args:
+            ctx: The command context.
+            mode: The bot mode to connect in.
+        """
+        async with self._session_locks[ctx.guild.id]:
+            if ctx.guild.id in self._sessions:
+                await ctx.send(
+                    "I'm already in a session in this server. Use `/disconnect` to end it first."
+                )
+                return
+
+            session = self._get_or_create_session(ctx.guild)
+            try:
+                success = await session.initialize_session(ctx, mode)
+                if not success:
+                    mode_name = "Manual" if mode == BotModeEnum.ManualControl else "Realtime"
+                    logger.warning(
+                        f"{mode_name} connection process failed for guild {ctx.guild.id}. Cleaning up session."
+                    )
+                    if ctx.guild.id in self._sessions:
+                        del self._sessions[ctx.guild.id]
+            except StateTransitionError as e:
+                mode_name = "manual" if mode == BotModeEnum.ManualControl else "realtime"
+                logger.critical(
+                    f"Caught unrecoverable state error in guild {ctx.guild.id} during {mode_name} connect: {e}", 
+                    exc_info=True
+                )
+                await ctx.send("An unexpected internal error occurred. The session will now terminate.")
+                await session.cleanup()
+                if ctx.guild.id in self._sessions:
+                    del self._sessions[ctx.guild.id]
+
     @commands.Cog.listener()
     async def on_voice_state_update(
         self,
@@ -123,7 +160,17 @@ class VoiceCog(commands.Cog):
 
         session = self._sessions.get(reaction.message.guild.id)
         if session:
-            await session.handle_reaction_add(reaction, user)
+            try:
+                await session.handle_reaction_add(reaction, user)
+            except StateTransitionError as e:
+                logger.critical(
+                    f"Caught unrecoverable state error in guild {reaction.message.guild.id} during reaction add: {e}", 
+                    exc_info=True
+                )
+                # Clean up the session and notify users
+                await session.cleanup()
+                if reaction.message.guild.id in self._sessions:
+                    del self._sessions[reaction.message.guild.id]
 
     @commands.Cog.listener()
     async def on_reaction_remove(
@@ -141,9 +188,20 @@ class VoiceCog(commands.Cog):
 
         session = self._sessions.get(reaction.message.guild.id)
         if session:
-            await session.handle_reaction_remove(reaction, user)
+            try:
+                await session.handle_reaction_remove(reaction, user)
+            except StateTransitionError as e:
+                logger.critical(
+                    f"Caught unrecoverable state error in guild {reaction.message.guild.id} during reaction remove: {e}", 
+                    exc_info=True
+                )
+                # Clean up the session and notify users
+                await session.cleanup()
+                if reaction.message.guild.id in self._sessions:
+                    del self._sessions[reaction.message.guild.id]
 
     @commands.command(name="connect", aliases=["manual_connect"])
+    @commands.guild_only()
     async def connect_manual_command(self, ctx: commands.Context) -> None:
         """
         Connects the bot in ManualControl mode.
@@ -154,28 +212,10 @@ class VoiceCog(commands.Cog):
         Args:
             ctx: The command context.
         """
-        if not ctx.guild:
-            await ctx.send("This command can only be used in a server.")
-            return
-
-        # CONCURRENCY FIX: Atomic session operations per guild
-        async with self._session_locks[ctx.guild.id]:
-            if ctx.guild.id in self._sessions:
-                await ctx.send(
-                    "I'm already in a session in this server. Use `/disconnect` to end it first."
-                )
-                return
-
-            session = self._get_or_create_session(ctx.guild)
-            success = await session.initialize_session(ctx, BotModeEnum.ManualControl)
-            if not success:
-                logger.warning(
-                    f"Manual connection process failed for guild {ctx.guild.id}. Cleaning up session."
-                )
-                if ctx.guild.id in self._sessions:
-                    del self._sessions[ctx.guild.id]
+        await self._handle_connect_command(ctx, BotModeEnum.ManualControl)
 
     @commands.command(name="realtime_connect")
+    @commands.guild_only()
     async def connect_realtime_command(self, ctx: commands.Context) -> None:
         """
         Connects the bot in RealtimeTalk mode.
@@ -185,28 +225,10 @@ class VoiceCog(commands.Cog):
         Args:
             ctx: The command context.
         """
-        if not ctx.guild:
-            await ctx.send("This command can only be used in a server.")
-            return
-
-        # CONCURRENCY FIX: Atomic session operations per guild
-        async with self._session_locks[ctx.guild.id]:
-            if ctx.guild.id in self._sessions:
-                await ctx.send(
-                    "I'm already in a session in this server. Use `/disconnect` to end it first."
-                )
-                return
-
-            session = self._get_or_create_session(ctx.guild)
-            success = await session.initialize_session(ctx, BotModeEnum.RealtimeTalk)
-            if not success:
-                logger.warning(
-                    f"Realtime connection process failed for guild {ctx.guild.id}. Cleaning up session."
-                )
-                if ctx.guild.id in self._sessions:
-                    del self._sessions[ctx.guild.id]
+        await self._handle_connect_command(ctx, BotModeEnum.RealtimeTalk)
 
     @commands.command(name="set")
+    @commands.guild_only()
     async def set_provider_command(
         self, ctx: commands.Context, provider_name: str
     ) -> None:
@@ -220,10 +242,6 @@ class VoiceCog(commands.Cog):
             ctx: The command context.
             provider_name: The name of the AI provider to switch to.
         """
-        if not ctx.guild:
-            await ctx.send("This command can only be used in a server.")
-            return
-
         session = self._sessions.get(ctx.guild.id)
         if not session:
             await ctx.send(
@@ -231,9 +249,20 @@ class VoiceCog(commands.Cog):
             )
             return
 
-        await session.set_provider(ctx, provider_name)
+        try:
+            await session.set_provider(ctx, provider_name)
+        except StateTransitionError as e:
+            logger.critical(
+                f"Caught unrecoverable state error in guild {ctx.guild.id} during set provider: {e}", 
+                exc_info=True
+            )
+            await ctx.send("An unexpected internal error occurred. The session will now terminate.")
+            await session.cleanup()
+            if ctx.guild.id in self._sessions:
+                del self._sessions[ctx.guild.id]
 
     @commands.command(name="disconnect")
+    @commands.guild_only()
     async def disconnect_command(self, ctx: commands.Context) -> None:
         """
         Terminates and cleans up the session for the current guild.
@@ -245,10 +274,6 @@ class VoiceCog(commands.Cog):
         Args:
             ctx: The command context.
         """
-        if not ctx.guild:
-            await ctx.send("This command can only be used in a server.")
-            return
-
         # CONCURRENCY FIX: Atomic session operations per guild
         async with self._session_locks[ctx.guild.id]:
             session = self._sessions.get(ctx.guild.id)
@@ -260,9 +285,20 @@ class VoiceCog(commands.Cog):
             try:
                 await session.cleanup()
                 await ctx.send("Session terminated successfully.")
+            except StateTransitionError as e:
+                logger.critical(
+                    f"Caught unrecoverable state error in guild {ctx.guild.id} during disconnect: {e}", 
+                    exc_info=True
+                )
+                await ctx.send("An unexpected internal error occurred during cleanup. The session has been forcefully removed.")
+            except SessionError as e:
+                logger.error(
+                    f"Session error during cleanup for guild {ctx.guild.id}: {e}",
+                    exc_info=True,
+                )
             except Exception as e:
                 logger.error(
-                    f"An error occurred during session cleanup for guild {ctx.guild.id}: {e}",
+                    f"Unexpected error during session cleanup for guild {ctx.guild.id}: {e}",
                     exc_info=True,
                 )
                 await ctx.send(
