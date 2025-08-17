@@ -54,7 +54,7 @@ class CleanupMetrics:
             logger.warning(
                 f"Race condition prevented: captured={captured_id}, current={current_id}"
             )
-    
+
     def record_session_id_mismatch(self, expected_session_id, actual_session_id):
         """Track when session ID mismatch prevents cross-session contamination."""
         if expected_session_id != actual_session_id:
@@ -458,11 +458,13 @@ class ManualControlSink(AudioSink):
 
         # Add cleanup metrics tracking
         self._cleanup_metrics = CleanupMetrics()
-        
+
         # Session ID tracking for cross-session contamination prevention
         self._session_id_at_creation = self._bot_state.current_session_id
         self._active_session_id = self._session_id_at_creation
-        logger.debug(f"ManualControlSink created for session {self._session_id_at_creation}")
+        logger.debug(
+            f"ManualControlSink created for session {self._session_id_at_creation}"
+        )
 
         for user_id in initial_consented_users:
             self.add_user(user_id)
@@ -512,6 +514,8 @@ class ManualControlSink(AudioSink):
         logger.info("Cleaning up ManualControlSink.")
         if self._vad_monitor_task and not self._vad_monitor_task.done():
             self._vad_monitor_task.cancel()
+        # Destroy VAD analyzer to ensure clean shutdown
+        self._vad_analyzer = None
         self._detectors.clear()
         self._user_audio_buffers.clear()
         self._authority_buffer.clear()
@@ -597,18 +601,36 @@ class ManualControlSink(AudioSink):
         speech end. Push-to-talk recordings don't use VAD since the user
         explicitly controls the recording duration.
 
-        When disabled, clears the received audio flag and resets VAD state
-        to ensure clean state for the next recording session.
+        Creates a fresh VAD analyzer for each recording session to ensure
+        completely clean state and eliminate any timing or state corruption issues.
         """
         self._is_vad_enabled = enabled
         self._has_received_audio_for_vad = False  # Reset on state change
-        if self._vad_analyzer:
-            self._vad_analyzer.reset()
-            
+
+        if enabled:
+            # CREATE fresh VAD analyzer for this recording session
+            self._vad_analyzer = VADAnalyzer(
+                on_speech_end=self._handle_vad_speech_end,
+                sample_rate=Config.VAD_SAMPLE_RATE,
+                frame_duration_ms=Config.VAD_FRAME_DURATION_MS,
+                min_speech_duration_ms=Config.VAD_MIN_SPEECH_DURATION_MS,
+                silence_timeout_ms=Config.VAD_SILENCE_TIMEOUT_MS,
+                grace_period_ms=Config.VAD_GRACE_PERIOD_MS,
+                loop=self._loop,
+            )
+        else:
+            # DESTROY VAD analyzer when disabled
+            self._vad_analyzer = None
+
+        # Clear VAD buffers for fresh start
+        self._vad_raw_buffer.clear()
+        self._vad_resampled_buffer.clear()
+        self._vad_resample_state = None
+
     def update_session_id(self) -> None:
         """
         Updates the active session ID to match the current bot state session.
-        
+
         This should be called when a new recording starts to ensure the sink
         is synchronized with the current session and prevent cross-session contamination.
         """
@@ -631,13 +653,15 @@ class ManualControlSink(AudioSink):
         # SESSION ID VALIDATION: Prevent cross-session contamination
         current_session_id = self._bot_state.current_session_id
         if current_session_id != self._active_session_id:
-            self._cleanup_metrics.record_session_id_mismatch(self._active_session_id, current_session_id)
+            self._cleanup_metrics.record_session_id_mismatch(
+                self._active_session_id, current_session_id
+            )
             logger.warning(
                 f"Session ID mismatch in stop_and_get_audio: sink={self._active_session_id}, state={current_session_id}. "
                 f"Returning empty audio to prevent contamination."
             )
             return b""
-        
+
         # Capture authority user ID for logging purposes
         captured_authority_id = self._bot_state.authority_user_id
 
@@ -652,8 +676,8 @@ class ManualControlSink(AudioSink):
             self._vad_raw_buffer.clear()
             self._vad_resampled_buffer.clear()
             self._vad_resample_state = None
-            if self._vad_analyzer:
-                self._vad_analyzer.reset()
+            # Destroy VAD analyzer to ensure fresh state for next session
+            self._vad_analyzer = None
 
         # SIMPLIFIED CLEANUP: Comprehensive cleanup for all users
         # Ensures complete clean state for next interaction
@@ -782,7 +806,12 @@ class ManualControlSink(AudioSink):
                 f"Error in ManualControlSink VAD monitor loop: {e}", exc_info=True
             )
 
-    def _resample_audio(self, raw_chunk: bytes, resample_state: Optional[any], target_sample_rate: int = 16000) -> tuple[bytes, Optional[any]]:
+    def _resample_audio(
+        self,
+        raw_chunk: bytes,
+        resample_state: Optional[any],
+        target_sample_rate: int = 16000,
+    ) -> tuple[bytes, Optional[any]]:
         """
         Generic helper method for resampling Discord audio to target format.
 
@@ -817,7 +846,11 @@ class ManualControlSink(AudioSink):
         Uses audioop.ratecv() which maintains per-user conversion state
         for smooth resampling across chunk boundaries.
         """
-        resampled_audio, state = self._resample_audio(raw_chunk, self._ww_resample_state.get(user_id), Config.WAKE_WORD_SAMPLE_RATE)
+        resampled_audio, state = self._resample_audio(
+            raw_chunk,
+            self._ww_resample_state.get(user_id),
+            Config.WAKE_WORD_SAMPLE_RATE,
+        )
         self._ww_resample_state[user_id] = state
         return resampled_audio
 
@@ -834,13 +867,15 @@ class ManualControlSink(AudioSink):
         # SESSION ID VALIDATION: Prevent cross-session contamination
         current_session_id = self._bot_state.current_session_id
         if current_session_id != self._active_session_id:
-            self._cleanup_metrics.record_session_id_mismatch(self._active_session_id, current_session_id)
+            self._cleanup_metrics.record_session_id_mismatch(
+                self._active_session_id, current_session_id
+            )
             logger.warning(
                 f"Session ID mismatch in VAD speech end: sink={self._active_session_id}, state={current_session_id}. "
                 f"Skipping callback to prevent contamination."
             )
             return
-        
+
         # ATOMIC CAPTURE: Prevent race condition by capturing state for logging
         authority_user_id_at_speech_end = self._bot_state.authority_user_id
 
@@ -863,8 +898,8 @@ class ManualControlSink(AudioSink):
             self._vad_raw_buffer.clear()
             self._vad_resampled_buffer.clear()
             self._vad_resample_state = None
-            if self._vad_analyzer:
-                self._vad_analyzer.reset()
+            # Destroy VAD analyzer to ensure fresh state for next session
+            self._vad_analyzer = None
 
         # SIMPLIFIED CLEANUP: Comprehensive cleanup instead of individual + comprehensive
         # This is more robust and eliminates redundant logic
@@ -908,16 +943,12 @@ class ManualControlSink(AudioSink):
         The VADAnalyzer handles the state machine for detecting sustained
         speech and meaningful silence periods that indicate end-of-command.
         """
+        # VAD analyzer is created by enable_vad() method for each recording session
         if not self._vad_analyzer:
-            self._vad_analyzer = VADAnalyzer(
-                on_speech_end=self._handle_vad_speech_end,
-                sample_rate=Config.VAD_SAMPLE_RATE,
-                frame_duration_ms=Config.VAD_FRAME_DURATION_MS,
-                min_speech_duration_ms=Config.VAD_MIN_SPEECH_DURATION_MS,
-                silence_timeout_ms=Config.VAD_SILENCE_TIMEOUT_MS,
-                grace_period_ms=Config.VAD_GRACE_PERIOD_MS,
-                loop=self._loop,
+            logger.warning(
+                "VAD processing called but no analyzer exists - VAD not enabled"
             )
+            return
 
         # Buffer raw audio before resampling, similar to the wake word path
         self._vad_raw_buffer.extend(pcm_data)
@@ -927,7 +958,9 @@ class ManualControlSink(AudioSink):
             raw_chunk = self._vad_raw_buffer[:min_vad_raw_bytes]
             del self._vad_raw_buffer[:min_vad_raw_bytes]
 
-            resampled_audio, self._vad_resample_state = self._resample_audio(raw_chunk, self._vad_resample_state, Config.VAD_SAMPLE_RATE)
+            resampled_audio, self._vad_resample_state = self._resample_audio(
+                raw_chunk, self._vad_resample_state, Config.VAD_SAMPLE_RATE
+            )
             self._vad_resampled_buffer.extend(resampled_audio)
 
         # Process the resampled buffer in VAD-compatible frames
@@ -955,7 +988,9 @@ class ManualControlSink(AudioSink):
         if current_session_id != self._active_session_id:
             # Don't log every frame to avoid spam - use modulo for periodic logging
             if hash(data.pcm) % 100 == 0:  # Log ~1% of frames
-                self._cleanup_metrics.record_session_id_mismatch(self._active_session_id, current_session_id)
+                self._cleanup_metrics.record_session_id_mismatch(
+                    self._active_session_id, current_session_id
+                )
             return
 
         # Capture state atomically for consistent logging
