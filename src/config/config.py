@@ -60,10 +60,8 @@ class Config:
     REACTION_TRIGGER_PTT: str = os.getenv("REACTION_TRIGGER_PTT", "🎙️")
 
     # --- Audio Cue Paths ---
-    AUDIO_CUE_START_RECORDING: str = str(
-        BASE_DIR / "assets/audio_cues/start_recording.mp3"
-    )
-    AUDIO_CUE_END_RECORDING: str = str(BASE_DIR / "assets/audio_cues/end_recording.mp3")
+    AUDIO_CUE_START_RECORDING: Path = BASE_DIR / "assets/audio_cues/start_recording.mp3"
+    AUDIO_CUE_END_RECORDING: Path = BASE_DIR / "assets/audio_cues/end_recording.mp3"
 
     # --- Audio Processing Settings ---
     # General Audio
@@ -78,7 +76,7 @@ class Config:
 
     # --- Wake Word & VAD Settings ---
     # openWakeWord settings
-    WAKE_WORD_MODEL_PATH: str = str(BASE_DIR / "assets/wakeword_models/alexa_v0.1.onnx")
+    WAKE_WORD_MODEL_PATH: Path = BASE_DIR / "assets/wakeword_models/alexa_v0.1.onnx"
     WAKE_WORD_THRESHOLD: float = 0.5  # Confidence threshold for detection
     # VAD inside openWakeWord to improve ww accuracy.
     WAKE_WORD_VAD_THRESHOLD: float = 0.5
@@ -95,8 +93,8 @@ class Config:
     VAD_SILENCE_TIMEOUT_MS: int = 1000  # Silence after speech to stop recording
 
     # --- Logging Configuration ---
-    LOG_LEVEL: Union[int, str] = logging.INFO  # General log level for file logs
-    LOG_CONSOLE_LEVEL: Union[int, str] = logging.INFO  # Log level for console output
+    LOG_LEVEL: Union[int, str] = os.getenv("LOG_LEVEL", "INFO")  # General log level for file logs
+    LOG_CONSOLE_LEVEL: Union[int, str] = os.getenv("LOG_CONSOLE_LEVEL", "INFO")  # Log level for console output
     LOG_MAX_SIZE: int = (
         5 * 1024 * 1024
     )  # Max size of a log file before rotation (in bytes)

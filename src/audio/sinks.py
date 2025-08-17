@@ -8,7 +8,6 @@ responsible for processing raw audio from users according to its mode's logic.
 
 import asyncio
 import audioop
-import os
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -19,12 +18,25 @@ import numpy as np
 import webrtcvad
 from discord.ext import voice_recv
 from openwakeword.model import Model
+import openwakeword
 
 from src.bot.state import BotState, BotStateEnum, RecordingMethod
 from src.config.config import Config
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# Detect OpenWakeWord version for API compatibility
+OWW_VERSION = getattr(openwakeword, '__version__', '0.4.0')
+if '0.4' in OWW_VERSION:
+    OWW_PARAM_NAME = 'wakeword_model_paths'
+elif '0.6' in OWW_VERSION:
+    OWW_PARAM_NAME = 'wakeword_models'
+else:
+    # Default to newer API for future versions
+    OWW_PARAM_NAME = 'wakeword_models'
+
+logger.info(f"OpenWakeWord version {OWW_VERSION} detected, using parameter '{OWW_PARAM_NAME}'")
 
 
 class CleanupMetrics:
@@ -478,10 +490,23 @@ class ManualControlSink(AudioSink):
         try:
             # CONCURRENCY FIX: Use dedicated lock for all user data operations
             with self._user_data_lock:
-                self._detectors[user_id] = Model(
-                    wakeword_models=[Config.WAKE_WORD_MODEL_PATH],
-                    vad_threshold=Config.WAKE_WORD_VAD_THRESHOLD,
-                )
+                # Validate wake word model file exists
+                model_path = str(Config.WAKE_WORD_MODEL_PATH)
+                if not Config.WAKE_WORD_MODEL_PATH.exists():
+                    raise FileNotFoundError(
+                        f"Wake word model file not found: {model_path}"
+                    )
+
+                # Use the appropriate parameter name based on OpenWakeWord version
+                model_kwargs = {
+                    OWW_PARAM_NAME: [model_path]
+                }
+                # Only add inference_framework and vad_threshold for 0.6+ (0.4.x doesn't support them)
+                if OWW_PARAM_NAME == 'wakeword_models':
+                    model_kwargs['inference_framework'] = 'onnx'
+                    model_kwargs['vad_threshold'] = Config.WAKE_WORD_VAD_THRESHOLD
+                
+                self._detectors[user_id] = Model(**model_kwargs)
                 self._user_audio_buffers[user_id] = bytearray()
                 self._ww_resampled_buffers[user_id] = bytearray()
                 self._ww_resample_state[user_id] = None
@@ -1081,9 +1106,7 @@ class ManualControlSink(AudioSink):
                 prediction = model.predict(ww_chunk_np)
                 logger.debug(f"Wake word prediction for user {user.id}: {prediction}")
 
-                model_name = os.path.splitext(
-                    os.path.basename(Config.WAKE_WORD_MODEL_PATH)
-                )[0]
+                model_name = Config.WAKE_WORD_MODEL_PATH.stem
 
                 if (
                     model_name in prediction
