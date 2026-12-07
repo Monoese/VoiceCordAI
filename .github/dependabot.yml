@@ -1,0 +1,8 @@
+version: 2
+updates:
+  # Keep CI actions current. Python dependencies are intentionally excluded:
+  # the Discord voice pins are tied to the DAVE adapter and must be upgraded by hand.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
