@@ -200,6 +200,30 @@ async def test_enter_connection_error_state_when_already_in_error(bot_state: Bot
 
 
 @pytest.mark.asyncio
+async def test_enter_connection_error_state_when_idle_is_noop(bot_state: BotState):
+    """A failed /connect leaves the bot IDLE; flagging an error must not raise."""
+    result = await bot_state.enter_connection_error_state()
+
+    assert result is False
+    assert bot_state.current_state == BotStateEnum.IDLE
+
+
+@pytest.mark.asyncio
+async def test_reset_to_idle_while_recording(bot_state: BotState, mock_user):
+    """/disconnect mid-recording must reset cleanly instead of raising."""
+    await bot_state.set_state(BotStateEnum.STANDBY)
+    await bot_state.grant_consent(mock_user.id)
+    await bot_state.start_recording(mock_user, RecordingMethod.PushToTalk)
+    assert bot_state.current_state == BotStateEnum.RECORDING
+
+    await bot_state.reset_to_idle()
+
+    assert bot_state.current_state == BotStateEnum.IDLE
+    assert bot_state.authority_user_id == "anyone"
+    assert bot_state.get_consented_user_ids() == set()
+
+
+@pytest.mark.asyncio
 async def test_recover_to_standby(bot_state: BotState):
     """
     Tests recovering from CONNECTION_ERROR to STANDBY.

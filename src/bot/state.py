@@ -322,6 +322,9 @@ class BotState:
         """
         if self._current_state == BotStateEnum.CONNECTION_ERROR:
             return False  # Already in the error state
+        if self._current_state == BotStateEnum.IDLE:
+            # Not in a session yet (e.g. /connect failed part-way); nothing to flag.
+            return False
 
         await self._set_state(BotStateEnum.CONNECTION_ERROR)
         self._reset_authority()  # Reset authority

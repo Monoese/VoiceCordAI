@@ -43,6 +43,9 @@ class TestStateTransitionValidator:
             BotStateEnum.RECORDING, BotStateEnum.CONNECTION_ERROR
         )
 
+        # RECORDING -> IDLE (disconnect mid-recording)
+        StateTransitionValidator.validate(BotStateEnum.RECORDING, BotStateEnum.IDLE)
+
     def test_valid_transitions_from_connection_error(self):
         """Test all valid transitions from CONNECTION_ERROR state."""
         # CONNECTION_ERROR -> STANDBY (recovery)
@@ -79,9 +82,10 @@ class TestStateTransitionValidator:
 
     def test_invalid_transitions_from_recording(self):
         """Test invalid transitions from RECORDING state."""
+        # RECORDING has no invalid targets besides itself; IDLE cannot start recording.
         with pytest.raises(StateTransitionError) as exc_info:
-            StateTransitionValidator.validate(BotStateEnum.RECORDING, BotStateEnum.IDLE)
-        assert "Invalid state transition from recording to idle" in str(exc_info.value)
+            StateTransitionValidator.validate(BotStateEnum.IDLE, BotStateEnum.RECORDING)
+        assert "Invalid state transition from idle to recording" in str(exc_info.value)
 
     def test_invalid_transitions_from_connection_error(self):
         """Test invalid transitions from CONNECTION_ERROR state."""
@@ -96,13 +100,15 @@ class TestStateTransitionValidator:
     def test_error_message_includes_valid_transitions(self):
         """Test that error messages include the list of valid transitions."""
         with pytest.raises(StateTransitionError) as exc_info:
-            StateTransitionValidator.validate(BotStateEnum.RECORDING, BotStateEnum.IDLE)
+            StateTransitionValidator.validate(
+                BotStateEnum.CONNECTION_ERROR, BotStateEnum.RECORDING
+            )
 
         error_message = str(exc_info.value)
-        assert "Invalid state transition from recording to idle" in error_message
-        assert "Valid transitions from recording:" in error_message
+        assert "Invalid state transition from connection_error to recording" in error_message
+        assert "Valid transitions from connection_error:" in error_message
         assert "standby" in error_message
-        assert "connection_error" in error_message
+        assert "idle" in error_message
 
     def test_get_valid_transitions(self):
         """Test the get_valid_transitions helper method."""
@@ -128,7 +134,11 @@ class TestStateTransitionValidator:
         valid_from_recording = StateTransitionValidator.get_valid_transitions(
             BotStateEnum.RECORDING
         )
-        expected_from_recording = {BotStateEnum.STANDBY, BotStateEnum.CONNECTION_ERROR}
+        expected_from_recording = {
+            BotStateEnum.STANDBY,
+            BotStateEnum.IDLE,
+            BotStateEnum.CONNECTION_ERROR,
+        }
         assert valid_from_recording == expected_from_recording
 
         # Test CONNECTION_ERROR state

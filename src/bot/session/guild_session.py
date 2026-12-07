@@ -415,7 +415,6 @@ class GuildSession:
         voice_channel = ctx.author.voice.channel
         if not await self.voice_connection.connect_to_channel(voice_channel):
             await ctx.send("Failed to connect to the voice channel.")
-            await self.bot_state.enter_connection_error_state()
             return False
 
         if not await self.ui_manager.create(ctx.channel):
