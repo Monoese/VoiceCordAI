@@ -24,10 +24,30 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Install Python dependencies
-        run: pip install -r requirements.txt -r requirements-dev.txt
+        run: |
+          pip install --no-deps --require-hashes -r requirements-linux-py313.lock
+          pip install -r requirements-dev.txt
 
       - name: Run tests
         run: pytest
+
+      - name: Offline startup, DAVE adapter, and wake-word model smoke check
+        run: |
+          python -c "
+          import numpy as np
+          from openwakeword.model import Model
+          import main
+          from src.audio.dave_adapter import verify_dave_receive_environment
+          from src.audio.sinks import _build_wake_word_model_kwargs
+          from src.config.config import Config
+
+          verify_dave_receive_environment()
+          assert Config.WAKE_WORD_MODEL_PATH.exists(), f'Missing {Config.WAKE_WORD_MODEL_PATH}'
+          model = Model(**_build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH)))
+          prediction = model.predict(np.zeros(Config.WAKE_WORD_CHUNK_SIZE // 2, dtype=np.int16))
+          assert Config.WAKE_WORD_MODEL_PATH.stem in prediction
+          print('Offline smoke check passed:', list(main.ai_service_factories.keys()), prediction)
+          "
 
   docker:
     runs-on: ubuntu-latest
