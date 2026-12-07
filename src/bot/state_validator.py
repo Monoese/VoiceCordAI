@@ -30,6 +30,7 @@ class StateTransitionValidator:
         },
         BotStateEnum.RECORDING: {
             BotStateEnum.STANDBY,  # Recording finished
+            BotStateEnum.IDLE,  # Disconnect mid-recording
             BotStateEnum.CONNECTION_ERROR,  # Connection issues
         },
         BotStateEnum.CONNECTION_ERROR: {
