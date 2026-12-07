@@ -29,7 +29,7 @@ Follow these steps to set up and run the bot on your local machine or a virtual 
 
 Before you begin, ensure you have the following software installed:
 
-- **Python 3.11 or newer** (tested on 3.13)
+- **Python 3.13** (supported target for Linux `x86_64`/`aarch64` and macOS 14+ `arm64`, as required by `onnxruntime==1.32.0`)
 - **FFmpeg**:
   - **Windows**: `winget install -e --id Gyan.FFmpeg`
   - **macOS**: `brew install ffmpeg`
@@ -105,6 +105,7 @@ You will also need to gather API keys and set up your Discord bot.
       GEMINI_API_KEY=your_gemini_api_key
       ```
     *Note: The bot requires at least one API key (`OPENAI_API_KEY` or `GEMINI_API_KEY`) to function. You do not need to provide both.*
+    *Optional model overrides (defaults shown): `OPENAI_REALTIME_MODEL_NAME=gpt-realtime-2.1-mini` and `GEMINI_REALTIME_MODEL_NAME=gemini-4-live` (see `.env.example`).*
 
 ### 3. Running the Bot
 
