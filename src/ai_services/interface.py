@@ -190,6 +190,20 @@ class IRealtimeAIServiceManager(ABC):
         """
         pass
 
+    async def send_audio_turn(self, audio_data: bytes) -> bool:
+        """Sends a complete recorded audio turn and requests a response.
+
+        Providers should override this to serialize the full turn on a single
+        active socket/session so partial turns cannot span across reconnects.
+        """
+        if not await self.send_audio_chunk(audio_data):
+            return False
+        return await self.finalize_input_and_request_response()
+
+    def suppress_callbacks(self) -> None:
+        """Suppresses stale lifecycle/audio callbacks when switching or shutting down."""
+        return None
+
     # Note on internal event handling by implementations:
     # Concrete implementations of this interface are responsible for:
     # 1. Receiving events/data from their respective AI services (e.g., audio chunks for playback,

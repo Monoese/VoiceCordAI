@@ -1,59 +1,69 @@
 """
-OpenAI Realtime API Manager.
+OpenAI Realtime API Manager (GA).
 
-This module provides the OpenAIRealtimeManager class, which will serve as
-the primary interface for the bot to interact with the OpenAI Realtime API
-via the new adapter. It will coordinate connection management, event sending,
-and event handling.
+Coordinates connection management, single-socket manual push-to-talk audio
+submission (`append` -> `commit` -> `response.create` with turn correlation
+metadata and input-buffer residue cleanup), cancellation with AudioSource-tracked
+conversation item truncation, and GA event handling.
 """
 
 from __future__ import annotations
 
-from typing import Optional, Dict, Any, Callable, Awaitable
+import asyncio
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from openai import AsyncOpenAI
-from openai.resources.beta.realtime.realtime import AsyncRealtimeConnection
+from openai.resources.realtime.realtime import AsyncRealtimeConnection
 
-from src.utils.logger import get_logger
+from src.ai_services.base_manager import BaseRealtimeManager
 from src.audio.playback import AudioPlaybackManager
-from src.exceptions import AIConnectionError, AIServiceError
+from src.audio.processing import encode_pcm_to_base64_async
+from src.exceptions import AIServiceError
+from src.utils.logger import get_logger
+
+from .config import (
+    OPENAI_MAX_AUDIO_CHUNK_BYTES,
+    OPENAI_REQUEST_TIMEOUT,
+    OPENAI_SERVICE_INITIAL_SESSION_DATA,
+    OPENAI_SERVICE_RESPONSE_CREATION_DATA,
+    OPENAI_SESSION_SETUP_TIMEOUT,
+)
 from .connection import OpenAIRealtimeConnection
 from .event_mapper import OpenAIEventHandlerAdapter
-from src.ai_services.base_manager import BaseRealtimeManager
 
 logger = get_logger(__name__)
 
 
 class OpenAIRealtimeManager(BaseRealtimeManager):
-    """
-    Manages interactions with the OpenAI Realtime API using the OpenAI Python library.
-
-    This class handles:
-    - Initializing the AsyncOpenAI client.
-    - Managing the OpenAIRealtimeConnection for WebSocket communication.
-    - Coordinating with OpenAIEventHandlerAdapter for processing incoming events.
-    - Providing methods to send various commands/data to the OpenAI Realtime API.
-    - Managing the connection lifecycle (connect, disconnect) as per the IRealtimeAIServiceManager interface.
-    """
+    """Manages interactions with the OpenAI GA Realtime API."""
 
     def __init__(
         self,
         audio_playback_manager: AudioPlaybackManager,
-        service_config: Dict[str, Any],
+        service_config: dict[str, Any],
     ):
-        """
-        Initializes the OpenAIRealtimeManager.
-
-        Args:
-            audio_playback_manager: An instance of AudioPlaybackManager, required by the event handler.
-            service_config: Configuration specific to this service instance.
-
-        Raises:
-            ValueError: If the API key is missing in the service configuration.
-        """
         super().__init__(audio_playback_manager, service_config)
 
         self._openai_client: AsyncOpenAI = AsyncOpenAI(api_key=self._api_key)
+        self._turn_lock = asyncio.Lock()
+        self._input_buffer_dirty: bool = False
+        self._staged_input_conn: AsyncRealtimeConnection | None = None
+
+        connection_timeout = float(self._service_config.get("connection_timeout", 30.0))
+        configured_setup_timeout = float(
+            self._service_config.get(
+                "session_setup_timeout", OPENAI_SESSION_SETUP_TIMEOUT
+            )
+        )
+        setup_timeout = min(configured_setup_timeout, connection_timeout)
+        self._request_timeout: float = float(
+            self._service_config.get("request_timeout", OPENAI_REQUEST_TIMEOUT)
+        )
+        initial_session_data: dict[str, Any] = self._service_config.get(
+            "initial_session_data", OPENAI_SERVICE_INITIAL_SESSION_DATA
+        )
 
         self._event_handler_adapter: OpenAIEventHandlerAdapter = (
             OpenAIEventHandlerAdapter(
@@ -63,7 +73,11 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
         )
         self._connection_handler_inst: OpenAIRealtimeConnection = (
             OpenAIRealtimeConnection(
-                client=self._openai_client, model_name=self._model_name
+                client=self._openai_client,
+                model_name=self._model_name,
+                initial_session_data=initial_session_data,
+                setup_timeout=setup_timeout,
+                on_socket_reset=self._handle_socket_reset,
             )
         )
 
@@ -75,124 +89,280 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
     def _event_callback(self) -> Callable[[Any], Awaitable[None]]:
         return self._event_handler_adapter.dispatch_event
 
+    async def _handle_socket_reset(self) -> None:
+        """Clears per-socket buffer state and resets adapter playback/turn state."""
+        self._input_buffer_dirty = False
+        self._staged_input_conn = None
+        await self._event_handler_adapter.reset_for_new_socket()
+
     async def _post_connect_hook(self) -> bool:
-        """Sends the initial session.update data after connection."""
-        initial_session_data = self._service_config.get("initial_session_data")
-        if not initial_session_data:
-            return True  # Nothing to do, so it's a success.
+        """No-op: per-socket `session.update` and `session.updated` validation run
+        inside `OpenAIRealtimeConnection._connection_logic()` prior to readiness."""
+        return True
 
-        conn_obj = self._connection_handler.get_active_connection()
-        if not conn_obj:
-            logger.error(
-                "Failed to get active connection object from connection_handler for session update, though handler reported connected."
-            )
-            return False
-
-        try:
-            await conn_obj.session.update(session=initial_session_data)
-            logger.info(f"Sent initial session.update: {initial_session_data}")
-            return True
-        except AIConnectionError as e:
-            logger.error(
-                f"AI connection error sending initial session.update: {e}",
-                exc_info=True,
-            )
-            return False
-        except Exception as e:
-            logger.error(
-                f"Unexpected error sending initial session.update: {e}", exc_info=True
-            )
-            return False
-
-    async def _get_active_conn(self) -> Optional[AsyncRealtimeConnection]:
-        """Helper to get the active connection object if connected.
-
-        Returns:
-            The active `AsyncRealtimeConnection` object if connected, otherwise `None`.
-        """
+    async def _get_active_conn(self) -> AsyncRealtimeConnection | None:
+        """Helper to get the active validated connection object if connected."""
         if self.is_connected():
             conn = self._connection_handler.get_active_connection()
             if conn:
                 return conn
-            else:
-                logger.warning(
-                    "_get_active_conn: is_connected() is True, but get_active_connection() returned None."
-                )
+            logger.warning(
+                "_get_active_conn: is_connected() is True, but get_active_connection() returned None."
+            )
         return None
 
-    async def send_audio_chunk(self, audio_data: bytes) -> bool:
-        """
-        Sends a chunk of raw audio data to the OpenAI service.
-        The data is base64 encoded in a background thread to avoid blocking the event loop.
-        """
-        conn = await self._get_active_conn()
-        if not conn:
-            logger.error("Cannot send audio chunk: Not connected.")
+    async def _clear_input_buffer(self, conn: AsyncRealtimeConnection) -> bool:
+        """Clears any uncommitted audio residue on `conn` if it is still active."""
+        if self._connection_handler.get_active_connection() is not conn:
+            self._input_buffer_dirty = False
+            self._staged_input_conn = None
             return False
-        try:
-            from src.audio.processing import encode_pcm_to_base64_async
 
-            audio_b64 = await encode_pcm_to_base64_async(audio_data)
-            await conn.input_audio_buffer.append(audio=audio_b64)
-            logger.debug("Sent input_audio_buffer.append")
+        try:
+            await asyncio.wait_for(
+                conn.input_audio_buffer.clear(),
+                timeout=self._request_timeout,
+            )
+            self._input_buffer_dirty = False
+            self._staged_input_conn = None
+            logger.debug("Cleared OpenAI input_audio_buffer residue.")
             return True
-        except AIServiceError as e:
-            logger.error(
-                f"AI service error sending input_audio_buffer.append: {e}",
-                exc_info=True,
+        except TimeoutError:
+            logger.warning(
+                f"Timed out clearing OpenAI input_audio_buffer after {self._request_timeout:.1f}s."
             )
             return False
-        except Exception as e:
+        except Exception:
+            logger.exception("Error clearing OpenAI input_audio_buffer")
+            return False
+
+    async def _append_pcm_on_conn(
+        self, conn: AsyncRealtimeConnection, audio_data: bytes
+    ) -> bool:
+        """Sends sample-aligned base64 PCM chunks over a single pinned socket."""
+        if not audio_data:
+            logger.warning("Cannot send empty audio chunk to OpenAI.")
+            return False
+
+        appended_any = False
+        try:
+            for offset in range(0, len(audio_data), OPENAI_MAX_AUDIO_CHUNK_BYTES):
+                if self._connection_handler.get_active_connection() is not conn:
+                    logger.warning(
+                        "Aborting OpenAI audio append: active socket changed mid-turn."
+                    )
+                    return False
+                chunk = audio_data[offset : offset + OPENAI_MAX_AUDIO_CHUNK_BYTES]
+                audio_b64 = await encode_pcm_to_base64_async(chunk)
+                await asyncio.wait_for(
+                    conn.input_audio_buffer.append(audio=audio_b64),
+                    timeout=self._request_timeout,
+                )
+                appended_any = True
+                self._input_buffer_dirty = True
+                self._staged_input_conn = conn
+            return True
+        except TimeoutError:
             logger.error(
-                f"Unexpected error sending input_audio_buffer.append: {e}",
-                exc_info=True,
+                f"Timed out sending input_audio_buffer.append after {self._request_timeout:.1f}s."
+            )
+            if appended_any:
+                await self._clear_input_buffer(conn)
+            return False
+        except AIServiceError:
+            logger.exception("AI service error sending input_audio_buffer.append")
+            if appended_any:
+                await self._clear_input_buffer(conn)
+            return False
+        except Exception:
+            logger.exception("Unexpected error sending input_audio_buffer.append")
+            if appended_any:
+                await self._clear_input_buffer(conn)
+            return False
+
+    async def _finalize_on_conn(self, conn: AsyncRealtimeConnection) -> bool:
+        """Commits audio and requests an audio reply with turn correlation metadata."""
+        if self._connection_handler.get_active_connection() is not conn:
+            logger.warning(
+                "Aborting OpenAI finalize: active socket changed before commit."
             )
             return False
+
+        turn_id: str | None = None
+        committed = False
+        try:
+            await asyncio.wait_for(
+                conn.input_audio_buffer.commit(),
+                timeout=self._request_timeout,
+            )
+            committed = True
+            self._input_buffer_dirty = False
+            self._staged_input_conn = None
+
+            if self._connection_handler.get_active_connection() is not conn:
+                logger.warning(
+                    "Aborting OpenAI response.create: active socket changed after commit."
+                )
+                return False
+
+            base_response_data = self._service_config.get(
+                "response_creation_data", OPENAI_SERVICE_RESPONSE_CREATION_DATA
+            )
+            turn_id = uuid.uuid4().hex
+            create_event_id = f"resp-create-{turn_id}"
+            merged_metadata = dict(base_response_data.get("metadata") or {})
+            merged_metadata["voicecord_turn_id"] = turn_id
+            response_payload = {**base_response_data, "metadata": merged_metadata}
+
+            self._event_handler_adapter.register_pending_turn(turn_id, create_event_id)
+            await asyncio.wait_for(
+                conn.response.create(
+                    response=response_payload,
+                    event_id=create_event_id,
+                ),
+                timeout=self._request_timeout,
+            )
+            logger.info(
+                f"Sent commit + response.create (turn_id={turn_id}, data={base_response_data})"
+            )
+            return True
+        except TimeoutError:
+            if turn_id is not None:
+                self._event_handler_adapter.clear_unstarted_response_request(turn_id)
+            if not committed and self._input_buffer_dirty:
+                await self._clear_input_buffer(conn)
+            logger.error(
+                f"Timed out finalizing OpenAI input/response after {self._request_timeout:.1f}s."
+            )
+            return False
+        except Exception:
+            if turn_id is not None:
+                self._event_handler_adapter.clear_unstarted_response_request(turn_id)
+            if not committed and self._input_buffer_dirty:
+                await self._clear_input_buffer(conn)
+            logger.exception("Error in finalize_input_and_request_response")
+            return False
+
+    async def send_audio_turn(self, audio_data: bytes) -> bool:
+        """Atomically clears residue if needed, then runs `append` -> `commit` -> `response.create` on one socket."""
+        async with self._turn_lock:
+            conn = await self._get_active_conn()
+            if not conn:
+                logger.error("Cannot send audio turn: Not connected.")
+                return False
+            if self._input_buffer_dirty and not await self._clear_input_buffer(conn):
+                logger.error(
+                    "Aborting OpenAI audio turn: failed to clear prior input buffer residue."
+                )
+                return False
+            if not await self._append_pcm_on_conn(conn, audio_data):
+                return False
+            return await self._finalize_on_conn(conn)
+
+    async def send_audio_chunk(self, audio_data: bytes) -> bool:
+        """Sends raw 24 kHz mono PCM audio to OpenAI via `input_audio_buffer.append`."""
+        async with self._turn_lock:
+            conn = await self._get_active_conn()
+            if not conn:
+                logger.error("Cannot send audio chunk: Not connected.")
+                return False
+            return await self._append_pcm_on_conn(conn, audio_data)
 
     async def finalize_input_and_request_response(self) -> bool:
-        """
-        Signals that all audio for the current turn has been sent and requests a response.
-        For OpenAI, this commits the audio buffer and then creates a response.
-        """
+        """Commits the buffered audio and requests an audio response on the same socket."""
+        async with self._turn_lock:
+            conn = await self._get_active_conn()
+            if not conn:
+                logger.error("Cannot finalize input and request response: Not connected.")
+                return False
+            if self._staged_input_conn is not None and self._staged_input_conn is not conn:
+                logger.warning(
+                    "Aborting OpenAI finalize: socket changed after staged audio append."
+                )
+                self._staged_input_conn = None
+                self._input_buffer_dirty = False
+                return False
+            return await self._finalize_on_conn(conn)
+
+    async def cancel_ongoing_response(self) -> bool:
+        """Stops playback, suppresses stale deltas, cancels active generation, and truncates."""
+        snapshot = await self._event_handler_adapter.cancel_active_response()
+
+        should_truncate = (
+            snapshot.item_id is not None
+            and snapshot.played_ms is not None
+            and (
+                snapshot.had_in_flight
+                or (
+                    snapshot.received_ms > 0
+                    and snapshot.played_ms < snapshot.received_ms
+                )
+            )
+        )
+
+        if not snapshot.had_in_flight and not should_truncate:
+            logger.debug("No in-flight OpenAI response or unplayed item to cancel.")
+            return True
+
         conn = await self._get_active_conn()
         if not conn:
-            logger.error("Cannot finalize input and request response: Not connected.")
-            return False
-        try:
-            await conn.input_audio_buffer.commit()
-            logger.info("Sent input_audio_buffer.commit")
-
-            response_data = self._service_config.get("response_creation_data")
-            await conn.response.create(response=response_data or {})
-            logger.info(f"Sent response.create (data: {response_data or {}})")
-            return True
-        except Exception as e:
-            logger.error(
-                f"Error in finalize_input_and_request_response: {e}", exc_info=True
+            logger.warning(
+                "Stopped local OpenAI playback, but not connected to send cancel/truncate."
             )
             return False
 
-    async def cancel_ongoing_response(self) -> bool:
-        """
-        Attempts to cancel any AI response currently being generated or streamed.
-        """
-        conn = await self._get_active_conn()
-        if not conn:
-            logger.error("Cannot cancel response: Not connected.")
-            return False
+        ok = True
+        if snapshot.had_in_flight:
+            try:
+                if snapshot.response_id:
+                    await asyncio.wait_for(
+                        conn.response.cancel(response_id=snapshot.response_id),
+                        timeout=self._request_timeout,
+                    )
+                    logger.info(
+                        f"Sent response.cancel (response_id={snapshot.response_id})"
+                    )
+                else:
+                    await asyncio.wait_for(
+                        conn.response.cancel(),
+                        timeout=self._request_timeout,
+                    )
+                    logger.info("Sent response.cancel for unassigned in-flight response")
+            except TimeoutError:
+                logger.error(
+                    f"Timed out sending response.cancel after {self._request_timeout:.1f}s."
+                )
+                ok = False
+            except Exception:
+                logger.exception("Error sending response.cancel")
+                ok = False
 
-        response_id_to_cancel = (
-            self._audio_playback_manager.get_current_playing_response_id()
-        )
+        if should_truncate and snapshot.item_id is not None and snapshot.played_ms is not None:
+            audio_end_ms = (
+                min(snapshot.played_ms, snapshot.received_ms)
+                if snapshot.received_ms > 0
+                else snapshot.played_ms
+            )
+            try:
+                await asyncio.wait_for(
+                    conn.conversation.item.truncate(
+                        item_id=snapshot.item_id,
+                        content_index=snapshot.content_index,
+                        audio_end_ms=audio_end_ms,
+                    ),
+                    timeout=self._request_timeout,
+                )
+                logger.info(
+                    f"Sent conversation.item.truncate (item_id={snapshot.item_id}, "
+                    f"content_index={snapshot.content_index}, audio_end_ms={audio_end_ms})"
+                )
+            except TimeoutError:
+                logger.error(
+                    f"Timed out sending conversation.item.truncate after {self._request_timeout:.1f}s."
+                )
+                ok = False
+            except Exception:
+                logger.exception("Error sending conversation.item.truncate")
+                ok = False
 
-        payload: Dict[str, Any] = {"type": "response.cancel"}
-        if response_id_to_cancel:
-            payload["response_id"] = response_id_to_cancel
-
-        try:
-            await conn.send(payload)
-            logger.info(f"Sent response.cancel (payload: {payload})")
-            return True
-        except Exception as e:
-            logger.error(f"Error sending response.cancel: {e}", exc_info=True)
-            return False
+        return ok

@@ -38,6 +38,8 @@ class ConnectionHandler(Protocol):
 
     async def wait_until_connected(self) -> None: ...
 
+    def suppress_callbacks(self) -> None: ...
+
 
 class BaseRealtimeManager(IRealtimeAIServiceManager):
     """
@@ -184,3 +186,10 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
             return self._connection_handler.is_connected()
         except AttributeError:
             return False
+
+    def suppress_callbacks(self) -> None:
+        """Suppresses stale lifecycle/event callbacks on the underlying connection handler."""
+        try:
+            self._connection_handler.suppress_callbacks()
+        except AttributeError:
+            return None

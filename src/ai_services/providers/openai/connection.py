@@ -1,84 +1,216 @@
 """
-OpenAI Realtime Connection Management.
+OpenAI Realtime Connection Management (GA).
 
-This module provides the OpenAIRealtimeConnection class, responsible for:
-- Establishing and maintaining the connection to OpenAI's Realtime API using the openai library.
-- Handling the asynchronous event stream from the API.
-- Providing an interface to send commands/data to the API.
+Uses the SDK `async with client.realtime.connect(...)` context manager with a
+bounded `asyncio.timeout` over socket open and `session.update` -> `session.updated`
+validation, then iterates normally with `async for` after readiness.
 """
 
-from typing import Optional
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from openai import AsyncOpenAI
-from openai.resources.beta.realtime.realtime import (
+from openai.resources.realtime.realtime import (
     AsyncRealtimeConnection as OpenAIConnectionObject,
 )
 
 from src.ai_services.base_connection import BaseConnectionHandler
+from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
+
+from .config import OPENAI_SERVICE_INITIAL_SESSION_DATA, OPENAI_SESSION_SETUP_TIMEOUT
 
 logger = get_logger(__name__)
 
+_MISSING = object()
+
+
+def _get_field(obj: Any, key: str, default: Any = _MISSING) -> Any:
+    """Safely read an attribute or dictionary key from a typed model or dict."""
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _format_error(event: Any) -> str:
+    """Build a concise summary from a Realtime `error` event."""
+    err = _get_field(event, "error", None)
+    if err is None:
+        return str(event)
+    return (
+        f"type={_get_field(err, 'type', None)!r}, "
+        f"code={_get_field(err, 'code', None)!r}, "
+        f"message={_get_field(err, 'message', None)!r}, "
+        f"event_id={_get_field(err, 'event_id', None)!r}"
+    )
+
+
+def validate_session_updated(
+    session_obj: Any, expected_session_data: dict[str, Any]
+) -> None:
+    """Validate required GA manual push-to-talk semantics in `session.updated`.
+
+    Requires a session payload with disabled VAD (`audio.input.turn_detection is None`)
+    and rejects explicit mismatches on `type` or echoed `output_modalities` without
+    failing if optional audio format fields are omitted by the server echo.
+    """
+    if session_obj is None:
+        raise AIConnectionError("OpenAI session.updated missing session payload.")
+
+    expected_type = expected_session_data.get("type")
+    actual_type = _get_field(session_obj, "type", None)
+    if expected_type is not None and actual_type is not None and actual_type != expected_type:
+        raise AIConnectionError(
+            f"OpenAI session.updated type mismatch: expected {expected_type!r}, got {actual_type!r}."
+        )
+
+    expected_modalities = expected_session_data.get("output_modalities")
+    actual_modalities = _get_field(session_obj, "output_modalities", None)
+    if (
+        expected_modalities is not None
+        and actual_modalities is not None
+        and (
+            not isinstance(actual_modalities, (list, tuple, set))
+            or not set(expected_modalities).issubset(set(actual_modalities))
+        )
+    ):
+        raise AIConnectionError(
+            "OpenAI session.updated output_modalities mismatch: "
+            f"expected {list(expected_modalities)!r}, got {actual_modalities!r}."
+        )
+
+    expected_input = (expected_session_data.get("audio") or {}).get("input") or {}
+    if "turn_detection" in expected_input and expected_input["turn_detection"] is None:
+        actual_audio = _get_field(session_obj, "audio", None)
+        actual_input = (
+            _get_field(actual_audio, "input", None) if actual_audio is not None else None
+        )
+        if actual_input is None:
+            raise AIConnectionError(
+                "OpenAI session.updated missing 'audio.input' to confirm disabled turn_detection."
+            )
+        actual_td = _get_field(actual_input, "turn_detection", _MISSING)
+        if actual_td is not None:
+            raise AIConnectionError(
+                f"OpenAI session.updated left turn_detection enabled: {actual_td!r}."
+            )
+
 
 class OpenAIRealtimeConnection(BaseConnectionHandler):
-    """
-    Manages a connection to the OpenAI Realtime API by implementing
-    the provider-specific logic on top of BaseConnectionHandler.
-    """
+    """Manages a GA OpenAI Realtime WebSocket connection on top of BaseConnectionHandler."""
 
-    def __init__(self, client: AsyncOpenAI, model_name: str) -> None:
-        """
-        Initializes the OpenAIRealtimeConnection.
-
-        Args:
-            client: An instance of AsyncOpenAI client.
-            model_name: The name of the OpenAI model to use for the connection.
-
-        Returns:
-            None.
-        """
+    def __init__(
+        self,
+        client: AsyncOpenAI,
+        model_name: str,
+        initial_session_data: dict[str, Any] | None = None,
+        setup_timeout: float = OPENAI_SESSION_SETUP_TIMEOUT,
+        on_socket_reset: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         super().__init__()
         self.client: AsyncOpenAI = client
         self.model_name: str = model_name
-        self._connection_object: Optional[OpenAIConnectionObject] = None
+        self._initial_session_data: dict[str, Any] = (
+            OPENAI_SERVICE_INITIAL_SESSION_DATA
+            if initial_session_data is None
+            else initial_session_data
+        )
+        self._setup_timeout: float = setup_timeout
+        self._on_socket_reset = on_socket_reset
+        self._connection_object: OpenAIConnectionObject | None = None
+
+    async def _setup_session(self, conn: OpenAIConnectionObject) -> None:
+        """Sends `session.update` and reads until a validated `session.updated` arrives."""
+        if not self._initial_session_data:
+            raise AIConnectionError(
+                "OpenAI Realtime initial_session_data must be provided."
+            )
+
+        setup_event_id = f"session-setup-{uuid.uuid4().hex}"
+        await conn.session.update(
+            session=self._initial_session_data,
+            event_id=setup_event_id,
+        )
+        logger.info("Sent OpenAI GA session.update (event_id=%s).", setup_event_id)
+
+        while not self._shutdown_signal.is_set():
+            event = await conn.recv()
+            event_type = _get_field(event, "type", None)
+
+            if event_type == "session.created":
+                await self._dispatch_event(event)
+                continue
+
+            if event_type == "error":
+                await self._dispatch_event(event)
+                raise AIConnectionError(
+                    f"OpenAI Realtime rejected session setup: {_format_error(event)}"
+                )
+
+            if event_type == "session.updated":
+                validate_session_updated(
+                    _get_field(event, "session", None),
+                    self._initial_session_data,
+                )
+                await self._dispatch_event(event)
+                logger.info("Validated OpenAI GA session.updated; socket is ready.")
+                return
+
+            logger.debug(
+                "Ignoring pre-readiness OpenAI event '%s' while awaiting session.updated.",
+                event_type,
+            )
 
     async def _connection_logic(self) -> None:
-        """
-        Establishes and processes the OpenAI Realtime API connection.
-        """
+        """Opens a GA Realtime socket, validates session setup, then streams events."""
         logger.info(
-            f"Attempting to connect to OpenAI Realtime API with model: {self.model_name}..."
+            f"Attempting to connect to OpenAI GA Realtime API with model: {self.model_name}..."
         )
+        was_ready = False
         try:
-            # The `async with` block manages the WebSocket connection lifecycle.
-            async with self.client.beta.realtime.connect(model=self.model_name) as conn:
-                self._connection_object = conn
-                self._connected_event.set()
-                if self._on_connect_callback:
-                    await self._on_connect_callback()
-                logger.info(
-                    "Successfully connected to OpenAI Realtime API. Resetting retry delay."
-                )
-                self._retry_delay = 1.0  # Reset delay on successful connection
-
-                async for event in conn:
+            async with asyncio.timeout(self._setup_timeout) as setup_timeout:
+                async with self.client.realtime.connect(
+                    model=self.model_name,
+                    max_retries=0,
+                ) as conn:
+                    await self._setup_session(conn)
                     if self._shutdown_signal.is_set():
-                        logger.info(
-                            "Shutdown signal detected during event iteration. Breaking loop."
-                        )
-                        break
-                    await self._event_callback(event)
+                        return
+                    # Setup is complete; disarm timeout for normal long-lived streaming.
+                    setup_timeout.reschedule(None)
+
+                    if self._on_socket_reset:
+                        await self._on_socket_reset()
+
+                    self._connection_object = conn
+                    was_ready = True
+                    await self._mark_ready()
+                    logger.info(
+                        "Successfully connected and validated OpenAI Realtime API session."
+                    )
+
+                    async for event in conn:
+                        if self._shutdown_signal.is_set():
+                            break
+                        await self._dispatch_event(event)
+        except TimeoutError as exc:
+            raise AIConnectionError(
+                f"Timed out completing OpenAI Realtime session setup after {self._setup_timeout:.1f}s."
+            ) from exc
         finally:
             self._connection_object = None
-            self._connected_event.clear()
+            if was_ready and self._on_socket_reset:
+                try:
+                    await self._on_socket_reset()
+                except Exception:
+                    logger.exception(
+                        "Error resetting OpenAI adapter state on socket close"
+                    )
 
-    def get_active_connection(self) -> Optional[OpenAIConnectionObject]:
-        """
-        Returns the active OpenAI library connection object if connected.
-
-        This object can be used by the manager to send events to the API.
-
-        Returns:
-            The AsyncRealtimeConnection object from the OpenAI library, or None if not connected.
-        """
+    def get_active_connection(self) -> OpenAIConnectionObject | None:
+        """Returns the active validated GA Realtime connection, or None if not ready."""
         return self._connection_object

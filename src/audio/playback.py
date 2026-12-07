@@ -1,5 +1,6 @@
 import asyncio
 import os
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
@@ -14,13 +15,44 @@ from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+DISCORD_FRAME_DURATION_MS = 20
+_MAX_TRACKED_STREAMS = 16
+
+
+class _TrackedAudioSource(discord.AudioSource):
+    """Wraps an AudioSource to count 20 ms PCM frames actually read by Discord."""
+
+    def __init__(self, source: discord.AudioSource) -> None:
+        self._source = source
+        self._frames_read = 0
+
+    @property
+    def played_ms(self) -> int:
+        return self._frames_read * DISCORD_FRAME_DURATION_MS
+
+    @property
+    def _process(self):
+        return getattr(self._source, "_process", None)
+
+    def read(self) -> bytes:
+        data = self._source.read()
+        if data:
+            self._frames_read += 1
+        return data
+
+    def is_opus(self) -> bool:
+        return self._source.is_opus()
+
+    def cleanup(self) -> None:
+        self._source.cleanup()
+
 
 @dataclass
 class _PlaybackStream:
     """Encapsulates resources for a single audio playback instance."""
 
     stream_id: str
-    ffmpeg_audio_source: FFmpegPCMAudio
+    ffmpeg_audio_source: _TrackedAudioSource
     pipe_read_fd: int
     pipe_write_fd: int
     feeder_task: Optional[asyncio.Task] = field(default=None, repr=False)
@@ -46,6 +78,9 @@ class AudioPlaybackManager:
         self._eos_queued_for_streams: set[str] = set()
         self._manager_task: Optional[asyncio.Task] = None
         self._monitor_task: Optional[asyncio.Task] = None
+        self._active_playback_stream: Optional[_PlaybackStream] = None
+        self._stream_played_ms: dict[str, int] = {}
+        self._stream_played_order: deque[str] = deque()
         logger.debug(f"AudioPlaybackManager initialized for guild {self.guild.id}.")
 
     def start(self) -> None:
@@ -71,6 +106,82 @@ class AudioPlaybackManager:
         if self._current_stream_id:
             return self._current_stream_id.split("-", 1)[0]
         return None
+
+    def _record_stream_played_ms(self, stream_id: str, played_ms: int) -> None:
+        """Persists the final AudioSource.read()-tracked duration for a stream."""
+        if stream_id not in self._stream_played_ms:
+            if len(self._stream_played_order) >= _MAX_TRACKED_STREAMS:
+                oldest = self._stream_played_order.popleft()
+                self._stream_played_ms.pop(oldest, None)
+            self._stream_played_order.append(stream_id)
+        self._stream_played_ms[stream_id] = played_ms
+
+    def get_stream_played_ms(self, stream_id: str) -> Optional[int]:
+        """Returns milliseconds consumed by Discord's AudioSource.read() for `stream_id`."""
+        active = self._active_playback_stream
+        if active is not None and active.stream_id == stream_id:
+            return active.ffmpeg_audio_source.played_ms
+        return self._stream_played_ms.get(stream_id)
+
+    def _drain_stream_chunks(self, stream_id: str) -> int:
+        """Removes queued chunks for `stream_id` while preserving chunks for other streams."""
+        preserved: list[Tuple[str, Optional[bytes]]] = []
+        dropped = 0
+        while not self.audio_chunk_queue.empty():
+            try:
+                queued_id, chunk = self.audio_chunk_queue.get_nowait()
+                self.audio_chunk_queue.task_done()
+            except asyncio.QueueEmpty:
+                break
+            if queued_id == stream_id:
+                dropped += 1
+            else:
+                preserved.append((queued_id, chunk))
+        for item in preserved:
+            self.audio_chunk_queue.put_nowait(item)
+        return dropped
+
+    async def clear_stream_playback(
+        self, stream_id: Optional[str] = None
+    ) -> Optional[int]:
+        """Stops and clears queued playback for one stream without blocking future streams.
+
+        Returns:
+            Milliseconds consumed by Discord's AudioSource.read() for the cleared stream,
+            or None if that stream never started an AudioSource.
+        """
+        target_id = stream_id or self._current_stream_id
+        if not target_id:
+            return None
+
+        played_ms = self.get_stream_played_ms(target_id)
+        self._drain_stream_chunks(target_id)
+        self._eos_queued_for_streams.discard(target_id)
+
+        if self._current_stream_id == target_id:
+            self._current_stream_id = None
+            self._current_response_format = None
+
+        active = self._active_playback_stream
+        if (
+            active is not None
+            and active.stream_id == target_id
+            and self._monitor_task
+            and not self._monitor_task.done()
+        ):
+            self._monitor_task.cancel()
+            try:
+                await asyncio.wait_for(
+                    self._monitor_task,
+                    timeout=Config.FFMPEG_PROCESS_CLEANUP_TIMEOUT,
+                )
+            except asyncio.CancelledError:
+                pass
+            except asyncio.TimeoutError:
+                await self._force_terminate_ffmpeg_process(self._monitor_task)
+            played_ms = self.get_stream_played_ms(target_id)
+
+        return played_ms
 
     async def play_cue(self, cue_name: str) -> None:
         """
@@ -133,6 +244,7 @@ class AudioPlaybackManager:
             )
         self._current_stream_id = stream_id
         self._current_response_format = response_format
+        self._record_stream_played_ms(stream_id, 0)
         self._playback_control_event.set()
 
     async def add_audio_chunk(self, audio_chunk: bytes) -> None:
@@ -151,15 +263,16 @@ class AudioPlaybackManager:
             self._eos_queued_for_streams.add(target_stream_id)
 
     def _prepare_new_playback_stream(self, stream_id: str) -> _PlaybackStream:
-        """Prepares OS pipes and FFmpegPCMAudio source for a new playback stream."""
+        """Prepares OS pipes and tracked FFmpegPCMAudio source for a new playback stream."""
         r_pipe, w_pipe = os.pipe()
         rate, channels = self._current_response_format or (24000, 1)
-        audio_source = FFmpegPCMAudio(
+        raw_source = FFmpegPCMAudio(
             os.fdopen(r_pipe, "rb"),
             pipe=True,
             before_options=f"-f {Config.FFMPEG_PCM_FORMAT} -ar {rate} -ac {channels}",
             options=f"-ar {Config.DISCORD_AUDIO_FRAME_RATE} -ac {Config.DISCORD_AUDIO_CHANNELS}",
         )
+        audio_source = _TrackedAudioSource(raw_source)
         return _PlaybackStream(
             stream_id=stream_id,
             ffmpeg_audio_source=audio_source,
@@ -213,6 +326,11 @@ class AudioPlaybackManager:
 
     async def _cleanup_playback_stream(self, stream: _PlaybackStream) -> None:
         """Safely cleans up all resources for a given _PlaybackStream instance."""
+        self._record_stream_played_ms(
+            stream.stream_id, stream.ffmpeg_audio_source.played_ms
+        )
+        if self._active_playback_stream is stream:
+            self._active_playback_stream = None
         if stream.feeder_task and not stream.feeder_task.done():
             stream.feeder_task.cancel()
             try:
@@ -230,6 +348,7 @@ class AudioPlaybackManager:
         self, stream: _PlaybackStream, voice_client: voice_recv.VoiceRecvClient
     ) -> None:
         """A self-contained task to play one audio stream and clean up."""
+        self._active_playback_stream = stream
         try:
             stream.feeder_task = asyncio.create_task(self._feed_audio_to_pipe(stream))
             voice_client.play(stream.ffmpeg_audio_source)

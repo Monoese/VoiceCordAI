@@ -11,6 +11,7 @@ This module provides the VoiceConnectionManager class which handles:
 import discord
 from discord.ext import voice_recv
 
+from src.audio.dave_adapter import install_dave_receive_adapter
 from src.audio.playback import AudioPlaybackManager
 from src.audio.sinks import AudioSink
 from src.utils.logger import get_logger
@@ -70,6 +71,8 @@ class VoiceConnectionManager:
                     await voice_client.move_to(voice_channel)
                     logger.info(f"Moved to voice channel: {voice_channel.name}")
             else:
+                # Install version-guarded in-repo DAVE inbound receive adapter before voice connect.
+                install_dave_receive_adapter()
                 # Let discord.py handle the state. It will set guild.voice_client.
                 await voice_channel.connect(cls=voice_recv.VoiceRecvClient)
                 logger.info(f"Connected to voice channel: {voice_channel.name}")
