@@ -210,7 +210,25 @@ class TestVoiceCogCommands:
 
         await voice_cog._handle_connect_command(mock_ctx)
 
+        # A partially connected session must release voice/AI resources
+        mock_session.cleanup.assert_awaited_once()
         # Session should be removed from sessions dict
+        assert 789 not in voice_cog._sessions
+
+    @pytest.mark.asyncio
+    @patch("src.bot.cogs.voice_cog.GuildSession")
+    async def test_handle_connect_command_failed_cleanup_still_removes_session(
+        self, mock_guild_session_class, voice_cog, mock_ctx
+    ):
+        """A failing cleanup after a failed connect must not leave the session behind."""
+        mock_session = AsyncMock()
+        mock_session.initialize_session.return_value = False
+        mock_session.cleanup.side_effect = Exception("cleanup failed")
+        mock_guild_session_class.return_value = mock_session
+
+        await voice_cog._handle_connect_command(mock_ctx)
+
+        mock_session.cleanup.assert_awaited_once()
         assert 789 not in voice_cog._sessions
 
     @pytest.mark.asyncio

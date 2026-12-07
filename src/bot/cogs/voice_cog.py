@@ -101,6 +101,14 @@ class VoiceCog(commands.Cog):
                     logger.warning(
                         f"Connection process failed for guild {ctx.guild.id}. Cleaning up session."
                     )
+                    # A partially initialized session may already hold a voice
+                    # connection and a live AI connection; release them.
+                    try:
+                        await session.cleanup()
+                    except Exception:
+                        logger.exception(
+                            f"Error cleaning up failed session for guild {ctx.guild.id}"
+                        )
                     if ctx.guild.id in self._sessions:
                         del self._sessions[ctx.guild.id]
             except StateTransitionError as e:
