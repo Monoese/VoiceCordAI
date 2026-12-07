@@ -2,13 +2,19 @@
 Defines a base class for real-time AI service connection handlers.
 
 This module provides BaseConnectionHandler, which encapsulates common logic
-for managing WebSocket-like connections, including state management,
-automatic reconnection with exponential backoff, and graceful shutdown.
+for managing WebSocket-like connections, including:
+- First-ready / first-failure synchronization (`wait_until_connected`)
+- Per-attempt readiness tracking (`_mark_ready`)
+- Ordered disconnect notification on unexpected loss of a ready socket
+- Exponential backoff reconnection and immediate cancellation-based shutdown
 """
+
+from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from typing import Callable, Awaitable, Any, Optional
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
@@ -16,44 +22,70 @@ from src.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+def _consume_future_exception(fut: asyncio.Future[None]) -> None:
+    """Prevent 'Future exception was never retrieved' if no caller awaits it."""
+    if not fut.cancelled():
+        fut.exception()
+
+
 class BaseConnectionHandler(ABC):
-    """
-    Abstract base class for managing a resilient real-time connection.
+    """Abstract base class for managing a resilient real-time connection."""
 
-    This class handles the generic logic for:
-    - Establishing and tearing down a connection.
-    - An event loop that automatically attempts to reconnect on failure.
-    - Exponential backoff for reconnection attempts.
-    - State management (connected, shutdown signals).
-    """
-
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        initial_retry_delay: float = 1.0,
+        max_retry_delay: float = 30.0,
+    ) -> None:
         """Initializes the BaseConnectionHandler."""
-        self._event_loop_task: Optional[asyncio.Task] = None
+        self._event_loop_task: asyncio.Task[None] | None = None
         self._connected_event = asyncio.Event()
         self._shutdown_signal = asyncio.Event()
         self._is_attempting_connection: bool = False
-        self._event_callback: Optional[Callable[[Any], Awaitable[None]]] = None
-        self._on_connect_callback: Optional[Callable[[], Awaitable[None]]] = None
-        self._on_disconnect_callback: Optional[Callable[[], Awaitable[None]]] = None
+        self._attempt_became_ready: bool = False
+        self._callbacks_suppressed: bool = False
+        self._first_connect_future: asyncio.Future[None] | None = None
 
-        self._retry_delay = 1.0
-        self._max_retry_delay = 30.0
+        self._event_callback: Callable[[Any], Awaitable[None]] | None = None
+        self._on_connect_callback: Callable[[], Awaitable[None]] | None = None
+        self._on_disconnect_callback: Callable[[], Awaitable[None]] | None = None
+
+        self._initial_retry_delay = initial_retry_delay
+        self._retry_delay = initial_retry_delay
+        self._max_retry_delay = max_retry_delay
 
     @abstractmethod
     async def _connection_logic(self) -> None:
-        """
-        Provider-specific connection logic.
+        """Provider-specific connection establishment, setup, and receive loop.
 
-        This method should be implemented by subclasses to handle the
-        actual connection establishment and event processing loop.
-        It is executed within the main retry loop of `_run_event_loop`.
-        Implementations MUST:
-        - Set `self._connected_event` on success.
-        - Clear `self._connected_event` in a `finally` block.
-        - Reset `self._retry_delay = 1.0` on successful connection.
+        Implementations MUST call `await self._mark_ready()` only after the
+        socket and any required per-socket session setup have succeeded.
         """
-        pass
+
+    def suppress_callbacks(self) -> None:
+        """Prevents any subsequent connect/disconnect/event callbacks from firing."""
+        self._callbacks_suppressed = True
+
+    async def _mark_ready(self) -> None:
+        """Marks the current socket attempt ready and notifies listeners."""
+        if self._shutdown_signal.is_set() or self._callbacks_suppressed:
+            return
+        self._attempt_became_ready = True
+        self._retry_delay = self._initial_retry_delay
+        self._connected_event.set()
+        if self._first_connect_future and not self._first_connect_future.done():
+            self._first_connect_future.set_result(None)
+        if self._on_connect_callback and not self._callbacks_suppressed:
+            await self._on_connect_callback()
+
+    async def _dispatch_event(self, event: Any) -> None:
+        """Forwards an event unless shutdown or callback suppression is active."""
+        if (
+            self._event_callback
+            and not self._shutdown_signal.is_set()
+            and not self._callbacks_suppressed
+        ):
+            await self._event_callback(event)
 
     async def connect(
         self,
@@ -61,17 +93,7 @@ class BaseConnectionHandler(ABC):
         on_connect: Callable[[], Awaitable[None]],
         on_disconnect: Callable[[], Awaitable[None]],
     ) -> None:
-        """
-        Establishes the connection and starts the event processing loop.
-
-        Args:
-            event_callback: An async callable to be invoked with each event.
-            on_connect: An async callable to be invoked on successful connection.
-            on_disconnect: An async callable to be invoked on disconnection.
-
-        Returns:
-            None.
-        """
+        """Establishes the connection and starts the event processing loop."""
         class_name = self.__class__.__name__
         if self._is_attempting_connection:
             logger.info(f"{class_name}: Connection attempt already in progress.")
@@ -82,13 +104,17 @@ class BaseConnectionHandler(ABC):
 
         self._is_attempting_connection = True
         self._shutdown_signal.clear()
+        self._callbacks_suppressed = False
+        self._attempt_became_ready = False
         self._event_callback = event_callback
         self._on_connect_callback = on_connect
         self._on_disconnect_callback = on_disconnect
 
-        # This wrapper ensures that `_is_attempting_connection` is reset
-        # even if the `_run_event_loop` task is cancelled or fails.
-        async def _connect_task_wrapper():
+        loop = asyncio.get_running_loop()
+        self._first_connect_future = loop.create_future()
+        self._first_connect_future.add_done_callback(_consume_future_exception)
+
+        async def _connect_task_wrapper() -> None:
             try:
                 await self._run_event_loop()
             finally:
@@ -98,32 +124,64 @@ class BaseConnectionHandler(ABC):
         logger.info(f"{class_name}: Connection task initiated.")
 
     async def _run_event_loop(self) -> None:
-        """
-        Manages the connection and event stream with a retry loop.
-        """
+        """Manages the connection and event stream with exponential backoff retries."""
         class_name = self.__class__.__name__
 
         while not self._shutdown_signal.is_set():
+            self._attempt_became_ready = False
+            attempt_error: Exception | None = None
             try:
-                # Subclasses must call self._on_connect_callback after connection.
                 await self._connection_logic()
                 logger.info(
                     f"{class_name}: Event stream ended. Connection likely closed by server."
                 )
+            except asyncio.CancelledError:
+                logger.info(f"{class_name}: Connection attempt cancelled.")
+                raise
             except AIConnectionError as e:
-                logger.error(
-                    f"{class_name} AI connection error: {e}. Will attempt to reconnect.",
-                    exc_info=True,
+                attempt_error = e
+                logger.exception(
+                    f"{class_name} AI connection error. Will attempt to reconnect."
                 )
             except Exception as e:
-                logger.error(
-                    f"{class_name} unexpected connection error: {e}. Will attempt to reconnect.",
-                    exc_info=True,
+                attempt_error = e
+                logger.exception(
+                    f"{class_name} unexpected connection error. Will attempt to reconnect."
                 )
             finally:
-                if self.is_connected() and self._on_disconnect_callback:
-                    asyncio.create_task(self._on_disconnect_callback())
+                was_ready = self._attempt_became_ready
+                self._attempt_became_ready = False
                 self._connected_event.clear()
+
+                if (
+                    was_ready
+                    and not self._shutdown_signal.is_set()
+                    and not self._callbacks_suppressed
+                    and self._on_disconnect_callback
+                ):
+                    try:
+                        await self._on_disconnect_callback()
+                    except Exception:
+                        logger.exception(
+                            f"{class_name}: Error in on_disconnect callback."
+                        )
+
+                if (
+                    not was_ready
+                    and self._first_connect_future
+                    and not self._first_connect_future.done()
+                ):
+                    if self._shutdown_signal.is_set():
+                        self._first_connect_future.set_exception(
+                            AIConnectionError(
+                                f"{class_name}: Shut down before connection became ready."
+                            )
+                        )
+                    else:
+                        err = attempt_error or AIConnectionError(
+                            f"{class_name}: Connection closed before becoming ready."
+                        )
+                        self._first_connect_future.set_exception(err)
 
             if self._shutdown_signal.is_set():
                 logger.info(
@@ -142,62 +200,62 @@ class BaseConnectionHandler(ABC):
                     f"{class_name}: Shutdown signal received while waiting to retry. Exiting loop."
                 )
                 break
-            except asyncio.TimeoutError:
-                # This is expected; the sleep duration has passed.
+            except TimeoutError:
                 pass
 
-            # Increase delay for the next attempt (exponential backoff).
             self._retry_delay = min(self._retry_delay * 2, self._max_retry_delay)
 
         logger.info(f"{class_name} event loop has terminated.")
 
     async def disconnect(self) -> None:
-        """
-        Signals the connection to shut down gracefully.
-
-        Returns:
-            None.
-        """
+        """Signals the connection to shut down cleanly and cancels active reads."""
         class_name = self.__class__.__name__
         logger.info(f"Attempting to disconnect from {class_name}...")
         self._shutdown_signal.set()
+        self._callbacks_suppressed = True
 
-        if self._event_loop_task and not self._event_loop_task.done():
-            logger.info("Waiting for event loop task to complete shutdown...")
+        task = self._event_loop_task
+        if task and not task.done():
+            task.cancel()
             try:
-                await asyncio.wait_for(self._event_loop_task, timeout=5.0)
-                logger.info("Event loop task completed.")
-            except asyncio.TimeoutError:
+                await asyncio.wait_for(task, timeout=5.0)
+            except asyncio.CancelledError:
+                logger.info(f"{class_name}: Event loop task was cancelled.")
+            except TimeoutError:
                 logger.warning(
-                    "Timeout waiting for event loop task to complete. Cancelling."
+                    f"{class_name}: Timed out waiting for cancelled event loop task."
                 )
-                self._event_loop_task.cancel()
-                try:
-                    await self._event_loop_task
-                except asyncio.CancelledError:
-                    logger.info("Event loop task was cancelled.")
-            except Exception as e:
-                logger.error(
-                    f"Error during event loop task shutdown: {e}", exc_info=True
+            except Exception:
+                logger.exception(
+                    f"{class_name}: Error during event loop task shutdown."
                 )
+
+        if self._first_connect_future and not self._first_connect_future.done():
+            self._first_connect_future.cancel()
 
         self._event_loop_task = None
         self._connected_event.clear()
+        self._attempt_became_ready = False
         self._is_attempting_connection = False
         logger.info(f"Disconnected from {class_name}.")
 
     def is_connected(self) -> bool:
-        """Checks if the connection is currently active.
-
-        Returns:
-            True if connected, False otherwise.
-        """
+        """Checks if the connection is currently validated and active."""
         return self._connected_event.is_set()
 
     async def wait_until_connected(self) -> None:
-        """Blocks until the connection is established.
+        """Waits until currently ready, or surfaces initial setup failure.
 
-        Returns:
-            None.
+        If the initial connection already succeeded earlier and the handler is now
+        reconnecting (`_connected_event` is clear), this awaits `_connected_event`
+        rather than returning prematurely on the already-resolved initial Future.
         """
+        if self._connected_event.is_set():
+            return
+        fut = self._first_connect_future
+        if fut is not None and (
+            not fut.done() or fut.cancelled() or fut.exception() is not None
+        ):
+            await fut
+            return
         await self._connected_event.wait()

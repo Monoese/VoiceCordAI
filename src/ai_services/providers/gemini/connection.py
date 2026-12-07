@@ -1,109 +1,131 @@
 """
 Gemini Realtime Connection Management.
 
-This module provides the GeminiRealtimeConnection class, responsible for:
-- Establishing and maintaining the connection to Google's Gemini Live API.
-- Handling the asynchronous event stream from the API.
-- Translating the API's turn-based responses into a stream of synthetic events.
+Manages a Gemini Live API session on top of BaseConnectionHandler:
+- Bounds session open with `asyncio.timeout`, then disarms for normal streaming.
+- Marks readiness via `_mark_ready()` only once the Live session is established.
+- Closes each turn cleanly, triggers clean reconnect on `go_away` without replay,
+  and resets adapter turn state on socket teardown.
 """
 
+from __future__ import annotations
+
+import asyncio
 import uuid
-from typing import Optional
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from google import genai
+from google.genai import live as genai_live
 from google.genai import types
 
 from src.ai_services.base_connection import BaseConnectionHandler
+from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
-from .event_handler import TurnStartEvent, TurnMessageEvent, TurnEndEvent
+
+from .config import GEMINI_SESSION_SETUP_TIMEOUT
+from .event_handler import TurnEndEvent, TurnMessageEvent, TurnStartEvent
 
 logger = get_logger(__name__)
 
 
 class GeminiRealtimeConnection(BaseConnectionHandler):
-    """
-    Manages a connection to the Gemini Live API by implementing
-    the provider-specific logic on top of BaseConnectionHandler.
-    """
+    """Manages a connection to the Gemini Live API on top of BaseConnectionHandler."""
 
     def __init__(
         self,
         gemini_client: genai.Client,
         model_name: str,
-        live_connect_config_params: dict,
+        live_connect_config_params: dict[str, Any],
+        setup_timeout: float = GEMINI_SESSION_SETUP_TIMEOUT,
+        on_socket_reset: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
-        """Initializes the GeminiRealtimeConnection.
-
-        Args:
-            gemini_client: An instance of genai.Client.
-            model_name: The name of the Gemini model to use.
-            live_connect_config_params: Configuration for the live connection.
-        """
         super().__init__()
         self.gemini_client: genai.Client = gemini_client
         self.model_name: str = model_name
-        self.live_connect_config_params: dict = live_connect_config_params
-        self._session_object: Optional[genai.live.AsyncSession] = None
+        self.live_connect_config_params: dict[str, Any] = live_connect_config_params
+        self._setup_timeout: float = setup_timeout
+        self._on_socket_reset = on_socket_reset
+        self._session_object: genai_live.AsyncSession | None = None
 
     async def _connection_logic(self) -> None:
-        """
-        Establishes and processes the Gemini Live API connection.
-        """
+        """Establishes and processes the Gemini Live API connection."""
         live_connect_config_obj = types.LiveConnectConfig(
             **self.live_connect_config_params
         )
         logger.info(
             f"Attempting to connect to Gemini Live API with model: {self.model_name}..."
         )
+        was_ready = False
 
         try:
-            async with self.gemini_client.aio.live.connect(
-                model=self.model_name, config=live_connect_config_obj
-            ) as session:
-                self._session_object = session
-                self._connected_event.set()
-                if self._on_connect_callback:
-                    await self._on_connect_callback()
-                logger.info(
-                    "Successfully connected to Gemini Live API. Resetting retry delay."
-                )
-                self._retry_delay = 1.0  # Reset delay on successful connection
+            async with asyncio.timeout(self._setup_timeout) as setup_timeout:
+                async with self.gemini_client.aio.live.connect(
+                    model=self.model_name, config=live_connect_config_obj
+                ) as session:
+                    if self._shutdown_signal.is_set():
+                        return
+                    setup_timeout.reschedule(None)
 
-                while self.is_connected() and not self._shutdown_signal.is_set():
-                    try:
-                        # This is a blocking call that waits for the server to initiate a turn.
-                        turn_iterator = self._session_object.receive()
-                        # Gemini does not provide a turn ID, so we generate one for internal tracking.
-                        turn_id = str(uuid.uuid4())
-                        await self._event_callback(TurnStartEvent(turn_id=turn_id))
+                    if self._on_socket_reset:
+                        await self._on_socket_reset()
 
-                        async for message in turn_iterator:
+                    self._session_object = session
+                    was_ready = True
+                    await self._mark_ready()
+                    logger.info("Successfully connected to Gemini Live API.")
+
+                    while self.is_connected() and not self._shutdown_signal.is_set():
+                        turn_id: str | None = None
+                        go_away_received = False
+                        received_any = False
+
+                        async for message in session.receive():
+                            received_any = True
                             if self._shutdown_signal.is_set():
                                 break
-                            await self._event_callback(
+                            if (
+                                turn_id is None
+                                and getattr(message, "server_content", None) is not None
+                            ):
+                                turn_id = str(uuid.uuid4())
+                                await self._dispatch_event(
+                                    TurnStartEvent(turn_id=turn_id)
+                                )
+                            await self._dispatch_event(
                                 TurnMessageEvent(message=message)
                             )
+                            if getattr(message, "go_away", None) is not None:
+                                go_away_received = True
+                                break
 
-                        await self._event_callback(TurnEndEvent(turn_id=turn_id))
-                        if self._shutdown_signal.is_set():
+                        if turn_id is not None:
+                            await self._dispatch_event(TurnEndEvent(turn_id=turn_id))
+
+                        if (
+                            go_away_received
+                            or not received_any
+                            or self._shutdown_signal.is_set()
+                        ):
+                            if go_away_received:
+                                logger.info(
+                                    "Gemini Live received go_away; closing socket for clean reconnect."
+                                )
                             break
-                    except Exception as e:
-                        logger.error(
-                            f"GeminiRealtimeConnection: Error in receive loop: {e}",
-                            exc_info=True,
-                        )
-                        break  # Break inner loop to trigger reconnection
+        except TimeoutError as exc:
+            raise AIConnectionError(
+                f"Timed out connecting to Gemini Live API after {self._setup_timeout:.1f}s."
+            ) from exc
         finally:
             self._session_object = None
-            self._connected_event.clear()
+            if was_ready and self._on_socket_reset:
+                try:
+                    await self._on_socket_reset()
+                except Exception:
+                    logger.exception(
+                        "Error resetting Gemini adapter state on socket close"
+                    )
 
-    def get_active_session(
-        self,
-    ) -> Optional[genai.live.AsyncSession]:
-        """
-        Returns the active Gemini AsyncSession object if connected.
-
-        Returns:
-            The active `AsyncSession` object, or `None` if not connected.
-        """
+    def get_active_session(self) -> genai_live.AsyncSession | None:
+        """Returns the active Gemini AsyncSession object if connected."""
         return self._session_object

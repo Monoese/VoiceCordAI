@@ -7,6 +7,7 @@ activity detection for push-to-talk and wake-word triggered interactions.
 """
 
 import asyncio
+import importlib.metadata
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -14,7 +15,6 @@ from typing import Any, Awaitable, Callable, Dict, Optional, Set
 
 import discord
 import numpy as np
-import openwakeword
 import webrtcvad
 from discord.ext import voice_recv
 from openwakeword.model import Model
@@ -34,19 +34,31 @@ from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-# Detect OpenWakeWord version for API compatibility
-OWW_VERSION = getattr(openwakeword, "__version__", "0.4.0")
-if "0.4" in OWW_VERSION:
+# Detect installed OpenWakeWord version from package metadata (0.4.x has no __version__).
+try:
+    OWW_VERSION = importlib.metadata.version("openwakeword")
+except importlib.metadata.PackageNotFoundError:
+    OWW_VERSION = "0.4.0"
+
+if OWW_VERSION.startswith("0.4"):
     OWW_PARAM_NAME = "wakeword_model_paths"
-elif "0.6" in OWW_VERSION:
-    OWW_PARAM_NAME = "wakeword_models"
 else:
-    # Default to newer API for future versions
     OWW_PARAM_NAME = "wakeword_models"
 
 logger.info(
     f"OpenWakeWord version {OWW_VERSION} detected, using parameter '{OWW_PARAM_NAME}'"
 )
+
+
+def _build_wake_word_model_kwargs(model_path: str) -> Dict[str, Any]:
+    """Builds verified Model(**kwargs) for the installed openwakeword API."""
+    model_kwargs: Dict[str, Any] = {
+        OWW_PARAM_NAME: [model_path],
+        "vad_threshold": Config.WAKE_WORD_VAD_THRESHOLD,
+    }
+    if OWW_PARAM_NAME == "wakeword_models":
+        model_kwargs["inference_framework"] = "onnx"
+    return model_kwargs
 
 
 class CleanupMetrics:
@@ -380,12 +392,8 @@ class ManualControlSink(AudioSink):
                         f"Wake word model file not found: {model_path}"
                     )
 
-                # Use the appropriate parameter name based on OpenWakeWord version
-                model_kwargs = {OWW_PARAM_NAME: [model_path]}
-                # Only add inference_framework and vad_threshold for 0.6+ (0.4.x doesn't support them)
-                if OWW_PARAM_NAME == "wakeword_models":
-                    model_kwargs["inference_framework"] = "onnx"
-                    model_kwargs["vad_threshold"] = Config.WAKE_WORD_VAD_THRESHOLD
+                # Use verified openwakeword constructor kwargs (isolated Model per user)
+                model_kwargs = _build_wake_word_model_kwargs(model_path)
 
                 self._detectors[user_id] = Model(**model_kwargs)
                 self._user_audio_buffers[user_id] = bytearray()

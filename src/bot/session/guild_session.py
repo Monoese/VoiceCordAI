@@ -309,15 +309,16 @@ class GuildSession:
         session_id = self.bot_state.current_session_id
 
         try:
-            # Get the audio format required by the active AI service
-            target_format = self.ai_coordinator.get_processing_audio_format()
-            if not target_format:
+            # Capture provider & required audio format atomically before async conversion
+            target_provider = self.bot_state.active_ai_provider_name
+            target_format_tuple = self.ai_coordinator.get_processing_audio_format()
+            if not target_format_tuple:
                 logger.error(
                     f"Could not determine target audio format for guild {self.guild.id}. Aborting processing."
                 )
                 await self._safe_enter_error_state(session_id)
                 return
-            target_frame_rate, target_channels = target_format
+            target_frame_rate, target_channels = target_format_tuple
 
             # Convert the raw audio to the required format using cached processor
             target_format = AudioFormat(
@@ -332,7 +333,22 @@ class GuildSession:
                 strategy=ProcessingStrategy.QUALITY,
             )
 
-            if not await self.ai_coordinator.send_audio_turn(processed_audio):
+            # Guard against provider switch (e.g. 24 kHz <-> 16 kHz) mid-conversion
+            if (
+                self.bot_state.active_ai_provider_name != target_provider
+                or self.ai_coordinator.get_processing_audio_format()
+                != target_format_tuple
+            ):
+                logger.warning(
+                    f"Discarding converted audio turn for guild {self.guild.id}: "
+                    f"provider switched during conversion ({target_provider} -> "
+                    f"{self.bot_state.active_ai_provider_name})."
+                )
+                return
+
+            if not await self.ai_coordinator.send_audio_turn(
+                processed_audio, expected_format=target_format_tuple
+            ):
                 await self._safe_enter_error_state(session_id)
         except asyncio.CancelledError:
             logger.info(

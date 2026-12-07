@@ -1,0 +1,398 @@
+"""
+Focused contract tests for shared connection lifecycle, provider switching,
+AudioSource frame-level playback tracking, and offline wake-word model inference.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+import numpy as np
+import pytest
+from openwakeword.model import Model
+
+from src.ai_services.base_connection import BaseConnectionHandler
+from src.audio.playback import (
+    DISCORD_FRAME_DURATION_MS,
+    AudioPlaybackManager,
+    _TrackedAudioSource,
+)
+from src.audio.sinks import _build_wake_word_model_kwargs
+from src.bot.session.ai_service_coordinator import AIServiceCoordinator
+from src.bot.session.guild_session import GuildSession
+from src.bot.state import BotState, BotStateEnum
+from src.config.config import Config
+from src.exceptions import AIConnectionError
+
+
+class ScriptedConnection(BaseConnectionHandler):
+    """Test double for BaseConnectionHandler with scripted socket attempts."""
+
+    def __init__(self, attempts: list) -> None:
+        super().__init__(initial_retry_delay=0.01, max_retry_delay=0.02)
+        self._attempts = list(attempts)
+
+    async def _connection_logic(self) -> None:
+        if not self._attempts:
+            await self._shutdown_signal.wait()
+            return
+        fn = self._attempts.pop(0)
+        await fn(self)
+
+
+class FakeProviderManager:
+    """Controllable provider manager for coordinator switching tests."""
+
+    def __init__(
+        self,
+        *,
+        processing_format: tuple[int, int] = (24000, 1),
+        connect_result: bool = True,
+        initially_connected: bool = False,
+    ) -> None:
+        self.processing_audio_format = processing_format
+        self.response_audio_format = (24000, 1)
+        self._connect_result = connect_result
+        self._connected = initially_connected
+        self.callbacks_suppressed = False
+        self.on_connect_cb = None
+        self.on_disconnect_cb = None
+        self.disconnect = AsyncMock(side_effect=self._do_disconnect)
+        self.cancel_ongoing_response = AsyncMock(return_value=True)
+        self.send_audio_turn = AsyncMock(return_value=True)
+
+    async def _do_disconnect(self) -> None:
+        self._connected = False
+
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def suppress_callbacks(self) -> None:
+        self.callbacks_suppressed = True
+
+    async def connect(self, on_connect, on_disconnect) -> bool:
+        self.on_connect_cb = on_connect
+        self.on_disconnect_cb = on_disconnect
+        if self._connect_result:
+            self._connected = True
+            return True
+        return False
+
+
+class TestBaseConnectionHandlerLifecycle:
+    @pytest.mark.asyncio
+    async def test_unexpected_ready_socket_loss_fires_ordered_disconnect_not_shutdown(
+        self,
+    ):
+        events: list[str] = []
+        drop_gate = asyncio.Event()
+        second_ready = asyncio.Event()
+
+        async def attempt_1(conn: ScriptedConnection):
+            await conn._mark_ready()
+            await drop_gate.wait()
+            # Unexpected server EOF
+
+        async def attempt_2(conn: ScriptedConnection):
+            await conn._mark_ready()
+            second_ready.set()
+            await conn._shutdown_signal.wait()
+
+        conn = ScriptedConnection([attempt_1, attempt_2])
+
+        async def on_connect():
+            events.append("connect")
+
+        async def on_disconnect():
+            events.append("disconnect")
+
+        await conn.connect(AsyncMock(), on_connect, on_disconnect)
+        await conn.wait_until_connected()
+        assert events == ["connect"]
+
+        # Trigger unexpected loss of attempt 1 -> disconnect MUST fire before attempt 2 connect
+        drop_gate.set()
+        await asyncio.wait_for(second_ready.wait(), timeout=1.0)
+        assert events == ["connect", "disconnect", "connect"]
+
+        # Intentional shutdown MUST NOT fire on_disconnect
+        await conn.disconnect()
+        assert events == ["connect", "disconnect", "connect"]
+
+    @pytest.mark.asyncio
+    async def test_wait_until_connected_blocks_during_active_reconnect(self):
+        drop_gate = asyncio.Event()
+        allow_second_ready = asyncio.Event()
+        attempt2_started = asyncio.Event()
+
+        async def attempt_1(conn: ScriptedConnection):
+            await conn._mark_ready()
+            await drop_gate.wait()
+
+        async def attempt_2(conn: ScriptedConnection):
+            attempt2_started.set()
+            await allow_second_ready.wait()
+            await conn._mark_ready()
+            await conn._shutdown_signal.wait()
+
+        conn = ScriptedConnection([attempt_1, attempt_2])
+        await conn.connect(AsyncMock(), AsyncMock(), AsyncMock())
+        await conn.wait_until_connected()
+        assert conn.is_connected()
+
+        # Drop socket 1 and wait until attempt 2 has begun (but is not yet ready)
+        drop_gate.set()
+        await asyncio.wait_for(attempt2_started.wait(), timeout=1.0)
+        assert not conn.is_connected()
+
+        # wait_until_connected() MUST block while reconnecting, NOT return on old Future
+        wait_task = asyncio.create_task(conn.wait_until_connected())
+        await asyncio.sleep(0.05)
+        assert not wait_task.done()
+
+        allow_second_ready.set()
+        await asyncio.wait_for(wait_task, timeout=1.0)
+        assert conn.is_connected()
+
+        await conn.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_failed_setup_never_fires_disconnect_and_surfaces_error(self):
+        async def failing_attempt(conn: ScriptedConnection):
+            raise AIConnectionError("Setup rejected")
+
+        conn = ScriptedConnection([failing_attempt])
+        on_connect = AsyncMock()
+        on_disconnect = AsyncMock()
+
+        await conn.connect(AsyncMock(), on_connect, on_disconnect)
+        with pytest.raises(AIConnectionError, match="Setup rejected"):
+            await conn.wait_until_connected()
+
+        on_connect.assert_not_awaited()
+        on_disconnect.assert_not_awaited()
+        await conn.disconnect()
+
+
+class TestProviderSwitchingAndMidConversionSafety:
+    @pytest.mark.asyncio
+    async def test_failed_candidate_switch_retains_old_provider_and_blocks_stale_callbacks(
+        self,
+    ):
+        bot_state = BotState()
+        await bot_state.set_active_ai_provider_name("openai")
+        pm = MagicMock(spec=AudioPlaybackManager)
+
+        old_manager = FakeProviderManager(
+            processing_format=(24000, 1), initially_connected=True
+        )
+        candidate_manager = FakeProviderManager(
+            processing_format=(16000, 1), connect_result=False
+        )
+
+        factories = {
+            "openai": (lambda **_: old_manager, {}),
+            "gemini": (lambda **_: candidate_manager, {}),
+        }
+        coord = AIServiceCoordinator(bot_state, pm, factories, guild_id=1)
+        coord.active_ai_service_manager = old_manager
+
+        ctx = MagicMock()
+        ctx.send = AsyncMock()
+        on_connect = AsyncMock()
+        on_disconnect = AsyncMock()
+
+        ok = await coord.switch_provider(
+            "gemini",
+            ctx,
+            is_voice_connected=True,
+            on_connect=on_connect,
+            on_disconnect=on_disconnect,
+        )
+
+        assert ok is False
+        assert coord.active_ai_service_manager is old_manager
+        assert bot_state.active_ai_provider_name == "openai"
+        candidate_manager.disconnect.assert_awaited_once()
+        assert candidate_manager.callbacks_suppressed is True
+        # Even if candidate somehow fired its saved callbacks later, coordinator ignores them
+        if candidate_manager.on_disconnect_cb:
+            await candidate_manager.on_disconnect_cb()
+        on_disconnect.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_switch_disconnects_old_retrying_manager_and_suppresses_stale_callbacks(
+        self,
+    ):
+        bot_state = BotState()
+        await bot_state.set_active_ai_provider_name("openai")
+        pm = MagicMock(spec=AudioPlaybackManager)
+
+        # Old manager is NOT connected (simulating background reconnect retry loop!)
+        old_retrying = FakeProviderManager(
+            processing_format=(24000, 1), initially_connected=False
+        )
+        new_manager = FakeProviderManager(
+            processing_format=(16000, 1), connect_result=True
+        )
+
+        factories = {
+            "openai": (lambda **_: old_retrying, {}),
+            "gemini": (lambda **_: new_manager, {}),
+        }
+        coord = AIServiceCoordinator(bot_state, pm, factories, guild_id=1)
+        coord.active_ai_service_manager = old_retrying
+
+        # Bind guarded callbacks for old manager as ensure_connected would
+        on_connect = AsyncMock()
+        on_disconnect = AsyncMock()
+        _, old_guarded_disconnect = coord._guard_callbacks(
+            old_retrying, on_connect, on_disconnect
+        )
+
+        ctx = MagicMock()
+        ctx.send = AsyncMock()
+
+        ok = await coord.switch_provider(
+            "gemini",
+            ctx,
+            is_voice_connected=True,
+            on_connect=on_connect,
+            on_disconnect=on_disconnect,
+        )
+
+        assert ok is True
+        assert coord.active_ai_service_manager is new_manager
+        assert bot_state.active_ai_provider_name == "gemini"
+        # Old retrying manager WAS suppressed and disconnected even though is_connected() was False
+        assert old_retrying.callbacks_suppressed is True
+        old_retrying.disconnect.assert_awaited_once()
+        # Stale disconnect callback from old manager MUST NOT fire
+        await old_guarded_disconnect()
+        on_disconnect.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_mid_conversion_provider_switch_discards_mismatched_sample_rate(self):
+        guild = MagicMock(spec=discord.Guild)
+        guild.id = 42
+        guild.voice_client = None
+        bot = MagicMock()
+
+        openai_mgr = FakeProviderManager(
+            processing_format=(24000, 1), initially_connected=True
+        )
+        gemini_mgr = FakeProviderManager(
+            processing_format=(16000, 1), initially_connected=True
+        )
+        factories = {
+            "openai": (lambda **_: openai_mgr, {}),
+            "gemini": (lambda **_: gemini_mgr, {}),
+        }
+
+        session = GuildSession(guild=guild, bot=bot, ai_service_factories=factories)
+        await session.bot_state.set_state(BotStateEnum.STANDBY)
+        await session.bot_state.set_active_ai_provider_name("openai")
+        session.ai_coordinator.active_ai_service_manager = openai_mgr
+
+        # Simulate provider switch happening DURING async audio conversion
+        async def convert_and_switch(**kwargs):
+            await session.bot_state.set_active_ai_provider_name("gemini")
+            session.ai_coordinator.active_ai_service_manager = gemini_mgr
+            return b"\x01\x02" * 500
+
+        session._audio_processor.convert = AsyncMock(side_effect=convert_and_switch)
+
+        await session._process_manual_audio_task(b"\x00\x01" * 1000)
+
+        # Neither provider receives mismatched audio and bot stays healthy in STANDBY
+        openai_mgr.send_audio_turn.assert_not_awaited()
+        gemini_mgr.send_audio_turn.assert_not_awaited()
+        assert session.bot_state.current_state == BotStateEnum.STANDBY
+
+
+class TestPlaybackFrameTrackingAndWakeWordSmoke:
+    def test_tracked_audio_source_counts_only_consumed_20ms_frames(self):
+        frames = [b"\x01" * 3840, b"\x02" * 3840, b"\x03" * 3840, b""]
+        inner = MagicMock(spec=discord.AudioSource)
+        inner.read.side_effect = frames
+        inner.is_opus.return_value = False
+
+        tracked = _TrackedAudioSource(inner)
+        assert tracked.played_ms == 0
+        assert tracked.read() == frames[0]
+        assert tracked.played_ms == DISCORD_FRAME_DURATION_MS
+        assert tracked.read() == frames[1]
+        assert tracked.read() == frames[2]
+        assert tracked.played_ms == 3 * DISCORD_FRAME_DURATION_MS
+        # Empty EOF read must NOT increment played_ms
+        assert tracked.read() == b""
+        assert tracked.played_ms == 3 * DISCORD_FRAME_DURATION_MS
+
+    @pytest.mark.asyncio
+    async def test_clear_stream_playback_drops_only_target_stream_chunks(self):
+        guild = MagicMock(spec=discord.Guild)
+        guild.id = 99
+        guild.voice_client = None
+        pm = AudioPlaybackManager(guild)
+
+        await pm.audio_chunk_queue.put(("stream-old", b"old-1"))
+        await pm.audio_chunk_queue.put(("stream-new", b"new-1"))
+        await pm.audio_chunk_queue.put(("stream-old", b"old-2"))
+        pm._current_stream_id = "stream-old"
+
+        await pm.clear_stream_playback("stream-old")
+
+        remaining = []
+        while not pm.audio_chunk_queue.empty():
+            remaining.append(pm.audio_chunk_queue.get_nowait())
+        assert remaining == [("stream-new", b"new-1")]
+        assert pm._current_stream_id is None
+
+    def test_local_ffmpeg_tracked_audio_source_reads_real_20ms_frames(self):
+        if shutil.which("ffmpeg") is None:
+            pytest.skip("ffmpeg not available on PATH")
+
+        guild = MagicMock(spec=discord.Guild)
+        guild.id = 100
+        guild.voice_client = None
+        pm = AudioPlaybackManager(guild)
+        pm._current_response_format = (24000, 1)
+
+        stream = pm._prepare_new_playback_stream("ffmpeg-smoke")
+        try:
+            # Write 100 ms of 24 kHz mono 16-bit PCM (4800 bytes) then close writer
+            with os.fdopen(stream.pipe_write_fd, "wb") as writer:
+                writer.write(b"\x00\x00" * 2400)
+                writer.flush()
+
+            frames_read = 0
+            while True:
+                frame = stream.ffmpeg_audio_source.read()
+                if not frame:
+                    break
+                frames_read += 1
+
+            assert frames_read >= 4
+            assert stream.ffmpeg_audio_source.played_ms == frames_read * 20
+        finally:
+            stream.ffmpeg_audio_source.cleanup()
+
+    def test_openwakeword_offline_model_loads_and_isolates_per_user(self):
+        assert Config.WAKE_WORD_MODEL_PATH.exists()
+        kwargs = _build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH))
+        assert "wakeword_model_paths" in kwargs
+        assert kwargs["vad_threshold"] == Config.WAKE_WORD_VAD_THRESHOLD
+
+        m1 = Model(**kwargs)
+        m2 = Model(**kwargs)
+        assert m1 is not m2
+
+        silence_frame = np.zeros(Config.WAKE_WORD_CHUNK_SIZE // 2, dtype=np.int16)
+        pred1 = m1.predict(silence_frame)
+        pred2 = m2.predict(silence_frame)
+        assert Config.WAKE_WORD_MODEL_PATH.stem in pred1
+        assert Config.WAKE_WORD_MODEL_PATH.stem in pred2

@@ -1,19 +1,24 @@
-# Discord Bot Framework
-discord.py>=2.6.0,<3.0
-discord-ext-voice-recv>=0.5.0a0,<1.0
+# Discord Bot Framework & Voice (exact DAVE-verified pins for Python 3.13)
+discord.py[voice]==2.7.1
+discord-ext-voice-recv==0.5.2a179
+davey==0.1.7
+PyNaCl==1.5.0
 
 # Configuration & Environment
-python-dotenv>=1.0.0,<2.0
+python-dotenv==1.2.4
 
-# Audio Processing
-pydub>=0.25.0,<1.0
-audioop-lts>=0.2.0,<1.0
-websockets>=15.0.0,<16.0
+# Audio Processing & Realtime Transport
+pydub==0.25.1
+audioop-lts==0.2.2; python_version >= "3.13"
+websockets==17.4
 
 # AI Service Providers
-openai>=2.0.0,<3.0
-google-genai>=1.0.0,<2.0
+openai==3.65.0
+google-genai==3.7.0
 
 # Wake Word & Voice Activity Detection
-openwakeword>=0.4.0,<1.0
-webrtcvad-wheels>=2.0.0,<3.0
+# openwakeword 0.4.0 bundles ONNX feature extractor models and avoids tflite-runtime on Linux Python 3.13
+# onnxruntime 1.32.0 supports Linux x86_64/aarch64 and macOS 14+ arm64
+openwakeword==0.4.0
+onnxruntime==1.32.0
+webrtcvad-wheels==2.0.14.post1
