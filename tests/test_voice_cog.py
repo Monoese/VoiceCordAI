@@ -388,6 +388,26 @@ class TestVoiceCogEventHandlers:
         # Should do nothing - no session interaction
 
     @pytest.mark.asyncio
+    async def test_on_voice_state_update_routes_other_members_to_session(
+        self, voice_cog, mock_member
+    ):
+        """Other members' changes reach the session so it can stop their recording."""
+        mock_session = AsyncMock()
+        voice_cog._sessions[789] = mock_session
+        other_member = MagicMock(spec=discord.Member)
+        other_member.id = 99999
+        other_member.guild = mock_member.guild
+        before = MagicMock(spec=discord.VoiceState)
+        after = MagicMock(spec=discord.VoiceState)
+
+        await voice_cog.on_voice_state_update(other_member, before, after)
+
+        mock_session.handle_member_voice_update.assert_awaited_once_with(
+            other_member, before, after
+        )
+        mock_session.handle_voice_connection_update.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_on_voice_state_update_ignores_same_channel(
         self, voice_cog, mock_member, mock_voice_state
     ):

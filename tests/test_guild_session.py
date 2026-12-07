@@ -19,6 +19,7 @@ from src.bot.session.interaction_handler import InteractionHandler
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState
+from src.config.config import Config
 from src.bot.state import BotStateEnum, RecordingMethod
 
 
@@ -730,3 +731,91 @@ class TestGuildSessionErrorHandling:
 
         # Should not enter error state
         session.bot_state.enter_connection_error_state.assert_not_called()
+
+
+class TestGuildSessionRecordingLimits:
+    """Recordings must not get stuck in RECORDING."""
+
+    @pytest.fixture
+    def session(self):
+        guild = MagicMock(spec=discord.Guild)
+        guild.id = 123
+        bot = AsyncMock(spec=commands.Bot)
+        with patch.multiple(
+            "src.bot.session.guild_session",
+            SessionUIManager=MagicMock(),
+            AudioPlaybackManager=MagicMock(),
+            VoiceConnectionManager=MagicMock(),
+            AIServiceCoordinator=MagicMock(),
+            InteractionHandler=MagicMock(),
+            UnifiedAudioProcessor=MagicMock(),
+        ):
+            session = GuildSession(guild, bot, {"openai": ("Manager", {})})
+        session.voice_connection = AsyncMock(spec=VoiceConnectionManager)
+        session.ai_coordinator = AsyncMock(spec=AIServiceCoordinator)
+        session._audio_sink = MagicMock()
+        session._audio_sink.stop_and_get_audio.return_value = b"captured"
+        session._handle_finished_recording = MagicMock()
+        return session
+
+    @pytest.fixture
+    def user(self):
+        user = MagicMock(spec=discord.Member)
+        user.id = 42
+        return user
+
+    async def _start_ptt(self, session, user):
+        await session.bot_state.set_state(BotStateEnum.STANDBY)
+        await session.handle_pushtotalk_reaction(user, added=True)
+        assert session.bot_state.current_state == BotStateEnum.RECORDING
+
+    @pytest.mark.asyncio
+    async def test_recording_is_sent_when_time_limit_is_reached(self, session, user):
+        with patch.object(Config, "MAX_RECORDING_SECONDS", 0.01):
+            await self._start_ptt(session, user)
+            await asyncio.sleep(0.05)
+
+        assert session.bot_state.current_state == BotStateEnum.STANDBY
+        session._handle_finished_recording.assert_called_once_with(b"captured")
+
+    @pytest.mark.asyncio
+    async def test_time_limit_does_not_touch_a_finished_recording(self, session, user):
+        with patch.object(Config, "MAX_RECORDING_SECONDS", 0.05):
+            await self._start_ptt(session, user)
+            await session.handle_pushtotalk_reaction(user, added=False)
+            await asyncio.sleep(0.1)
+
+        assert session.bot_state.current_state == BotStateEnum.STANDBY
+        # Only the manual release sent audio; the timer was cancelled.
+        session._handle_finished_recording.assert_called_once()
+        assert session._recording_timer is None
+
+    @pytest.mark.asyncio
+    async def test_recording_is_discarded_when_speaker_leaves_channel(
+        self, session, user
+    ):
+        channel = MagicMock()
+        session.voice_connection.current_channel = MagicMock(return_value=channel)
+        await self._start_ptt(session, user)
+
+        before = MagicMock(channel=channel)
+        after = MagicMock(channel=None)
+        await session.handle_member_voice_update(user, before, after)
+
+        assert session.bot_state.current_state == BotStateEnum.STANDBY
+        session._audio_sink.stop_and_get_audio.assert_called_once()
+        session._handle_finished_recording.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_other_member_leaving_does_not_stop_recording(self, session, user):
+        channel = MagicMock()
+        session.voice_connection.current_channel = MagicMock(return_value=channel)
+        await self._start_ptt(session, user)
+
+        other = MagicMock(spec=discord.Member)
+        other.id = 7
+        await session.handle_member_voice_update(
+            other, MagicMock(channel=channel), MagicMock(channel=None)
+        )
+
+        assert session.bot_state.current_state == BotStateEnum.RECORDING

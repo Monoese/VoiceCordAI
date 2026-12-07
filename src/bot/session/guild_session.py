@@ -66,6 +66,7 @@ class GuildSession:
         self._action_lock = asyncio.Lock()
         self._background_tasks: Set[asyncio.Task] = set()
         self._audio_sink: Optional[AudioSink] = None
+        self._recording_timer: Optional[asyncio.Task] = None
 
         # Cached audio processor instance for efficient reuse
         self._audio_processor = UnifiedAudioProcessor()
@@ -231,22 +232,14 @@ class GuildSession:
                 # SESSION ID SYNC: Update sink session ID after new recording starts
                 if isinstance(self._audio_sink, ManualControlSink):
                     self._audio_sink.update_session_id()
+                self._start_recording_timer()
             elif (
                 not added
                 and self.bot_state.current_state == BotStateEnum.RECORDING
                 and self.bot_state.recording_method == RecordingMethod.PushToTalk
                 and self.bot_state.is_authorized(user)
             ):
-                if self._audio_sink:
-                    sink: "ManualControlSink" = self._audio_sink  # type: ignore
-                    try:
-                        audio_data = sink.stop_and_get_audio()
-                        self._handle_finished_recording(audio_data)
-                    except SessionConsistencyError as e:
-                        logger.warning(
-                            f"Recording interrupted due to session inconsistency: {e}"
-                        )
-                await self.bot_state.stop_recording()
+                await self._end_recording(send_audio=True)
 
     # --- New Callback Methods (passed to ManualControlSink) ---
 
@@ -270,6 +263,7 @@ class GuildSession:
             # SESSION ID SYNC: Update sink session ID after new recording starts
             if isinstance(self._audio_sink, ManualControlSink):
                 self._audio_sink.update_session_id()
+            self._start_recording_timer()
 
             # Play the cue to signal to the user that recording has started
             await self.audio_playback_manager.play_cue("start_recording")
@@ -286,8 +280,80 @@ class GuildSession:
             # No end recording cue - proceed directly to processing
 
             # Start processing the audio in a background task.
+            self._cancel_recording_timer()
             self._handle_finished_recording(audio_data)
             await self.bot_state.stop_recording()
+
+    # --- Recording limits ---
+
+    async def _end_recording(self, send_audio: bool) -> None:
+        """Stops the current recording and optionally sends it to the AI.
+
+        The caller must hold ``_action_lock``.
+        """
+        self._cancel_recording_timer()
+        if self._audio_sink:
+            sink: "ManualControlSink" = self._audio_sink  # type: ignore
+            try:
+                audio_data = sink.stop_and_get_audio()
+                if send_audio:
+                    self._handle_finished_recording(audio_data)
+            except SessionConsistencyError as e:
+                logger.warning(f"Recording interrupted due to session inconsistency: {e}")
+        await self.bot_state.stop_recording()
+
+    def _start_recording_timer(self) -> None:
+        """Ends the recording automatically once it reaches MAX_RECORDING_SECONDS."""
+        self._cancel_recording_timer()
+        task = asyncio.create_task(
+            self._enforce_recording_limit(self.bot_state.current_session_id)
+        )
+        self._recording_timer = task
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    def _cancel_recording_timer(self) -> None:
+        task = self._recording_timer
+        self._recording_timer = None
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _enforce_recording_limit(self, session_id: int) -> None:
+        await asyncio.sleep(Config.MAX_RECORDING_SECONDS)
+        async with self._action_lock:
+            if (
+                self.bot_state.current_state != BotStateEnum.RECORDING
+                or self.bot_state.current_session_id != session_id
+            ):
+                return
+            logger.warning(
+                f"Recording in guild {self.guild.id} reached the "
+                f"{Config.MAX_RECORDING_SECONDS:g}s limit; sending what was captured."
+            )
+            await self._end_recording(send_audio=True)
+
+    async def handle_member_voice_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ) -> None:
+        """Discards the recording if the person speaking leaves the bot's channel."""
+        bot_channel = self.voice_connection.current_channel()
+        if bot_channel is None or before.channel != bot_channel:
+            return
+        if after.channel == bot_channel:
+            return
+        async with self._action_lock:
+            if (
+                self.bot_state.current_state == BotStateEnum.RECORDING
+                and self.bot_state.authority_user_id == member.id
+            ):
+                logger.info(
+                    f"User {member.id} left the voice channel while recording; "
+                    "discarding the recording."
+                )
+                await self._end_recording(send_audio=False)
 
     # --- New Core Logic Methods ---
     def _handle_finished_recording(self, audio_data: bytes) -> None:
