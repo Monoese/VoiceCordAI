@@ -12,7 +12,13 @@ import pytest
 import discord
 from discord.ext import commands
 
+from src.audio.playback import AudioPlaybackManager
+from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.session.guild_session import GuildSession
+from src.bot.session.interaction_handler import InteractionHandler
+from src.bot.session.session_ui_manager import SessionUIManager
+from src.bot.session.voice_connection_manager import VoiceConnectionManager
+from src.bot.state import BotState
 from src.bot.state import BotStateEnum, RecordingMethod
 
 
@@ -122,11 +128,11 @@ class TestGuildSessionLifecycle:
             session = GuildSession(guild, bot, ai_service_factories)
 
             # Set up commonly used mocks
-            session.ui_manager = AsyncMock()
-            session.interaction_handler = AsyncMock()
-            session.ai_coordinator = AsyncMock()
-            session.voice_connection = AsyncMock()
-            session.bot_state = AsyncMock()
+            session.ui_manager = AsyncMock(spec=SessionUIManager)
+            session.interaction_handler = AsyncMock(spec=InteractionHandler)
+            session.ai_coordinator = AsyncMock(spec=AIServiceCoordinator)
+            session.voice_connection = AsyncMock(spec=VoiceConnectionManager)
+            session.bot_state = AsyncMock(spec=BotState)
 
             return session
 
@@ -224,9 +230,9 @@ class TestGuildSessionEventHandlers:
             BotState=MagicMock(),
         ):
             session = GuildSession(guild, bot, ai_service_factories)
-            session.interaction_handler = AsyncMock()
-            session.ai_coordinator = AsyncMock()
-            session.bot_state = AsyncMock()
+            session.interaction_handler = AsyncMock(spec=InteractionHandler)
+            session.ai_coordinator = AsyncMock(spec=AIServiceCoordinator)
+            session.bot_state = AsyncMock(spec=BotState)
             return session
 
     @pytest.mark.asyncio
@@ -298,7 +304,7 @@ class TestGuildSessionEventHandlers:
     async def test_on_ai_connect(self, guild_session_with_mocks):
         """Test AI connect callback."""
         session = guild_session_with_mocks
-        session.voice_connection = AsyncMock()
+        session.voice_connection = AsyncMock(spec=VoiceConnectionManager)
         session.voice_connection.is_connected.return_value = True
 
         await session._on_ai_connect()
@@ -309,7 +315,7 @@ class TestGuildSessionEventHandlers:
     async def test_on_ai_connect_no_voice(self, guild_session_with_mocks):
         """Test AI connect callback when voice not connected."""
         session = guild_session_with_mocks
-        session.voice_connection = AsyncMock()
+        session.voice_connection = AsyncMock(spec=VoiceConnectionManager)
         # Fix: Make is_connected a sync method that returns False
         session.voice_connection.is_connected = MagicMock(return_value=False)
 
@@ -348,8 +354,8 @@ class TestGuildSessionUserInteractions:
             BotState=MagicMock(),
         ):
             session = GuildSession(guild, bot, ai_service_factories)
-            session.bot_state = AsyncMock()
-            session.ui_manager = AsyncMock()
+            session.bot_state = AsyncMock(spec=BotState)
+            session.ui_manager = AsyncMock(spec=SessionUIManager)
             return session
 
     @pytest.mark.asyncio
@@ -408,9 +414,9 @@ class TestGuildSessionPushToTalkInteractions:
             ManualControlSink=MagicMock(),
         ):
             session = GuildSession(guild, bot, ai_service_factories)
-            session.bot_state = AsyncMock()
-            session.voice_connection = AsyncMock()
-            session.ai_coordinator = AsyncMock()
+            session.bot_state = AsyncMock(spec=BotState)
+            session.voice_connection = AsyncMock(spec=VoiceConnectionManager)
+            session.ai_coordinator = AsyncMock(spec=AIServiceCoordinator)
             return session
 
     @pytest.mark.asyncio
@@ -486,8 +492,8 @@ class TestGuildSessionWakeWordInteractions:
             ManualControlSink=MagicMock(),
         ):
             session = GuildSession(guild, bot, ai_service_factories)
-            session.bot_state = AsyncMock()
-            session.audio_playback_manager = AsyncMock()
+            session.bot_state = AsyncMock(spec=BotState)
+            session.audio_playback_manager = AsyncMock(spec=AudioPlaybackManager)
             return session
 
     @pytest.mark.asyncio
@@ -561,10 +567,10 @@ class TestGuildSessionSessionManagement:
             BotState=MagicMock(),
         ):
             session = GuildSession(guild, bot, ai_service_factories)
-            session.bot_state = AsyncMock()
-            session.ai_coordinator = AsyncMock()
-            session.voice_connection = AsyncMock()
-            session.ui_manager = AsyncMock()
+            session.bot_state = AsyncMock(spec=BotState)
+            session.ai_coordinator = AsyncMock(spec=AIServiceCoordinator)
+            session.voice_connection = AsyncMock(spec=VoiceConnectionManager)
+            session.ui_manager = AsyncMock(spec=SessionUIManager)
             return session
 
     @pytest.mark.asyncio
@@ -624,8 +630,8 @@ class TestGuildSessionConcurrency:
             BotState=MagicMock(),
         ):
             session = GuildSession(guild, bot, ai_service_factories)
-            session.bot_state = AsyncMock()
-            session.ui_manager = AsyncMock()
+            session.bot_state = AsyncMock(spec=BotState)
+            session.ui_manager = AsyncMock(spec=SessionUIManager)
             return session
 
     @pytest.mark.asyncio
@@ -695,7 +701,7 @@ class TestGuildSessionErrorHandling:
             BotState=MagicMock(),
         ):
             session = GuildSession(guild, bot, ai_service_factories)
-            session.bot_state = AsyncMock()
+            session.bot_state = AsyncMock(spec=BotState)
             return session
 
     @pytest.mark.asyncio

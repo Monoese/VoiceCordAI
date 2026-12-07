@@ -17,6 +17,33 @@ from src.bot.state import BotState, BotStateEnum, RecordingMethod
 from src.exceptions import SessionConsistencyError
 
 
+def _mock_loop():
+    """Event-loop mock whose synchronous methods stay synchronous."""
+    return MagicMock(spec=asyncio.AbstractEventLoop)
+
+
+def _discard_coroutine(task):
+    """create_task replacement that closes the coroutine instead of leaking it."""
+
+    def _create_task(coro, *args, **kwargs):
+        coro.close()
+        return task
+
+    return _create_task
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_threadsafe_coroutines():
+    """The sinks schedule work on a mocked loop that never runs it; close those coroutines."""
+
+    def _schedule(coro, loop):
+        coro.close()
+        return MagicMock()
+
+    with patch("src.audio.sinks.asyncio.run_coroutine_threadsafe", side_effect=_schedule):
+        yield
+
+
 class TestCleanupMetrics:
     """Test the cleanup metrics tracking functionality."""
 
@@ -195,7 +222,7 @@ class TestManualControlSink:
     @pytest.fixture
     def manual_control_sink(self, mock_bot_state, mock_callbacks, mock_action_lock):
         """Create ManualControlSink with mocked dependencies."""
-        mock_loop = AsyncMock()
+        mock_loop = _mock_loop()
         mock_task = MagicMock()
         with (
             patch.multiple(
@@ -205,7 +232,7 @@ class TestManualControlSink:
                 Model=MagicMock(),
             ),
             patch("asyncio.get_running_loop", return_value=mock_loop),
-            patch("asyncio.create_task", return_value=mock_task),
+            patch("asyncio.create_task", side_effect=_discard_coroutine(mock_task)),
         ):
             # Mock Config values
             from src.audio.sinks import Config as MockConfig
@@ -485,8 +512,8 @@ class TestManualControlSinkIntegration:
                 UnifiedAudioProcessor=MagicMock(),
                 Config=MagicMock(),
             ),
-            patch("asyncio.get_running_loop", return_value=AsyncMock()),
-            patch("asyncio.create_task", return_value=MagicMock()),
+            patch("asyncio.get_running_loop", return_value=_mock_loop()),
+            patch("asyncio.create_task", side_effect=_discard_coroutine(MagicMock())),
         ):
             sink = ManualControlSink(
                 bot_state=mock_bot_state,
@@ -527,8 +554,8 @@ class TestManualControlSinkIntegration:
                 Config=MagicMock(),
                 Model=MagicMock(),
             ),
-            patch("asyncio.get_running_loop", return_value=AsyncMock()),
-            patch("asyncio.create_task", return_value=MagicMock()),
+            patch("asyncio.get_running_loop", return_value=_mock_loop()),
+            patch("asyncio.create_task", side_effect=_discard_coroutine(MagicMock())),
         ):
             sink = ManualControlSink(
                 bot_state=mock_bot_state,
@@ -537,7 +564,7 @@ class TestManualControlSinkIntegration:
                 on_vad_speech_end=mock_callbacks["on_vad_speech_end"],
                 action_lock=mock_action_lock,
             )
-            sink._loop = AsyncMock()
+            sink._loop = _mock_loop()
 
             # Enable VAD for wake word detection
             with patch("src.audio.sinks.VADAnalyzer"):

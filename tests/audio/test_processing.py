@@ -449,7 +449,7 @@ class TestUtilityFunctions:
             from pydub.generators import Sine
 
             tone = Sine(440).to_audio_segment(duration=100)  # 100ms 440Hz tone
-            tone.export(tmp_file_path, format="wav")
+            tone.export(tmp_file_path, format="wav").close()
 
         try:
             # Test loading the file (after the context manager closes the file handle)
