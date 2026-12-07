@@ -136,6 +136,10 @@ class GuildSession:
         await self.bot_state.reset_to_idle()
         logger.info(f"Session for guild {self.guild.id} cleaned up successfully.")
 
+    async def send_notice(self, text: str) -> None:
+        """Posts a message next to the session's status message."""
+        await self.ui_manager.send_notice(text)
+
     async def handle_reaction_add(
         self, reaction: discord.Reaction, user: discord.User
     ) -> None:

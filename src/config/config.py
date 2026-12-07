@@ -51,6 +51,10 @@ class Config:
         os.getenv("CONNECTION_CHECK_INTERVAL", "10.0")
     )
     AI_SERVICE_CONNECTION_TIMEOUT: float = 30.0  # Timeout for AI service connections
+    # Leave the voice channel after it has had no human members for this long.
+    EMPTY_CHANNEL_TIMEOUT_SECONDS: float = float(
+        os.getenv("EMPTY_CHANNEL_TIMEOUT_SECONDS", "300")
+    )
     CHUNK_DURATION_MS: int = 500  # Duration of audio chunks in milliseconds
 
     # --- UI/UX Settings ---
