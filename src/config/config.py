@@ -77,9 +77,9 @@ class Config:
     WAKE_WORD_CHUNK_SIZE: int = 1280  # 80ms of 16kHz mono (16000 * 2 / 25)
     VAD_PROCESSING_CHUNK: int = 7680  # Minimum chunk size for resample operations
 
-    # Buffer size limits for audio processing
-    MAX_AUTHORITY_BUFFER_SIZE: int = 1024 * 1024  # 1MB limit for authority buffers
-    MAX_STANDBY_BUFFER_SIZE: int = 512 * 1024  # 512KB limit for standby buffers
+    # Longest single recording before it is ended and sent automatically.
+    # Also unsticks wake-word recordings where VAD never detects speech.
+    MAX_RECORDING_SECONDS: float = float(os.getenv("MAX_RECORDING_SECONDS", "120"))
 
     # Audio playback and processing constants
     AUDIO_PLAYBACK_QUEUE_SIZE: int = 1000  # Max audio chunks in playback queue

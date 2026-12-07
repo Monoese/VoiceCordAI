@@ -131,13 +131,19 @@ class VoiceCog(commands.Cog):
         after: discord.VoiceState,
     ) -> None:
         """
-        Listen for the bot's own voice connection changes to handle disconnects.
+        Routes voice state changes to the guild's session.
 
-        This listener filters for events where the bot is moved, disconnected, or
-        connected to a voice channel, ignoring state changes like mute or deafen.
-        It then delegates the event to the appropriate GuildSession.
+        Other members' changes go to the session so it can react when the person
+        recording leaves. For the bot itself, only channel changes (moved,
+        disconnected, connected) are forwarded; mute/deafen changes are ignored.
         """
-        if member.id != self.bot.user.id or not member.guild:
+        if not member.guild:
+            return
+
+        if member.id != self.bot.user.id:
+            session = self._sessions.get(member.guild.id)
+            if session:
+                await session.handle_member_voice_update(member, before, after)
             return
 
         if before.channel == after.channel:

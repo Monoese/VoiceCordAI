@@ -8,6 +8,8 @@ This module provides the VoiceConnectionManager class which handles:
 - Setting up audio recording and playback
 """
 
+from typing import Optional
+
 import discord
 from discord.ext import voice_recv
 
@@ -165,6 +167,13 @@ class VoiceConnectionManager:
         """
         voice_client = self._get_voice_client()
         return voice_client is not None and voice_client.is_connected()
+
+    def current_channel(self) -> Optional[discord.abc.Connectable]:
+        """Returns the voice channel the bot is connected to, if any."""
+        voice_client = self._get_voice_client()
+        if voice_client is None or not voice_client.is_connected():
+            return None
+        return voice_client.channel
 
     def is_recording(self) -> bool:
         """
