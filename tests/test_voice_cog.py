@@ -12,6 +12,7 @@ import discord
 from discord.ext import commands
 
 from src.bot.cogs.voice_cog import VoiceCog
+from src.config.config import Config
 from src.exceptions import SessionError, StateTransitionError
 
 
@@ -635,3 +636,100 @@ class TestVoiceCogSetupFunction:
 
         assert "VoiceCog requires dependencies" in str(exc_info.value)
         assert "cannot be loaded as a standard extension" in str(exc_info.value)
+
+
+class TestVoiceCogAutoLeave:
+    """The bot leaves a voice channel that has had no humans for a while."""
+
+    BOT_ID = 12345
+    GUILD_ID = 789
+
+    @pytest.fixture
+    def voice_cog(self):
+        bot = AsyncMock(spec=commands.Bot)
+        bot.user = MagicMock()
+        bot.user.id = self.BOT_ID
+        return VoiceCog(bot, {"openai": ("Manager", {})})
+
+    @pytest.fixture
+    def guild(self):
+        guild = MagicMock(spec=discord.Guild)
+        guild.id = self.GUILD_ID
+        guild.me = MagicMock(id=self.BOT_ID)
+        guild.voice_client = MagicMock()
+        guild.voice_client.channel = MagicMock()
+        self.members = {}
+        guild.get_member = lambda uid: self.members.get(uid)
+        return guild
+
+    def _set_channel(self, guild, humans=0, bots=0):
+        states = {self.BOT_ID: MagicMock()}
+        self.members.clear()
+        for i in range(humans):
+            uid = 1000 + i
+            states[uid] = MagicMock()
+            self.members[uid] = MagicMock(bot=False)
+        for i in range(bots):
+            uid = 2000 + i
+            states[uid] = MagicMock()
+            self.members[uid] = MagicMock(bot=True)
+        guild.voice_client.channel.voice_states = states
+
+    def test_bot_is_alone_ignores_other_bots(self, guild):
+        self._set_channel(guild, humans=0, bots=2)
+        assert VoiceCog._bot_is_alone(guild) is True
+
+    def test_bot_is_not_alone_with_a_human(self, guild):
+        self._set_channel(guild, humans=1, bots=1)
+        assert VoiceCog._bot_is_alone(guild) is False
+
+    def test_uncached_member_counts_as_human(self, guild):
+        self._set_channel(guild)
+        guild.voice_client.channel.voice_states[3000] = MagicMock()
+        assert VoiceCog._bot_is_alone(guild) is False
+
+    @pytest.mark.asyncio
+    async def test_leaves_after_timeout_when_alone(self, voice_cog, guild):
+        session = AsyncMock()
+        voice_cog._sessions[self.GUILD_ID] = session
+        self._set_channel(guild, humans=0)
+
+        with patch.object(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0.01):
+            voice_cog._update_empty_channel_timer(guild)
+            await asyncio.sleep(0.05)
+
+        session.send_notice.assert_awaited_once()
+        session.cleanup.assert_awaited_once()
+        assert self.GUILD_ID not in voice_cog._sessions
+        assert self.GUILD_ID not in voice_cog._empty_channel_timers
+
+    @pytest.mark.asyncio
+    async def test_someone_rejoining_cancels_leave(self, voice_cog, guild):
+        session = AsyncMock()
+        voice_cog._sessions[self.GUILD_ID] = session
+        self._set_channel(guild, humans=0)
+
+        with patch.object(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0.05):
+            voice_cog._update_empty_channel_timer(guild)
+            self._set_channel(guild, humans=1)
+            voice_cog._update_empty_channel_timer(guild)
+            await asyncio.sleep(0.1)
+
+        session.cleanup.assert_not_called()
+        assert voice_cog._sessions[self.GUILD_ID] is session
+        assert self.GUILD_ID not in voice_cog._empty_channel_timers
+
+    @pytest.mark.asyncio
+    async def test_member_leaving_starts_countdown(self, voice_cog, guild):
+        session = AsyncMock()
+        voice_cog._sessions[self.GUILD_ID] = session
+        self._set_channel(guild, humans=0)
+        member = MagicMock(spec=discord.Member)
+        member.id = 1000
+        member.guild = guild
+
+        with patch.object(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 60):
+            await voice_cog.on_voice_state_update(member, MagicMock(), MagicMock())
+
+        assert self.GUILD_ID in voice_cog._empty_channel_timers
+        voice_cog._cancel_empty_channel_timer(self.GUILD_ID)

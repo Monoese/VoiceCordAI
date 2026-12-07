@@ -15,6 +15,7 @@ import discord
 from discord.ext import commands
 
 from src.bot.session.guild_session import GuildSession
+from src.config.config import Config
 from src.exceptions import SessionError, StateTransitionError
 from src.utils.logger import get_logger
 
@@ -48,6 +49,7 @@ class VoiceCog(commands.Cog):
         self.ai_service_factories = ai_service_factories
         self._sessions: Dict[int, GuildSession] = {}
         self._session_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._empty_channel_timers: Dict[int, asyncio.Task] = {}
         logger.info("VoiceCog initialized.")
 
     def _get_or_create_session(self, guild: discord.Guild) -> GuildSession:
@@ -74,6 +76,8 @@ class VoiceCog(commands.Cog):
         Clean up all active sessions when the cog is unloaded.
         """
         logger.info(f"Unloading VoiceCog, cleaning up {len(self._sessions)} sessions.")
+        for guild_id in list(self._empty_channel_timers):
+            self._cancel_empty_channel_timer(guild_id)
         cleanup_tasks = [session.cleanup() for session in self._sessions.values()]
         if cleanup_tasks:
             await asyncio.gather(*cleanup_tasks, return_exceptions=True)
@@ -109,6 +113,7 @@ class VoiceCog(commands.Cog):
                         logger.exception(
                             f"Error cleaning up failed session for guild {ctx.guild.id}"
                         )
+                    self._cancel_empty_channel_timer(ctx.guild.id)
                     if ctx.guild.id in self._sessions:
                         del self._sessions[ctx.guild.id]
             except StateTransitionError as e:
@@ -120,6 +125,7 @@ class VoiceCog(commands.Cog):
                     "An unexpected internal error occurred. The session will now terminate."
                 )
                 await session.cleanup()
+                self._cancel_empty_channel_timer(ctx.guild.id)
                 if ctx.guild.id in self._sessions:
                     del self._sessions[ctx.guild.id]
 
@@ -140,21 +146,82 @@ class VoiceCog(commands.Cog):
         if not member.guild:
             return
 
+        session = self._sessions.get(member.guild.id)
+
         if member.id != self.bot.user.id:
-            session = self._sessions.get(member.guild.id)
             if session:
                 await session.handle_member_voice_update(member, before, after)
+                self._update_empty_channel_timer(member.guild)
             return
 
-        if before.channel == after.channel:
-            return
-
-        session = self._sessions.get(member.guild.id)
-        if not session:
+        if before.channel == after.channel or not session:
             return
 
         is_connected = after.channel is not None
         await session.handle_voice_connection_update(is_connected)
+        self._update_empty_channel_timer(member.guild)
+
+    # --- Auto-leave when the voice channel is empty ---
+
+    @staticmethod
+    def _bot_is_alone(guild: discord.Guild) -> bool:
+        """True if the bot is in a voice channel with no human members."""
+        voice_client = guild.voice_client
+        channel = getattr(voice_client, "channel", None)
+        if channel is None:
+            return False
+        bot_id = guild.me.id if guild.me else None
+        for user_id in channel.voice_states:
+            if user_id == bot_id:
+                continue
+            member = guild.get_member(user_id)
+            # An uncached member is treated as a human so we never leave early.
+            if member is None or not member.bot:
+                return False
+        return True
+
+    def _update_empty_channel_timer(self, guild: discord.Guild) -> None:
+        """Starts the auto-leave countdown when the bot is alone, cancels it otherwise."""
+        if guild.id in self._sessions and self._bot_is_alone(guild):
+            if guild.id not in self._empty_channel_timers:
+                logger.info(
+                    f"Voice channel empty in guild {guild.id}; leaving in "
+                    f"{Config.EMPTY_CHANNEL_TIMEOUT_SECONDS:g}s unless someone joins."
+                )
+                self._empty_channel_timers[guild.id] = asyncio.create_task(
+                    self._leave_if_still_alone(guild)
+                )
+        else:
+            self._cancel_empty_channel_timer(guild.id)
+
+    def _cancel_empty_channel_timer(self, guild_id: int) -> None:
+        task = self._empty_channel_timers.pop(guild_id, None)
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _leave_if_still_alone(self, guild: discord.Guild) -> None:
+        try:
+            await asyncio.sleep(Config.EMPTY_CHANNEL_TIMEOUT_SECONDS)
+            async with self._session_locks[guild.id]:
+                session = self._sessions.get(guild.id)
+                if not session or not self._bot_is_alone(guild):
+                    return
+                logger.info(f"Leaving empty voice channel in guild {guild.id}.")
+                await session.send_notice(
+                    "Left the voice channel because it was empty. "
+                    "Use `connect` to start a new session."
+                )
+                try:
+                    await session.cleanup()
+                except Exception:
+                    logger.exception(
+                        f"Error cleaning up session for guild {guild.id} after auto-leave"
+                    )
+                finally:
+                    self._sessions.pop(guild.id, None)
+        finally:
+            if self._empty_channel_timers.get(guild.id) is asyncio.current_task():
+                del self._empty_channel_timers[guild.id]
 
     @commands.Cog.listener()
     async def on_reaction_add(
@@ -181,6 +248,7 @@ class VoiceCog(commands.Cog):
                 )
                 # Clean up the session and notify users
                 await session.cleanup()
+                self._cancel_empty_channel_timer(reaction.message.guild.id)
                 if reaction.message.guild.id in self._sessions:
                     del self._sessions[reaction.message.guild.id]
 
@@ -209,6 +277,7 @@ class VoiceCog(commands.Cog):
                 )
                 # Clean up the session and notify users
                 await session.cleanup()
+                self._cancel_empty_channel_timer(reaction.message.guild.id)
                 if reaction.message.guild.id in self._sessions:
                     del self._sessions[reaction.message.guild.id]
 
@@ -259,6 +328,7 @@ class VoiceCog(commands.Cog):
                 "An unexpected internal error occurred. The session will now terminate."
             )
             await session.cleanup()
+            self._cancel_empty_channel_timer(ctx.guild.id)
             if ctx.guild.id in self._sessions:
                 del self._sessions[ctx.guild.id]
 
@@ -306,6 +376,7 @@ class VoiceCog(commands.Cog):
                     "An error occurred during cleanup. The session has been forcefully removed."
                 )
             finally:
+                self._cancel_empty_channel_timer(ctx.guild.id)
                 if ctx.guild.id in self._sessions:
                     del self._sessions[ctx.guild.id]
                 logger.info(

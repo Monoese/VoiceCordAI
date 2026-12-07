@@ -182,6 +182,15 @@ class SessionUIManager:
             finally:
                 self.standby_message = None
 
+    async def send_notice(self, text: str) -> None:
+        """Posts a one-off message in the channel that holds the status message."""
+        if not self.standby_message:
+            return
+        try:
+            await self.standby_message.channel.send(text)
+        except discord.DiscordException as e:
+            logger.warning(f"Failed to send notice in guild {self.guild_id}: {e}")
+
     def get_message_id(self) -> Optional[int]:
         """Returns the ID of the standby message, if it exists."""
         return self.standby_message.id if self.standby_message else None
