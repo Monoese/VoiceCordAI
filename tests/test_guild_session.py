@@ -133,6 +133,7 @@ class TestGuildSessionLifecycle:
             session.interaction_handler = AsyncMock(spec=InteractionHandler)
             session.ai_coordinator = AsyncMock(spec=AIServiceCoordinator)
             session.voice_connection = AsyncMock(spec=VoiceConnectionManager)
+            session.audio_playback_manager = AsyncMock(spec=AudioPlaybackManager)
             session.bot_state = AsyncMock(spec=BotState)
 
             return session
@@ -192,6 +193,7 @@ class TestGuildSessionLifecycle:
         # Should not raise exception
         await session.cleanup()
 
+        session.audio_playback_manager.stop.assert_awaited_once()
         session.bot_state.reset_to_idle.assert_called_once()
 
     @pytest.mark.asyncio
@@ -207,6 +209,7 @@ class TestGuildSessionLifecycle:
         # Should not raise exception
         await session.cleanup()
 
+        session.audio_playback_manager.stop.assert_awaited_once()
         session.bot_state.reset_to_idle.assert_called_once()
 
 

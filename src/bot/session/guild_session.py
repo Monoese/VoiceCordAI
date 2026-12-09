@@ -130,6 +130,14 @@ class GuildSession:
                 exc_info=True,
             )
 
+        try:
+            await self.audio_playback_manager.stop()
+        except Exception as e:
+            logger.error(
+                f"Error stopping audio playback manager for guild {self.guild.id}: {e}",
+                exc_info=True,
+            )
+
         await self.bot_state.reset_to_idle()
         logger.info(f"Session for guild {self.guild.id} cleaned up successfully.")
 

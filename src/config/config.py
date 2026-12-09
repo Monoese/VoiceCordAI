@@ -63,7 +63,6 @@ class Config:
 
     # --- Audio Cue Paths ---
     AUDIO_CUE_START_RECORDING: Path = BASE_DIR / "assets/audio_cues/start_recording.mp3"
-    AUDIO_CUE_END_RECORDING: Path = BASE_DIR / "assets/audio_cues/end_recording.mp3"
 
     # --- Audio Processing Settings ---
     # General Audio
