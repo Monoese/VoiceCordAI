@@ -8,7 +8,7 @@ state conflicts.
 """
 
 import asyncio
-from typing import TYPE_CHECKING, Dict, Optional, Set
+from typing import Dict, Optional, Set
 
 import discord
 import openai
@@ -31,9 +31,6 @@ from src.bot.state import BotState, BotStateEnum, RecordingMethod
 from src.config.config import Config
 from src.exceptions import SessionConsistencyError
 from src.utils.logger import get_logger
-
-if TYPE_CHECKING:
-    from src.audio.sinks import AudioSink
 
 logger = get_logger(__name__)
 
@@ -65,7 +62,7 @@ class GuildSession:
         self.bot = bot
         self._action_lock = asyncio.Lock()
         self._background_tasks: Set[asyncio.Task] = set()
-        self._audio_sink: Optional[AudioSink] = None
+        self._audio_sink: Optional[ManualControlSink] = None
         self._recording_timer: Optional[asyncio.Task] = None
 
         # Cached audio processor instance for efficient reuse
@@ -194,13 +191,10 @@ class GuildSession:
                 logger.info(f"User {user.id} granted consent.")
                 await self.bot_state.grant_consent(user.id)
                 if self._audio_sink:
-                    if isinstance(self._audio_sink, ManualControlSink):
-                        loop = asyncio.get_running_loop()
-                        await loop.run_in_executor(
-                            None, self._audio_sink.add_user, user.id
-                        )
-                    else:
-                        self._audio_sink.add_user(user.id)
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(
+                        None, self._audio_sink.add_user, user.id
+                    )
             else:
                 logger.info(f"User {user.id} revoked consent.")
                 await self.bot_state.revoke_consent(user.id)
@@ -230,11 +224,11 @@ class GuildSession:
                 await self._interrupt_ongoing_playback()
 
                 # This transition is immediate, no cues.
-                if isinstance(self._audio_sink, ManualControlSink):
+                if self._audio_sink:
                     self._audio_sink.enable_vad(False)
                 await self.bot_state.start_recording(user, RecordingMethod.PushToTalk)
                 # SESSION ID SYNC: Update sink session ID after new recording starts
-                if isinstance(self._audio_sink, ManualControlSink):
+                if self._audio_sink:
                     self._audio_sink.update_session_id()
                 self._start_recording_timer()
             elif (
@@ -259,13 +253,13 @@ class GuildSession:
             await self._interrupt_ongoing_playback()
 
             # Enable VAD for the upcoming recording session.
-            if isinstance(self._audio_sink, ManualControlSink):
+            if self._audio_sink:
                 self._audio_sink.enable_vad(True)
 
             # Immediately transition to RECORDING state to capture all audio.
             await self.bot_state.start_recording(user, RecordingMethod.WakeWord)
             # SESSION ID SYNC: Update sink session ID after new recording starts
-            if isinstance(self._audio_sink, ManualControlSink):
+            if self._audio_sink:
                 self._audio_sink.update_session_id()
             self._start_recording_timer()
 
@@ -297,9 +291,8 @@ class GuildSession:
         """
         self._cancel_recording_timer()
         if self._audio_sink:
-            sink: "ManualControlSink" = self._audio_sink  # type: ignore
             try:
-                audio_data = sink.stop_and_get_audio()
+                audio_data = self._audio_sink.stop_and_get_audio()
                 if send_audio:
                     self._handle_finished_recording(audio_data)
             except SessionConsistencyError as e:

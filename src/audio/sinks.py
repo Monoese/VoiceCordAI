@@ -9,8 +9,6 @@ activity detection for push-to-talk and wake-word triggered interactions.
 import asyncio
 import importlib.metadata
 import threading
-import time
-from abc import ABC, abstractmethod
 from typing import Any, Awaitable, Callable, Dict, Optional, Set
 
 import discord
@@ -21,7 +19,6 @@ from openwakeword.model import Model
 
 from src.audio.processing import (
     UnifiedAudioProcessor,
-    AudioFormat,
     DISCORD_FORMAT,
     WAKE_WORD_FORMAT,
     VAD_FORMAT,
@@ -59,99 +56,6 @@ def _build_wake_word_model_kwargs(model_path: str) -> Dict[str, Any]:
     if OWW_PARAM_NAME == "wakeword_models":
         model_kwargs["inference_framework"] = "onnx"
     return model_kwargs
-
-
-class CleanupMetrics:
-    """Tracks cleanup operations and race condition prevention."""
-
-    def __init__(self):
-        self.comprehensive_cleanups = 0
-        self.race_conditions_prevented = 0
-        self.cleanup_errors = 0
-        self.zero_byte_recordings_prevented = 0
-        self.successful_interactions = 0
-        self.last_successful_cleanup = time.time()
-
-    def record_comprehensive_cleanup(self, stats: Dict[str, int]):
-        """Record results of comprehensive cleanup operation."""
-        self.comprehensive_cleanups += 1
-        self.cleanup_errors += stats.get("errors", 0)
-        self.last_successful_cleanup = time.time()
-
-        if stats.get("buffers_cleared", 0) > 0:
-            logger.info(f"Comprehensive cleanup cleared stale data: {stats}")
-
-    def record_race_condition_prevention(self, captured_id, current_id):
-        """Track when race condition would have occurred but was prevented."""
-        if captured_id != current_id:
-            self.race_conditions_prevented += 1
-            logger.warning(
-                f"Race condition prevented: captured={captured_id}, current={current_id}"
-            )
-
-    def record_session_id_mismatch(self, expected_session_id, actual_session_id):
-        """Track when session ID mismatch prevents cross-session contamination."""
-        if expected_session_id != actual_session_id:
-            self.race_conditions_prevented += 1
-            logger.warning(
-                f"Session ID mismatch prevented contamination: expected={expected_session_id}, actual={actual_session_id}"
-            )
-
-    def record_successful_interaction(self, audio_size: int):
-        """Track successful audio interactions."""
-        self.successful_interactions += 1
-        if audio_size > 0:
-            logger.debug(f"Successful interaction recorded: {audio_size} bytes")
-
-    def export_health_report(self) -> Dict[str, Any]:
-        """Export comprehensive health metrics for monitoring."""
-        return {
-            "total_cleanups": self.comprehensive_cleanups,
-            "race_conditions_prevented": self.race_conditions_prevented,
-            "cleanup_error_rate": self.cleanup_errors
-            / max(1, self.comprehensive_cleanups),
-            "successful_interactions": self.successful_interactions,
-            "time_since_last_cleanup": time.time() - self.last_successful_cleanup,
-            "health_status": "healthy" if self.cleanup_errors == 0 else "degraded",
-        }
-
-
-class AudioSink(voice_recv.AudioSink, ABC):
-    """
-    Abstract base class for all custom audio sinks.
-
-    Defines a common interface for dynamic user management and resource cleanup
-    that all operational-mode-specific sinks must implement.
-    """
-
-    @abstractmethod
-    def add_user(self, user_id: int) -> None:
-        """
-        Dynamically starts processing audio for a new user.
-
-        Args:
-            user_id: The ID of the user to start processing.
-        """
-        raise NotImplementedError
-
-    @abstractmethod
-    def remove_user(self, user_id: int) -> None:
-        """
-        Dynamically stops processing audio for a user.
-
-        Args:
-            user_id: The ID of the user to stop processing.
-        """
-        raise NotImplementedError
-
-    @abstractmethod
-    def cleanup(self) -> None:
-        """
-        Release all underlying resources held by the sink.
-
-        This must be called to ensure no memory leaks or orphaned tasks.
-        """
-        raise NotImplementedError
 
 
 class VADAnalyzer:
@@ -231,15 +135,8 @@ class VADAnalyzer:
             else:
                 self._silence_frame_count = 0
 
-    def reset(self):
-        self._speech_frame_count = 0
-        self._silence_frame_count = 0
-        self._frames_processed = 0
-        self._is_speech = False
-        self._triggered = False
 
-
-class ManualControlSink(AudioSink):
+class ManualControlSink(voice_recv.AudioSink):
     """
     An audio sink for request/response voice interaction.
 
@@ -332,18 +229,11 @@ class ManualControlSink(AudioSink):
 
         # Thread-safe synchronization primitives for TOCTOU fix
         self._action_lock = action_lock
-        self._ww_buffer_locks: Dict[
-            int, threading.Lock
-        ] = {}  # Per-user wake word buffer protection
         self._vad_flag_lock = threading.Lock()  # Protects VAD flag updates
         self._user_data_lock = (
             threading.Lock()
         )  # CONCURRENCY FIX: Protects all user data dictionaries
         self._is_vad_enabled = False
-        self._vad_grace_period_frames = (
-            Config.VAD_GRACE_PERIOD_MS // 20
-        )  # 20ms per raw discord frame
-        self._vad_frames_processed = 0
         self._ww_chunk_size = (
             Config.WAKE_WORD_CHUNK_SIZE
         )  # 80ms of 16kHz, 16-bit, mono audio
@@ -363,14 +253,10 @@ class ManualControlSink(AudioSink):
             asyncio.Lock()
         )  # Prevents race conditions between real audio and silence
 
-        # Add cleanup metrics tracking
-        self._cleanup_metrics = CleanupMetrics()
-
         # Session ID tracking for cross-session contamination prevention
-        self._session_id_at_creation = self._bot_state.current_session_id
-        self._active_session_id = self._session_id_at_creation
+        self._active_session_id = self._bot_state.current_session_id
         logger.debug(
-            f"ManualControlSink created for session {self._session_id_at_creation}"
+            f"ManualControlSink created for session {self._active_session_id}"
         )
 
         for user_id in initial_consented_users:
@@ -398,9 +284,6 @@ class ManualControlSink(AudioSink):
                 self._detectors[user_id] = Model(**model_kwargs)
                 self._user_audio_buffers[user_id] = bytearray()
                 self._ww_resampled_buffers[user_id] = bytearray()
-                self._ww_buffer_locks[user_id] = (
-                    threading.Lock()
-                )  # Create per-user lock
         except Exception as e:
             logger.error(
                 f"Failed to initialize wake word model for user {user_id}: {e}",
@@ -418,9 +301,6 @@ class ManualControlSink(AudioSink):
             self._detectors.pop(user_id, None)
             self._user_audio_buffers.pop(user_id, None)
             self._ww_resampled_buffers.pop(user_id, None)
-            self._ww_buffer_locks.pop(
-                user_id, None
-            )  # Safe to delete after data cleanup
 
             # Reset unified processor state for this user
             wake_word_state_key = f"wake_word_user_{user_id}"
@@ -448,68 +328,22 @@ class ManualControlSink(AudioSink):
             logger.info("ManualControlSink VAD monitor task started.")
 
     def _clear_all_wake_word_buffers(self) -> None:
-        """
-        Comprehensive cleanup method to clear all wake word buffers for all users.
-
-        This method ensures a complete "clean slate" state between recording interactions,
-        eliminating any possibility of stale audio data corruption. It's more robust than
-        individual user cleanup as it handles edge cases like non-authority user state
-        corruption.
-
-        Thread Safety: Uses _user_data_lock to ensure atomic cleanup operations.
-        """
-        logger.debug("Starting comprehensive wake word buffer cleanup for all users")
-
-        cleanup_stats = {
-            "models_reset": 0,
-            "buffers_cleared": 0,
-            "states_reset": 0,
-            "errors": 0,
-        }
-
+        """Clears wake word buffers, resampler states, and models for all users."""
         with self._user_data_lock:
-            # Reset all wake word models
             for user_id, model in self._detectors.items():
                 try:
                     model.reset()
-                    cleanup_stats["models_reset"] += 1
-                    logger.debug(f"Reset wake word model for user {user_id}")
                 except Exception as e:
-                    cleanup_stats["errors"] += 1
                     logger.error(
                         f"Failed to reset wake word model for user {user_id}: {e}"
                     )
 
-            # Clear all user audio buffers
-            for user_id in list(self._user_audio_buffers.keys()):
-                buffer_size = len(self._user_audio_buffers[user_id])
-                self._user_audio_buffers[user_id].clear()
-                cleanup_stats["buffers_cleared"] += 1
-                if buffer_size > 0:
-                    logger.debug(
-                        f"Cleared {buffer_size} bytes from user {user_id} audio buffer"
-                    )
+            for buffer in self._user_audio_buffers.values():
+                buffer.clear()
 
-            # Clear all resampled buffers
-            for user_id in list(self._ww_resampled_buffers.keys()):
-                buffer_size = len(self._ww_resampled_buffers[user_id])
-                self._ww_resampled_buffers[user_id].clear()
-                if buffer_size > 0:
-                    logger.debug(
-                        f"Cleared {buffer_size} bytes from user {user_id} resampled buffer"
-                    )
-
-            # Reset all resample states using unified processor
-            for user_id in list(self._ww_resampled_buffers.keys()):
-                # Reset state in unified processor
-                wake_word_state_key = f"wake_word_user_{user_id}"
-                self._audio_processor.reset_state(wake_word_state_key)
-                cleanup_stats["states_reset"] += 1
-
-        logger.info(f"Comprehensive wake word cleanup completed: {cleanup_stats}")
-
-        # Track cleanup success for monitoring
-        self._cleanup_metrics.record_comprehensive_cleanup(cleanup_stats)
+            for user_id, buffer in self._ww_resampled_buffers.items():
+                buffer.clear()
+                self._audio_processor.reset_state(f"wake_word_user_{user_id}")
 
     def enable_vad(self, enabled: bool):
         """
@@ -540,9 +374,10 @@ class ManualControlSink(AudioSink):
             # DESTROY VAD analyzer when disabled
             self._vad_analyzer = None
 
-        # Clear VAD buffers for fresh start
+        # Clear VAD buffers and resampler state for fresh start
         self._vad_raw_buffer.clear()
         self._vad_resampled_buffer.clear()
+        self._audio_processor.reset_state("vad")
 
     def update_session_id(self) -> None:
         """
@@ -570,15 +405,11 @@ class ManualControlSink(AudioSink):
         # SESSION ID VALIDATION: Fail-fast on cross-session contamination
         current_session_id = self._bot_state.current_session_id
         if current_session_id != self._active_session_id:
-            self._cleanup_metrics.record_session_id_mismatch(
-                self._active_session_id, current_session_id
-            )
             raise SessionConsistencyError(
                 f"Session ID mismatch in stop_and_get_audio: "
                 f"sink={self._active_session_id}, state={current_session_id}"
             )
 
-        # Capture authority user ID for logging purposes
         captured_authority_id = self._bot_state.authority_user_id
 
         self.enable_vad(False)
@@ -586,87 +417,14 @@ class ManualControlSink(AudioSink):
         audio_data = bytes(self._authority_buffer)
         self._authority_buffer.clear()
 
-        # Clear VAD-specific state
-        self._vad_raw_buffer.clear()
-        self._vad_resampled_buffer.clear()
-        # Destroy VAD analyzer to ensure fresh state for next session
-        self._vad_analyzer = None
-
-        # SIMPLIFIED CLEANUP: Comprehensive cleanup for all users
-        # Ensures complete clean state for next interaction
         self._clear_all_wake_word_buffers()
 
-        # Enhanced logging for debugging
         logger.debug(
             f"PTT recording stopped: user_id={captured_authority_id}, "
             f"audio_size={len(audio_data)}, buffers_cleared=all_users"
         )
 
-        # Track successful interaction
-        self._cleanup_metrics.record_successful_interaction(len(audio_data))
-
         return audio_data
-
-    async def validate_sink_health(self) -> Dict[str, Any]:
-        """
-        Comprehensive health check for the audio sink.
-
-        Returns:
-            Dict containing health status and metrics
-        """
-        health_report = {
-            "timestamp": time.time(),
-            "overall_status": "healthy",
-            "issues": [],
-        }
-
-        try:
-            # Check buffer states
-            authority_buffer_size = len(self._authority_buffer)
-            if authority_buffer_size > 1024 * 1024:  # 1MB threshold
-                health_report["issues"].append(
-                    f"Authority buffer unusually large: {authority_buffer_size} bytes"
-                )
-                health_report["overall_status"] = "warning"
-
-            # Check wake word model states
-            corrupted_models = []
-            for user_id, model in self._detectors.items():
-                try:
-                    # Basic sanity check - ensure model has required methods
-                    if not hasattr(model, "predict") or not hasattr(model, "reset"):
-                        corrupted_models.append(user_id)
-                except Exception as e:
-                    corrupted_models.append(user_id)
-                    logger.error(
-                        f"Wake word model health check failed for user {user_id}: {e}"
-                    )
-
-            if corrupted_models:
-                health_report["issues"].append(
-                    f"Corrupted wake word models: {corrupted_models}"
-                )
-                health_report["overall_status"] = "critical"
-
-            # Check background task status
-            if self._vad_monitor_task and self._vad_monitor_task.done():
-                exception = self._vad_monitor_task.exception()
-                if exception:
-                    health_report["issues"].append(
-                        f"VAD monitor task failed: {exception}"
-                    )
-                    health_report["overall_status"] = "critical"
-
-            # Add cleanup metrics
-            health_report["metrics"] = self._cleanup_metrics.export_health_report()
-
-            return health_report
-
-        except Exception as e:
-            logger.error(f"Sink health check failed: {e}")
-            health_report["overall_status"] = "critical"
-            health_report["issues"].append(f"Health check exception: {str(e)}")
-            return health_report
 
     def wants_opus(self) -> bool:
         """
@@ -719,48 +477,6 @@ class ManualControlSink(AudioSink):
                 f"Error in ManualControlSink VAD monitor loop: {e}", exc_info=True
             )
 
-    def _resample_audio(
-        self,
-        raw_chunk: bytes,
-        resample_state: Optional[Any],
-        target_sample_rate: int = 16000,
-    ) -> tuple[bytes, Optional[Any]]:
-        """
-        Generic helper method for resampling Discord audio to target format.
-
-        Now uses the unified audio processing framework for consistent resampling
-        across the codebase while maintaining backward compatibility.
-
-        Args:
-            raw_chunk: Raw PCM audio data from Discord (48kHz, 16-bit, stereo)
-            target_sample_rate: Target sample rate in Hz (default: 16000)
-
-        Returns:
-            bytes: Resampled audio data
-        """
-        # Map target sample rate to appropriate format
-        if target_sample_rate == Config.VAD_SAMPLE_RATE:
-            target_format = VAD_FORMAT
-            state_key = f"vad_session_{self._active_session_id}"
-        elif target_sample_rate == Config.WAKE_WORD_SAMPLE_RATE:
-            target_format = WAKE_WORD_FORMAT
-            state_key = f"wake_word_session_{self._active_session_id}"
-        else:
-            # Custom target rate
-            target_format = AudioFormat(target_sample_rate, 1, Config.SAMPLE_WIDTH)
-            state_key = f"custom_{target_sample_rate}_session_{self._active_session_id}"
-
-        # Use unified processor for consistent resampling
-        resampled_audio = self._audio_processor.convert_sync(
-            DISCORD_FORMAT,
-            target_format,
-            raw_chunk,
-            strategy=ProcessingStrategy.REALTIME,
-            state_key=state_key,
-        )
-
-        return resampled_audio
-
     def _resample_and_convert(self, raw_chunk: bytes, user_id: int) -> bytes:
         """
         Convert Discord audio format to wake word model requirements.
@@ -805,9 +521,6 @@ class ManualControlSink(AudioSink):
         # to prevent unhandled task exceptions while still logging the issue.
         current_session_id = self._bot_state.current_session_id
         if current_session_id != self._active_session_id:
-            self._cleanup_metrics.record_session_id_mismatch(
-                self._active_session_id, current_session_id
-            )
             logger.warning(
                 f"Session consistency error in VAD speech end: "
                 f"sink={self._active_session_id}, state={current_session_id}. "
@@ -815,13 +528,11 @@ class ManualControlSink(AudioSink):
             )
             return  # Early return - don't process stale audio
 
-        # ATOMIC CAPTURE: Prevent race condition by capturing state for logging
         authority_user_id_at_speech_end = self._bot_state.authority_user_id
 
         self.enable_vad(False)
 
         if not self._authority_buffer:
-            # If there's no audio, still perform cleanup to ensure clean state
             self._clear_all_wake_word_buffers()
             logger.debug(
                 f"VAD cleanup with no audio: user_id={authority_user_id_at_speech_end}"
@@ -831,24 +542,12 @@ class ManualControlSink(AudioSink):
         audio_data = bytes(self._authority_buffer)
         self._authority_buffer.clear()
 
-        # Clear VAD-specific buffers
-        self._vad_raw_buffer.clear()
-        self._vad_resampled_buffer.clear()
-        # Destroy VAD analyzer to ensure fresh state for next session
-        self._vad_analyzer = None
-
-        # SIMPLIFIED CLEANUP: Comprehensive cleanup instead of individual + comprehensive
-        # This is more robust and eliminates redundant logic
         self._clear_all_wake_word_buffers()
 
-        # Enhanced logging for race condition debugging
         logger.debug(
             f"VAD speech end cleanup completed: user_id={authority_user_id_at_speech_end}, "
             f"audio_size={len(audio_data)}, buffers_cleared=all_users"
         )
-
-        # Track successful interaction
-        self._cleanup_metrics.record_successful_interaction(len(audio_data))
 
         # Schedule the callback with captured audio
         if audio_data:
@@ -896,8 +595,12 @@ class ManualControlSink(AudioSink):
             raw_chunk = self._vad_raw_buffer[:min_vad_raw_bytes]
             del self._vad_raw_buffer[:min_vad_raw_bytes]
 
-            resampled_audio = self._resample_audio(
-                raw_chunk, None, Config.VAD_SAMPLE_RATE
+            resampled_audio = self._audio_processor.convert_sync(
+                DISCORD_FORMAT,
+                VAD_FORMAT,
+                raw_chunk,
+                strategy=ProcessingStrategy.REALTIME,
+                state_key="vad",
             )
             self._vad_resampled_buffer.extend(resampled_audio)
 
@@ -935,9 +638,6 @@ class ManualControlSink(AudioSink):
             ):  # Log ~1% of frames
                 logger.info(
                     f"Auto-updated ManualControlSink session ID: {old_session_id} -> {current_session_id}"
-                )
-                self._cleanup_metrics.record_session_id_mismatch(
-                    old_session_id, current_session_id
                 )
 
             # Continue processing with updated session ID instead of returning
