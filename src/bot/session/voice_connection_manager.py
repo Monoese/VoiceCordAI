@@ -15,7 +15,6 @@ from discord.ext import voice_recv
 
 from src.audio.dave_adapter import install_dave_receive_adapter
 from src.audio.playback import AudioPlaybackManager
-from src.audio.sinks import AudioSink
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -121,7 +120,7 @@ class VoiceConnectionManager:
             logger.error(f"Error disconnecting from voice channel: {e}", exc_info=True)
             return False
 
-    def start_listening(self, sink: AudioSink) -> bool:
+    def start_listening(self, sink: voice_recv.AudioSink) -> bool:
         """
         Start listening for audio from the voice channel with the provided sink.
 

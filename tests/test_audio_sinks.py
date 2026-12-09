@@ -12,7 +12,7 @@ import pytest
 import discord
 from discord.ext import voice_recv
 
-from src.audio.sinks import ManualControlSink, VADAnalyzer, CleanupMetrics
+from src.audio.sinks import ManualControlSink, VADAnalyzer
 from src.bot.state import BotState, BotStateEnum, RecordingMethod
 from src.exceptions import SessionConsistencyError
 
@@ -42,71 +42,6 @@ def _no_leaked_threadsafe_coroutines():
 
     with patch("src.audio.sinks.asyncio.run_coroutine_threadsafe", side_effect=_schedule):
         yield
-
-
-class TestCleanupMetrics:
-    """Test the cleanup metrics tracking functionality."""
-
-    @pytest.fixture
-    def metrics(self):
-        return CleanupMetrics()
-
-    def test_initialization(self, metrics):
-        """Test CleanupMetrics initializes with correct default values."""
-        assert metrics.comprehensive_cleanups == 0
-        assert metrics.race_conditions_prevented == 0
-        assert metrics.cleanup_errors == 0
-        assert metrics.zero_byte_recordings_prevented == 0
-        assert metrics.successful_interactions == 0
-        assert isinstance(metrics.last_successful_cleanup, float)
-
-    def test_record_comprehensive_cleanup(self, metrics):
-        """Test recording comprehensive cleanup operations."""
-        stats = {"errors": 2, "buffers_cleared": 5}
-
-        metrics.record_comprehensive_cleanup(stats)
-
-        assert metrics.comprehensive_cleanups == 1
-        assert metrics.cleanup_errors == 2
-
-    def test_record_race_condition_prevention(self, metrics):
-        """Test recording race condition prevention."""
-        metrics.record_race_condition_prevention(123, 456)
-
-        assert metrics.race_conditions_prevented == 1
-
-    def test_record_race_condition_prevention_same_id(self, metrics):
-        """Test recording race condition when IDs match."""
-        metrics.record_race_condition_prevention(123, 123)
-
-        # Should not increment if IDs match
-        assert metrics.race_conditions_prevented == 0
-
-    def test_record_session_id_mismatch(self, metrics):
-        """Test recording session ID mismatch."""
-        metrics.record_session_id_mismatch(100, 200)
-
-        assert metrics.race_conditions_prevented == 1
-
-    def test_record_successful_interaction(self, metrics):
-        """Test recording successful interactions."""
-        metrics.record_successful_interaction(1024)
-
-        assert metrics.successful_interactions == 1
-
-    def test_export_health_report(self, metrics):
-        """Test exporting health report."""
-        metrics.comprehensive_cleanups = 5
-        metrics.race_conditions_prevented = 3
-        metrics.cleanup_errors = 1
-        metrics.successful_interactions = 10
-
-        report = metrics.export_health_report()
-
-        assert report["total_cleanups"] == 5
-        assert report["race_conditions_prevented"] == 3
-        assert report["cleanup_error_rate"] == 0.2  # 1/5
-        assert report["successful_interactions"] == 10
 
 
 class TestVADAnalyzer:
@@ -175,28 +110,6 @@ class TestVADAnalyzer:
 
         # Should not crash, just log debug message
 
-    def test_reset(self, vad_analyzer):
-        """Test VAD analyzer reset functionality."""
-        vad_analyzer._speech_frame_count = 5
-        vad_analyzer._silence_frame_count = 3
-        vad_analyzer._is_speech = True
-        vad_analyzer._triggered = True
-
-        vad_analyzer.reset()
-
-        assert vad_analyzer._speech_frame_count == 0
-        assert vad_analyzer._silence_frame_count == 0
-        assert not vad_analyzer._is_speech
-        assert not vad_analyzer._triggered
-
-
-# Note: AudioSinkBase tests removed as AudioSink is an abstract base class
-# that cannot be instantiated directly. Tests for ManualControlSink provide coverage
-# for the implemented audio sink functionality.
-
-# Note: RealtimeMixingSink tests not included as it's a skeleton implementation
-# for future features and is not currently used in the project.
-
 
 class TestManualControlSink:
     """Test the ManualControlSink implementation."""
@@ -263,7 +176,7 @@ class TestManualControlSink:
         )
         assert 123 in manual_control_sink._detectors
         assert 456 in manual_control_sink._detectors
-        assert manual_control_sink._session_id_at_creation == 100
+        assert manual_control_sink._active_session_id == 100
         assert not manual_control_sink._is_vad_enabled
 
     def test_add_user_creates_detector(self, manual_control_sink):
@@ -278,7 +191,6 @@ class TestManualControlSink:
             assert 789 in manual_control_sink._detectors
             assert 789 in manual_control_sink._user_audio_buffers
             assert 789 in manual_control_sink._ww_resampled_buffers
-            assert 789 in manual_control_sink._ww_buffer_locks
 
     def test_add_user_already_exists(self, manual_control_sink):
         """Test adding user that already exists."""
@@ -317,7 +229,6 @@ class TestManualControlSink:
         assert 789 not in manual_control_sink._detectors
         assert 789 not in manual_control_sink._user_audio_buffers
         assert 789 not in manual_control_sink._ww_resampled_buffers
-        assert 789 not in manual_control_sink._ww_buffer_locks
 
     def test_enable_vad_initializes_analyzer(self, manual_control_sink):
         """Test enabling VAD initializes the analyzer."""
@@ -472,7 +383,6 @@ class TestManualControlSink:
 
         # Test that user has buffers after being added
         assert user_id in manual_control_sink._ww_resampled_buffers
-        assert user_id in manual_control_sink._ww_buffer_locks
 
         # Test buffer exists and can be written to
         initial_length = len(manual_control_sink._ww_resampled_buffers[user_id])
