@@ -252,15 +252,11 @@ class GuildSession:
             # Interrupt any ongoing playback before starting recording
             await self._interrupt_ongoing_playback()
 
-            # Enable VAD for the upcoming recording session.
-            if self._audio_sink:
-                self._audio_sink.enable_vad(True)
-
-            # Immediately transition to RECORDING state to capture all audio.
+            # Transition to RECORDING first so the new session ID is bound into VAD.
             await self.bot_state.start_recording(user, RecordingMethod.WakeWord)
-            # SESSION ID SYNC: Update sink session ID after new recording starts
             if self._audio_sink:
                 self._audio_sink.update_session_id()
+                self._audio_sink.enable_vad(True)
             self._start_recording_timer()
 
             # Play the cue to signal to the user that recording has started
@@ -457,7 +453,6 @@ class GuildSession:
             initial_consented_users=consented_users,
             on_wake_word_detected=self.on_wake_word_detected,
             on_vad_speech_end=self.on_vad_speech_end,
-            action_lock=self._action_lock,
         )
         self.voice_connection.start_listening(self._audio_sink)
         logger.info("Initialized ManualControlSink for voice processing")

@@ -87,7 +87,6 @@ class Config:
 
     # Audio playback and processing constants
     AUDIO_PLAYBACK_QUEUE_SIZE: int = 1000  # Max audio chunks in playback queue
-    AUDIO_LOG_SAMPLING_RATE: int = 100  # Log ~1% of frames (1 in 100)
     FFMPEG_PROCESS_CLEANUP_TIMEOUT: float = 2.0  # Seconds to wait for FFmpeg cleanup
 
     # --- Wake Word & VAD Settings ---
