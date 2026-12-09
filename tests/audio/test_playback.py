@@ -1,10 +1,13 @@
 import asyncio
-from unittest.mock import MagicMock
+import os
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import discord
+from discord.ext import voice_recv
 
-from src.audio.playback import AudioPlaybackManager
+from src.audio.playback import AudioPlaybackManager, _PlaybackStream, _TrackedAudioSource
+from src.config.config import Config
 
 
 @pytest.fixture
@@ -31,22 +34,6 @@ def test_audio_playback_manager_initialization(
     assert not audio_playback_manager._playback_control_event.is_set()
     assert audio_playback_manager._current_response_format is None
     assert len(audio_playback_manager._eos_queued_for_streams) == 0
-
-
-def test_get_current_playing_response_id(audio_playback_manager: AudioPlaybackManager):
-    """Tests that the correct response ID is extracted from the stream ID."""
-    audio_playback_manager._current_stream_id = "response123-item456"
-
-    response_id = audio_playback_manager.get_current_playing_response_id()
-
-    assert response_id == "response123"
-
-    # Test None case
-    audio_playback_manager._current_stream_id = None
-
-    response_id = audio_playback_manager.get_current_playing_response_id()
-
-    assert response_id is None
 
 
 @pytest.mark.asyncio
@@ -157,3 +144,85 @@ async def test_end_audio_stream_idempotent(
     await audio_playback_manager.audio_chunk_queue.get()
     assert audio_playback_manager.audio_chunk_queue.empty()
     assert stream_id in audio_playback_manager._eos_queued_for_streams
+
+
+@pytest.mark.asyncio
+async def test_force_terminate_uses_active_playback_stream(
+    audio_playback_manager: AudioPlaybackManager,
+):
+    """Force termination operates directly on _active_playback_stream without frame inspection."""
+    raw_source = MagicMock()
+    raw_source._process = MagicMock()
+    stream = _PlaybackStream(
+        stream_id="stuck-stream",
+        ffmpeg_audio_source=_TrackedAudioSource(raw_source),
+        pipe_write_fd=-1,
+        write_fd_claimed=True,
+    )
+    audio_playback_manager._active_playback_stream = stream
+
+    audio_playback_manager._force_terminate_ffmpeg_process()
+
+    raw_source._process.terminate.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_closes_unclaimed_write_pipe_fd(
+    audio_playback_manager: AudioPlaybackManager,
+):
+    """If a stream is cleaned up before its feeder opens pipe_write_fd, the FD is still closed."""
+    r_fd, w_fd = os.pipe()
+    try:
+        raw_source = MagicMock()
+        stream = _PlaybackStream(
+            stream_id="early-cancel",
+            ffmpeg_audio_source=_TrackedAudioSource(raw_source),
+            pipe_write_fd=w_fd,
+        )
+        audio_playback_manager._active_playback_stream = stream
+
+        await audio_playback_manager._cleanup_playback_stream(stream)
+
+        assert audio_playback_manager._active_playback_stream is None
+        with pytest.raises(OSError):
+            os.fstat(w_fd)
+    finally:
+        os.close(r_fd)
+
+
+@pytest.mark.asyncio
+async def test_play_cue_skips_disconnected_voice_client_and_generates_unique_ids(
+    audio_playback_manager: AudioPlaybackManager, mock_guild: MagicMock
+):
+    """play_cue ignores disconnected clients and gives rapid cues distinct stream IDs."""
+    disconnected_vc = MagicMock(spec=voice_recv.VoiceRecvClient)
+    disconnected_vc.is_connected.return_value = False
+    mock_guild.voice_client = disconnected_vc
+
+    with patch("src.audio.playback.load_audio_file", new_callable=AsyncMock) as mock_load:
+        await audio_playback_manager.play_cue("start_recording")
+        mock_load.assert_not_called()
+
+    connected_vc = MagicMock(spec=voice_recv.VoiceRecvClient)
+    connected_vc.is_connected.return_value = True
+    mock_guild.voice_client = connected_vc
+    fake_fmt = MagicMock(sample_rate=48000, channels=2)
+
+    with (
+        patch.object(Config, "AUDIO_CUE_START_RECORDING", MagicMock(exists=lambda: True)),
+        patch(
+            "src.audio.playback.load_audio_file",
+            new_callable=AsyncMock,
+            return_value=(b"\x00\x01", fake_fmt),
+        ),
+    ):
+        await audio_playback_manager.play_cue("start_recording")
+        await audio_playback_manager.play_cue("start_recording")
+
+    items = []
+    while not audio_playback_manager.audio_chunk_queue.empty():
+        items.append(audio_playback_manager.audio_chunk_queue.get_nowait())
+
+    stream_ids = [sid for sid, data in items if data is None]
+    assert len(stream_ids) == 2
+    assert stream_ids[0] != stream_ids[1]

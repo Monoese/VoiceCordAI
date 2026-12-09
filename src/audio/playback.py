@@ -53,9 +53,14 @@ class _PlaybackStream:
 
     stream_id: str
     ffmpeg_audio_source: _TrackedAudioSource
-    pipe_read_fd: int
     pipe_write_fd: int
+    write_fd_claimed: bool = False
     feeder_task: Optional[asyncio.Task] = field(default=None, repr=False)
+
+
+def _write_and_flush(writer_fp, data: bytes) -> None:
+    writer_fp.write(data)
+    writer_fp.flush()
 
 
 class AudioPlaybackManager:
@@ -81,6 +86,7 @@ class AudioPlaybackManager:
         self._active_playback_stream: Optional[_PlaybackStream] = None
         self._stream_played_ms: dict[str, int] = {}
         self._stream_played_order: deque[str] = deque()
+        self._cue_counter: int = 0
         logger.debug(f"AudioPlaybackManager initialized for guild {self.guild.id}.")
 
     def start(self) -> None:
@@ -91,21 +97,15 @@ class AudioPlaybackManager:
 
     async def stop(self) -> None:
         """Stops all background tasks gracefully."""
-        if self._monitor_task and not self._monitor_task.done():
-            self._monitor_task.cancel()
         if self._manager_task and not self._manager_task.done():
             self._manager_task.cancel()
             try:
                 await self._manager_task
             except asyncio.CancelledError:
                 pass  # Expected
+        else:
+            await self._stop_monitor_task()
         logger.info(f"AudioPlaybackManager stopped for guild {self.guild.id}.")
-
-    def get_current_playing_response_id(self) -> Optional[str]:
-        """Returns the base identifier of the current target/playing stream ID."""
-        if self._current_stream_id:
-            return self._current_stream_id.split("-", 1)[0]
-        return None
 
     def _record_stream_played_ms(self, stream_id: str, played_ms: int) -> None:
         """Persists the final AudioSource.read()-tracked duration for a stream."""
@@ -123,23 +123,39 @@ class AudioPlaybackManager:
             return active.ffmpeg_audio_source.played_ms
         return self._stream_played_ms.get(stream_id)
 
-    def _drain_stream_chunks(self, stream_id: str) -> int:
+    def _drain_stream_chunks(self, stream_id: str) -> None:
         """Removes queued chunks for `stream_id` while preserving chunks for other streams."""
         preserved: list[Tuple[str, Optional[bytes]]] = []
-        dropped = 0
         while not self.audio_chunk_queue.empty():
             try:
                 queued_id, chunk = self.audio_chunk_queue.get_nowait()
                 self.audio_chunk_queue.task_done()
             except asyncio.QueueEmpty:
                 break
-            if queued_id == stream_id:
-                dropped += 1
-            else:
+            if queued_id != stream_id:
                 preserved.append((queued_id, chunk))
         for item in preserved:
             self.audio_chunk_queue.put_nowait(item)
-        return dropped
+
+    async def _stop_monitor_task(self) -> None:
+        """Cancels the active playback monitor task and force-terminates FFmpeg on timeout."""
+        task = self._monitor_task
+        if not task or task.done():
+            return
+        task.cancel()
+        try:
+            await asyncio.wait_for(
+                task,
+                timeout=Config.FFMPEG_PROCESS_CLEANUP_TIMEOUT,
+            )
+        except asyncio.CancelledError:
+            pass
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"Guild {self.guild.id}: Monitor task cleanup timed out after "
+                f"{Config.FFMPEG_PROCESS_CLEANUP_TIMEOUT}s. Attempting force termination."
+            )
+            self._force_terminate_ffmpeg_process()
 
     async def clear_stream_playback(
         self, stream_id: Optional[str] = None
@@ -169,16 +185,7 @@ class AudioPlaybackManager:
             and self._monitor_task
             and not self._monitor_task.done()
         ):
-            self._monitor_task.cancel()
-            try:
-                await asyncio.wait_for(
-                    self._monitor_task,
-                    timeout=Config.FFMPEG_PROCESS_CLEANUP_TIMEOUT,
-                )
-            except asyncio.CancelledError:
-                pass
-            except asyncio.TimeoutError:
-                await self._force_terminate_ffmpeg_process(self._monitor_task)
+            await self._stop_monitor_task()
             played_ms = self.get_stream_played_ms(target_id)
 
         return played_ms
@@ -191,22 +198,27 @@ class AudioPlaybackManager:
         play a cue, ensuring it doesn't conflict with ongoing AI responses.
 
         Args:
-            cue_name: The name of the cue ("start_recording" or "end_recording").
+            cue_name: The name of the cue (currently "start_recording").
         """
-        if not self.guild.voice_client:
+        voice_client = self.guild.voice_client
+        if not (
+            isinstance(voice_client, voice_recv.VoiceRecvClient)
+            and voice_client.is_connected()
+        ):
             return
 
-        cue_path = None
-        if cue_name == "start_recording":
-            cue_path = Config.AUDIO_CUE_START_RECORDING
-        elif cue_name == "end_recording":
-            cue_path = Config.AUDIO_CUE_END_RECORDING
+        cue_path = (
+            Config.AUDIO_CUE_START_RECORDING
+            if cue_name == "start_recording"
+            else None
+        )
 
         if not cue_path or not cue_path.exists():
             logger.error(f"Audio cue '{cue_name}' not found at path: {cue_path}")
             return
 
-        cue_stream_id = f"cue_{cue_name}_{int(asyncio.get_running_loop().time())}"
+        self._cue_counter += 1
+        cue_stream_id = f"cue_{cue_name}_{self._cue_counter}"
         stream_started = False
         try:
             # Load audio file using unified processing framework
@@ -266,17 +278,27 @@ class AudioPlaybackManager:
         """Prepares OS pipes and tracked FFmpegPCMAudio source for a new playback stream."""
         r_pipe, w_pipe = os.pipe()
         rate, channels = self._current_response_format or (24000, 1)
-        raw_source = FFmpegPCMAudio(
-            os.fdopen(r_pipe, "rb"),
-            pipe=True,
-            before_options=f"-f {Config.FFMPEG_PCM_FORMAT} -ar {rate} -ac {channels}",
-            options=f"-ar {Config.DISCORD_AUDIO_FRAME_RATE} -ac {Config.DISCORD_AUDIO_CHANNELS}",
-        )
+        read_fp = None
+        try:
+            read_fp = os.fdopen(r_pipe, "rb")
+            raw_source = FFmpegPCMAudio(
+                read_fp,
+                pipe=True,
+                before_options=f"-f {Config.FFMPEG_PCM_FORMAT} -ar {rate} -ac {channels}",
+                options=f"-ar {Config.DISCORD_AUDIO_FRAME_RATE} -ac {Config.DISCORD_AUDIO_CHANNELS}",
+            )
+        except Exception:
+            if read_fp is not None:
+                read_fp.close()
+            else:
+                os.close(r_pipe)
+            os.close(w_pipe)
+            raise
+
         audio_source = _TrackedAudioSource(raw_source)
         return _PlaybackStream(
             stream_id=stream_id,
             ffmpeg_audio_source=audio_source,
-            pipe_read_fd=r_pipe,
             pipe_write_fd=w_pipe,
         )
 
@@ -285,17 +307,17 @@ class AudioPlaybackManager:
         writer_fp = None
         loop = asyncio.get_running_loop()
         try:
+            stream.write_fd_claimed = True
             try:
                 writer_fp = os.fdopen(stream.pipe_write_fd, "wb")
             except OSError as e:
                 logger.error(
                     f"Failed to open pipe writer for stream '{stream.stream_id}': {e}"
                 )
-                # Close the raw file descriptor to prevent leak
                 try:
                     os.close(stream.pipe_write_fd)
                 except OSError:
-                    pass  # Already closed or invalid
+                    pass
                 return
 
             while True:
@@ -305,8 +327,9 @@ class AudioPlaybackManager:
                         continue
                     if item_data is None:
                         break
-                    await loop.run_in_executor(None, writer_fp.write, item_data)
-                    await loop.run_in_executor(None, writer_fp.flush)
+                    await loop.run_in_executor(
+                        None, _write_and_flush, writer_fp, item_data
+                    )
                 finally:
                     self.audio_chunk_queue.task_done()
         except asyncio.CancelledError:
@@ -326,23 +349,31 @@ class AudioPlaybackManager:
 
     async def _cleanup_playback_stream(self, stream: _PlaybackStream) -> None:
         """Safely cleans up all resources for a given _PlaybackStream instance."""
-        self._record_stream_played_ms(
-            stream.stream_id, stream.ffmpeg_audio_source.played_ms
-        )
-        if self._active_playback_stream is stream:
-            self._active_playback_stream = None
-        if stream.feeder_task and not stream.feeder_task.done():
-            stream.feeder_task.cancel()
-            try:
-                await stream.feeder_task
-            except asyncio.CancelledError:
-                pass
-        stream.ffmpeg_audio_source.cleanup()
-        if self._current_stream_id == stream.stream_id:
-            self._current_stream_id = None
-            self._current_response_format = None
-        self._eos_queued_for_streams.discard(stream.stream_id)
-        logger.debug(f"Cleaned up resources for stream '{stream.stream_id}'.")
+        try:
+            self._record_stream_played_ms(
+                stream.stream_id, stream.ffmpeg_audio_source.played_ms
+            )
+            if stream.feeder_task and not stream.feeder_task.done():
+                stream.feeder_task.cancel()
+                try:
+                    await stream.feeder_task
+                except asyncio.CancelledError:
+                    pass
+            if not stream.write_fd_claimed:
+                stream.write_fd_claimed = True
+                try:
+                    os.close(stream.pipe_write_fd)
+                except OSError:
+                    pass
+            stream.ffmpeg_audio_source.cleanup()
+        finally:
+            if self._active_playback_stream is stream:
+                self._active_playback_stream = None
+            if self._current_stream_id == stream.stream_id:
+                self._current_stream_id = None
+                self._current_response_format = None
+            self._eos_queued_for_streams.discard(stream.stream_id)
+            logger.debug(f"Cleaned up resources for stream '{stream.stream_id}'.")
 
     async def _monitor_playback(
         self, stream: _PlaybackStream, voice_client: voice_recv.VoiceRecvClient
@@ -372,38 +403,21 @@ class AudioPlaybackManager:
                 f"Finished playback for stream '{stream.stream_id}' in guild {self.guild.id}."
             )
 
-    async def _force_terminate_ffmpeg_process(self, monitor_task: asyncio.Task) -> None:
-        """Force terminate FFmpeg process if monitor task is stuck."""
+    def _force_terminate_ffmpeg_process(
+        self, stream: Optional[_PlaybackStream] = None
+    ) -> None:
+        """Force terminate the active FFmpeg process if monitor cleanup times out."""
+        target = stream or self._active_playback_stream
+        if not target:
+            return
+        process = target.ffmpeg_audio_source._process
+        if not process:
+            return
         try:
-            # Try to extract the stream from the task's context if possible
-            # This is a best-effort approach since the task structure may vary
-            if hasattr(monitor_task, "_coro") and hasattr(
-                monitor_task._coro, "cr_frame"
-            ):
-                # Get local variables from the coroutine frame
-                frame_locals = (
-                    monitor_task._coro.cr_frame.f_locals
-                    if monitor_task._coro.cr_frame
-                    else {}
-                )
-                stream = frame_locals.get("stream")
-
-                if stream and hasattr(stream, "ffmpeg_audio_source"):
-                    # Try to access the underlying process
-                    ffmpeg_source = stream.ffmpeg_audio_source
-                    if hasattr(ffmpeg_source, "_process") and ffmpeg_source._process:
-                        try:
-                            ffmpeg_source._process.terminate()
-                            logger.warning(
-                                f"Force terminated FFmpeg process for guild {self.guild.id}"
-                            )
-                        except Exception as e:
-                            logger.error(
-                                f"Failed to force terminate FFmpeg process: {e}"
-                            )
-
+            process.terminate()
+            logger.warning(f"Force terminated FFmpeg process for guild {self.guild.id}")
         except Exception as e:
-            logger.error(f"Error attempting to force terminate FFmpeg process: {e}")
+            logger.error(f"Failed to force terminate FFmpeg process: {e}")
 
     async def _manager_loop(self) -> None:
         """Main loop that manages starting and stopping playback monitors."""
@@ -419,29 +433,7 @@ class AudioPlaybackManager:
                 )
                 self._playback_control_event.clear()
 
-                if self._monitor_task and not self._monitor_task.done():
-                    self._monitor_task.cancel()
-                    try:
-                        # Wait for actual task completion with timeout
-                        await asyncio.wait_for(
-                            self._monitor_task,
-                            timeout=Config.FFMPEG_PROCESS_CLEANUP_TIMEOUT,
-                        )
-                        logger.debug(
-                            f"Manager loop for guild {self.guild.id}: Monitor task cleaned up successfully"
-                        )
-                    except asyncio.TimeoutError:
-                        logger.warning(
-                            f"Manager loop for guild {self.guild.id}: Monitor task cleanup timed out after {Config.FFMPEG_PROCESS_CLEANUP_TIMEOUT}s. "
-                            "This may indicate a stuck FFmpeg process or network issue. Attempting force termination."
-                        )
-                        # Force terminate any stuck FFmpeg process
-                        await self._force_terminate_ffmpeg_process(self._monitor_task)
-                    except asyncio.CancelledError:
-                        # This is expected when the task is successfully cancelled
-                        logger.debug(
-                            f"Manager loop for guild {self.guild.id}: Monitor task cancelled successfully"
-                        )
+                await self._stop_monitor_task()
 
                 voice_client = self.guild.voice_client
                 if (
@@ -455,6 +447,7 @@ class AudioPlaybackManager:
                     new_stream = self._prepare_new_playback_stream(
                         self._current_stream_id
                     )
+                    self._active_playback_stream = new_stream
                     self._monitor_task = asyncio.create_task(
                         self._monitor_playback(new_stream, voice_client)
                     )
@@ -474,25 +467,5 @@ class AudioPlaybackManager:
                 exc_info=True,
             )
         finally:
-            if self._monitor_task and not self._monitor_task.done():
-                self._monitor_task.cancel()
-                try:
-                    # Ensure cleanup completes before exiting
-                    await asyncio.wait_for(
-                        self._monitor_task,
-                        timeout=Config.FFMPEG_PROCESS_CLEANUP_TIMEOUT,
-                    )
-                    logger.debug(
-                        f"Manager loop for guild {self.guild.id}: Final monitor task cleanup successful"
-                    )
-                except asyncio.TimeoutError:
-                    logger.error(
-                        f"Manager loop for guild {self.guild.id}: Monitor task failed to cleanup within {Config.FFMPEG_PROCESS_CLEANUP_TIMEOUT}s timeout. "
-                        "Resources may leak. Attempting force termination."
-                    )
-                    # Force terminate any stuck FFmpeg process in final cleanup
-                    await self._force_terminate_ffmpeg_process(self._monitor_task)
-                except asyncio.CancelledError:
-                    # Expected behavior
-                    pass
+            await self._stop_monitor_task()
             logger.info(f"Manager loop for guild {self.guild.id} exited.")
