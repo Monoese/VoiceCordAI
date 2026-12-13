@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, ByteString, Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import audioop
 from pydub import AudioSegment
@@ -228,7 +228,7 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
         try:
             # Handle formats that are already correct
             if source_format == target_format:
-                logger.debug(f"No conversion needed: {source_format}")
+                logger.debug("No conversion needed: %s", source_format)
                 return audio_data
 
             processed_audio = audio_data
@@ -239,11 +239,13 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
                     processed_audio = audioop.tomono(
                         processed_audio,
                         source_format.sample_width,
-                        1,
-                        1,  # Equal weight for both channels
+                        0.5,
+                        0.5,
                     )
                     logger.debug(
-                        f"Converted stereo to mono: {len(audio_data)} -> {len(processed_audio)} bytes"
+                        "Converted stereo to mono: %d -> %d bytes",
+                        len(audio_data),
+                        len(processed_audio),
                     )
                 else:
                     raise AudioProcessingError(
@@ -271,8 +273,12 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
 
                 processed_audio = resampled_audio
                 logger.debug(
-                    f"Resampled {source_format.sample_rate}Hz -> {target_format.sample_rate}Hz: "
-                    f"{len(audio_data)} -> {len(processed_audio)} bytes [state_key: {state_key}]"
+                    "Resampled %dHz -> %dHz: %d -> %d bytes [state_key: %s]",
+                    source_format.sample_rate,
+                    target_format.sample_rate,
+                    len(audio_data),
+                    len(processed_audio),
+                    state_key,
                 )
 
             # Update processing statistics
@@ -598,9 +604,12 @@ async def load_audio_file(file_path: Union[Path, str]) -> Tuple[bytes, AudioForm
         loop = asyncio.get_running_loop()
 
         def _load_file():
-            audio_segment = AudioSegment.from_file(str(file_path))
-            buffer = io.BytesIO()
-            audio_segment.export(buffer, format="raw")
+            # Preserve pydub's native WAV decoder when passing a file handle.
+            wav = Path(file_path).suffix.lower() == ".wav"
+            with open(file_path, "rb") as audio_file:
+                audio_segment = AudioSegment.from_file(
+                    audio_file, format="wav" if wav else None
+                )
 
             format_info = AudioFormat(
                 sample_rate=audio_segment.frame_rate,
@@ -608,7 +617,7 @@ async def load_audio_file(file_path: Union[Path, str]) -> Tuple[bytes, AudioForm
                 sample_width=audio_segment.sample_width,
             )
 
-            return buffer.getvalue(), format_info
+            return audio_segment.raw_data, format_info
 
         pcm_data, format_info = await loop.run_in_executor(None, _load_file)
         logger.debug(
@@ -621,7 +630,7 @@ async def load_audio_file(file_path: Union[Path, str]) -> Tuple[bytes, AudioForm
         raise AudioProcessingError(f"Audio file loading failed: {e}") from e
 
 
-def encode_pcm_to_base64(pcm_data: ByteString) -> str:
+def encode_pcm_to_base64(pcm_data: bytes | bytearray | memoryview) -> str:
     """
     Encode PCM audio data to base64 string for transmission.
 
