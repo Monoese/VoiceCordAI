@@ -50,6 +50,7 @@ from src.ai_services.providers.openai.config import (
 )
 from src.ai_services.providers.openai.connection import validate_session_updated
 from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
+from src.ai_services.interface import TurnSendResult
 from src.exceptions import AIConnectionError
 
 # --- Helpers & Fakes ---
@@ -310,9 +311,9 @@ def build_manager(
     return manager, pm
 
 
-async def wait_until(predicate, timeout: float = 1.5, interval: float = 0.01) -> None:
+async def wait_until(predicate, limit_s: float = 1.5, interval: float = 0.01) -> None:
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
+    deadline = loop.time() + limit_s
     while loop.time() < deadline:
         if predicate():
             return
@@ -1216,11 +1217,11 @@ class TestOpenAICancellationContract:
         assert await manager.connect(AsyncMock(), AsyncMock()) is True
 
         # Turn 1 submitted and cancelled before server EVER emits response.created
-        assert await manager.send_audio_turn(b"\x01\x02" * 100) is True
+        assert await manager.send_audio_turn(b"\x01\x02" * 100) is TurnSendResult.SENT
         assert await manager.cancel_ongoing_response() is True
 
         # Turn 2 submitted; server NEVER emitted response.created for Turn 1, only for Turn 2
-        assert await manager.send_audio_turn(b"\x03\x04" * 100) is True
+        assert await manager.send_audio_turn(b"\x03\x04" * 100) is TurnSendResult.SENT
         turn2_id = [
             payload["metadata"]["voicecord_turn_id"]
             for name, payload in socket.call_log
@@ -1271,7 +1272,7 @@ class TestOpenAICancellationContract:
         assert [c.args[0] for c in pm.add_audio_chunk.await_args_list] == [reply_pcm]
 
         # Also verify server error rejecting a response.create clears in-flight state
-        assert await manager.send_audio_turn(b"\x05\x06" * 100) is True
+        assert await manager.send_audio_turn(b"\x05\x06" * 100) is TurnSendResult.SENT
         assert manager._event_handler_adapter.has_in_flight_response()
         await socket.push(
             make_error_event(
@@ -1313,7 +1314,7 @@ class TestOpenAICancellationContract:
 
         # Multi-chunk turn fails on chunk 2 -> must clear residue and NOT commit
         large_pcm = b"\xaa\xbb" * (OPENAI_MAX_AUDIO_CHUNK_BYTES // 2 + 500)
-        assert await manager.send_audio_turn(large_pcm) is False
+        assert await manager.send_audio_turn(large_pcm) is TurnSendResult.FAILED
 
         ops = [name for name, _ in socket.call_log]
         assert ops == [
@@ -1324,7 +1325,7 @@ class TestOpenAICancellationContract:
 
         # Next turn succeeds cleanly without residue
         small_pcm = b"\x11\x22" * 100
-        assert await manager.send_audio_turn(small_pcm) is True
+        assert await manager.send_audio_turn(small_pcm) is TurnSendResult.SENT
         assert [name for name, _ in socket.call_log][3:] == [
             "input_audio_buffer.append",
             "input_audio_buffer.commit",
@@ -1332,3 +1333,84 @@ class TestOpenAICancellationContract:
         ]
 
         await manager.disconnect()
+
+
+class TestOpenAITurnAbort:
+    @pytest.mark.asyncio
+    async def test_abort_before_any_write_keeps_socket_healthy(self):
+        socket = FakeRealtimeSocket(auto_events_on_update=[make_session_updated_event()])
+        manager, _ = build_manager(FakeAsyncOpenAI([socket]))
+        assert await manager.connect(AsyncMock(), AsyncMock()) is True
+
+        result = await manager.send_audio_turn(b"\x01\x02" * 100, should_abort=lambda: True)
+
+        assert result is TurnSendResult.ABORTED and not result
+        assert [name for name, _ in socket.call_log] == ["session.update"]
+        assert manager.is_connected()
+        await manager.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_revoke_mid_upload_stops_chunks_and_quarantines_socket(self):
+        first = FakeRealtimeSocket(auto_events_on_update=[make_session_updated_event()])
+        second = FakeRealtimeSocket(auto_events_on_update=[make_session_updated_event()])
+        client = FakeAsyncOpenAI([first, second])
+        manager, _ = build_manager(client)
+        on_connect, on_disconnect = AsyncMock(), AsyncMock()
+        assert await manager.connect(on_connect, on_disconnect) is True
+        appended = 0
+        original_append = first.input_audio_buffer.append
+
+        async def append(*, audio, event_id=None):
+            nonlocal appended
+            appended += 1
+            await original_append(audio=audio)
+
+        first.input_audio_buffer = SimpleNamespace(
+            append=append,
+            commit=first._audio_commit,
+            clear=first._audio_clear,
+        )
+        pcm = b"\xaa\xbb" * (OPENAI_MAX_AUDIO_CHUNK_BYTES + 10)
+
+        result = await manager.send_audio_turn(pcm, should_abort=lambda: appended >= 1)
+
+        assert result is TurnSendResult.ABORTED
+        ops = [name for name, _ in first.call_log]
+        assert ops == ["session.update", "input_audio_buffer.append"]
+        await wait_until(lambda: len(client.connect_calls) == 2 and manager.is_connected())
+        on_disconnect.assert_awaited_once()
+        assert not manager._input_buffer_dirty
+        assert await manager.send_audio_turn(b"\x01\x02" * 10) is TurnSendResult.SENT
+        assert [name for name, _ in second.call_log] == [
+            "session.update",
+            "input_audio_buffer.append",
+            "input_audio_buffer.commit",
+            "response.create",
+        ]
+        await manager.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_revoke_after_commit_never_requests_response(self):
+        first = FakeRealtimeSocket(auto_events_on_update=[make_session_updated_event()])
+        second = FakeRealtimeSocket(auto_events_on_update=[make_session_updated_event()])
+        client = FakeAsyncOpenAI([first, second])
+        manager, _ = build_manager(client)
+        assert await manager.connect(AsyncMock(), AsyncMock()) is True
+
+        result = await manager.send_audio_turn(
+            b"\x01\x02" * 100,
+            should_abort=lambda: any(n == "input_audio_buffer.commit" for n, _ in first.call_log),
+        )
+
+        assert result is TurnSendResult.ABORTED
+        assert "response.create" not in [name for name, _ in first.call_log]
+        await wait_until(lambda: len(client.connect_calls) == 2 and manager.is_connected())
+        await manager.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_aclose_closes_openai_client(self):
+        client = FakeAsyncOpenAI([])
+        client.close = AsyncMock()
+        manager, _ = build_manager(client)
+        await manager.aclose()
+        client.close.assert_awaited_once()

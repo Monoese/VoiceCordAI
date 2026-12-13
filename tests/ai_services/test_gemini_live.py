@@ -21,6 +21,7 @@ from src.ai_services.providers.gemini.config import (
     GEMINI_REALTIME_MODEL_NAME,
     GEMINI_SERVICE_CONFIG,
 )
+from src.ai_services.interface import TurnSendResult
 from src.ai_services.providers.gemini.manager import GeminiRealtimeManager
 
 _TURN_END = object()
@@ -129,9 +130,9 @@ def make_gemini_service_config(**overrides: Any) -> dict[str, Any]:
     return cfg
 
 
-async def wait_until(predicate, timeout: float = 1.5, interval: float = 0.01) -> None:
+async def wait_until(predicate, limit_s: float = 1.5, interval: float = 0.01) -> None:
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
+    deadline = loop.time() + limit_s
     while loop.time() < deadline:
         if predicate():
             return
@@ -207,7 +208,7 @@ class TestGeminiLiveTurnContract:
 
         # Send > 1 bounded chunk (16 kHz mono 16-bit PCM)
         input_pcm = b"\x11\x22" * (GEMINI_MAX_AUDIO_CHUNK_BYTES // 2 + 200)
-        assert await manager.send_audio_turn(input_pcm) is True
+        assert await manager.send_audio_turn(input_pcm) is TurnSendResult.SENT
 
         # Verify strict order: activity_start -> bounded audio=Blob -> activity_end
         assert len(session.sent_inputs) == 4
@@ -429,7 +430,7 @@ class TestGeminiLiveTurnContract:
         assert await manager.connect(AsyncMock(), AsyncMock()) is True
 
         # Turn 1 submitted and immediately cancelled locally before any server_content arrives
-        assert await manager.send_audio_turn(b"\x01\x02" * 100) is True
+        assert await manager.send_audio_turn(b"\x01\x02" * 100) is TurnSendResult.SENT
         assert await manager.cancel_ongoing_response() is True
 
         # Metadata-only message (usage_metadata with server_content=None) arrives first
@@ -471,11 +472,11 @@ class TestGeminiLiveTurnContract:
         assert await manager.connect(AsyncMock(), AsyncMock()) is True
 
         # Turn 1 submitted and cancelled locally; server NEVER emits anything for Turn 1
-        assert await manager.send_audio_turn(b"\x01\x02" * 100) is True
+        assert await manager.send_audio_turn(b"\x01\x02" * 100) is TurnSendResult.SENT
         assert await manager.cancel_ongoing_response() is True
 
         # Turn 2 committed -> advances pending state so Turn 2 reply plays cleanly
-        assert await manager.send_audio_turn(b"\x03\x04" * 100) is True
+        assert await manager.send_audio_turn(b"\x03\x04" * 100) is TurnSendResult.SENT
         turn2_pcm = b"\x44\x55" * 32
         await session.push_turn([make_audio_message(turn2_pcm, turn_complete=True)])
 
@@ -483,3 +484,70 @@ class TestGeminiLiveTurnContract:
         assert [c.args[0] for c in pm.add_audio_chunk.await_args_list] == [turn2_pcm]
 
         await manager.disconnect()
+
+
+class TestGeminiTurnAbort:
+    def _manager(self, sessions):
+        fake_client = FakeGeminiClient(sessions)
+        with patch(
+            "src.ai_services.providers.gemini.manager.genai.Client",
+            return_value=fake_client,
+        ):
+            manager = GeminiRealtimeManager(make_playback_mock(), make_gemini_service_config())
+        return manager, fake_client
+
+    @pytest.mark.asyncio
+    async def test_abort_before_any_write_keeps_session_healthy(self):
+        session = FakeGeminiSession()
+        manager, _ = self._manager([session])
+        assert await manager.connect(AsyncMock(), AsyncMock()) is True
+
+        result = await manager.send_audio_turn(b"\x01\x02" * 100, should_abort=lambda: True)
+
+        assert result is TurnSendResult.ABORTED and not result
+        assert session.sent_inputs == []
+        assert manager.is_connected()
+        assert await manager.send_audio_turn(b"\x01\x02" * 100) is TurnSendResult.SENT
+        await manager.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_revoke_mid_upload_stops_chunks_and_quarantines_session(self):
+        first, second = FakeGeminiSession(), FakeGeminiSession()
+        manager, fake_client = self._manager([first, second])
+        on_connect, on_disconnect = AsyncMock(), AsyncMock()
+        assert await manager.connect(on_connect, on_disconnect) is True
+        revoked = False
+        original_send = first.send_realtime_input
+
+        async def send(**kwargs):
+            nonlocal revoked
+            await original_send(**kwargs)
+            if "audio" in kwargs:
+                revoked = True  # consent revoked right after the first chunk
+
+        first.send_realtime_input = send
+        pcm = b"\x11\x22" * (GEMINI_MAX_AUDIO_CHUNK_BYTES + 10)
+
+        result = await manager.send_audio_turn(pcm, should_abort=lambda: revoked)
+
+        assert result is TurnSendResult.ABORTED
+        assert [next(iter(c)) for c in first.sent_inputs] == ["activity_start", "audio"]
+        assert not any("activity_end" in c for c in first.sent_inputs)
+        await wait_until(lambda: len(fake_client.connect_calls) == 2 and manager.is_connected())
+        assert first.closed
+        on_disconnect.assert_awaited_once()
+        assert on_connect.await_count == 2
+        assert await manager.send_audio_turn(b"\x01\x02" * 10) is TurnSendResult.SENT
+        assert [next(iter(c)) for c in second.sent_inputs] == [
+            "activity_start",
+            "audio",
+            "activity_end",
+        ]
+        await manager.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_aclose_closes_async_client(self):
+        manager, fake_client = self._manager([])
+        fake_client.aio.aclose = AsyncMock()
+        await manager.aclose()
+        fake_client.aio.aclose.assert_awaited_once()

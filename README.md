@@ -46,6 +46,7 @@ You will also need a Discord bot and at least one AI API key.
         - `View Channels`
         - `Send Messages`
         - `Add Reactions`
+        - `Read Message History` (needed to keep the control reactions on the status message)
         - `Connect`
         - `Speak`
       - Make sure you have sufficient permission to invite bot to the server you want to use the bot within.
@@ -139,13 +140,17 @@ After using `/connect`, the bot posts a status message. Use reactions on that me
     - *Note: You can use a custom wake word by replacing the file in `assets/wakeword_models` with any model compatible with [openWakeWord](https://github.com/dscripka/openWakeWord).*
 
 **Other Controls:**
-- **Add 👂 Reaction:** Give or revoke consent for your voice to be recorded. You must grant consent to use the wake word feature.
+- **Add 👂 Reaction:** Give consent for the wake word to listen for your voice. You must grant consent to use the wake word feature.
+- **Remove 👂 Reaction:** Revoke consent. This takes effect immediately: wake-word detection for you stops, any wake-word recording of you is discarded, and an audio turn of yours that has not finished uploading is stopped before it is completed (a provider connection that already received part of it is reset so it is never answered). If your last turn was already sent, the reply to it is cancelled.
+  - *Consent boundary:* audio that already reached the AI provider before you revoked cannot be recalled from the provider; revocation only guarantees that nothing more is sent and that no reply to that turn is played. Push-to-talk is an explicit action and is not affected by the 👂 reaction.
+- Clearing the reactions on the status message revokes everyone's consent and stops a push-to-talk recording; the bot then re-adds its reactions. Deleting the status message ends the session.
 
 ## Troubleshooting
 
 - **The bot ignores your commands:** check that "Message Content Intent" is enabled in the Discord Developer Portal and that you're using the right prefix.
 - **No sound or audio errors:** make sure FFmpeg is installed and on your `PATH` (not needed with Docker).
-- **"API key is missing" error when you only have a Gemini key:** set `AI_SERVICE_PROVIDER=gemini` in `.env`, or switch with `/set gemini`.
+- **"API key is missing" or connect fails when you only have a Gemini key:** set `AI_SERVICE_PROVIDER=gemini` in `.env` and restart the bot. `/set gemini` only works inside an active session, which `/connect` cannot start while the default provider (OpenAI) has no key.
+- **Reactions do nothing:** make sure the bot has `Add Reactions` and `Read Message History` in that channel.
 
 ## Acknowledgments
 

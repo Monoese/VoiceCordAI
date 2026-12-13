@@ -24,7 +24,7 @@ from src.audio.playback import (
 from src.audio.sinks import _build_wake_word_model_kwargs
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.session.guild_session import GuildSession
-from src.bot.state import BotState, BotStateEnum
+from src.bot.state import BotState, BotStateEnum, RecordingMethod
 from src.config.config import Config
 from src.exceptions import AIConnectionError
 
@@ -396,3 +396,95 @@ class TestPlaybackFrameTrackingAndWakeWordSmoke:
         pred2 = m2.predict(silence_frame)
         assert Config.WAKE_WORD_MODEL_PATH.stem in pred1
         assert Config.WAKE_WORD_MODEL_PATH.stem in pred2
+
+
+@pytest.mark.asyncio
+async def test_switch_with_stale_callback_and_same_provider():
+    old, new = FakeProviderManager(initially_connected=True), FakeProviderManager()
+    factories = {"gemini": (lambda **_: new, {})}
+    session = GuildSession(MagicMock(id=1), MagicMock(), factories)
+    session.voice_connection.is_connected = MagicMock(return_value=True)
+    coord = session.ai_coordinator
+    coord.active_ai_service_manager = old
+    await session.bot_state.set_active_ai_provider_name("openai")
+    await session.bot_state.set_state(BotStateEnum.STANDBY)
+    await session.bot_state.enter_connection_error_state()
+    ctx = AsyncMock()
+    _, stale = coord._guard_callbacks(old, session._on_ai_connect, session._on_ai_disconnect)
+    async with session._action_lock:
+        switch = asyncio.create_task(session.set_provider(ctx, "gemini"))
+        await asyncio.sleep(0)
+        callback = asyncio.create_task(stale())
+        await asyncio.sleep(0)
+    await asyncio.wait_for(asyncio.gather(switch, callback), 1)
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+    ctx.send.reset_mock()
+    await session.set_provider(ctx, "gemini")
+    ctx.send.assert_awaited_once()
+    await coord.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_during_candidate_connect():
+    from src.bot.cogs.voice_cog import VoiceCog
+    old, new = FakeProviderManager(initially_connected=True), FakeProviderManager()
+    factories = {"gemini": (lambda **_: new, {})}
+    ctx = MagicMock()
+    ctx.send = AsyncMock()
+    ctx.guild.voice_client = None
+    cog = VoiceCog(MagicMock(), factories)
+    session = cog._get_or_create_session(ctx.guild)
+    session.voice_connection.is_connected = MagicMock(return_value=True)
+    session.ai_coordinator.active_ai_service_manager = old
+    await session.bot_state.set_active_ai_provider_name("openai")
+    await session.bot_state.set_state(BotStateEnum.STANDBY)
+    started, release = asyncio.Event(), asyncio.Event()
+    async def connect(**kwargs):
+        started.set()
+        await release.wait()
+        new._connected = True
+        return True
+    new.connect = connect
+    switch = asyncio.create_task(cog.set_provider_command.callback(cog, ctx, "gemini"))
+    await asyncio.wait_for(started.wait(), 1)
+    disconnect = asyncio.create_task(cog.disconnect_command.callback(cog, ctx))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(switch, disconnect), 1)
+    assert session.ai_coordinator.active_ai_service_manager is None
+    assert not cog._sessions
+    old.disconnect.assert_awaited_once()
+    new.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_teardown_closes_provider_client_after_disconnect():
+    from src.ai_services.interface import IRealtimeAIServiceManager
+
+    manager = MagicMock(spec=IRealtimeAIServiceManager)
+    order = []
+    manager.disconnect.side_effect = lambda: order.append("disconnect")
+    manager.aclose.side_effect = lambda: order.append("aclose")
+    coord = AIServiceCoordinator(BotState(), MagicMock(), {}, guild_id=1)
+    coord.active_ai_service_manager = manager
+
+    await coord.shutdown()
+
+    manager.suppress_callbacks.assert_called_once()
+    assert order == ["disconnect", "aclose"]
+
+
+@pytest.mark.asyncio
+async def test_set_rejected_while_recording():
+    new = FakeProviderManager()
+    session = GuildSession(MagicMock(id=1), MagicMock(), {"gemini": (lambda **_: new, {})})
+    session.ai_coordinator.active_ai_service_manager = FakeProviderManager(initially_connected=True)
+    await session.bot_state.set_state(BotStateEnum.STANDBY)
+    await session.bot_state.start_recording(user_id=5, method=RecordingMethod.PushToTalk)
+    ctx = AsyncMock()
+
+    await session.set_provider(ctx, "gemini")
+
+    assert "Finish the current recording" in ctx.send.await_args.args[0]
+    assert new.on_connect_cb is None
+    assert session.bot_state.current_state == BotStateEnum.RECORDING

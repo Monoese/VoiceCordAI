@@ -256,7 +256,7 @@ class TestVoiceCogCommands:
         await voice_cog.set_provider_command.callback(voice_cog, mock_ctx, "openai")
 
         mock_ctx.send.assert_called_once_with(
-            "The bot is not currently in a session. Use the 'connect' command first."
+            "The bot is not currently in a session. Use `/connect` first."
         )
 
     @pytest.mark.asyncio
@@ -448,7 +448,7 @@ class TestVoiceCogEventHandlers:
 
         await voice_cog.on_voice_state_update(mock_member, before, after)
 
-        mock_session.handle_voice_connection_update.assert_called_once_with(True)
+        mock_session.handle_voice_connection_update.assert_called_once_with(None, after.channel.id)
 
     @pytest.mark.asyncio
     async def test_on_voice_state_update_with_session_disconnect(
@@ -465,98 +465,110 @@ class TestVoiceCogEventHandlers:
 
         await voice_cog.on_voice_state_update(mock_member, before, after)
 
-        mock_session.handle_voice_connection_update.assert_called_once_with(False)
+        mock_session.handle_voice_connection_update.assert_called_once_with(before.channel.id, None)
+
+    @staticmethod
+    def _payload(guild_id=789, user_id=1, emoji="👂", member=None):
+        return MagicMock(
+            guild_id=guild_id,
+            message_id=55,
+            channel_id=66,
+            user_id=user_id,
+            emoji=emoji,
+            member=member,
+        )
+
+    def test_legacy_reaction_listeners_removed(self, voice_cog):
+        """Only raw listeners exist, so a reaction is never dispatched twice."""
+        listeners = {name for name, _ in voice_cog.get_listeners()}
+        assert "on_reaction_add" not in listeners
+        assert "on_reaction_remove" not in listeners
+        assert {
+            "on_raw_reaction_add",
+            "on_raw_reaction_remove",
+            "on_raw_reaction_clear",
+            "on_raw_reaction_clear_emoji",
+            "on_raw_message_delete",
+            "on_raw_bulk_message_delete",
+            "on_guild_remove",
+        } <= listeners
 
     @pytest.mark.asyncio
-    async def test_on_reaction_add_no_guild(self, voice_cog):
-        """Test reaction add event with no guild."""
-        reaction = MagicMock(spec=discord.Reaction)
-        reaction.message.guild = None
-        user = MagicMock(spec=discord.User)
-
-        await voice_cog.on_reaction_add(reaction, user)
-
-        # Should do nothing
+    async def test_on_raw_reaction_no_guild_or_session(self, voice_cog):
+        await voice_cog.on_raw_reaction_add(self._payload(guild_id=None))
+        await voice_cog.on_raw_reaction_remove(self._payload(guild_id=999))
 
     @pytest.mark.asyncio
-    async def test_on_reaction_add_no_session(self, voice_cog):
-        """Test reaction add event with no session."""
-        reaction = MagicMock(spec=discord.Reaction)
-        reaction.message.guild = MagicMock(spec=discord.Guild)
-        reaction.message.guild.id = 789
-        user = MagicMock(spec=discord.User)
-
-        await voice_cog.on_reaction_add(reaction, user)
-
-        # Should do nothing - no session exists
-
-    @pytest.mark.asyncio
-    async def test_on_reaction_add_success(self, voice_cog):
-        """Test successful reaction add event."""
+    async def test_on_raw_reaction_add_and_remove_route_payload(self, voice_cog):
         mock_session = AsyncMock()
         voice_cog._sessions[789] = mock_session
+        payload = self._payload()
 
-        reaction = MagicMock(spec=discord.Reaction)
-        reaction.message.guild = MagicMock(spec=discord.Guild)
-        reaction.message.guild.id = 789
-        user = MagicMock(spec=discord.User)
+        await voice_cog.on_raw_reaction_add(payload)
+        await voice_cog.on_raw_reaction_remove(payload)
 
-        await voice_cog.on_reaction_add(reaction, user)
-
-        mock_session.handle_reaction_add.assert_called_once_with(reaction, user)
+        assert mock_session.interaction_handler.handle_raw_reaction.await_args_list == [
+            ((payload, True),),
+            ((payload, False),),
+        ]
 
     @pytest.mark.asyncio
-    async def test_on_reaction_add_state_transition_error(self, voice_cog):
-        """Test reaction add event when StateTransitionError occurs."""
+    async def test_on_raw_reaction_state_transition_error_ends_session(self, voice_cog):
         mock_session = AsyncMock()
-        mock_session.handle_reaction_add.side_effect = StateTransitionError(
-            "Test error"
+        mock_session.interaction_handler.handle_raw_reaction.side_effect = (
+            StateTransitionError("Test error")
         )
         voice_cog._sessions[789] = mock_session
 
-        reaction = MagicMock(spec=discord.Reaction)
-        reaction.message.guild = MagicMock(spec=discord.Guild)
-        reaction.message.guild.id = 789
-        user = MagicMock(spec=discord.User)
-
-        await voice_cog.on_reaction_add(reaction, user)
+        await voice_cog.on_raw_reaction_remove(self._payload())
 
         mock_session.cleanup.assert_called_once()
         assert 789 not in voice_cog._sessions
 
     @pytest.mark.asyncio
-    async def test_on_reaction_remove_success(self, voice_cog):
-        """Test successful reaction remove event."""
+    async def test_raw_clear_events_route_payload(self, voice_cog):
         mock_session = AsyncMock()
         voice_cog._sessions[789] = mock_session
+        payload = self._payload()
 
-        reaction = MagicMock(spec=discord.Reaction)
-        reaction.message.guild = MagicMock(spec=discord.Guild)
-        reaction.message.guild.id = 789
-        user = MagicMock(spec=discord.User)
+        await voice_cog.on_raw_reaction_clear(payload)
+        await voice_cog.on_raw_reaction_clear_emoji(payload)
 
-        await voice_cog.on_reaction_remove(reaction, user)
-
-        mock_session.handle_reaction_remove.assert_called_once_with(reaction, user)
+        mock_session.interaction_handler.handle_raw_reaction_clear.assert_awaited_once_with(payload)
+        mock_session.interaction_handler.handle_raw_reaction_clear_emoji.assert_awaited_once_with(payload)
 
     @pytest.mark.asyncio
-    async def test_on_reaction_remove_state_transition_error(self, voice_cog):
-        """Test reaction remove event when StateTransitionError occurs."""
+    async def test_status_message_delete_ends_session(self, voice_cog):
         mock_session = AsyncMock()
-        mock_session.handle_reaction_remove.side_effect = StateTransitionError(
-            "Test error"
-        )
+        mock_session.is_closed = False
+        mock_session.interaction_handler.handle_raw_message_delete.return_value = True
         voice_cog._sessions[789] = mock_session
+        channel = AsyncMock()
+        voice_cog.bot.get_channel = MagicMock(return_value=channel)
 
-        reaction = MagicMock(spec=discord.Reaction)
-        reaction.message.guild = MagicMock(spec=discord.Guild)
-        reaction.message.guild.id = 789
-        user = MagicMock(spec=discord.User)
+        await voice_cog.on_raw_message_delete(self._payload())
 
-        await voice_cog.on_reaction_remove(reaction, user)
-
-        mock_session.cleanup.assert_called_once()
+        mock_session.interaction_handler.handle_raw_message_delete.assert_awaited_once_with(789, {55})
+        mock_session.cleanup.assert_awaited_once()
         assert 789 not in voice_cog._sessions
+        channel.send.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_unrelated_or_closing_message_delete_is_ignored(self, voice_cog):
+        mock_session = AsyncMock()
+        mock_session.is_closed = False
+        mock_session.interaction_handler.handle_raw_message_delete.return_value = False
+        voice_cog._sessions[789] = mock_session
+        bulk = MagicMock(guild_id=789, channel_id=66, message_ids={1, 2})
+
+        await voice_cog.on_raw_bulk_message_delete(bulk)
+        mock_session.interaction_handler.handle_raw_message_delete.assert_awaited_once_with(789, {1, 2})
+
+        mock_session.is_closed = True
+        await voice_cog.on_raw_message_delete(self._payload())
+        assert mock_session.interaction_handler.handle_raw_message_delete.await_count == 1
+        mock_session.cleanup.assert_not_called()
+        assert 789 in voice_cog._sessions
 
 
 class TestVoiceCogConcurrency:
@@ -733,3 +745,54 @@ class TestVoiceCogAutoLeave:
 
         assert self.GUILD_ID in voice_cog._empty_channel_timers
         voice_cog._cancel_empty_channel_timer(self.GUILD_ID)
+
+
+    @pytest.mark.asyncio
+    async def test_cleanup_survives_member_join(self, voice_cog, guild):
+        session = AsyncMock()
+        voice_cog._sessions[guild.id] = session
+        self._set_channel(guild)
+        started, release = asyncio.Event(), asyncio.Event()
+        async def cleanup():
+            started.set()
+            await release.wait()
+        session.cleanup.side_effect = cleanup
+        with patch.object(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0):
+            voice_cog._update_empty_channel_timer(guild)
+            timer = voice_cog._empty_channel_timers[guild.id]
+            await asyncio.wait_for(started.wait(), 1)
+            self._set_channel(guild, humans=1)
+            voice_cog._update_empty_channel_timer(guild)
+            release.set()
+            await asyncio.wait_for(timer, 1)
+        assert not voice_cog._sessions
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reconnect", [False, True])
+    async def test_voice_kick_grace(self, voice_cog, guild, reconnect):
+        session = AsyncMock()
+        voice_cog._sessions[guild.id] = session
+        self._set_channel(guild, humans=1)
+        bot = MagicMock(id=self.BOT_ID, guild=guild)
+        connected = MagicMock(channel=guild.voice_client.channel)
+        gone = MagicMock(channel=None)
+        with patch.object(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0):
+            await voice_cog.on_voice_state_update(bot, connected, gone)
+            timer = voice_cog._disconnect_timers[guild.id]
+            if reconnect:
+                await voice_cog.on_voice_state_update(bot, gone, connected)
+            await asyncio.gather(timer, return_exceptions=True)
+        assert (guild.id in voice_cog._sessions) == reconnect
+        assert session.cleanup.await_count == int(not reconnect)
+        await voice_cog.on_guild_remove(guild)
+        session.cleanup.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_command_errors_use_prefix(self, voice_cog):
+        ctx = AsyncMock()
+        ctx.command = MagicMock(qualified_name="set", signature="<provider_name>")
+        with patch.object(Config, "COMMAND_PREFIX", "!"):
+            await voice_cog.cog_command_error(ctx, commands.MissingRequiredArgument(MagicMock()))
+            assert "!set" in ctx.send.await_args.args[0]
+            await voice_cog.cog_command_error(ctx, commands.NoPrivateMessage())
+            assert "server" in ctx.send.await_args.args[0]

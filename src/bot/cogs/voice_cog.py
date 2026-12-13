@@ -9,7 +9,7 @@ bot to support concurrent voice sessions across multiple guilds.
 
 import asyncio
 from collections import defaultdict
-from typing import Dict
+from typing import Dict, Optional, Set
 
 import discord
 from discord.ext import commands
@@ -31,6 +31,11 @@ class VoiceCog(commands.Cog):
     and routing them to the appropriate GuildSession instance. It maintains a
     dictionary of active sessions, keyed by guild ID, ensuring that each guild's
     state is completely isolated.
+
+    Session teardown that is not driven by a command (auto-leave, voice-kick
+    grace, guild removal, status message deletion) runs as a detached,
+    shielded task: once a session is detached from the cog, nothing can cancel
+    its cleanup half-way.
     """
 
     def __init__(
@@ -50,6 +55,8 @@ class VoiceCog(commands.Cog):
         self._sessions: Dict[int, GuildSession] = {}
         self._session_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._empty_channel_timers: Dict[int, asyncio.Task] = {}
+        self._disconnect_timers: Dict[int, asyncio.Task] = {}
+        self._cleanup_tasks: Set[asyncio.Task] = set()
         logger.info("VoiceCog initialized.")
 
     def _get_or_create_session(self, guild: discord.Guild) -> GuildSession:
@@ -76,46 +83,84 @@ class VoiceCog(commands.Cog):
         Clean up all active sessions when the cog is unloaded.
         """
         logger.info(f"Unloading VoiceCog, cleaning up {len(self._sessions)} sessions.")
-        for guild_id in list(self._empty_channel_timers):
-            self._cancel_empty_channel_timer(guild_id)
+        for guild_id in set(self._empty_channel_timers) | set(self._disconnect_timers):
+            self._cancel_timers(guild_id)
         cleanup_tasks = [session.cleanup() for session in self._sessions.values()]
         if cleanup_tasks:
             await asyncio.gather(*cleanup_tasks, return_exceptions=True)
         self._sessions.clear()
+        if self._cleanup_tasks:
+            await asyncio.gather(*tuple(self._cleanup_tasks), return_exceptions=True)
         logger.info("All active sessions cleaned up.")
+
+    # --- Session teardown helpers ---
+
+    def _cancel_timers(self, guild_id: int) -> None:
+        self._cancel_empty_channel_timer(guild_id)
+        self._cancel_disconnect_timer(guild_id)
+
+    def _detach_session(self, guild_id: int, session: GuildSession) -> None:
+        """Removes `session` and its timers from the cog before tearing it down."""
+        if self._sessions.get(guild_id) is session:
+            del self._sessions[guild_id]
+        self._cancel_timers(guild_id)
+
+    async def _cleanup_session(self, guild_id: int, session: GuildSession) -> None:
+        try:
+            await session.cleanup()
+        except Exception:
+            logger.exception(f"Error cleaning up session for guild {guild_id}")
+
+    async def _end_session(
+        self, guild_id: int, session: GuildSession, reason: str
+    ) -> None:
+        """Detaches `session`, then runs its cleanup as a shielded task.
+
+        The caller should hold the guild's session lock. Cancelling the caller
+        (e.g. a timer) never interrupts the cleanup itself.
+        """
+        logger.info(f"Ending session for guild {guild_id}: {reason}")
+        self._detach_session(guild_id, session)
+        task = asyncio.create_task(self._cleanup_session(guild_id, session))
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.wait({task})
+            raise
+
+    async def _end_session_for_error(
+        self, guild_id: int, session: GuildSession, error: Exception
+    ) -> None:
+        logger.critical(
+            f"Caught unrecoverable state error in guild {guild_id}: {error}",
+            exc_info=True,
+        )
+        async with self._session_locks[guild_id]:
+            await self._end_session(guild_id, session, "unrecoverable state error")
 
     async def _handle_connect_command(self, ctx: commands.Context) -> None:
         """
         Handles the logic for connecting the bot to a voice channel.
 
+        Any failure (False return or any exception) rolls the partial session
+        back: AI provider, voice client, UI and sink are all released.
+
         Args:
             ctx: The command context.
         """
+        prefix = Config.COMMAND_PREFIX
         async with self._session_locks[ctx.guild.id]:
             if ctx.guild.id in self._sessions:
                 await ctx.send(
-                    "I'm already in a session in this server. Use `/disconnect` to end it first."
+                    f"I'm already in a session in this server. Use `{prefix}disconnect` to end it first."
                 )
                 return
 
             session = self._get_or_create_session(ctx.guild)
             try:
                 success = await session.initialize_session(ctx)
-                if not success:
-                    logger.warning(
-                        f"Connection process failed for guild {ctx.guild.id}. Cleaning up session."
-                    )
-                    # A partially initialized session may already hold a voice
-                    # connection and a live AI connection; release them.
-                    try:
-                        await session.cleanup()
-                    except Exception:
-                        logger.exception(
-                            f"Error cleaning up failed session for guild {ctx.guild.id}"
-                        )
-                    self._cancel_empty_channel_timer(ctx.guild.id)
-                    if ctx.guild.id in self._sessions:
-                        del self._sessions[ctx.guild.id]
             except StateTransitionError as e:
                 logger.critical(
                     f"Caught unrecoverable state error in guild {ctx.guild.id} during connect: {e}",
@@ -124,10 +169,18 @@ class VoiceCog(commands.Cog):
                 await ctx.send(
                     "An unexpected internal error occurred. The session will now terminate."
                 )
-                await session.cleanup()
-                self._cancel_empty_channel_timer(ctx.guild.id)
-                if ctx.guild.id in self._sessions:
-                    del self._sessions[ctx.guild.id]
+                success = False
+            except Exception:
+                logger.exception(f"Unexpected error during connect in guild {ctx.guild.id}")
+                await ctx.send("Failed to start the session due to an unexpected error.")
+                success = False
+            if not success:
+                logger.warning(
+                    f"Connection process failed for guild {ctx.guild.id}. Cleaning up session."
+                )
+                await self._end_session(ctx.guild.id, session, "connect failed")
+
+    # --- Voice state ---
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -157,9 +210,55 @@ class VoiceCog(commands.Cog):
         if before.channel == after.channel or not session:
             return
 
-        is_connected = after.channel is not None
-        await session.handle_voice_connection_update(is_connected)
+        await session.handle_voice_connection_update(
+            getattr(before.channel, "id", None), getattr(after.channel, "id", None)
+        )
+        if after.channel is None:
+            self._start_disconnect_timer(member.guild, session)
+        else:
+            self._cancel_disconnect_timer(member.guild.id)
         self._update_empty_channel_timer(member.guild)
+
+    # --- Voice-kick grace cleanup ---
+
+    def _start_disconnect_timer(self, guild: discord.Guild, session: GuildSession) -> None:
+        """The bot lost its voice connection; end the session unless it comes back."""
+        if guild.id in self._disconnect_timers:
+            return
+        logger.info(
+            f"Bot left voice in guild {guild.id}; ending the session in "
+            f"{Config.EMPTY_CHANNEL_TIMEOUT_SECONDS:g}s unless it reconnects."
+        )
+        self._disconnect_timers[guild.id] = asyncio.create_task(
+            self._end_if_still_disconnected(guild, session)
+        )
+
+    def _cancel_disconnect_timer(self, guild_id: int) -> None:
+        task = self._disconnect_timers.pop(guild_id, None)
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _end_if_still_disconnected(
+        self, guild: discord.Guild, session: GuildSession
+    ) -> None:
+        await asyncio.sleep(Config.EMPTY_CHANNEL_TIMEOUT_SECONDS)
+        async with self._session_locks[guild.id]:
+            if self._disconnect_timers.get(guild.id) is not asyncio.current_task():
+                return
+            del self._disconnect_timers[guild.id]
+            if self._sessions.get(guild.id) is not session:
+                return
+            await self._end_session(guild.id, session, "voice connection not restored")
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        """The bot was removed from a guild: drop its session immediately."""
+        async with self._session_locks[guild.id]:
+            session = self._sessions.get(guild.id)
+            if session is not None:
+                await self._end_session(guild.id, session, "removed from guild")
+            else:
+                self._cancel_timers(guild.id)
 
     # --- Auto-leave when the voice channel is empty ---
 
@@ -204,82 +303,134 @@ class VoiceCog(commands.Cog):
             await asyncio.sleep(Config.EMPTY_CHANNEL_TIMEOUT_SECONDS)
             async with self._session_locks[guild.id]:
                 session = self._sessions.get(guild.id)
-                if not session or not self._bot_is_alone(guild):
+                if (
+                    self._empty_channel_timers.get(guild.id) is not asyncio.current_task()
+                    or not session
+                    or not self._bot_is_alone(guild)
+                ):
                     return
+                # Detach this timer first: a member joining from now on can no
+                # longer cancel the cleanup below.
+                del self._empty_channel_timers[guild.id]
                 logger.info(f"Leaving empty voice channel in guild {guild.id}.")
                 await session.send_notice(
                     "Left the voice channel because it was empty. "
-                    "Use `connect` to start a new session."
+                    f"Use `{Config.COMMAND_PREFIX}connect` to start a new session."
                 )
-                try:
-                    await session.cleanup()
-                except Exception:
-                    logger.exception(
-                        f"Error cleaning up session for guild {guild.id} after auto-leave"
-                    )
-                finally:
-                    self._sessions.pop(guild.id, None)
+                await self._end_session(guild.id, session, "voice channel empty")
         finally:
             if self._empty_channel_timers.get(guild.id) is asyncio.current_task():
                 del self._empty_channel_timers[guild.id]
 
-    @commands.Cog.listener()
-    async def on_reaction_add(
-        self, reaction: discord.Reaction, user: discord.User
-    ) -> None:
-        """
-        Delegates reaction add events to the appropriate GuildSession.
+    # --- Raw reaction / message events ---
 
-        Args:
-            reaction: The reaction that was added.
-            user: The user who added the reaction.
-        """
-        if not reaction.message.guild:
+    async def _dispatch_to_session(self, guild_id: Optional[int], action) -> None:
+        if guild_id is None:
             return
-
-        session = self._sessions.get(reaction.message.guild.id)
-        if session:
-            try:
-                await session.handle_reaction_add(reaction, user)
-            except StateTransitionError as e:
-                logger.critical(
-                    f"Caught unrecoverable state error in guild {reaction.message.guild.id} during reaction add: {e}",
-                    exc_info=True,
-                )
-                # Clean up the session and notify users
-                await session.cleanup()
-                self._cancel_empty_channel_timer(reaction.message.guild.id)
-                if reaction.message.guild.id in self._sessions:
-                    del self._sessions[reaction.message.guild.id]
+        session = self._sessions.get(guild_id)
+        if session is None:
+            return
+        try:
+            await action(session)
+        except StateTransitionError as e:
+            await self._end_session_for_error(guild_id, session, e)
 
     @commands.Cog.listener()
-    async def on_reaction_remove(
-        self, reaction: discord.Reaction, user: discord.User
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
+        await self._dispatch_to_session(
+            payload.guild_id,
+            lambda s: s.interaction_handler.handle_raw_reaction(payload, True),
+        )
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_remove(
+        self, payload: discord.RawReactionActionEvent
     ) -> None:
-        """
-        Delegates reaction remove events to the appropriate GuildSession.
+        await self._dispatch_to_session(
+            payload.guild_id,
+            lambda s: s.interaction_handler.handle_raw_reaction(payload, False),
+        )
 
-        Args:
-            reaction: The reaction that was removed.
-            user: The user who removed the reaction.
-        """
-        if not reaction.message.guild:
+    @commands.Cog.listener()
+    async def on_raw_reaction_clear(self, payload: discord.RawReactionClearEvent) -> None:
+        await self._dispatch_to_session(
+            payload.guild_id,
+            lambda s: s.interaction_handler.handle_raw_reaction_clear(payload),
+        )
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_clear_emoji(
+        self, payload: discord.RawReactionClearEmojiEvent
+    ) -> None:
+        await self._dispatch_to_session(
+            payload.guild_id,
+            lambda s: s.interaction_handler.handle_raw_reaction_clear_emoji(payload),
+        )
+
+    async def _handle_deleted_messages(
+        self, guild_id: Optional[int], channel_id: int, message_ids: Set[int]
+    ) -> None:
+        if guild_id is None:
             return
-
-        session = self._sessions.get(reaction.message.guild.id)
-        if session:
+        session = self._sessions.get(guild_id)
+        if session is None or session.is_closed:
+            return
+        if not await session.interaction_handler.handle_raw_message_delete(
+            guild_id, message_ids
+        ):
+            return
+        async with self._session_locks[guild_id]:
+            if self._sessions.get(guild_id) is not session:
+                return
+            await self._end_session(guild_id, session, "status message deleted")
+        channel = self.bot.get_channel(channel_id)
+        if channel is not None:
             try:
-                await session.handle_reaction_remove(reaction, user)
-            except StateTransitionError as e:
-                logger.critical(
-                    f"Caught unrecoverable state error in guild {reaction.message.guild.id} during reaction remove: {e}",
-                    exc_info=True,
+                await channel.send(
+                    "The session's status message was deleted, so the session has ended. "
+                    f"Use `{Config.COMMAND_PREFIX}connect` to start a new one."
                 )
-                # Clean up the session and notify users
-                await session.cleanup()
-                self._cancel_empty_channel_timer(reaction.message.guild.id)
-                if reaction.message.guild.id in self._sessions:
-                    del self._sessions[reaction.message.guild.id]
+            except discord.DiscordException as e:
+                logger.warning(f"Failed to send session-ended notice: {e}")
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        await self._handle_deleted_messages(
+            payload.guild_id, payload.channel_id, {payload.message_id}
+        )
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(
+        self, payload: discord.RawBulkMessageDeleteEvent
+    ) -> None:
+        await self._handle_deleted_messages(
+            payload.guild_id, payload.channel_id, set(payload.message_ids)
+        )
+
+    # --- Commands ---
+
+    async def cog_command_error(
+        self, ctx: commands.Context, error: commands.CommandError
+    ) -> None:
+        """Gives users actionable feedback for common command mistakes."""
+        prefix = Config.COMMAND_PREFIX
+        if isinstance(error, commands.MissingRequiredArgument):
+            command = getattr(ctx.command, "qualified_name", None) or "set"
+            signature = getattr(ctx.command, "signature", "") or ""
+            usage = f"{prefix}{command} {signature}".strip()
+            hint = ""
+            if command == "set":
+                hint = f" Valid providers: {', '.join(self.ai_service_factories)}."
+            await ctx.send(
+                f"Missing required argument `{error.param.name}`. Usage: `{usage}`.{hint}"
+            )
+        elif isinstance(error, commands.NoPrivateMessage):
+            await ctx.send("This command can only be used in a server.")
+        else:
+            logger.error(
+                f"Unhandled error in command {getattr(ctx.command, 'qualified_name', '?')}",
+                exc_info=error,
+            )
 
     @commands.command(name="connect")
     @commands.guild_only()
@@ -303,34 +454,33 @@ class VoiceCog(commands.Cog):
         """
         Delegates the 'set' command to an active GuildSession.
 
-        This command can only be used when the bot is in an active session
-        (i.e., after the 'connect' command has been used).
+        Runs under the guild's session lock so it can never race `disconnect`
+        into promoting a provider on a session that is being torn down.
 
         Args:
             ctx: The command context.
             provider_name: The name of the AI provider to switch to.
         """
-        session = self._sessions.get(ctx.guild.id)
-        if not session:
-            await ctx.send(
-                "The bot is not currently in a session. Use the 'connect' command first."
-            )
-            return
+        async with self._session_locks[ctx.guild.id]:
+            session = self._sessions.get(ctx.guild.id)
+            if not session:
+                await ctx.send(
+                    "The bot is not currently in a session. "
+                    f"Use `{Config.COMMAND_PREFIX}connect` first."
+                )
+                return
 
-        try:
-            await session.set_provider(ctx, provider_name)
-        except StateTransitionError as e:
-            logger.critical(
-                f"Caught unrecoverable state error in guild {ctx.guild.id} during set provider: {e}",
-                exc_info=True,
-            )
-            await ctx.send(
-                "An unexpected internal error occurred. The session will now terminate."
-            )
-            await session.cleanup()
-            self._cancel_empty_channel_timer(ctx.guild.id)
-            if ctx.guild.id in self._sessions:
-                del self._sessions[ctx.guild.id]
+            try:
+                await session.set_provider(ctx, provider_name)
+            except StateTransitionError as e:
+                logger.critical(
+                    f"Caught unrecoverable state error in guild {ctx.guild.id} during set provider: {e}",
+                    exc_info=True,
+                )
+                await ctx.send(
+                    "An unexpected internal error occurred. The session will now terminate."
+                )
+                await self._end_session(ctx.guild.id, session, "state error during set")
 
     @commands.command(name="disconnect")
     @commands.guild_only()
@@ -376,9 +526,7 @@ class VoiceCog(commands.Cog):
                     "An error occurred during cleanup. The session has been forcefully removed."
                 )
             finally:
-                self._cancel_empty_channel_timer(ctx.guild.id)
-                if ctx.guild.id in self._sessions:
-                    del self._sessions[ctx.guild.id]
+                self._detach_session(ctx.guild.id, session)
                 logger.info(
                     f"Session for guild {ctx.guild.id} has been fully cleaned up and removed."
                 )

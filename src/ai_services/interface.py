@@ -7,9 +7,30 @@ through a common set of methods.
 """
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Tuple, Callable, Awaitable
+from enum import Enum
+from typing import Any, Dict, Optional, Tuple, Callable, Awaitable
 from src.audio.playback import AudioPlaybackManager
 from src.exceptions import ValidationError
+
+
+class TurnSendResult(Enum):
+    """Outcome of submitting one recorded turn.
+
+    Only SENT is truthy, so callers that only care about success can keep
+    using the result as a bool, while callers that must tell a deliberate
+    abort (e.g. consent revoked mid-upload) from a provider failure can
+    compare against ABORTED / FAILED.
+    """
+
+    SENT = "sent"
+    ABORTED = "aborted"
+    FAILED = "failed"
+
+    def __bool__(self) -> bool:
+        return self is TurnSendResult.SENT
+
+
+ShouldAbort = Optional[Callable[[], bool]]
 
 
 class IRealtimeAIServiceManager(ABC):
@@ -190,18 +211,32 @@ class IRealtimeAIServiceManager(ABC):
         """
         pass
 
-    async def send_audio_turn(self, audio_data: bytes) -> bool:
+    async def send_audio_turn(
+        self, audio_data: bytes, should_abort: ShouldAbort = None
+    ) -> TurnSendResult:
         """Sends a complete recorded audio turn and requests a response.
 
         Providers should override this to serialize the full turn on a single
-        active socket/session so partial turns cannot span across reconnects.
+        active socket/session so partial turns cannot span across reconnects,
+        and to poll `should_abort` before every wire write. A turn aborted
+        after partial input reached the server must quarantine that socket.
         """
+        if should_abort is not None and should_abort():
+            return TurnSendResult.ABORTED
         if not await self.send_audio_chunk(audio_data):
-            return False
-        return await self.finalize_input_and_request_response()
+            return TurnSendResult.FAILED
+        if should_abort is not None and should_abort():
+            return TurnSendResult.ABORTED
+        if not await self.finalize_input_and_request_response():
+            return TurnSendResult.FAILED
+        return TurnSendResult.SENT
 
     def suppress_callbacks(self) -> None:
         """Suppresses stale lifecycle/audio callbacks when switching or shutting down."""
+        return None
+
+    async def aclose(self) -> None:
+        """Releases client resources once the manager is torn down for good."""
         return None
 
     # Note on internal event handling by implementations:

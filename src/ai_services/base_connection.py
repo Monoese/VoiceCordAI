@@ -45,6 +45,8 @@ class BaseConnectionHandler(ABC):
         self._attempt_became_ready: bool = False
         self._callbacks_suppressed: bool = False
         self._first_connect_future: asyncio.Future[None] | None = None
+        self._attempt_task: asyncio.Task[None] | None = None
+        self._reconnect_requested: bool = False
 
         self._event_callback: Callable[[Any], Awaitable[None]] | None = None
         self._on_connect_callback: Callable[[], Awaitable[None]] | None = None
@@ -65,6 +67,25 @@ class BaseConnectionHandler(ABC):
     def suppress_callbacks(self) -> None:
         """Prevents any subsequent connect/disconnect/event callbacks from firing."""
         self._callbacks_suppressed = True
+
+    def request_reconnect(self) -> bool:
+        """Drops the current socket and reconnects without shutting down.
+
+        Used to quarantine a socket that received partial input which must
+        never be finalized (e.g. audio whose consent was revoked mid-upload).
+        The normal disconnect callback fires, then the loop reconnects
+        immediately without backoff.
+        """
+        attempt = self._attempt_task
+        if self._shutdown_signal.is_set() or attempt is None or attempt.done():
+            return False
+        logger.warning(
+            f"{self.__class__.__name__}: Quarantining current socket; reconnecting."
+        )
+        self._reconnect_requested = True
+        self._connected_event.clear()
+        attempt.cancel()
+        return True
 
     async def _mark_ready(self) -> None:
         """Marks the current socket attempt ready and notifies listeners."""
@@ -129,15 +150,30 @@ class BaseConnectionHandler(ABC):
 
         while not self._shutdown_signal.is_set():
             self._attempt_became_ready = False
+            self._reconnect_requested = False
             attempt_error: Exception | None = None
+            reconnect_now = False
+            attempt = asyncio.create_task(self._connection_logic())
+            self._attempt_task = attempt
             try:
-                await self._connection_logic()
+                await attempt
                 logger.info(
                     f"{class_name}: Event stream ended. Connection likely closed by server."
                 )
             except asyncio.CancelledError:
-                logger.info(f"{class_name}: Connection attempt cancelled.")
-                raise
+                current = asyncio.current_task()
+                if (
+                    self._reconnect_requested
+                    and attempt.cancelled()
+                    and current is not None
+                    and not current.cancelling()
+                ):
+                    logger.info(f"{class_name}: Socket quarantined; reconnecting.")
+                    reconnect_now = True
+                else:
+                    attempt.cancel()
+                    logger.info(f"{class_name}: Connection attempt cancelled.")
+                    raise
             except AIConnectionError as e:
                 attempt_error = e
                 logger.exception(
@@ -149,6 +185,7 @@ class BaseConnectionHandler(ABC):
                     f"{class_name} unexpected connection error. Will attempt to reconnect."
                 )
             finally:
+                self._attempt_task = None
                 was_ready = self._attempt_became_ready
                 self._attempt_became_ready = False
                 self._connected_event.clear()
@@ -188,6 +225,8 @@ class BaseConnectionHandler(ABC):
                     f"{class_name}: Shutdown signal detected. Halting reconnection attempts."
                 )
                 break
+            if reconnect_now:
+                continue
 
             logger.info(
                 f"Waiting {self._retry_delay:.1f} seconds before next connection attempt."

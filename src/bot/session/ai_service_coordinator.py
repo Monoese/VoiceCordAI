@@ -11,7 +11,11 @@ from collections.abc import Awaitable, Callable
 
 from discord.ext import commands
 
-from src.ai_services.interface import IRealtimeAIServiceManager
+from src.ai_services.interface import (
+    IRealtimeAIServiceManager,
+    ShouldAbort,
+    TurnSendResult,
+)
 from src.audio.playback import AudioPlaybackManager
 from src.bot.state import BotState
 from src.config.config import Config
@@ -22,6 +26,8 @@ logger = get_logger(__name__)
 
 class AIServiceCoordinator:
     """Manages the lifecycle and interactions with AI service providers."""
+
+    active_ai_service_manager: IRealtimeAIServiceManager | None = None
 
     def __init__(
         self,
@@ -39,18 +45,18 @@ class AIServiceCoordinator:
     def _guard_callbacks(
         self,
         manager: IRealtimeAIServiceManager,
-        on_connect: Callable[[], Awaitable[None]],
-        on_disconnect: Callable[[], Awaitable[None]],
+        on_connect: Callable[[IRealtimeAIServiceManager], Awaitable[None]],
+        on_disconnect: Callable[[IRealtimeAIServiceManager], Awaitable[None]],
     ) -> tuple[Callable[[], Awaitable[None]], Callable[[], Awaitable[None]]]:
         """Bind lifecycle callbacks to `manager` so stale/replaced providers cannot fire them."""
 
         async def guarded_on_connect() -> None:
             if self.active_ai_service_manager is manager:
-                await on_connect()
+                await on_connect(manager)
 
         async def guarded_on_disconnect() -> None:
             if self.active_ai_service_manager is manager:
-                await on_disconnect()
+                await on_disconnect(manager)
 
         return guarded_on_connect, guarded_on_disconnect
 
@@ -77,6 +83,13 @@ class AIServiceCoordinator:
             logger.exception(
                 f"Error disconnecting '{provider_label}' for guild {self.guild_id}"
             )
+        if isinstance(manager, IRealtimeAIServiceManager):
+            try:
+                await manager.aclose()
+            except Exception:
+                logger.exception(
+                    f"Error closing '{provider_label}' client for guild {self.guild_id}"
+                )
 
     def is_connected(self) -> bool:
         """Checks if the active AI service manager is connected."""
@@ -102,33 +115,54 @@ class AIServiceCoordinator:
         self,
         pcm_data: bytes,
         expected_format: tuple[int, int] | None = None,
-    ) -> bool:
-        """Sends a full audio turn to the active AI service on a single socket/session."""
-        manager = self.active_ai_service_manager
-        if not manager or not manager.is_connected():
+        *,
+        should_abort: ShouldAbort = None,
+        manager: IRealtimeAIServiceManager | None = None,
+    ) -> TurnSendResult:
+        """Sends a full audio turn to the active AI service on a single socket/session.
+
+        When `manager` is given, the turn is only sent if that manager is still
+        the active one, so a turn frozen before a provider switch never leaks
+        into the new provider.
+        """
+        active = self.active_ai_service_manager
+        if manager is not None and manager is not active:
+            logger.info(
+                f"Dropping audio turn for guild {self.guild_id}: provider changed."
+            )
+            return TurnSendResult.ABORTED
+        if not active or not active.is_connected():
             logger.error(f"Cannot send audio for guild {self.guild_id}: Not connected.")
-            return False
+            return TurnSendResult.FAILED
 
         if (
             expected_format is not None
-            and manager.processing_audio_format != expected_format
+            and active.processing_audio_format != expected_format
         ):
             logger.warning(
                 f"Aborting audio turn for guild {self.guild_id}: provider audio format "
-                f"changed from {expected_format} to {manager.processing_audio_format}."
+                f"changed from {expected_format} to {active.processing_audio_format}."
             )
-            return False
+            return TurnSendResult.FAILED
 
-        if not await manager.send_audio_turn(pcm_data):
+        if should_abort is None:
+            result = await active.send_audio_turn(pcm_data)
+        else:
+            result = await active.send_audio_turn(pcm_data, should_abort=should_abort)
+        if not isinstance(result, TurnSendResult):
+            result = TurnSendResult.SENT if result else TurnSendResult.FAILED
+
+        if result is TurnSendResult.ABORTED:
+            logger.info(f"Audio turn for guild {self.guild_id} was aborted.")
+        elif result is TurnSendResult.FAILED:
             logger.error(
                 f"Failed to send audio turn to AI service for guild {self.guild_id}."
             )
-            return False
-
-        logger.info(
-            f"Successfully sent audio and requested response from AI service for guild {self.guild_id}."
-        )
-        return True
+        else:
+            logger.info(
+                f"Successfully sent audio and requested response from AI service for guild {self.guild_id}."
+            )
+        return result
 
     async def shutdown(self) -> None:
         """Shuts down the current AI provider, even if it is mid-reconnect/retrying."""
@@ -144,8 +178,8 @@ class AIServiceCoordinator:
     async def ensure_connected(
         self,
         ctx: commands.Context,
-        on_connect: Callable[[], Awaitable[None]],
-        on_disconnect: Callable[[], Awaitable[None]],
+        on_connect: Callable[[IRealtimeAIServiceManager], Awaitable[None]],
+        on_disconnect: Callable[[IRealtimeAIServiceManager], Awaitable[None]],
     ) -> bool:
         """Ensures the AI service is initialized and connected, creating it if necessary."""
         if not self.is_connected():
@@ -177,8 +211,9 @@ class AIServiceCoordinator:
         provider_name: str,
         ctx: commands.Context,
         is_voice_connected: bool,
-        on_connect: Callable[[], Awaitable[None]],
-        on_disconnect: Callable[[], Awaitable[None]],
+        on_connect: Callable[[IRealtimeAIServiceManager], Awaitable[None]],
+        on_disconnect: Callable[[IRealtimeAIServiceManager], Awaitable[None]],
+        is_closed: Callable[[], bool] = lambda: False,
     ) -> bool:
         """Switches AI provider atomically, retaining the old provider if candidate fails."""
         if (
@@ -186,12 +221,16 @@ class AIServiceCoordinator:
             and self.is_connected()
         ):
             await ctx.send(f"AI provider is already set to '{provider_name.upper()}'.")
-            return True
+            return False
 
         new_manager = await self._validate_new_provider(
             provider_name, ctx, is_voice_connected, on_connect, on_disconnect
         )
         if not new_manager:
+            return False
+
+        if is_closed():
+            await self._teardown_manager(new_manager, provider_name)
             return False
 
         old_manager = self.active_ai_service_manager
@@ -206,9 +245,6 @@ class AIServiceCoordinator:
 
         if old_manager is not None:
             await self._teardown_manager(old_manager, provider_label=old_provider_name)
-
-        if is_voice_connected and new_manager.is_connected():
-            await on_connect()
 
         return True
 
@@ -244,8 +280,8 @@ class AIServiceCoordinator:
         provider_name: str,
         ctx: commands.Context,
         is_voice_connected: bool,
-        on_connect: Callable[[], Awaitable[None]],
-        on_disconnect: Callable[[], Awaitable[None]],
+        on_connect: Callable[[IRealtimeAIServiceManager], Awaitable[None]],
+        on_disconnect: Callable[[IRealtimeAIServiceManager], Awaitable[None]],
     ) -> IRealtimeAIServiceManager | None:
         """Creates and connects a candidate provider without disturbing the active provider."""
         manager_class, service_config = self.ai_service_factories[provider_name]
@@ -268,14 +304,17 @@ class AIServiceCoordinator:
             guarded_connect, guarded_disconnect = self._guard_callbacks(
                 new_manager, on_connect, on_disconnect
             )
-            if not await new_manager.connect(
-                on_connect=guarded_connect, on_disconnect=guarded_disconnect
-            ):
+            try:
+                connected = await new_manager.connect(
+                    on_connect=guarded_connect, on_disconnect=guarded_disconnect
+                )
+            except BaseException:
+                await self._teardown_manager(new_manager, provider_name)
+                raise
+            if not connected:
+                await self._teardown_manager(new_manager, provider_name)
                 await ctx.send(
                     f"Failed to connect to '{provider_name.upper()}'. Switch aborted."
-                )
-                await self._teardown_manager(
-                    new_manager, provider_label=provider_name
                 )
                 return None
         return new_manager
