@@ -131,9 +131,23 @@ class AIServiceCoordinator:
                 f"Dropping audio turn for guild {self.guild_id}: provider changed."
             )
             return TurnSendResult.ABORTED
-        if not active or not active.is_connected():
+        if not active:
             logger.error(f"Cannot send audio for guild {self.guild_id}: Not connected.")
             return TurnSendResult.FAILED
+        if not active.is_connected():
+            if should_abort is not None and should_abort():
+                return TurnSendResult.ABORTED
+            wait_fn = getattr(active, "wait_for_quarantine_reconnect", None)
+            reconnected = bool(await wait_fn()) if callable(wait_fn) else False
+            if should_abort is not None and should_abort():
+                return TurnSendResult.ABORTED
+            if self.active_ai_service_manager is not active:
+                return TurnSendResult.ABORTED
+            if not reconnected or not active.is_connected():
+                logger.error(
+                    f"Cannot send audio for guild {self.guild_id}: Not connected."
+                )
+                return TurnSendResult.FAILED
 
         if (
             expected_format is not None

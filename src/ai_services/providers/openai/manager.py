@@ -285,11 +285,19 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
         aborted = should_abort or _never_abort
         if aborted():
             return TurnSendResult.ABORTED
+        if not self.is_connected():
+            await self.wait_for_quarantine_reconnect()
+            if aborted():
+                return TurnSendResult.ABORTED
         quarantine: AsyncRealtimeConnection | None = None
         async with self._turn_lock:
             if aborted():
                 return TurnSendResult.ABORTED
             conn = await self._get_active_conn()
+            if not conn and await self.wait_for_quarantine_reconnect():
+                if aborted():
+                    return TurnSendResult.ABORTED
+                conn = await self._get_active_conn()
             if not conn:
                 logger.error("Cannot send audio turn: Not connected.")
                 return TurnSendResult.FAILED
@@ -306,8 +314,8 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
                 result = await self._finalize_on_conn(conn, aborted)
                 if result is TurnSendResult.ABORTED:
                     quarantine = conn
-        if quarantine is not None:
-            self._quarantine_socket(quarantine)
+            if quarantine is not None:
+                self._quarantine_socket(quarantine)
         return result
 
     def _quarantine_socket(self, conn: AsyncRealtimeConnection) -> None:

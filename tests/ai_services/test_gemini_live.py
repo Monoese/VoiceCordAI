@@ -535,7 +535,7 @@ class TestGeminiTurnAbort:
         assert not any("activity_end" in c for c in first.sent_inputs)
         await wait_until(lambda: len(fake_client.connect_calls) == 2 and manager.is_connected())
         assert first.closed
-        on_disconnect.assert_awaited_once()
+        on_disconnect.assert_not_awaited()
         assert on_connect.await_count == 2
         assert await manager.send_audio_turn(b"\x01\x02" * 10) is TurnSendResult.SENT
         assert [next(iter(c)) for c in second.sent_inputs] == [

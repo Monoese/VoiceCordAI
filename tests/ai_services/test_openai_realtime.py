@@ -1378,7 +1378,7 @@ class TestOpenAITurnAbort:
         ops = [name for name, _ in first.call_log]
         assert ops == ["session.update", "input_audio_buffer.append"]
         await wait_until(lambda: len(client.connect_calls) == 2 and manager.is_connected())
-        on_disconnect.assert_awaited_once()
+        on_disconnect.assert_not_awaited()
         assert not manager._input_buffer_dirty
         assert await manager.send_audio_turn(b"\x01\x02" * 10) is TurnSendResult.SENT
         assert [name for name, _ in second.call_log] == [

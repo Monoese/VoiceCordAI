@@ -9,6 +9,7 @@ Tests cover all aspects of the new processing module including:
 - Utility functions for common operations
 """
 
+import asyncio
 import base64
 import io
 import runpy
@@ -485,7 +486,7 @@ class TestUtilityFunctions:
 
         finally:
             # Clean up
-            Path(tmp_file_path).unlink(missing_ok=True)
+            await asyncio.to_thread(Path(tmp_file_path).unlink, missing_ok=True)
 
     @pytest.mark.asyncio
     async def test_load_nonexistent_file(self):
