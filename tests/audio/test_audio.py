@@ -67,13 +67,11 @@ async def test_audio_pipeline_integration(mock_guild: MagicMock):
     await playback_manager.add_audio_chunk(processed_audio)
 
     # Verify the audio is queued
-    assert not playback_manager.audio_chunk_queue.empty()
-    queued_item = await playback_manager.audio_chunk_queue.get()
-    assert queued_item == (stream_id, processed_audio)
+    queue = playback_manager._stream_queues[stream_id]
+    assert queue.get_nowait() == processed_audio
 
     # End the stream
     await playback_manager.end_audio_stream()
 
     # Verify EOS marker is queued
-    eos_marker = await playback_manager.audio_chunk_queue.get()
-    assert eos_marker == (stream_id, None)
+    assert queue.get_nowait() is None

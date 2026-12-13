@@ -25,6 +25,153 @@ def audio_playback_manager(mock_guild: MagicMock) -> AudioPlaybackManager:
     return AudioPlaybackManager(mock_guild)
 
 
+@pytest.fixture
+def connected_client(mock_guild):
+    client = MagicMock(spec=voice_recv.VoiceRecvClient)
+    client.is_connected.return_value = True
+    client.is_playing.return_value = False
+    client.is_paused.return_value = False
+    mock_guild.voice_client = client
+    return client
+
+
+@pytest.mark.asyncio
+async def test_old_feeder_cannot_consume_new_stream_audio_or_eos(audio_playback_manager):
+    pm = audio_playback_manager
+    with patch("src.audio.playback.FFmpegPCMAudio") as ffmpeg:
+        await pm.start_new_audio_stream("old", (24000, 1))
+        old = pm._prepare_new_playback_stream("old")
+        old.feeder_task = asyncio.create_task(pm._feed_audio_to_pipe(old))
+        await asyncio.sleep(0)  # Let the old feeder enter queue.get().
+        assert old.write_fd_claimed
+
+        await pm.start_new_audio_stream("new", (24000, 1))
+        await pm.add_audio_chunk(b"new audio")
+        await pm.end_audio_stream()
+        await asyncio.sleep(0)  # Give any waiting consumer first access.
+        new = pm._prepare_new_playback_stream("new")
+        new.feeder_task = asyncio.create_task(pm._feed_audio_to_pipe(new))
+        try:
+            await asyncio.wait_for(new.feeder_task, 1)
+            assert ffmpeg.call_args.args[0].read() == b"new audio"
+        finally:
+            await pm._cleanup_playback_stream(old)
+            await pm._cleanup_playback_stream(new)
+            for call in ffmpeg.call_args_list:
+                call.args[0].close()
+
+
+@pytest.mark.asyncio
+async def test_full_queue_without_consumer_preserves_eos(mock_guild, monkeypatch):
+    monkeypatch.setattr(Config, "AUDIO_PLAYBACK_QUEUE_SIZE", 2)
+    pm = AudioPlaybackManager(mock_guild)
+    await pm.start_new_audio_stream("full", (24000, 1))
+    async with asyncio.timeout(1):
+        for chunk in (b"one", b"two", b"three"):
+            await pm.add_audio_chunk(chunk)
+        await pm.end_audio_stream()
+        await pm.add_audio_chunk(b"late")
+    queue = pm._stream_queues["full"]
+    assert queue.get_nowait() == b"three"
+    assert queue.get_nowait() is None
+    assert queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_stop_during_monitor_cleanup_exits_manager(audio_playback_manager):
+    pm = audio_playback_manager
+    cleaning = asyncio.Event()
+
+    async def slow_monitor():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await asyncio.Event().wait()
+
+    pm._monitor_task = asyncio.create_task(slow_monitor())
+    pm.start()
+    await pm.start_new_audio_stream("replacement", (24000, 1))
+    await asyncio.wait_for(cleaning.wait(), 1)
+    stopping = asyncio.create_task(pm.stop())
+    try:
+        done, _ = await asyncio.wait({stopping}, timeout=1)
+        assert stopping in done
+        await stopping
+        assert pm._manager_task.done()
+    finally:
+        if not stopping.done():
+            stopping.cancel()
+            await asyncio.gather(stopping, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_manager_recovers_after_prepare_failure(audio_playback_manager, connected_client):
+    pm = audio_playback_manager
+    failed = asyncio.Event()
+    played = asyncio.Event()
+    connected_client.play.side_effect = lambda *args, **kwargs: played.set()
+
+    def prepare(stream_id):
+        if stream_id == "broken":
+            failed.set()
+            raise OSError("cannot create pipe")
+        return _PlaybackStream(
+            stream_id, MagicMock(), -1, write_fd_claimed=True, queue=pm._stream_queues[stream_id]
+        )
+
+    with patch.object(pm, "_prepare_new_playback_stream", side_effect=prepare):
+        pm.start()
+        try:
+            await pm.start_new_audio_stream("broken", (24000, 1))
+            await asyncio.wait_for(failed.wait(), 1)
+            assert not pm._manager_task.done()
+            await pm.start_new_audio_stream("good", (24000, 1))
+            await asyncio.wait_for(played.wait(), 1)
+            await asyncio.wait_for(pm._monitor_task, 1)
+            assert not pm._stream_queues
+        finally:
+            await pm.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_monitor_runs_closes_resources(audio_playback_manager, connected_client):
+    pm = audio_playback_manager
+    reader, writer = os.pipe()
+    stream = _PlaybackStream("early", MagicMock(), writer)
+    pm._active_playback_stream = stream
+    pm._monitor_task = asyncio.create_task(pm._monitor_playback(stream, connected_client))
+    try:
+        await pm._stop_monitor_task()
+        connected_client.play.assert_not_called()
+        stream.ffmpeg_audio_source.cleanup.assert_called_once()
+        assert pm._active_playback_stream is None
+        with pytest.raises(OSError):
+            os.fstat(writer)
+    finally:
+        if not stream.write_fd_claimed:
+            os.close(writer)
+        os.close(reader)
+
+
+@pytest.mark.asyncio
+async def test_after_callback_completes_playback(audio_playback_manager, connected_client):
+    pm = audio_playback_manager
+    stream = _PlaybackStream("playing", MagicMock(), -1, write_fd_claimed=True)
+    connected_client.is_playing.return_value = True
+    with patch.object(pm, "_feed_audio_to_pipe", new_callable=AsyncMock):
+        monitor = asyncio.create_task(pm._monitor_playback(stream, connected_client))
+        try:
+            await asyncio.sleep(0)
+            after = connected_client.play.call_args.kwargs["after"]
+            await asyncio.to_thread(after, None)
+            await asyncio.wait_for(asyncio.shield(monitor), 1)
+            stream.ffmpeg_audio_source.cleanup.assert_called_once()
+        finally:
+            monitor.cancel()
+            await asyncio.gather(monitor, return_exceptions=True)
+
+
 def test_audio_playback_manager_initialization(
     audio_playback_manager: AudioPlaybackManager,
 ):
@@ -67,6 +214,7 @@ async def test_start_new_audio_stream_replaces_old(
 
     assert audio_playback_manager._current_stream_id == new_stream_id
     assert audio_playback_manager._playback_control_event.is_set()
+    assert set(audio_playback_manager._stream_queues) == {new_stream_id}
 
 
 @pytest.mark.asyncio
@@ -74,13 +222,11 @@ async def test_add_audio_chunk(audio_playback_manager: AudioPlaybackManager):
     """Tests that audio chunks are added to the queue for the current stream."""
     stream_id = "test-stream-1"
     audio_chunk = b"\xde\xad\xbe\xef"
-    audio_playback_manager._current_stream_id = stream_id
+    await audio_playback_manager.start_new_audio_stream(stream_id, (24000, 1))
 
     await audio_playback_manager.add_audio_chunk(audio_chunk)
 
-    assert not audio_playback_manager.audio_chunk_queue.empty()
-    queued_item = await audio_playback_manager.audio_chunk_queue.get()
-    assert queued_item == (stream_id, audio_chunk)
+    assert audio_playback_manager._stream_queues[stream_id].get_nowait() == audio_chunk
 
 
 @pytest.mark.asyncio
@@ -92,21 +238,20 @@ async def test_add_audio_chunk_no_stream(audio_playback_manager: AudioPlaybackMa
     await audio_playback_manager.add_audio_chunk(audio_chunk)
 
     assert audio_playback_manager.audio_chunk_queue.empty()
+    assert not audio_playback_manager._stream_queues
 
 
 @pytest.mark.asyncio
 async def test_end_audio_stream(audio_playback_manager: AudioPlaybackManager):
     """Tests signaling the end of the current audio stream."""
     stream_id = "test-stream-1"
-    audio_playback_manager._current_stream_id = stream_id
+    await audio_playback_manager.start_new_audio_stream(stream_id, (24000, 1))
     audio_playback_manager._playback_control_event.clear()
 
     await audio_playback_manager.end_audio_stream()
 
     # Check that an EOS marker was queued
-    assert not audio_playback_manager.audio_chunk_queue.empty()
-    queued_eos = await audio_playback_manager.audio_chunk_queue.get()
-    assert queued_eos == (stream_id, None)
+    assert audio_playback_manager._stream_queues[stream_id].get_nowait() is None
     # Check that the stream is marked as having EOS queued
     assert stream_id in audio_playback_manager._eos_queued_for_streams
     # Playback loop signal is not set for end_audio_stream (different from original test)
@@ -117,15 +262,20 @@ async def test_end_audio_stream_with_override(
     audio_playback_manager: AudioPlaybackManager,
 ):
     """Tests signaling the end of a specific stream using override."""
-    audio_playback_manager._current_stream_id = "active-stream"
+    pm = audio_playback_manager
     override_stream_id = "override-stream"
-
-    await audio_playback_manager.end_audio_stream(stream_id_override=override_stream_id)
-
-    assert not audio_playback_manager.audio_chunk_queue.empty()
-    queued_eos = await audio_playback_manager.audio_chunk_queue.get()
-    assert queued_eos == (override_stream_id, None)
-    assert override_stream_id in audio_playback_manager._eos_queued_for_streams
+    await pm.start_new_audio_stream(override_stream_id, (24000, 1))
+    queue = pm._stream_queues[override_stream_id]
+    pm._active_playback_stream = _PlaybackStream(
+        override_stream_id, MagicMock(), -1, write_fd_claimed=True, queue=queue
+    )
+    await pm.start_new_audio_stream("replacement", (24000, 1))
+    await pm.end_audio_stream(stream_id_override=override_stream_id)
+    assert queue.get_nowait() is None
+    assert pm._stream_queues["replacement"].empty()
+    assert override_stream_id in pm._eos_queued_for_streams
+    await pm.clear_stream_playback(override_stream_id)
+    assert set(pm._stream_queues) == {"replacement"}
 
 
 @pytest.mark.asyncio
@@ -134,15 +284,15 @@ async def test_end_audio_stream_idempotent(
 ):
     """Tests that signaling EOS for a stream is idempotent."""
     stream_id = "test-stream-1"
-    audio_playback_manager._current_stream_id = stream_id
+    await audio_playback_manager.start_new_audio_stream(stream_id, (24000, 1))
 
     await audio_playback_manager.end_audio_stream()
     await audio_playback_manager.end_audio_stream()  # Second call
 
     # There should only be one EOS marker in the queue
-    assert audio_playback_manager.audio_chunk_queue.qsize() == 1
-    await audio_playback_manager.audio_chunk_queue.get()
-    assert audio_playback_manager.audio_chunk_queue.empty()
+    queue = audio_playback_manager._stream_queues[stream_id]
+    assert queue.get_nowait() is None
+    assert queue.empty()
     assert stream_id in audio_playback_manager._eos_queued_for_streams
 
 
@@ -214,15 +364,16 @@ async def test_play_cue_skips_disconnected_voice_client_and_generates_unique_ids
             "src.audio.playback.load_audio_file",
             new_callable=AsyncMock,
             return_value=(b"\x00\x01", fake_fmt),
-        ),
+        ) as mock_load,
     ):
-        await audio_playback_manager.play_cue("start_recording")
-        await audio_playback_manager.play_cue("start_recording")
-
-    items = []
-    while not audio_playback_manager.audio_chunk_queue.empty():
-        items.append(audio_playback_manager.audio_chunk_queue.get_nowait())
-
-    stream_ids = [sid for sid, data in items if data is None]
-    assert len(stream_ids) == 2
+        stream_ids = []
+        for _ in range(2):
+            await audio_playback_manager.play_cue("start_recording")
+            stream_id = audio_playback_manager._current_stream_id
+            stream_ids.append(stream_id)
+            queue = audio_playback_manager._stream_queues[stream_id]
+            assert queue.get_nowait() == b"\x00\x01"
+            assert queue.get_nowait() is None
+            assert audio_playback_manager._current_response_format == (48000, 2)
+        mock_load.assert_awaited_once()
     assert stream_ids[0] != stream_ids[1]

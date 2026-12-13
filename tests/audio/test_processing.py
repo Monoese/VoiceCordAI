@@ -11,12 +11,16 @@ Tests cover all aspects of the new processing module including:
 
 import base64
 import io
-import pytest
+import runpy
+import struct
 import tempfile
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 
+from src.audio import processing
 from src.audio.processing import (
     AudioFormat,
     ProcessingStrategy,
@@ -34,6 +38,16 @@ from src.audio.processing import (
     decode_base64_to_pcm_async,
 )
 from src.exceptions import AudioProcessingError
+
+
+def test_import_and_pcm_annotation_avoid_deprecated_bytestring():
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", ".*ByteString.*", DeprecationWarning)
+        module = runpy.run_path(processing.__file__)
+        # Python 3.13 also warns when the annotation is used for isinstance.
+        pcm_type = module["encode_pcm_to_base64"].__annotations__["pcm_data"]
+        for data in (b"pcm", bytearray(b"pcm"), memoryview(b"pcm")):
+            assert isinstance(data, pcm_type)
 
 
 class TestAudioFormat:
@@ -97,6 +111,11 @@ class TestRealtimeAudioProcessor:
     def processor(self):
         """Create a RealtimeAudioProcessor for testing."""
         return RealtimeAudioProcessor()
+
+    def test_stereo_downmix_averages_without_clipping(self, processor):
+        stereo = struct.pack("6h", 20000, 20000, -20000, -20000, 10000, 0)
+        mono = processor.convert_sync(stereo, DISCORD_FORMAT, AudioFormat(48000, 1))
+        assert struct.unpack("3h", mono) == (20000, -20000, 5000)
 
     @pytest.fixture
     def sample_audio_stereo(self):
@@ -453,7 +472,10 @@ class TestUtilityFunctions:
 
         try:
             # Test loading the file (after the context manager closes the file handle)
-            pcm_data, format_info = await load_audio_file(tmp_file_path)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                pcm_data, format_info = await load_audio_file(tmp_file_path)
+            assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
 
             assert isinstance(pcm_data, bytes)
             assert len(pcm_data) > 0
