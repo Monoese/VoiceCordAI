@@ -2,6 +2,7 @@ import asyncio
 import os
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional, Tuple
 
 import discord
@@ -17,6 +18,10 @@ logger = get_logger(__name__)
 
 DISCORD_FRAME_DURATION_MS = 20
 _MAX_TRACKED_STREAMS = 16
+
+
+def _new_stream_queue() -> asyncio.Queue[Optional[bytes]]:
+    return asyncio.Queue(maxsize=Config.AUDIO_PLAYBACK_QUEUE_SIZE)
 
 
 class _TrackedAudioSource(discord.AudioSource):
@@ -56,6 +61,7 @@ class _PlaybackStream:
     pipe_write_fd: int
     write_fd_claimed: bool = False
     feeder_task: Optional[asyncio.Task] = field(default=None, repr=False)
+    queue: asyncio.Queue[Optional[bytes]] = field(default_factory=_new_stream_queue)
 
 
 def _write_and_flush(writer_fp, data: bytes) -> None:
@@ -74,9 +80,11 @@ class AudioPlaybackManager:
         Initialize the AudioPlaybackManager for streaming playback.
         """
         self.guild = guild
+        # Legacy tagged entries can still be cleared, but feeders never read here.
         self.audio_chunk_queue: asyncio.Queue[Tuple[str, Optional[bytes]]] = (
             asyncio.Queue(maxsize=Config.AUDIO_PLAYBACK_QUEUE_SIZE)
         )
+        self._stream_queues: dict[str, asyncio.Queue[Optional[bytes]]] = {}
         self._playback_control_event = asyncio.Event()
         self._current_stream_id: Optional[str] = None
         self._current_response_format: Optional[Tuple[int, int]] = None
@@ -87,6 +95,7 @@ class AudioPlaybackManager:
         self._stream_played_ms: dict[str, int] = {}
         self._stream_played_order: deque[str] = deque()
         self._cue_counter: int = 0
+        self._cue_cache: dict[Path, tuple[bytes, tuple[int, int]]] = {}
         logger.debug(f"AudioPlaybackManager initialized for guild {self.guild.id}.")
 
     def start(self) -> None:
@@ -102,9 +111,13 @@ class AudioPlaybackManager:
             try:
                 await self._manager_task
             except asyncio.CancelledError:
-                pass  # Expected
+                caller = asyncio.current_task()
+                if caller is not None and caller.cancelling():
+                    raise
         else:
             await self._stop_monitor_task()
+        await self.clear_stream_playback()
+        self._playback_control_event.clear()
         logger.info(f"AudioPlaybackManager stopped for guild {self.guild.id}.")
 
     def _record_stream_played_ms(self, stream_id: str, played_ms: int) -> None:
@@ -137,25 +150,46 @@ class AudioPlaybackManager:
         for item in preserved:
             self.audio_chunk_queue.put_nowait(item)
 
+    def _discard_stream(self, stream_id: str) -> None:
+        queue = self._stream_queues.pop(stream_id, None)
+        if queue is not None:
+            while not queue.empty():
+                queue.get_nowait()
+                queue.task_done()
+        self._eos_queued_for_streams.discard(stream_id)
+        if self._current_stream_id == stream_id:
+            self._current_stream_id = None
+            self._current_response_format = None
+
     async def _stop_monitor_task(self) -> None:
         """Cancels the active playback monitor task and force-terminates FFmpeg on timeout."""
         task = self._monitor_task
-        if not task or task.done():
-            return
-        task.cancel()
+        stream = self._active_playback_stream
         try:
+            if not task or task.done():
+                return
+            if not task.cancelling():
+                task.cancel()
             await asyncio.wait_for(
                 task,
                 timeout=Config.FFMPEG_PROCESS_CLEANUP_TIMEOUT,
             )
         except asyncio.CancelledError:
-            pass
+            caller = asyncio.current_task()
+            if caller is not None and caller.cancelling():
+                raise
         except asyncio.TimeoutError:
             logger.warning(
                 f"Guild {self.guild.id}: Monitor task cleanup timed out after "
                 f"{Config.FFMPEG_PROCESS_CLEANUP_TIMEOUT}s. Attempting force termination."
             )
-            self._force_terminate_ffmpeg_process()
+            self._force_terminate_ffmpeg_process(stream)
+        finally:
+            # A task cancelled before its first instruction never runs its finally.
+            if stream is not None and self._active_playback_stream is stream:
+                await self._cleanup_playback_stream(stream)
+            if self._monitor_task is task:
+                self._monitor_task = None
 
     async def clear_stream_playback(
         self, stream_id: Optional[str] = None
@@ -171,20 +205,11 @@ class AudioPlaybackManager:
             return None
 
         played_ms = self.get_stream_played_ms(target_id)
+        self._discard_stream(target_id)
         self._drain_stream_chunks(target_id)
-        self._eos_queued_for_streams.discard(target_id)
-
-        if self._current_stream_id == target_id:
-            self._current_stream_id = None
-            self._current_response_format = None
 
         active = self._active_playback_stream
-        if (
-            active is not None
-            and active.stream_id == target_id
-            and self._monitor_task
-            and not self._monitor_task.done()
-        ):
+        if active is not None and active.stream_id == target_id:
             await self._stop_monitor_task()
             played_ms = self.get_stream_played_ms(target_id)
 
@@ -221,9 +246,12 @@ class AudioPlaybackManager:
         cue_stream_id = f"cue_{cue_name}_{self._cue_counter}"
         stream_started = False
         try:
-            # Load audio file using unified processing framework
-            pcm_data, audio_format = await load_audio_file(cue_path)
-            cue_format = (audio_format.sample_rate, audio_format.channels)
+            cue_path = cue_path.resolve()
+            if cue_path not in self._cue_cache:
+                pcm_data, audio_format = await load_audio_file(cue_path)
+                cue_format = (audio_format.sample_rate, audio_format.channels)
+                self._cue_cache[cue_path] = (pcm_data, cue_format)
+            pcm_data, cue_format = self._cue_cache[cue_path]
 
             # The manager loop will see this new stream and interrupt any current playback
             await self.start_new_audio_stream(cue_stream_id, cue_format)
@@ -250,29 +278,42 @@ class AudioPlaybackManager:
         self, stream_id: str, response_format: Tuple[int, int]
     ) -> None:
         """Signals the manager loop to prepare for a new audio stream."""
-        if self._current_stream_id is not None and self._current_stream_id != stream_id:
-            logger.warning(
-                f"Guild {self.guild.id}: Request to start new stream '{stream_id}' while '{self._current_stream_id}' is active."
-            )
+        # Requests can coalesce before the manager runs. Retain only the active
+        # stream and the latest request, even when there is no consumer.
+        previous = self._current_stream_id
+        active = self._active_playback_stream
+        if previous and (active is None or previous != active.stream_id):
+            self._discard_stream(previous)
+        self._stream_queues[stream_id] = _new_stream_queue()
+        self._eos_queued_for_streams.discard(stream_id)
         self._current_stream_id = stream_id
         self._current_response_format = response_format
         self._record_stream_played_ms(stream_id, 0)
         self._playback_control_event.set()
 
+    def _enqueue(self, stream_id: str, chunk: Optional[bytes]) -> None:
+        queue = self._stream_queues.get(stream_id)
+        if queue is None or stream_id in self._eos_queued_for_streams:
+            return
+        # Never stall the websocket receiver. Prefer recent audio and always
+        # make room for EOS, even if playback disconnected mid-stream.
+        if queue.full():
+            queue.get_nowait()
+            queue.task_done()
+        queue.put_nowait(chunk)
+        if chunk is None:
+            self._eos_queued_for_streams.add(stream_id)
+
     async def add_audio_chunk(self, audio_chunk: bytes) -> None:
         """Adds an audio chunk to the queue for the current target stream."""
         if self._current_stream_id:
-            await self.audio_chunk_queue.put((self._current_stream_id, audio_chunk))
+            self._enqueue(self._current_stream_id, audio_chunk)
 
     async def end_audio_stream(self, stream_id_override: Optional[str] = None) -> None:
         """Signals the end of an audio stream by placing an EOS marker into the queue."""
         target_stream_id = stream_id_override or self._current_stream_id
-        if target_stream_id and target_stream_id not in self._eos_queued_for_streams:
-            logger.info(
-                f"Guild {self.guild.id}: Signaling end of audio stream '{target_stream_id}'."
-            )
-            await self.audio_chunk_queue.put((target_stream_id, None))
-            self._eos_queued_for_streams.add(target_stream_id)
+        if target_stream_id:
+            self._enqueue(target_stream_id, None)
 
     def _prepare_new_playback_stream(self, stream_id: str) -> _PlaybackStream:
         """Prepares OS pipes and tracked FFmpegPCMAudio source for a new playback stream."""
@@ -300,6 +341,7 @@ class AudioPlaybackManager:
             stream_id=stream_id,
             ffmpeg_audio_source=audio_source,
             pipe_write_fd=w_pipe,
+            queue=self._stream_queues.get(stream_id) or _new_stream_queue(),
         )
 
     async def _feed_audio_to_pipe(self, stream: _PlaybackStream) -> None:
@@ -321,17 +363,15 @@ class AudioPlaybackManager:
                 return
 
             while True:
-                item_stream_id, item_data = await self.audio_chunk_queue.get()
+                item_data = await stream.queue.get()
                 try:
-                    if item_stream_id != stream.stream_id:
-                        continue
                     if item_data is None:
                         break
                     await loop.run_in_executor(
                         None, _write_and_flush, writer_fp, item_data
                     )
                 finally:
-                    self.audio_chunk_queue.task_done()
+                    stream.queue.task_done()
         except asyncio.CancelledError:
             logger.debug(f"Feeder task for stream '{stream.stream_id}' cancelled.")
         except OSError as e:
@@ -355,24 +395,20 @@ class AudioPlaybackManager:
             )
             if stream.feeder_task and not stream.feeder_task.done():
                 stream.feeder_task.cancel()
-                try:
-                    await stream.feeder_task
-                except asyncio.CancelledError:
-                    pass
+                await asyncio.gather(stream.feeder_task, return_exceptions=True)
+        finally:
             if not stream.write_fd_claimed:
                 stream.write_fd_claimed = True
                 try:
                     os.close(stream.pipe_write_fd)
                 except OSError:
                     pass
-            stream.ffmpeg_audio_source.cleanup()
-        finally:
             if self._active_playback_stream is stream:
                 self._active_playback_stream = None
-            if self._current_stream_id == stream.stream_id:
-                self._current_stream_id = None
-                self._current_response_format = None
-            self._eos_queued_for_streams.discard(stream.stream_id)
+            # A replacement may have reused the same stream ID.
+            if self._stream_queues.get(stream.stream_id) is stream.queue:
+                self._discard_stream(stream.stream_id)
+            stream.ffmpeg_audio_source.cleanup()
             logger.debug(f"Cleaned up resources for stream '{stream.stream_id}'.")
 
     async def _monitor_playback(
@@ -381,10 +417,26 @@ class AudioPlaybackManager:
         """A self-contained task to play one audio stream and clean up."""
         self._active_playback_stream = stream
         try:
+            loop = asyncio.get_running_loop()
+            done = asyncio.Event()
+
+            def after(error: Optional[Exception]) -> None:
+                if error:
+                    logger.error("Playback failed for stream %s: %s", stream.stream_id, error)
+                try:
+                    loop.call_soon_threadsafe(done.set)
+                except RuntimeError:
+                    pass  # Event loop already closed during shutdown.
+
             stream.feeder_task = asyncio.create_task(self._feed_audio_to_pipe(stream))
-            voice_client.play(stream.ffmpeg_audio_source)
+            voice_client.play(stream.ffmpeg_audio_source, after=after)
             while voice_client.is_playing() or voice_client.is_paused():
-                await asyncio.sleep(0.1)
+                try:
+                    await asyncio.wait_for(done.wait(), timeout=1)
+                    break
+                except TimeoutError:
+                    # Some clients stop without delivering the callback.
+                    continue
         except asyncio.CancelledError:
             logger.info(
                 f"Playback monitor for stream '{stream.stream_id}' in guild {self.guild.id} cancelled."
@@ -392,6 +444,7 @@ class AudioPlaybackManager:
             if voice_client.is_playing() or voice_client.is_paused():
                 # Use stop_playing() instead of stop() to preserve audio reception
                 voice_client.stop_playing()
+            raise
         except Exception as e:
             logger.error(
                 f"Error in playback monitor for guild {self.guild.id}: {e}",
@@ -424,48 +477,29 @@ class AudioPlaybackManager:
         logger.debug(f"Manager loop for guild {self.guild.id}: Entering main loop.")
         try:
             while True:
-                logger.debug(
-                    f"Manager loop for guild {self.guild.id}: Waiting for playback control event..."
-                )
                 await self._playback_control_event.wait()
-                logger.debug(
-                    f"Manager loop for guild {self.guild.id}: Event received, processing stream '{self._current_stream_id}'."
-                )
-                self._playback_control_event.clear()
-
-                await self._stop_monitor_task()
-
-                voice_client = self.guild.voice_client
-                if (
-                    self._current_stream_id
-                    and isinstance(voice_client, voice_recv.VoiceRecvClient)
-                    and voice_client.is_connected()
-                ):
-                    logger.info(
-                        f"Manager loop for guild {self.guild.id}: Starting new playback monitor for stream '{self._current_stream_id}'."
-                    )
-                    new_stream = self._prepare_new_playback_stream(
-                        self._current_stream_id
-                    )
-                    self._active_playback_stream = new_stream
+                try:
+                    await self._stop_monitor_task()
+                    # Include requests that arrived while the old monitor stopped.
+                    self._playback_control_event.clear()
+                    stream_id = self._current_stream_id
+                    if not stream_id:
+                        continue
+                    voice_client = self.guild.voice_client
+                    if not (
+                        isinstance(voice_client, voice_recv.VoiceRecvClient)
+                        and voice_client.is_connected()
+                    ):
+                        self._discard_stream(stream_id)
+                        continue
+                    stream = self._prepare_new_playback_stream(stream_id)
+                    self._active_playback_stream = stream
                     self._monitor_task = asyncio.create_task(
-                        self._monitor_playback(new_stream, voice_client)
+                        self._monitor_playback(stream, voice_client)
                     )
-                    logger.debug(
-                        f"Manager loop for guild {self.guild.id}: Monitor task created, continuing loop."
-                    )
-                elif not voice_client or not voice_client.is_connected():
-                    logger.warning(
-                        f"Manager loop for guild {self.guild.id}: No valid voice client, cannot start playback."
-                    )
-
-        except asyncio.CancelledError:
-            logger.info(f"Manager loop for guild {self.guild.id} cancelled.")
-        except Exception as e:
-            logger.error(
-                f"Manager loop for guild {self.guild.id} encountered unexpected error: {e}",
-                exc_info=True,
-            )
+                except Exception:
+                    logger.exception("Guild %s: Failed to start playback", self.guild.id)
+                    await self.clear_stream_playback()
         finally:
             await self._stop_monitor_task()
             logger.info(f"Manager loop for guild {self.guild.id} exited.")
