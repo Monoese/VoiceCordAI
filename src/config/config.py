@@ -9,15 +9,37 @@ validation for required settings.
 """
 
 import logging
+import math
 import os
 from pathlib import Path
-from typing import Optional, Union
 
 from dotenv import load_dotenv
 
 from src.exceptions import ConfigurationError
 
 load_dotenv()
+
+
+def _parse_positive_float_env(name: str, default: str) -> float:
+    """Parse a finite, positive duration and identify the offending setting."""
+    message = f"{name} must be a finite number greater than zero."
+    try:
+        value = float(os.getenv(name, default))
+    except ValueError as exc:
+        raise ConfigurationError(message) from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ConfigurationError(message)
+    return value
+
+
+def parse_log_level(name: str, value: int | str) -> int:
+    """Resolve a registered logging level by name or numeric value."""
+    levels = logging.getLevelNamesMapping()
+    if isinstance(value, str) and value.upper() in levels:
+        return levels[value.upper()]
+    if type(value) is int and value in levels.values():
+        return value
+    raise ConfigurationError(f"Invalid {name} logging level: {value!r}")
 
 
 class Config:
@@ -38,24 +60,17 @@ class Config:
     )  # Base directory of the project
 
     # --- Core Bot Settings ---
-    DISCORD_TOKEN: Optional[str] = os.getenv("DISCORD_TOKEN")
+    DISCORD_TOKEN: str | None = os.getenv("DISCORD_TOKEN")
     COMMAND_PREFIX: str = os.getenv("COMMAND_PREFIX", "/")  # Prefix for bot commands
     # Determines which AI service manager to use ("openai" or "gemini")
     AI_SERVICE_PROVIDER: str = os.getenv("AI_SERVICE_PROVIDER", "openai").lower()
 
     # --- Voice & Connection Settings ---
-    CONNECTION_TIMEOUT: int = (
-        15 * 60
-    )  # Timeout for voice channel connections in seconds
-    CONNECTION_CHECK_INTERVAL: float = float(
-        os.getenv("CONNECTION_CHECK_INTERVAL", "10.0")
-    )
     AI_SERVICE_CONNECTION_TIMEOUT: float = 30.0  # Timeout for AI service connections
     # Leave the voice channel after it has had no human members for this long.
-    EMPTY_CHANNEL_TIMEOUT_SECONDS: float = float(
-        os.getenv("EMPTY_CHANNEL_TIMEOUT_SECONDS", "300")
+    EMPTY_CHANNEL_TIMEOUT_SECONDS: float = _parse_positive_float_env(
+        "EMPTY_CHANNEL_TIMEOUT_SECONDS", "300"
     )
-    CHUNK_DURATION_MS: int = 500  # Duration of audio chunks in milliseconds
 
     # --- UI/UX Settings ---
     REACTION_GRANT_CONSENT: str = os.getenv("REACTION_GRANT_CONSENT", "👂")
@@ -82,7 +97,9 @@ class Config:
 
     # Longest single recording before it is ended and sent automatically.
     # Also unsticks wake-word recordings where VAD never detects speech.
-    MAX_RECORDING_SECONDS: float = float(os.getenv("MAX_RECORDING_SECONDS", "120"))
+    MAX_RECORDING_SECONDS: float = _parse_positive_float_env(
+        "MAX_RECORDING_SECONDS", "120"
+    )
 
     # Audio playback and processing constants
     AUDIO_PLAYBACK_QUEUE_SIZE: int = 1000  # Max audio chunks in playback queue
@@ -107,20 +124,18 @@ class Config:
     VAD_SILENCE_TIMEOUT_MS: int = 1000  # Silence after speech to stop recording
 
     # --- Logging Configuration ---
-    LOG_LEVEL: Union[int, str] = os.getenv(
-        "LOG_LEVEL", "INFO"
-    )  # General log level for file logs
-    LOG_CONSOLE_LEVEL: Union[int, str] = os.getenv(
-        "LOG_CONSOLE_LEVEL", "INFO"
-    )  # Log level for console output
+    LOG_FILE: str = os.getenv("LOG_FILE", str(BASE_DIR / "logs" / "discord_bot.log"))
+    LOG_LEVEL: int | str = os.getenv("LOG_LEVEL", "INFO")
+    LOG_CONSOLE_LEVEL: int | str = os.getenv("LOG_CONSOLE_LEVEL", "INFO")
+    LOG_THIRD_PARTY_DEBUG: bool = os.getenv("LOG_THIRD_PARTY_DEBUG", "") == "1"
     LOG_MAX_SIZE: int = (
         5 * 1024 * 1024
     )  # Max size of a log file before rotation (in bytes)
     LOG_BACKUP_COUNT: int = 3  # Number of backup log files to keep
 
     # --- API Keys ---
-    OPENAI_API_KEY: Optional[str] = os.getenv("OPENAI_API_KEY")
-    GEMINI_API_KEY: Optional[str] = os.getenv("GEMINI_API_KEY")
+    OPENAI_API_KEY: str | None = os.getenv("OPENAI_API_KEY")
+    GEMINI_API_KEY: str | None = os.getenv("GEMINI_API_KEY")
 
     @classmethod
     def validate(cls) -> None:
@@ -158,16 +173,8 @@ class Config:
                 f"LOG_BACKUP_COUNT must be an int, but got {type(cls.LOG_BACKUP_COUNT).__name__}."
             )
 
-        if isinstance(cls.LOG_LEVEL, str):
-            # Check if the string is a valid log level name
-            if not isinstance(logging.getLevelName(cls.LOG_LEVEL.upper()), int):
-                raise ConfigurationError(
-                    f"Invalid log level string from Config: '{cls.LOG_LEVEL}'"
-                )
-        elif not isinstance(cls.LOG_LEVEL, int):
-            raise ConfigurationError(
-                f"LOG_LEVEL must be a str or int, but got {type(cls.LOG_LEVEL).__name__}."
-            )
+        parse_log_level("LOG_LEVEL", cls.LOG_LEVEL)
+        parse_log_level("LOG_CONSOLE_LEVEL", cls.LOG_CONSOLE_LEVEL)
 
         # Validate VAD & Wake Word settings
         if cls.VAD_AGGRESSIVENESS not in (0, 1, 2, 3):
