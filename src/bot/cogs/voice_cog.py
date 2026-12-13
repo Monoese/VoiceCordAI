@@ -322,7 +322,7 @@ class VoiceCog(commands.Cog):
             if self._empty_channel_timers.get(guild.id) is asyncio.current_task():
                 del self._empty_channel_timers[guild.id]
 
-    # --- Reaction events ---
+    # --- Raw reaction / message events ---
 
     async def _dispatch_to_session(self, guild_id: Optional[int], action) -> None:
         if guild_id is None:
@@ -336,25 +336,75 @@ class VoiceCog(commands.Cog):
             await self._end_session_for_error(guild_id, session, e)
 
     @commands.Cog.listener()
-    async def on_reaction_add(
-        self, reaction: discord.Reaction, user: discord.User
-    ) -> None:
-        """Delegates reaction add events to the appropriate GuildSession."""
-        guild = reaction.message.guild
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
         await self._dispatch_to_session(
-            guild.id if guild else None,
-            lambda s: s.handle_reaction_add(reaction, user),
+            payload.guild_id,
+            lambda s: s.interaction_handler.handle_raw_reaction(payload, True),
         )
 
     @commands.Cog.listener()
-    async def on_reaction_remove(
-        self, reaction: discord.Reaction, user: discord.User
+    async def on_raw_reaction_remove(
+        self, payload: discord.RawReactionActionEvent
     ) -> None:
-        """Delegates reaction remove events to the appropriate GuildSession."""
-        guild = reaction.message.guild
         await self._dispatch_to_session(
-            guild.id if guild else None,
-            lambda s: s.handle_reaction_remove(reaction, user),
+            payload.guild_id,
+            lambda s: s.interaction_handler.handle_raw_reaction(payload, False),
+        )
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_clear(self, payload: discord.RawReactionClearEvent) -> None:
+        await self._dispatch_to_session(
+            payload.guild_id,
+            lambda s: s.interaction_handler.handle_raw_reaction_clear(payload),
+        )
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_clear_emoji(
+        self, payload: discord.RawReactionClearEmojiEvent
+    ) -> None:
+        await self._dispatch_to_session(
+            payload.guild_id,
+            lambda s: s.interaction_handler.handle_raw_reaction_clear_emoji(payload),
+        )
+
+    async def _handle_deleted_messages(
+        self, guild_id: Optional[int], channel_id: int, message_ids: Set[int]
+    ) -> None:
+        if guild_id is None:
+            return
+        session = self._sessions.get(guild_id)
+        if session is None or session.is_closed:
+            return
+        if not await session.interaction_handler.handle_raw_message_delete(
+            guild_id, message_ids
+        ):
+            return
+        async with self._session_locks[guild_id]:
+            if self._sessions.get(guild_id) is not session:
+                return
+            await self._end_session(guild_id, session, "status message deleted")
+        channel = self.bot.get_channel(channel_id)
+        if channel is not None:
+            try:
+                await channel.send(
+                    "The session's status message was deleted, so the session has ended. "
+                    f"Use `{Config.COMMAND_PREFIX}connect` to start a new one."
+                )
+            except discord.DiscordException as e:
+                logger.warning(f"Failed to send session-ended notice: {e}")
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        await self._handle_deleted_messages(
+            payload.guild_id, payload.channel_id, {payload.message_id}
+        )
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(
+        self, payload: discord.RawBulkMessageDeleteEvent
+    ) -> None:
+        await self._handle_deleted_messages(
+            payload.guild_id, payload.channel_id, set(payload.message_ids)
         )
 
     # --- Commands ---

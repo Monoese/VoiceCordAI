@@ -243,32 +243,6 @@ class TestGuildSessionEventHandlers:
             return session
 
     @pytest.mark.asyncio
-    async def test_handle_reaction_add(self, guild_session_with_mocks):
-        """Test reaction add event delegation."""
-        session = guild_session_with_mocks
-        reaction = MagicMock(spec=discord.Reaction)
-        user = MagicMock(spec=discord.User)
-
-        await session.handle_reaction_add(reaction, user)
-
-        session.interaction_handler.handle_reaction_add.assert_called_once_with(
-            reaction, user
-        )
-
-    @pytest.mark.asyncio
-    async def test_handle_reaction_remove(self, guild_session_with_mocks):
-        """Test reaction remove event delegation."""
-        session = guild_session_with_mocks
-        reaction = MagicMock(spec=discord.Reaction)
-        user = MagicMock(spec=discord.User)
-
-        await session.handle_reaction_remove(reaction, user)
-
-        session.interaction_handler.handle_reaction_remove.assert_called_once_with(
-            reaction, user
-        )
-
-    @pytest.mark.asyncio
     async def test_handle_voice_connection_update_connected_ai_connected(
         self, guild_session_with_mocks
     ):
@@ -1197,6 +1171,101 @@ async def test_new_recording_aborts_uploading_turn(live_session):
 
     assert seen["aborted"] is True
     assert session.bot_state.current_state == BotStateEnum.RECORDING
+
+
+# --- P0-3b: raw reaction events through InteractionHandler ---
+
+STATUS_ID = 77
+BOT_ID = 999
+
+
+@pytest_asyncio.fixture
+async def ui_session(live_session):
+    session = live_session
+    session.bot.user = SimpleNamespace(id=BOT_ID)
+    message = MagicMock(id=STATUS_ID)
+    message.add_reaction = AsyncMock()
+    session.ui_manager.standby_message = message
+    session.ui_manager.schedule_update = MagicMock()
+    with patch("src.audio.sinks.Model"):
+        yield session
+
+
+def raw(user_id, emoji, *, message_id=STATUS_ID, guild_id=55, member=None):
+    return SimpleNamespace(
+        guild_id=guild_id,
+        message_id=message_id,
+        user_id=user_id,
+        emoji=discord.PartialEmoji(name=emoji),
+        member=member,
+    )
+
+
+@pytest.mark.asyncio
+async def test_raw_remove_works_for_uncached_member(ui_session):
+    session, handler = ui_session, ui_session.interaction_handler
+    await handler.handle_raw_reaction(raw(1, Config.REACTION_GRANT_CONSENT), True)
+    assert session.bot_state.get_consent_token(1) is not None
+
+    await handler.handle_raw_reaction(raw(1, Config.REACTION_GRANT_CONSENT, member=None), False)
+    assert session.bot_state.get_consent_token(1) is None
+
+    # PTT emoji without the variation selector still matches.
+    await handler.handle_raw_reaction(raw(1, "🎙"), True)
+    assert session.bot_state.current_state == BotStateEnum.RECORDING
+    await handler.handle_raw_reaction(raw(1, "🎙", member=None), False)
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+
+
+@pytest.mark.asyncio
+async def test_raw_reactions_ignore_bot_other_messages_and_guilds(ui_session):
+    session, handler = ui_session, ui_session.interaction_handler
+    await handler.handle_raw_reaction(raw(BOT_ID, Config.REACTION_GRANT_CONSENT), True)
+    await handler.handle_raw_reaction(raw(1, Config.REACTION_GRANT_CONSENT, message_id=1), True)
+    await handler.handle_raw_reaction(raw(1, Config.REACTION_GRANT_CONSENT, guild_id=1), True)
+    await handler.handle_raw_reaction(raw(1, "👍"), True)
+    assert not session.bot_state.get_consented_user_ids()
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+
+
+@pytest.mark.asyncio
+async def test_clear_emoji_and_clear_revoke_and_restore_reactions(ui_session):
+    session, handler = ui_session, ui_session.interaction_handler
+    message = session.ui_manager.standby_message
+    for uid in (1, 2):
+        await handler.handle_raw_reaction(raw(uid, Config.REACTION_GRANT_CONSENT), True)
+    await handler.handle_raw_reaction(raw(1, Config.REACTION_TRIGGER_PTT), True)
+
+    await handler.handle_raw_reaction_clear_emoji(raw(0, Config.REACTION_GRANT_CONSENT))
+    assert not session.bot_state.get_consented_user_ids()
+    assert not session._audio_sink._detectors
+    assert session.bot_state.current_state == BotStateEnum.RECORDING  # PTT untouched
+    assert message.add_reaction.await_count == 2
+
+    session._audio_sink.write(SimpleNamespace(id=1), SimpleNamespace(pcm=b"P"))
+    await handler.handle_raw_reaction_clear(SimpleNamespace(guild_id=55, message_id=STATUS_ID))
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+    await drain_turns(session)
+    session.ai_coordinator.send_audio_turn.assert_not_called()
+    assert message.add_reaction.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_status_message_delete_fails_closed_and_ignores_own_cleanup(ui_session):
+    session, handler = ui_session, ui_session.interaction_handler
+    a = await start_wake(session, 1)
+    session._audio_sink.write(a, SimpleNamespace(pcm=b"A"))
+
+    assert not await handler.handle_raw_message_delete(55, {1, 2})
+    assert await handler.handle_raw_message_delete(55, {STATUS_ID, 3})
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+    assert not session.bot_state.get_consented_user_ids()
+    assert session.ui_manager.get_message_id() is None
+    session.ai_coordinator.send_audio_turn.assert_not_called()
+
+    session.ui_manager.standby_message = MagicMock(id=STATUS_ID)
+    session._closed = True
+    assert not await handler.handle_raw_message_delete(55, {STATUS_ID})
 
 
 def test_status_message_never_shows_an_empty_state():

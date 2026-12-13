@@ -196,3 +196,19 @@ class SessionUIManager:
         """Returns the ID of the standby message, if it exists."""
         return self.standby_message.id if self.standby_message else None
 
+    def forget_message(self) -> None:
+        """Drops the reference to a status message that was deleted externally."""
+        self.standby_message = None
+
+    async def restore_reactions(self) -> None:
+        """Re-adds the bot's control reactions after they were cleared."""
+        message = self.standby_message
+        if message is None:
+            return
+        for emoji in (Config.REACTION_GRANT_CONSENT, Config.REACTION_TRIGGER_PTT):
+            try:
+                await message.add_reaction(emoji)
+            except discord.DiscordException as e:
+                logger.warning(
+                    f"Failed to restore reaction {emoji} in guild {self.guild_id}: {e}"
+                )

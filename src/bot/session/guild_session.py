@@ -186,22 +186,6 @@ class GuildSession:
         """Posts a message next to the session's status message."""
         await self.ui_manager.send_notice(text)
 
-    async def handle_reaction_add(
-        self, reaction: discord.Reaction, user: discord.User
-    ) -> None:
-        """
-        Delegates reaction add events to the interaction handler.
-        """
-        await self.interaction_handler.handle_reaction_add(reaction, user)
-
-    async def handle_reaction_remove(
-        self, reaction: discord.Reaction, user: discord.User
-    ) -> None:
-        """
-        Delegates reaction remove events to the interaction handler.
-        """
-        await self.interaction_handler.handle_reaction_remove(reaction, user)
-
     # --- AI / voice connection lifecycle ---
 
     async def _recover_to_standby_locked(self) -> None:
@@ -336,6 +320,63 @@ class GuildSession:
             await self._interrupt_ongoing_playback()
         if added and sink is not None:
             await asyncio.to_thread(sink.add_user, user_id, token)
+
+    async def _revoke_all_consent_locked(self) -> bool:
+        cancel_reply = False
+        for user_id in sorted(self.bot_state.get_consented_user_ids()):
+            await self.bot_state.revoke_consent(user_id)
+            cancel_reply = self._revoke_consent_locked(user_id) or cancel_reply
+            await self._abort_wake_recording_locked(user_id)
+        return cancel_reply
+
+    async def handle_reactions_cleared(self, kind: str | None) -> None:
+        """All reactions (kind=None) or all of one kind ("consent"/"ptt") were cleared.
+
+        Consent and push-to-talk state cannot be trusted any more, so consents
+        are revoked / PTT is aborted, then the bot's own reactions are restored.
+        """
+        cancel_reply = False
+        async with self._action_lock:
+            if self._closed:
+                return
+            if kind is None or kind == "consent":
+                cancel_reply = await self._revoke_all_consent_locked()
+            if (
+                (kind is None or kind == "ptt")
+                and self.bot_state.current_state == BotStateEnum.RECORDING
+                and self.bot_state.recording_method == RecordingMethod.PushToTalk
+            ):
+                await self._finish_recording_locked(
+                    self.bot_state.current_session_id,
+                    send_audio=False,
+                    target_state=BotStateEnum.STANDBY,
+                )
+            self.ui_manager.schedule_update()
+        if cancel_reply:
+            await self._interrupt_ongoing_playback()
+        await self.ui_manager.restore_reactions()
+
+    async def handle_status_message_deleted(self) -> bool:
+        """The status message is gone; fail closed.
+
+        Returns False if the session is already closing (the deletion was our
+        own cleanup), True if the caller should tear the session down.
+        """
+        cancel_reply = False
+        async with self._action_lock:
+            if self._closed:
+                return False
+            self.ui_manager.forget_message()
+            if self.bot_state.current_state == BotStateEnum.RECORDING:
+                await self._finish_recording_locked(
+                    self.bot_state.current_session_id,
+                    send_audio=False,
+                    target_state=BotStateEnum.STANDBY,
+                )
+            cancel_reply = await self._revoke_all_consent_locked()
+        if cancel_reply:
+            await self._interrupt_ongoing_playback()
+        return True
 
     # --- Recording start ---
 

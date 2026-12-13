@@ -1,8 +1,11 @@
 """
 Interaction Handler module for processing user interactions within a GuildSession.
+
+Reactions arrive as raw gateway events so they work for uncached messages and
+for removals where only `payload.user_id` is known (no member lookup needed).
 """
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterable, Optional
 
 import discord
 from discord.ext import commands
@@ -18,12 +21,18 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def _normalize_emoji(emoji: object) -> str:
+    """Compares emoji ignoring the variation selector Discord may drop or add."""
+    return str(emoji).replace("️", "")
+
+
 class InteractionHandler:
     """
     Handles user interactions like reactions for a specific GuildSession.
 
-    This class acts as a pure dispatcher, forwarding reaction events to the
-    GuildSession for stateful processing.
+    This class acts as a pure dispatcher: it filters raw events down to the
+    session's status message, ignores the bot's own reactions, and forwards
+    the rest to the GuildSession for stateful processing.
     """
 
     def __init__(
@@ -42,42 +51,65 @@ class InteractionHandler:
         """No-op cleanup for the dispatcher. All resources are managed by GuildSession."""
         pass
 
-    async def handle_reaction_add(
-        self, reaction: discord.Reaction, user: discord.User
+    def _is_status_message(self, guild_id: Optional[int], message_id: int) -> bool:
+        status_id = self.ui_manager.get_message_id()
+        return (
+            status_id is not None
+            and message_id == status_id
+            and guild_id == self.guild_id
+        )
+
+    def _is_bot(self, user_id: int) -> bool:
+        bot_user = self.bot.user
+        return bot_user is not None and user_id == bot_user.id
+
+    @staticmethod
+    def _kind(emoji: object) -> Optional[str]:
+        normalized = _normalize_emoji(emoji)
+        if normalized == _normalize_emoji(Config.REACTION_GRANT_CONSENT):
+            return "consent"
+        if normalized == _normalize_emoji(Config.REACTION_TRIGGER_PTT):
+            return "ptt"
+        return None
+
+    async def handle_raw_reaction(
+        self, payload: discord.RawReactionActionEvent, added: bool
     ) -> None:
-        """
-        Dispatches reaction add events based on the emoji.
-        """
-        message_id = self.ui_manager.get_message_id()
-        if user == self.bot.user or not (
-            message_id and reaction.message.id == message_id
-        ):
+        """Dispatches a raw reaction add/remove on the status message."""
+        if not self._is_status_message(payload.guild_id, payload.message_id):
             return
-
-        emoji = str(reaction.emoji)
-
-        if emoji == Config.REACTION_GRANT_CONSENT:
-            await self.guild_session.handle_consent_reaction(user.id, added=True)
-        elif emoji == Config.REACTION_TRIGGER_PTT:
+        if self._is_bot(payload.user_id):
+            return
+        kind = self._kind(payload.emoji)
+        if kind == "consent":
+            await self.guild_session.handle_consent_reaction(payload.user_id, added)
+        elif kind == "ptt":
+            member = getattr(payload, "member", None) if added else None
             await self.guild_session.handle_pushtotalk_reaction(
-                user.id, added=True, member=user
+                payload.user_id, added, member=member
             )
 
-    async def handle_reaction_remove(
-        self, reaction: discord.Reaction, user: discord.User
+    async def handle_raw_reaction_clear(
+        self, payload: discord.RawReactionClearEvent
     ) -> None:
-        """
-        Dispatches reaction remove events based on the emoji.
-        """
-        message_id = self.ui_manager.get_message_id()
-        if user == self.bot.user or not (
-            message_id and reaction.message.id == message_id
-        ):
+        """Every reaction was removed from the status message."""
+        if self._is_status_message(payload.guild_id, payload.message_id):
+            await self.guild_session.handle_reactions_cleared(None)
+
+    async def handle_raw_reaction_clear_emoji(
+        self, payload: discord.RawReactionClearEmojiEvent
+    ) -> None:
+        """Every reaction of one emoji was removed from the status message."""
+        if not self._is_status_message(payload.guild_id, payload.message_id):
             return
+        kind = self._kind(payload.emoji)
+        if kind is not None:
+            await self.guild_session.handle_reactions_cleared(kind)
 
-        emoji = str(reaction.emoji)
-
-        if emoji == Config.REACTION_GRANT_CONSENT:
-            await self.guild_session.handle_consent_reaction(user.id, added=False)
-        elif emoji == Config.REACTION_TRIGGER_PTT:
-            await self.guild_session.handle_pushtotalk_reaction(user.id, added=False)
+    async def handle_raw_message_delete(
+        self, guild_id: Optional[int], message_ids: Iterable[int]
+    ) -> bool:
+        """Returns True if the status message was deleted and the session must end."""
+        if not any(self._is_status_message(guild_id, mid) for mid in message_ids):
+            return False
+        return await self.guild_session.handle_status_message_deleted()
