@@ -15,7 +15,7 @@ from discord.ext import voice_recv
 from src.audio.sinks import ManualControlSink, VADAnalyzer
 from src.bot.state import BotState, BotStateEnum, RecordingMethod
 from types import SimpleNamespace
-from threading import Barrier, Thread
+from threading import Barrier, Event, Thread
 from unittest.mock import Mock
 
 
@@ -427,7 +427,44 @@ async def test_prediction_failure_and_router_cleanup():
     sink.enable_vad(True)
     task = sink._vad_monitor_task
     await asyncio.to_thread(sink.cleanup)
-    await asyncio.sleep(0)
+    await asyncio.wait({task}, timeout=1)
     assert task.done()
     sink.write(user, SimpleNamespace(pcm=b"ignored"))
     assert not sink._authority_buffer
+
+
+@pytest.mark.asyncio
+async def test_free_running_writes_never_cross_speakers():
+    """1000+ router-thread writes race 100 start/stop cycles with alternating speakers."""
+    state = BotState()
+    await state.set_state(BotStateEnum.STANDBY)
+    sink = ManualControlSink(state, set(), AsyncMock(), AsyncMock())
+    users = [SimpleNamespace(id=i, name=str(i)) for i in (1, 2)]
+    stop = Event()
+    writes = 0
+    start_barrier = Barrier(2, timeout=5)
+
+    def write_frames():
+        nonlocal writes
+        start_barrier.wait()
+        while not stop.is_set() or writes < 1000:
+            user = users[writes % 2]
+            sink.write(user, SimpleNamespace(pcm=bytes([user.id])))
+            writes += 1
+
+    writer = Thread(target=write_frames)
+    writer.start()
+    await asyncio.to_thread(start_barrier.wait)
+    for i in range(100):
+        user = users[i % 2]
+        await state.start_recording(user, RecordingMethod.PushToTalk)
+        await asyncio.sleep(0)
+        session_id = state.current_session_id
+        audio = sink.stop_and_get_audio(session_id)
+        await state.stop_recording()
+        assert set(audio) <= {user.id}, f"cycle {i} leaked another speaker"
+    stop.set()
+    await asyncio.to_thread(writer.join)
+    assert writes >= 1000
+    assert not sink._authority_buffer
+    sink.cleanup()

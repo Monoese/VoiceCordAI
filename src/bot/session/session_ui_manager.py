@@ -48,13 +48,14 @@ class SessionUIManager:
     def _get_status_content(self) -> str:
         """Generates the UI content for the current session status."""
         state = self.bot_state.current_state
-        state_info = ""
+        state_info = "Initializing..."
 
         if state == BotStateEnum.STANDBY:
             state_info = "Listening for wake word or Push-to-Talk..."
         elif state == BotStateEnum.RECORDING:
             auth_user = self.bot_state.get_authority_user_name()
-            state_info = f"🔴 Recording `{auth_user}`..."
+            name = str(auth_user or self.bot_state.authority_user_id).replace("`", "ʼ")
+            state_info = f"🔴 Recording {name}..."
 
         consented_users = self._get_consented_user_list()
 
@@ -194,3 +195,4 @@ class SessionUIManager:
     def get_message_id(self) -> Optional[int]:
         """Returns the ID of the standby message, if it exists."""
         return self.standby_message.id if self.standby_message else None
+

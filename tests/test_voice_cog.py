@@ -256,7 +256,7 @@ class TestVoiceCogCommands:
         await voice_cog.set_provider_command.callback(voice_cog, mock_ctx, "openai")
 
         mock_ctx.send.assert_called_once_with(
-            "The bot is not currently in a session. Use the 'connect' command first."
+            "The bot is not currently in a session. Use `/connect` first."
         )
 
     @pytest.mark.asyncio
@@ -448,7 +448,7 @@ class TestVoiceCogEventHandlers:
 
         await voice_cog.on_voice_state_update(mock_member, before, after)
 
-        mock_session.handle_voice_connection_update.assert_called_once_with(True)
+        mock_session.handle_voice_connection_update.assert_called_once_with(None, after.channel.id)
 
     @pytest.mark.asyncio
     async def test_on_voice_state_update_with_session_disconnect(
@@ -465,7 +465,7 @@ class TestVoiceCogEventHandlers:
 
         await voice_cog.on_voice_state_update(mock_member, before, after)
 
-        mock_session.handle_voice_connection_update.assert_called_once_with(False)
+        mock_session.handle_voice_connection_update.assert_called_once_with(before.channel.id, None)
 
     @pytest.mark.asyncio
     async def test_on_reaction_add_no_guild(self, voice_cog):
@@ -733,3 +733,54 @@ class TestVoiceCogAutoLeave:
 
         assert self.GUILD_ID in voice_cog._empty_channel_timers
         voice_cog._cancel_empty_channel_timer(self.GUILD_ID)
+
+
+    @pytest.mark.asyncio
+    async def test_cleanup_survives_member_join(self, voice_cog, guild):
+        session = AsyncMock()
+        voice_cog._sessions[guild.id] = session
+        self._set_channel(guild)
+        started, release = asyncio.Event(), asyncio.Event()
+        async def cleanup():
+            started.set()
+            await release.wait()
+        session.cleanup.side_effect = cleanup
+        with patch.object(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0):
+            voice_cog._update_empty_channel_timer(guild)
+            timer = voice_cog._empty_channel_timers[guild.id]
+            await asyncio.wait_for(started.wait(), 1)
+            self._set_channel(guild, humans=1)
+            voice_cog._update_empty_channel_timer(guild)
+            release.set()
+            await asyncio.wait_for(timer, 1)
+        assert not voice_cog._sessions
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reconnect", [False, True])
+    async def test_voice_kick_grace(self, voice_cog, guild, reconnect):
+        session = AsyncMock()
+        voice_cog._sessions[guild.id] = session
+        self._set_channel(guild, humans=1)
+        bot = MagicMock(id=self.BOT_ID, guild=guild)
+        connected = MagicMock(channel=guild.voice_client.channel)
+        gone = MagicMock(channel=None)
+        with patch.object(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0):
+            await voice_cog.on_voice_state_update(bot, connected, gone)
+            timer = voice_cog._disconnect_timers[guild.id]
+            if reconnect:
+                await voice_cog.on_voice_state_update(bot, gone, connected)
+            await asyncio.gather(timer, return_exceptions=True)
+        assert (guild.id in voice_cog._sessions) == reconnect
+        assert session.cleanup.await_count == int(not reconnect)
+        await voice_cog.on_guild_remove(guild)
+        session.cleanup.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_command_errors_use_prefix(self, voice_cog):
+        ctx = AsyncMock()
+        ctx.command = MagicMock(qualified_name="set", signature="<provider_name>")
+        with patch.object(Config, "COMMAND_PREFIX", "!"):
+            await voice_cog.cog_command_error(ctx, commands.MissingRequiredArgument(MagicMock()))
+            assert "!set" in ctx.send.await_args.args[0]
+            await voice_cog.cog_command_error(ctx, commands.NoPrivateMessage())
+            assert "server" in ctx.send.await_args.args[0]

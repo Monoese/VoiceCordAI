@@ -57,9 +57,11 @@ class InteractionHandler:
         emoji = str(reaction.emoji)
 
         if emoji == Config.REACTION_GRANT_CONSENT:
-            await self.guild_session.handle_consent_reaction(user, added=True)
+            await self.guild_session.handle_consent_reaction(user.id, added=True)
         elif emoji == Config.REACTION_TRIGGER_PTT:
-            await self.guild_session.handle_pushtotalk_reaction(user, added=True)
+            await self.guild_session.handle_pushtotalk_reaction(
+                user.id, added=True, member=user
+            )
 
     async def handle_reaction_remove(
         self, reaction: discord.Reaction, user: discord.User
@@ -76,6 +78,6 @@ class InteractionHandler:
         emoji = str(reaction.emoji)
 
         if emoji == Config.REACTION_GRANT_CONSENT:
-            await self.guild_session.handle_consent_reaction(user, added=False)
+            await self.guild_session.handle_consent_reaction(user.id, added=False)
         elif emoji == Config.REACTION_TRIGGER_PTT:
-            await self.guild_session.handle_pushtotalk_reaction(user, added=False)
+            await self.guild_session.handle_pushtotalk_reaction(user.id, added=False)

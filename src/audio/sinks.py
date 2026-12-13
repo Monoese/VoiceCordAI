@@ -546,7 +546,9 @@ class ManualControlSink(voice_recv.AudioSink):
                     logger.info(f"Wake word detected for user {user.id}")
                     token = self._detector_tokens[user.id]
                     self._schedule_coro(
-                        lambda: self._on_wake_word_detected(user, token)
+                        lambda user=user, token=token: self._on_wake_word_detected(
+                            user, token
+                        )
                     )
                     try:
                         model.reset()
