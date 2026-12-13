@@ -16,7 +16,7 @@ class _DebugFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         return (
-            record.levelno != logging.DEBUG
+            record.levelno > logging.DEBUG
             or Config.LOG_THIRD_PARTY_DEBUG
             or record.name in {"src", "main", "__main__"}
             or record.name.startswith("src.")

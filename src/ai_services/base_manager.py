@@ -193,3 +193,20 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
             self._connection_handler.suppress_callbacks()
         except AttributeError:
             return None
+
+    async def wait_for_quarantine_reconnect(self) -> bool:
+        """Waits for a deliberate socket quarantine reconnect to become ready."""
+        if self.is_connected():
+            return True
+        handler = getattr(self, "_connection_handler", None)
+        wait_fn = getattr(handler, "wait_for_quarantine_reconnect", None)
+        if not callable(wait_fn):
+            return False
+        budget = min(
+            float(self._service_config.get("connection_timeout", 30.0)), 10.0
+        )
+        try:
+            async with asyncio.timeout(budget):
+                return await wait_fn()
+        except TimeoutError:
+            return False

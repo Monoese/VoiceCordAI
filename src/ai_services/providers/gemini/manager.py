@@ -165,14 +165,18 @@ class GeminiRealtimeManager(BaseRealtimeManager):
         aborted = should_abort or _never_abort
         if aborted():
             return TurnSendResult.ABORTED
+        if not self.is_connected():
+            await self.wait_for_quarantine_reconnect()
+            if aborted():
+                return TurnSendResult.ABORTED
         async with self._turn_lock:
             result, quarantine = await self._send_turn_locked(audio_data, aborted)
-        if quarantine is not None:
-            logger.warning(
-                "GeminiRealtimeManager: Turn aborted after activity_start; resetting session."
-            )
-            if self._connection_handler.get_active_session() is quarantine:
-                self._connection_handler.request_reconnect()
+            if quarantine is not None:
+                logger.warning(
+                    "GeminiRealtimeManager: Turn aborted after activity_start; resetting session."
+                )
+                if self._connection_handler.get_active_session() is quarantine:
+                    self._connection_handler.request_reconnect()
         return result
 
     async def _send_turn_locked(
@@ -185,6 +189,10 @@ class GeminiRealtimeManager(BaseRealtimeManager):
         if aborted():
             return TurnSendResult.ABORTED, None
         session = await self._get_active_session()
+        if not session and await self.wait_for_quarantine_reconnect():
+            if aborted():
+                return TurnSendResult.ABORTED, None
+            session = await self._get_active_session()
         if not session:
             logger.error("GeminiRealtimeManager: Cannot send audio turn, not connected.")
             return TurnSendResult.FAILED, None

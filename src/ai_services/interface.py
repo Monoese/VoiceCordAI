@@ -235,6 +235,10 @@ class IRealtimeAIServiceManager(ABC):
         """Suppresses stale lifecycle/audio callbacks when switching or shutting down."""
         return None
 
+    async def wait_for_quarantine_reconnect(self) -> bool:
+        """Waits briefly if the manager is replacing a quarantined socket."""
+        return self.is_connected()
+
     async def aclose(self) -> None:
         """Releases client resources once the manager is torn down for good."""
         return None

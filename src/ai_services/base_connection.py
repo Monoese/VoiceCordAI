@@ -47,6 +47,9 @@ class BaseConnectionHandler(ABC):
         self._first_connect_future: asyncio.Future[None] | None = None
         self._attempt_task: asyncio.Task[None] | None = None
         self._reconnect_requested: bool = False
+        self._quarantine_reconnecting: bool = False
+        self._quarantine_done_event = asyncio.Event()
+        self._quarantine_done_event.set()
 
         self._event_callback: Callable[[Any], Awaitable[None]] | None = None
         self._on_connect_callback: Callable[[], Awaitable[None]] | None = None
@@ -73,8 +76,9 @@ class BaseConnectionHandler(ABC):
 
         Used to quarantine a socket that received partial input which must
         never be finalized (e.g. audio whose consent was revoked mid-upload).
-        The normal disconnect callback fires, then the loop reconnects
-        immediately without backoff.
+        The deliberate quarantine suppresses `on_disconnect` unless the
+        replacement attempt itself fails, and reconnects immediately without
+        backoff.
         """
         attempt = self._attempt_task
         if self._shutdown_signal.is_set() or attempt is None or attempt.done():
@@ -83,17 +87,34 @@ class BaseConnectionHandler(ABC):
             f"{self.__class__.__name__}: Quarantining current socket; reconnecting."
         )
         self._reconnect_requested = True
+        self._quarantine_reconnecting = True
+        self._quarantine_done_event.clear()
         self._connected_event.clear()
         attempt.cancel()
         return True
+
+    def is_quarantine_reconnecting(self) -> bool:
+        """True while replacing a deliberately quarantined socket."""
+        return self._quarantine_reconnecting and not self._shutdown_signal.is_set()
+
+    async def wait_for_quarantine_reconnect(self) -> bool:
+        """Waits for an active quarantine reconnect to finish (ready or failed)."""
+        if self._connected_event.is_set():
+            return True
+        if not self.is_quarantine_reconnecting():
+            return False
+        await self._quarantine_done_event.wait()
+        return self._connected_event.is_set()
 
     async def _mark_ready(self) -> None:
         """Marks the current socket attempt ready and notifies listeners."""
         if self._shutdown_signal.is_set() or self._callbacks_suppressed:
             return
         self._attempt_became_ready = True
+        self._quarantine_reconnecting = False
         self._retry_delay = self._initial_retry_delay
         self._connected_event.set()
+        self._quarantine_done_event.set()
         if self._first_connect_future and not self._first_connect_future.done():
             self._first_connect_future.set_result(None)
         if self._on_connect_callback and not self._callbacks_suppressed:
@@ -172,6 +193,7 @@ class BaseConnectionHandler(ABC):
                     reconnect_now = True
                 else:
                     attempt.cancel()
+                    await asyncio.gather(attempt, return_exceptions=True)
                     logger.info(f"{class_name}: Connection attempt cancelled.")
                     raise
             except AIConnectionError as e:
@@ -187,11 +209,17 @@ class BaseConnectionHandler(ABC):
             finally:
                 self._attempt_task = None
                 was_ready = self._attempt_became_ready
+                was_quarantine = self._quarantine_reconnecting
                 self._attempt_became_ready = False
                 self._connected_event.clear()
 
+                if not reconnect_now:
+                    self._quarantine_reconnecting = False
+                    self._quarantine_done_event.set()
+
                 if (
-                    was_ready
+                    not reconnect_now
+                    and (was_ready or was_quarantine)
                     and not self._shutdown_signal.is_set()
                     and not self._callbacks_suppressed
                     and self._on_disconnect_callback
@@ -274,6 +302,8 @@ class BaseConnectionHandler(ABC):
 
         self._event_loop_task = None
         self._connected_event.clear()
+        self._quarantine_reconnecting = False
+        self._quarantine_done_event.set()
         self._attempt_became_ready = False
         self._is_attempting_connection = False
         logger.info(f"Disconnected from {class_name}.")

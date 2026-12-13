@@ -488,3 +488,348 @@ async def test_set_rejected_while_recording():
     assert "Finish the current recording" in ctx.send.await_args.args[0]
     assert new.on_connect_cb is None
     assert session.bot_state.current_state == BotStateEnum.RECORDING
+
+
+class _FakeOpenAISocket:
+    """Minimal fake AsyncRealtimeConnection for end-to-end quarantine tests."""
+
+    def __init__(
+        self,
+        *,
+        on_first_append: asyncio.Event | None = None,
+        release_append: asyncio.Event | None = None,
+        connect_gate: asyncio.Event | None = None,
+    ) -> None:
+        self._on_first_append = on_first_append
+        self._release_append = release_append
+        self._connect_gate = connect_gate
+        self._closed = asyncio.Event()
+        self.appended: list[str] = []
+        self.commits = 0
+        self.creates = 0
+        self.cancels = 0
+        self._setup_sent = False
+
+        self.session = MagicMock()
+        self.session.update = AsyncMock(side_effect=self._do_session_update)
+        self.input_audio_buffer = MagicMock()
+        self.input_audio_buffer.append = AsyncMock(side_effect=self._do_append)
+        self.input_audio_buffer.commit = AsyncMock(side_effect=self._do_commit)
+        self.input_audio_buffer.clear = AsyncMock()
+        self.response = MagicMock()
+        self.response.create = AsyncMock(side_effect=self._do_create)
+        self.response.cancel = AsyncMock(side_effect=self._do_cancel)
+        self.conversation = MagicMock()
+        self.conversation.item = MagicMock()
+        self.conversation.item.truncate = AsyncMock()
+
+    async def _do_session_update(self, **_kwargs):
+        if self._connect_gate is not None:
+            await self._connect_gate.wait()
+        self._setup_sent = True
+
+    async def recv(self):
+        return {
+            "type": "session.updated",
+            "session": {
+                "type": "realtime",
+                "output_modalities": ["audio"],
+                "audio": {"input": {"turn_detection": None}},
+            },
+        }
+
+    async def _do_append(self, *, audio: str):
+        self.appended.append(audio)
+        if len(self.appended) == 1 and self._on_first_append is not None:
+            self._on_first_append.set()
+            if self._release_append is not None:
+                await self._release_append.wait()
+
+    async def _do_commit(self):
+        self.commits += 1
+
+    async def _do_create(self, **_kwargs):
+        self.creates += 1
+
+    async def _do_cancel(self, **_kwargs):
+        self.cancels += 1
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        await self._closed.wait()
+        raise StopAsyncIteration
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        self._closed.set()
+        return False
+
+
+class TestQuarantineReconnectIntegration:
+    @pytest.mark.asyncio
+    async def test_quarantine_suppresses_disconnect_and_fires_if_replacement_fails(self):
+        events: list[str] = []
+        second_ready = asyncio.Event()
+
+        async def ok_socket(conn: ScriptedConnection):
+            await conn._mark_ready()
+            if len(events) >= 2:
+                second_ready.set()
+            await conn._shutdown_signal.wait()
+
+        async def failing_socket(_conn: ScriptedConnection):
+            raise AIConnectionError("replacement failed")
+
+        conn = ScriptedConnection([ok_socket, ok_socket, failing_socket])
+
+        async def on_connect():
+            events.append("connect")
+
+        async def on_disconnect():
+            events.append("disconnect")
+
+        await conn.connect(AsyncMock(), on_connect, on_disconnect)
+        await conn.wait_until_connected()
+        assert events == ["connect"]
+
+        # Healthy quarantine reconnect: no disconnect event, waiter sees True.
+        assert conn.request_reconnect() is True
+        async with asyncio.timeout(1.0):
+            assert await conn.wait_for_quarantine_reconnect() is True
+        await asyncio.wait_for(second_ready.wait(), timeout=1.0)
+        assert events == ["connect", "connect"]
+
+        # Failed replacement socket: waiter unblocks with False and on_disconnect fires.
+        assert conn.request_reconnect() is True
+        async with asyncio.timeout(1.0):
+            assert await conn.wait_for_quarantine_reconnect() is False
+        assert "disconnect" in events
+        await conn.disconnect()
+
+    @pytest.mark.asyncio
+    async def test_real_openai_quarantine_preserves_superseding_ptt_and_delivers_it(
+        self,
+    ):
+        from src.ai_services.providers.openai.config import OPENAI_MAX_AUDIO_CHUNK_BYTES
+        from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
+        from src.audio.sinks import ManualControlSink
+
+        first_append_started = asyncio.Event()
+        release_first_append = asyncio.Event()
+        allow_socket2_ready = asyncio.Event()
+        sock1 = _FakeOpenAISocket(
+            on_first_append=first_append_started,
+            release_append=release_first_append,
+        )
+        sock2 = _FakeOpenAISocket(connect_gate=allow_socket2_ready)
+        sockets = [sock1, sock2]
+
+        guild = MagicMock(spec=discord.Guild)
+        guild.id = 777
+        guild.voice_client = None
+        bot = MagicMock()
+        voice_channel = MagicMock(id=99, voice_states={101: MagicMock(), 202: MagicMock()})
+
+        config = {
+            "api_key": "test-key",
+            "model_name": "gpt-realtime-2.1-mini",
+            "processing_audio_frame_rate": 24000,
+            "processing_audio_channels": 1,
+            "response_audio_frame_rate": 24000,
+            "response_audio_channels": 1,
+            "connection_timeout": 5.0,
+            "session_setup_timeout": 5.0,
+            "request_timeout": 5.0,
+        }
+
+        def make_manager(audio_playback_manager, service_config):
+            mgr = OpenAIRealtimeManager(audio_playback_manager, service_config)
+            mgr._openai_client.realtime = MagicMock()
+            mgr._openai_client.realtime.connect = MagicMock(
+                side_effect=lambda **_kw: sockets.pop(0)
+            )
+            mgr._openai_client.close = AsyncMock()
+            return mgr
+
+        session = GuildSession(guild, bot, {"openai": (make_manager, config)})
+        session.voice_connection.is_connected = MagicMock(return_value=True)
+        session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
+        session.voice_connection.stop_playback = MagicMock()
+        session._audio_sink = ManualControlSink(
+            bot_state=session.bot_state,
+            initial_consented_users=set(),
+            on_wake_word_detected=session.on_wake_word_detected,
+            on_vad_speech_end=session.on_vad_speech_end,
+        )
+        # Return two OpenAI chunks for turn 1 so chunk 2 sees should_abort().
+        session._audio_processor.convert = AsyncMock(
+            side_effect=[b"\x11" * (OPENAI_MAX_AUDIO_CHUNK_BYTES + 100), b"\x22" * 400]
+        )
+
+        seen_states: list[BotStateEnum] = []
+
+        async def record_state(event):
+            if hasattr(event, "new_state"):
+                seen_states.append(event.new_state)
+
+        session.bot_state.subscribe_to_state_changes(record_state)
+
+        ctx = MagicMock()
+        ctx.send = AsyncMock()
+        assert await session.ai_coordinator.ensure_connected(
+            ctx,
+            on_connect=session._on_ai_connect,
+            on_disconnect=session._on_ai_disconnect,
+        )
+        await session.bot_state.set_state(BotStateEnum.STANDBY)
+
+        user1 = MagicMock(id=101, name="User1")
+        user2 = MagicMock(id=202, name="User2")
+        frame1 = MagicMock(pcm=b"\x01" * 3840)
+        frame2 = MagicMock(pcm=b"\x02" * 3840)
+
+        # User 1 records and releases PTT -> starts uploading chunk 1 on sock1.
+        await session.handle_pushtotalk_reaction(101, added=True, member=user1)
+        session._audio_sink.write(user1, frame1)
+        await session.handle_pushtotalk_reaction(101, added=False, member=user1)
+        await asyncio.wait_for(first_append_started.wait(), timeout=1.0)
+
+        # User 2 starts PTT while User 1 is mid-upload; release User 1's append so sock1 quarantines.
+        await session.handle_pushtotalk_reaction(202, added=True, member=user2)
+        release_first_append.set()
+        await asyncio.sleep(0.05)
+
+        # User 2's recording MUST survive quarantine with zero CONNECTION_ERROR.
+        assert session.bot_state.current_state == BotStateEnum.RECORDING
+        assert session.bot_state.authority_user_id == 202
+        assert BotStateEnum.CONNECTION_ERROR not in seen_states
+
+        # User 2 writes audio and releases PTT BEFORE sock2 finishes reconnecting.
+        session._audio_sink.write(user2, frame2)
+        await session.handle_pushtotalk_reaction(202, added=False, member=user2)
+        assert session.bot_state.current_state == BotStateEnum.STANDBY
+
+        # Now let sock2 finish connecting; User 2's turn waits and delivers cleanly on sock2.
+        allow_socket2_ready.set()
+        turn_tasks = [task for _, task in session._turn_tasks.values()]
+        if turn_tasks:
+            await asyncio.wait_for(asyncio.gather(*turn_tasks), timeout=2.0)
+
+        assert sock1.commits == 0
+        assert sock1.creates == 0
+        assert sock2.commits == 1
+        assert sock2.creates == 1
+        assert BotStateEnum.CONNECTION_ERROR not in seen_states
+        assert session.bot_state.current_state == BotStateEnum.STANDBY
+        await session.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_real_openai_consent_revoke_mid_upload_never_enters_connection_error(
+        self,
+    ):
+        from src.ai_services.providers.openai.config import OPENAI_MAX_AUDIO_CHUNK_BYTES
+        from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
+        from src.audio.sinks import ManualControlSink
+
+        first_append_started = asyncio.Event()
+        release_first_append = asyncio.Event()
+        sock1 = _FakeOpenAISocket(
+            on_first_append=first_append_started,
+            release_append=release_first_append,
+        )
+        sock2 = _FakeOpenAISocket()
+        sockets = [sock1, sock2]
+
+        guild = MagicMock(spec=discord.Guild)
+        guild.id = 888
+        guild.voice_client = None
+        voice_channel = MagicMock(id=55, voice_states={101: MagicMock()})
+        config = {
+            "api_key": "test-key",
+            "model_name": "gpt-realtime-2.1-mini",
+            "processing_audio_frame_rate": 24000,
+            "processing_audio_channels": 1,
+            "response_audio_frame_rate": 24000,
+            "response_audio_channels": 1,
+            "connection_timeout": 5.0,
+            "session_setup_timeout": 5.0,
+            "request_timeout": 5.0,
+        }
+
+        def make_manager(audio_playback_manager, service_config):
+            mgr = OpenAIRealtimeManager(audio_playback_manager, service_config)
+            mgr._openai_client.realtime = MagicMock()
+            mgr._openai_client.realtime.connect = MagicMock(
+                side_effect=lambda **_kw: sockets.pop(0)
+            )
+            mgr._openai_client.close = AsyncMock()
+            return mgr
+
+        session = GuildSession(guild, MagicMock(), {"openai": (make_manager, config)})
+        session.voice_connection.is_connected = MagicMock(return_value=True)
+        session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
+        session.voice_connection.stop_playback = MagicMock()
+        session.audio_playback_manager.play_cue = AsyncMock()
+        session._audio_sink = ManualControlSink(
+            bot_state=session.bot_state,
+            initial_consented_users=set(),
+            on_wake_word_detected=session.on_wake_word_detected,
+            on_vad_speech_end=session.on_vad_speech_end,
+        )
+        session._audio_processor.convert = AsyncMock(
+            side_effect=[b"\x33" * (OPENAI_MAX_AUDIO_CHUNK_BYTES + 100), b"\x44" * 400]
+        )
+
+        seen_states: list[BotStateEnum] = []
+
+        async def record_state(event):
+            if hasattr(event, "new_state"):
+                seen_states.append(event.new_state)
+
+        session.bot_state.subscribe_to_state_changes(record_state)
+
+        ctx = MagicMock()
+        ctx.send = AsyncMock()
+        assert await session.ai_coordinator.ensure_connected(
+            ctx,
+            on_connect=session._on_ai_connect,
+            on_disconnect=session._on_ai_disconnect,
+        )
+        await session.bot_state.set_state(BotStateEnum.STANDBY)
+
+        token = await session.bot_state.grant_consent(101)
+        user1 = MagicMock(id=101, name="User1")
+        await session.on_wake_word_detected(user1, token)
+        sid = session.bot_state.current_session_id
+        session._audio_sink.write(user1, MagicMock(pcm=b"\x01" * 3840))
+        await session.on_vad_speech_end(sid)
+        await asyncio.wait_for(first_append_started.wait(), timeout=1.0)
+
+        # Revoke consent mid-upload -> sock1 quarantined, zero CONNECTION_ERROR.
+        await session.handle_consent_reaction(101, added=False)
+        release_first_append.set()
+        turn_tasks = [task for _, task in session._turn_tasks.values()]
+        if turn_tasks:
+            await asyncio.wait_for(asyncio.gather(*turn_tasks), timeout=2.0)
+
+        assert sock1.commits == 0
+        assert sock1.creates == 0
+        assert BotStateEnum.CONNECTION_ERROR not in seen_states
+        assert session.bot_state.current_state == BotStateEnum.STANDBY
+
+        # Follow-up PTT turn succeeds on replacement socket sock2.
+        await session.handle_pushtotalk_reaction(101, added=True, member=user1)
+        session._audio_sink.write(user1, MagicMock(pcm=b"\x02" * 3840))
+        await session.handle_pushtotalk_reaction(101, added=False, member=user1)
+        turn_tasks = [task for _, task in session._turn_tasks.values()]
+        if turn_tasks:
+            await asyncio.wait_for(asyncio.gather(*turn_tasks), timeout=2.0)
+
+        assert sock2.commits == 1
+        assert sock2.creates == 1
+        assert BotStateEnum.CONNECTION_ERROR not in seen_states
+        await session.cleanup()

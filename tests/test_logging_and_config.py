@@ -248,3 +248,18 @@ async def test_main_configures_logging_before_startup(monkeypatch, caplog):
     bot.add_cog.assert_awaited_once()
     bot.start.assert_awaited_once_with(Config.DISCORD_TOKEN)
     assert "AI service factories registered" in caplog.text
+
+
+def test_sub_debug_third_party_records_are_filtered(log_file, monkeypatch, capsys):
+    monkeypatch.setattr(Config, "LOG_LEVEL", "NOTSET")
+    monkeypatch.setattr(Config, "LOG_CONSOLE_LEVEL", "NOTSET")
+    monkeypatch.setattr(Config, "LOG_THIRD_PARTY_DEBUG", False)
+    logger.configure_logging()
+    logging.getLogger("websockets.client").log(5, "trace-secret")
+    logging.getLogger("src.test").log(5, "app-trace")
+    err = capsys.readouterr().err
+    file_text = log_file.read_text()
+    assert "trace-secret" not in err
+    assert "trace-secret" not in file_text
+    assert "app-trace" in err
+    assert "app-trace" in file_text
