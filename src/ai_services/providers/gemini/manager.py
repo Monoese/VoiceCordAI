@@ -19,6 +19,7 @@ from google.genai import live as genai_live
 from google.genai import types
 
 from src.ai_services.base_manager import BaseRealtimeManager
+from src.ai_services.interface import ShouldAbort, TurnSendResult
 from src.audio.playback import AudioPlaybackManager
 from src.exceptions import AIServiceError
 from src.utils.logger import get_logger
@@ -34,6 +35,10 @@ from .connection import GeminiRealtimeConnection
 from .event_handler import GeminiEventHandlerAdapter
 
 logger = get_logger(__name__)
+
+
+def _never_abort() -> bool:
+    return False
 
 
 class GeminiRealtimeManager(BaseRealtimeManager):
@@ -118,82 +123,115 @@ class GeminiRealtimeManager(BaseRealtimeManager):
         return None
 
     async def _send_bounded_audio_on_session(
-        self, session: genai_live.AsyncSession, audio_data: bytes
-    ) -> bool:
+        self,
+        session: genai_live.AsyncSession,
+        audio_data: bytes,
+        should_abort: Callable[[], bool] = _never_abort,
+    ) -> TurnSendResult:
         """Sends bounded 16 kHz mono PCM chunks via `send_realtime_input(audio=...)`."""
         frame_rate, _ = self.processing_audio_format
         mime_type = f"audio/pcm;rate={frame_rate}"
 
         for offset in range(0, len(audio_data), GEMINI_MAX_AUDIO_CHUNK_BYTES):
+            if should_abort():
+                return TurnSendResult.ABORTED
             if self._connection_handler.get_active_session() is not session:
                 logger.warning(
                     "Aborting Gemini audio upload: active Live session changed mid-turn."
                 )
-                return False
+                return TurnSendResult.FAILED
             chunk = audio_data[offset : offset + GEMINI_MAX_AUDIO_CHUNK_BYTES]
             audio_blob = types.Blob(data=chunk, mime_type=mime_type)
             await asyncio.wait_for(
                 session.send_realtime_input(audio=audio_blob),
                 timeout=self._request_timeout,
             )
-        return True
+        return TurnSendResult.SENT
 
-    async def send_audio_turn(self, audio_data: bytes) -> bool:
-        """Atomically sends `activity_start` -> bounded `audio=Blob` -> `activity_end` on one session."""
+    async def send_audio_turn(
+        self, audio_data: bytes, should_abort: ShouldAbort = None
+    ) -> TurnSendResult:
+        """Atomically sends `activity_start` -> bounded `audio=Blob` -> `activity_end` on one session.
+
+        `should_abort` is polled before the lock, after it and before every
+        wire write. Once `activity_start` is on the wire, an abort never sends
+        `activity_end` (that would ask the model to answer revoked audio);
+        the Live session is quarantined via a forced reconnect instead.
+        """
         if not audio_data:
             logger.warning("GeminiRealtimeManager: Refusing to send empty audio turn.")
-            return False
+            return TurnSendResult.FAILED
 
+        aborted = should_abort or _never_abort
+        if aborted():
+            return TurnSendResult.ABORTED
         async with self._turn_lock:
-            session = await self._get_active_session()
-            if not session:
-                logger.error(
-                    "GeminiRealtimeManager: Cannot send audio turn, not connected."
-                )
-                return False
+            result, quarantine = await self._send_turn_locked(audio_data, aborted)
+        if quarantine is not None:
+            logger.warning(
+                "GeminiRealtimeManager: Turn aborted after activity_start; resetting session."
+            )
+            if self._connection_handler.get_active_session() is quarantine:
+                self._connection_handler.request_reconnect()
+        return result
 
-            turn_requested = False
-            try:
-                await asyncio.wait_for(
-                    session.send_realtime_input(activity_start=types.ActivityStart()),
-                    timeout=self._request_timeout,
-                )
-                if not await self._send_bounded_audio_on_session(session, audio_data):
-                    return False
+    async def _send_turn_locked(
+        self, audio_data: bytes, aborted: Callable[[], bool]
+    ) -> tuple[TurnSendResult, genai_live.AsyncSession | None]:
+        """Runs one manual-VAD turn. Caller holds `_turn_lock`.
 
-                if self._connection_handler.get_active_session() is not session:
-                    logger.warning(
-                        "Aborting Gemini activity_end: active Live session changed before finalize."
-                    )
-                    return False
+        Returns the result plus the session to quarantine, if any.
+        """
+        if aborted():
+            return TurnSendResult.ABORTED, None
+        session = await self._get_active_session()
+        if not session:
+            logger.error("GeminiRealtimeManager: Cannot send audio turn, not connected.")
+            return TurnSendResult.FAILED, None
 
-                self._event_handler_adapter.mark_turn_requested()
-                turn_requested = True
-                await asyncio.wait_for(
-                    session.send_realtime_input(activity_end=types.ActivityEnd()),
-                    timeout=self._request_timeout,
+        turn_requested = False
+        try:
+            await asyncio.wait_for(
+                session.send_realtime_input(activity_start=types.ActivityStart()),
+                timeout=self._request_timeout,
+            )
+            result = await self._send_bounded_audio_on_session(
+                session, audio_data, aborted
+            )
+            if result is TurnSendResult.SENT and aborted():
+                result = TurnSendResult.ABORTED
+            if result is TurnSendResult.ABORTED:
+                return result, session
+            if result is not TurnSendResult.SENT:
+                return result, None
+
+            if self._connection_handler.get_active_session() is not session:
+                logger.warning(
+                    "Aborting Gemini activity_end: active Live session changed before finalize."
                 )
-                logger.info(
-                    f"GeminiRealtimeManager: Sent manual VAD turn ({len(audio_data)} PCM bytes)."
-                )
-                return True
-            except TimeoutError:
-                if turn_requested:
-                    self._event_handler_adapter.clear_unstarted_turn_request()
-                logger.error(
-                    f"GeminiRealtimeManager: Timed out sending audio turn after {self._request_timeout:.1f}s."
-                )
-                return False
-            except AIServiceError:
-                if turn_requested:
-                    self._event_handler_adapter.clear_unstarted_turn_request()
-                logger.exception("GeminiRealtimeManager: AI service error sending turn")
-                return False
-            except Exception:
-                if turn_requested:
-                    self._event_handler_adapter.clear_unstarted_turn_request()
-                logger.exception("GeminiRealtimeManager: Unexpected error sending turn")
-                return False
+                return TurnSendResult.FAILED, None
+
+            self._event_handler_adapter.mark_turn_requested()
+            turn_requested = True
+            await asyncio.wait_for(
+                session.send_realtime_input(activity_end=types.ActivityEnd()),
+                timeout=self._request_timeout,
+            )
+            logger.info(
+                f"GeminiRealtimeManager: Sent manual VAD turn ({len(audio_data)} PCM bytes)."
+            )
+            return TurnSendResult.SENT, None
+        except TimeoutError:
+            logger.error(
+                f"GeminiRealtimeManager: Timed out sending audio turn after {self._request_timeout:.1f}s."
+            )
+        except AIServiceError:
+            logger.exception("GeminiRealtimeManager: AI service error sending turn")
+        except Exception:
+            logger.exception("GeminiRealtimeManager: Unexpected error sending turn")
+        if turn_requested:
+            self._event_handler_adapter.clear_unstarted_turn_request()
+        return TurnSendResult.FAILED, None
 
     async def send_audio_chunk(self, audio_data: bytes) -> bool:
         """Starts manual activity if needed and sends bounded `audio=Blob` chunks."""
@@ -219,7 +257,9 @@ class GeminiRealtimeManager(BaseRealtimeManager):
                     )
                     self._active_input_session = session
 
-                return await self._send_bounded_audio_on_session(session, audio_data)
+                return bool(
+                    await self._send_bounded_audio_on_session(session, audio_data)
+                )
             except TimeoutError:
                 logger.error(
                     f"GeminiRealtimeManager: Timed out sending audio chunk after {self._request_timeout:.1f}s."
@@ -285,3 +325,14 @@ class GeminiRealtimeManager(BaseRealtimeManager):
         except Exception:
             logger.exception("GeminiRealtimeManager: Error during local cancellation")
             return False
+
+    async def aclose(self) -> None:
+        """Closes the google-genai client's async transport after final teardown."""
+        aio = getattr(self._gemini_client, "aio", None)
+        close = getattr(aio, "aclose", None)
+        if close is None:
+            return
+        try:
+            await close()
+        except Exception:
+            logger.exception("GeminiRealtimeManager: Error closing genai client")

@@ -18,6 +18,7 @@ from openai import AsyncOpenAI
 from openai.resources.realtime.realtime import AsyncRealtimeConnection
 
 from src.ai_services.base_manager import BaseRealtimeManager
+from src.ai_services.interface import ShouldAbort, TurnSendResult
 from src.audio.playback import AudioPlaybackManager
 from src.audio.processing import encode_pcm_to_base64_async
 from src.exceptions import AIServiceError
@@ -34,6 +35,10 @@ from .connection import OpenAIRealtimeConnection
 from .event_mapper import OpenAIEventHandlerAdapter
 
 logger = get_logger(__name__)
+
+
+def _never_abort() -> bool:
+    return False
 
 
 class OpenAIRealtimeManager(BaseRealtimeManager):
@@ -137,23 +142,34 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
             return False
 
     async def _append_pcm_on_conn(
-        self, conn: AsyncRealtimeConnection, audio_data: bytes
-    ) -> bool:
-        """Sends sample-aligned base64 PCM chunks over a single pinned socket."""
+        self,
+        conn: AsyncRealtimeConnection,
+        audio_data: bytes,
+        should_abort: Callable[[], bool] = _never_abort,
+    ) -> TurnSendResult:
+        """Sends sample-aligned base64 PCM chunks over a single pinned socket.
+
+        Returns ABORTED as soon as `should_abort()` turns true; the caller then
+        quarantines the socket if any chunk already reached it.
+        """
         if not audio_data:
             logger.warning("Cannot send empty audio chunk to OpenAI.")
-            return False
+            return TurnSendResult.FAILED
 
         appended_any = False
         try:
             for offset in range(0, len(audio_data), OPENAI_MAX_AUDIO_CHUNK_BYTES):
+                if should_abort():
+                    return TurnSendResult.ABORTED
                 if self._connection_handler.get_active_connection() is not conn:
                     logger.warning(
                         "Aborting OpenAI audio append: active socket changed mid-turn."
                     )
-                    return False
+                    return TurnSendResult.FAILED
                 chunk = audio_data[offset : offset + OPENAI_MAX_AUDIO_CHUNK_BYTES]
                 audio_b64 = await encode_pcm_to_base64_async(chunk)
+                if should_abort():
+                    return TurnSendResult.ABORTED
                 await asyncio.wait_for(
                     conn.input_audio_buffer.append(audio=audio_b64),
                     timeout=self._request_timeout,
@@ -161,32 +177,42 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
                 appended_any = True
                 self._input_buffer_dirty = True
                 self._staged_input_conn = conn
-            return True
+            return TurnSendResult.SENT
         except TimeoutError:
             logger.error(
                 f"Timed out sending input_audio_buffer.append after {self._request_timeout:.1f}s."
             )
             if appended_any:
                 await self._clear_input_buffer(conn)
-            return False
+            return TurnSendResult.FAILED
         except AIServiceError:
             logger.exception("AI service error sending input_audio_buffer.append")
             if appended_any:
                 await self._clear_input_buffer(conn)
-            return False
+            return TurnSendResult.FAILED
         except Exception:
             logger.exception("Unexpected error sending input_audio_buffer.append")
             if appended_any:
                 await self._clear_input_buffer(conn)
-            return False
+            return TurnSendResult.FAILED
 
-    async def _finalize_on_conn(self, conn: AsyncRealtimeConnection) -> bool:
-        """Commits audio and requests an audio reply with turn correlation metadata."""
+    async def _finalize_on_conn(
+        self,
+        conn: AsyncRealtimeConnection,
+        should_abort: Callable[[], bool] = _never_abort,
+    ) -> TurnSendResult:
+        """Commits audio and requests an audio reply with turn correlation metadata.
+
+        ABORTED here always means revoked input is staged or committed on
+        `conn`, so the caller must quarantine the socket.
+        """
+        if should_abort():
+            return TurnSendResult.ABORTED
         if self._connection_handler.get_active_connection() is not conn:
             logger.warning(
                 "Aborting OpenAI finalize: active socket changed before commit."
             )
-            return False
+            return TurnSendResult.FAILED
 
         turn_id: str | None = None
         committed = False
@@ -199,11 +225,13 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
             self._input_buffer_dirty = False
             self._staged_input_conn = None
 
+            if should_abort():
+                return TurnSendResult.ABORTED
             if self._connection_handler.get_active_connection() is not conn:
                 logger.warning(
                     "Aborting OpenAI response.create: active socket changed after commit."
                 )
-                return False
+                return TurnSendResult.FAILED
 
             base_response_data = self._service_config.get(
                 "response_creation_data", OPENAI_SERVICE_RESPONSE_CREATION_DATA
@@ -225,7 +253,7 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
             logger.info(
                 f"Sent commit + response.create (turn_id={turn_id}, data={base_response_data})"
             )
-            return True
+            return TurnSendResult.SENT
         except TimeoutError:
             if turn_id is not None:
                 self._event_handler_adapter.clear_unstarted_response_request(turn_id)
@@ -234,30 +262,61 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
             logger.error(
                 f"Timed out finalizing OpenAI input/response after {self._request_timeout:.1f}s."
             )
-            return False
+            return TurnSendResult.FAILED
         except Exception:
             if turn_id is not None:
                 self._event_handler_adapter.clear_unstarted_response_request(turn_id)
             if not committed and self._input_buffer_dirty:
                 await self._clear_input_buffer(conn)
             logger.exception("Error in finalize_input_and_request_response")
-            return False
+            return TurnSendResult.FAILED
 
-    async def send_audio_turn(self, audio_data: bytes) -> bool:
-        """Atomically clears residue if needed, then runs `append` -> `commit` -> `response.create` on one socket."""
+    async def send_audio_turn(
+        self, audio_data: bytes, should_abort: ShouldAbort = None
+    ) -> TurnSendResult:
+        """Atomically clears residue if needed, then runs `append` -> `commit` -> `response.create` on one socket.
+
+        `should_abort` is polled before the lock, after it, after each base64
+        encode and before every wire write. An abort before any audio reaches
+        the socket leaves it healthy; an abort after partial input quarantines
+        the socket (forced reconnect) so revoked audio is never committed or
+        answered.
+        """
+        aborted = should_abort or _never_abort
+        if aborted():
+            return TurnSendResult.ABORTED
+        quarantine: AsyncRealtimeConnection | None = None
         async with self._turn_lock:
+            if aborted():
+                return TurnSendResult.ABORTED
             conn = await self._get_active_conn()
             if not conn:
                 logger.error("Cannot send audio turn: Not connected.")
-                return False
+                return TurnSendResult.FAILED
             if self._input_buffer_dirty and not await self._clear_input_buffer(conn):
                 logger.error(
                     "Aborting OpenAI audio turn: failed to clear prior input buffer residue."
                 )
-                return False
-            if not await self._append_pcm_on_conn(conn, audio_data):
-                return False
-            return await self._finalize_on_conn(conn)
+                return TurnSendResult.FAILED
+            result = await self._append_pcm_on_conn(conn, audio_data, aborted)
+            if result is TurnSendResult.ABORTED:
+                if self._input_buffer_dirty:
+                    quarantine = conn
+            elif result is TurnSendResult.SENT:
+                result = await self._finalize_on_conn(conn, aborted)
+                if result is TurnSendResult.ABORTED:
+                    quarantine = conn
+        if quarantine is not None:
+            self._quarantine_socket(quarantine)
+        return result
+
+    def _quarantine_socket(self, conn: AsyncRealtimeConnection) -> None:
+        """Forces a reconnect so partially submitted input on `conn` is discarded."""
+        logger.warning("OpenAI audio turn aborted after partial upload; resetting socket.")
+        self._input_buffer_dirty = False
+        self._staged_input_conn = None
+        if self._connection_handler.get_active_connection() is conn:
+            self._connection_handler.request_reconnect()
 
     async def send_audio_chunk(self, audio_data: bytes) -> bool:
         """Sends raw 24 kHz mono PCM audio to OpenAI via `input_audio_buffer.append`."""
@@ -266,7 +325,7 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
             if not conn:
                 logger.error("Cannot send audio chunk: Not connected.")
                 return False
-            return await self._append_pcm_on_conn(conn, audio_data)
+            return bool(await self._append_pcm_on_conn(conn, audio_data))
 
     async def finalize_input_and_request_response(self) -> bool:
         """Commits the buffered audio and requests an audio response on the same socket."""
@@ -282,7 +341,17 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
                 self._staged_input_conn = None
                 self._input_buffer_dirty = False
                 return False
-            return await self._finalize_on_conn(conn)
+            return bool(await self._finalize_on_conn(conn))
+
+    async def aclose(self) -> None:
+        """Closes the underlying AsyncOpenAI HTTP client after final teardown."""
+        close = getattr(self._openai_client, "close", None)
+        if close is None:
+            return
+        try:
+            await close()
+        except Exception:
+            logger.exception("Error closing AsyncOpenAI client")
 
     async def cancel_ongoing_response(self) -> bool:
         """Stops playback, suppresses stale deltas, cancels active generation, and truncates."""
