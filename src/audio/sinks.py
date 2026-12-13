@@ -26,7 +26,6 @@ from src.audio.processing import (
 )
 from src.bot.state import BotState, BotStateEnum, RecordingMethod
 from src.config.config import Config
-from src.exceptions import SessionConsistencyError
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -58,18 +57,6 @@ def _build_wake_word_model_kwargs(model_path: str) -> Dict[str, Any]:
     return model_kwargs
 
 
-def _schedule_coro(
-    loop: asyncio.AbstractEventLoop,
-    coro_factory: Callable[[], Awaitable[None]],
-) -> None:
-    """Schedules a coroutine on `loop` without instantiating it until the loop runs."""
-
-    def _start() -> None:
-        asyncio.create_task(coro_factory())
-
-    loop.call_soon_threadsafe(_start)
-
-
 class VADAnalyzer:
     """
     A stateful Voice Activity Detection (VAD) analyzer for detecting speech boundaries.
@@ -91,16 +78,16 @@ class VADAnalyzer:
 
     def __init__(
         self,
-        on_speech_end: Callable[[], Awaitable[None]],
+        on_speech_end: Callable[[], None],
         sample_rate: int,
         frame_duration_ms: int,
         min_speech_duration_ms: int,
         silence_timeout_ms: int,
         grace_period_ms: int,
-        loop: asyncio.AbstractEventLoop,
+        no_speech_timeout_ms: int = getattr(Config, "VAD_NO_SPEECH_TIMEOUT_MS", 8000),
     ):
         self._on_speech_end = on_speech_end
-        self._loop = loop
+        self._no_speech_frames = max(1, no_speech_timeout_ms // frame_duration_ms)
         self._sample_rate = sample_rate
         self._frame_duration_ms = frame_duration_ms
         self._min_speech_frames = min_speech_duration_ms // frame_duration_ms
@@ -116,6 +103,8 @@ class VADAnalyzer:
         self._triggered = False
 
     def process(self, frame: bytes):
+        if self._triggered:
+            return
         if len(frame) != self._frame_bytes:
             logger.debug(
                 f"Invalid VAD frame size: expected {self._frame_bytes}, got {len(frame)}"
@@ -132,6 +121,9 @@ class VADAnalyzer:
                     self._silence_frame_count = 0
             else:
                 self._speech_frame_count = 0
+            if not self._is_speech and self._frames_processed >= self._no_speech_frames:
+                self._triggered = True
+                self._on_speech_end()
         else:
             if not is_speech:
                 self._silence_frame_count += 1
@@ -141,85 +133,25 @@ class VADAnalyzer:
                         and self._frames_processed > self._grace_period_frames
                     ):
                         self._triggered = True
-                        _schedule_coro(self._loop, self._on_speech_end)
+                        self._on_speech_end()
             else:
                 self._silence_frame_count = 0
 
 
 class ManualControlSink(voice_recv.AudioSink):
     """
-    An audio sink for request/response voice interaction.
-
-    OVERVIEW:
-    This sink implements a sophisticated audio processor that alternates
-    between listening for wake words from all users and recording commands from
-    a single authority user. It coordinates wake word detection, voice activity
-    detection, and audio buffering for command processing.
-
-    OPERATIONAL STATES:
-
-    1. STANDBY MODE (bot_state.current_state == BotStateEnum.STANDBY):
-       - Continuous parallel wake word detection for all consented users
-       - Each user gets dedicated openWakeWord model instance
-       - Audio processing: 48kHz stereo -> 16kHz mono -> 80ms chunks for wake word models
-       - When wake word detected: triggers callback to GuildSession, clears buffers
-
-    2. RECORDING MODE (bot_state.current_state == BotStateEnum.RECORDING):
-       - Single-user audio capture from authority_user
-       - Optional VAD (Voice Activity Detection) for wake word triggered recordings
-       - Audio buffering: Raw PCM accumulated in _authority_buffer
-       - VAD processing: 48kHz stereo -> 16kHz mono -> configurable frame analysis
-       - When speech ends: triggers callback with captured audio data
-
-    AUDIO PROCESSING PIPELINE:
-
-    Wake Word Path (STANDBY):
-    1. Raw PCM (48kHz, 16-bit, stereo) -> _user_audio_buffers[user_id]
-    2. Resample to 16kHz mono using audioop.ratecv (maintains state per user)
-    3. Buffer resampled audio in _ww_resampled_buffers[user_id]
-    4. Process in 1280-byte chunks (80ms of 16kHz mono) through openWakeWord models
-    5. On detection: reset model state, clear buffers, schedule callback
-
-    VAD Path (RECORDING with wake word trigger):
-    1. Raw PCM -> _authority_buffer (for final output) + _vad_raw_buffer (for VAD)
-    2. Resample VAD stream to 16kHz mono for webrtcvad compatibility
-    3. Process in configurable frame sizes (10ms, 20ms, or 30ms)
-    4. VADAnalyzer tracks speech/silence patterns with configurable thresholds
-    5. On speech end: callback with buffered audio, reset all state
-
-    THREADING MODEL:
-    - write() method: Discord audio thread, must be non-blocking and thread-safe
-    - Recording buffer updates, VAD processing, and wake word detection run
-      synchronously in write() under dedicated threading.Lock instances
-    - _vad_monitor_loop(): Async task running only while VAD is enabled,
-      injecting silence during Discord DTX gaps under _vad_lock
-    - Callbacks: Marshalled to the main event loop via call_soon_threadsafe()
-
-    CONCURRENCY & SAFETY:
-    - _buffer_lock: Protects _authority_buffer and drained-session gating
-    - _vad_lock: Protects VAD state/buffers between write() and silence injection
-    - _user_data_lock: Protects per-user wake word models and buffers
-    - Graceful cleanup with proper task cancellation and resource deallocation
-
-    BUFFER MANAGEMENT:
-    - _user_audio_buffers: Raw 48kHz audio per user for wake word detection
-    - _ww_resampled_buffers: 16kHz mono audio per user, ready for wake word models
-    - _authority_buffer: Final output buffer containing command audio
-    - _vad_raw_buffer + _vad_resampled_buffer: VAD processing pipeline buffers
-    - Automatic buffer clearing prevents memory leaks and audio contamination
-
-    ERROR HANDLING:
-    - Wake word model initialization failures are logged but don't crash the sink
-    - VAD processing errors are isolated and logged
-    - Resource cleanup is comprehensive to prevent memory/task leaks
+    Receives Discord PCM on a router thread and dispatches events to the loop.
+    Only GuildSession drains audio. The VAD callback freezes the matching buffer
+    synchronously, even when the event loop is busy. Lock ordering is VAD then
+    buffer. Detector state is protected independently by _user_data_lock.
     """
 
     def __init__(
         self,
         bot_state: BotState,
         initial_consented_users: Set[int],
-        on_wake_word_detected: Callable[[discord.User], Awaitable[None]],
-        on_vad_speech_end: Callable[[bytes], Awaitable[None]],
+        on_wake_word_detected: Callable[[discord.User, Optional[int]], Awaitable[None]],
+        on_vad_speech_end: Callable[[int], Awaitable[None]],
     ):
         super().__init__()
         self._bot_state = bot_state
@@ -237,7 +169,6 @@ class ManualControlSink(voice_recv.AudioSink):
         self._vad_resampled_buffer = bytearray()
         self._ww_resampled_buffers: Dict[int, bytearray] = {}
 
-        # Dedicated thread locks (never nested) for the voice-recv thread and event loop
         self._buffer_lock = threading.Lock()
         self._vad_lock = threading.Lock()
         self._user_data_lock = threading.Lock()
@@ -255,19 +186,35 @@ class ManualControlSink(voice_recv.AudioSink):
             b"\x00" * Config.DISCORD_CHUNK_SIZE
         )  # 20ms of 48kHz stereo 16-bit PCM silence
 
-        # Session ID tracking for cross-session contamination prevention
-        self._active_session_id = self._bot_state.current_session_id
-        self._drained_session_id: Optional[int] = None
-        logger.debug(
-            "ManualControlSink created for session %s", self._active_session_id
-        )
+        self._buffer_session_id: Optional[int] = None
+        self._closed_through = 0
+        self._vad_session_id: Optional[int] = None
+        self._vad_triggered_session: Optional[int] = None
+        self._closed = False
+        self._pending_tasks: set[asyncio.Task] = set()
+        self._detector_tokens: dict[int, Optional[int]] = {}
 
         for user_id in initial_consented_users:
-            self.add_user(user_id)
+            self.add_user(user_id, self._bot_state.get_consent_token(user_id))
 
-    def add_user(self, user_id: int) -> None:
+    def _schedule_coro(self, factory: Callable[[], Awaitable[None]]) -> None:
+        def done(task: asyncio.Task) -> None:
+            self._pending_tasks.discard(task)
+            if not task.cancelled() and (error := task.exception()):
+                logger.error("Audio callback failed", exc_info=error)
+
+        def start() -> None:
+            if not self._closed:
+                task = asyncio.create_task(factory())
+                self._pending_tasks.add(task)
+                task.add_done_callback(done)
+
+        if not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(start)
+
+    def add_user(self, user_id: int, grant_token: Optional[int] = None) -> None:
         with self._user_data_lock:
-            if user_id in self._detectors:
+            if self._closed or user_id in self._detectors:
                 return
         logger.info(f"Adding user {user_id} to ManualControlSink detectors.")
         try:
@@ -281,8 +228,14 @@ class ManualControlSink(voice_recv.AudioSink):
             model = Model(**model_kwargs)
 
             with self._user_data_lock:
-                if user_id in self._detectors:
+                if self._closed or user_id in self._detectors:
                     return
+                if (
+                    grant_token is not None
+                    and not self._bot_state.is_consent_token_valid(user_id, grant_token)
+                ):
+                    return
+                self._detector_tokens[user_id] = grant_token
                 self._detectors[user_id] = model
                 self._user_audio_buffers[user_id] = bytearray()
                 self._ww_resampled_buffers[user_id] = bytearray()
@@ -297,6 +250,7 @@ class ManualControlSink(voice_recv.AudioSink):
             if user_id not in self._detectors:
                 return
             logger.info(f"Removing user {user_id} from ManualControlSink detectors.")
+            self._detector_tokens.pop(user_id, None)
             self._detectors.pop(user_id, None)
             self._user_audio_buffers.pop(user_id, None)
             self._ww_resampled_buffers.pop(user_id, None)
@@ -306,10 +260,17 @@ class ManualControlSink(voice_recv.AudioSink):
         task = self._vad_monitor_task
         self._vad_monitor_task = None
         if task and not task.done():
-            task.cancel()
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is self._loop:
+                task.cancel()
+            elif not self._loop.is_closed():
+                self._loop.call_soon_threadsafe(task.cancel)
 
     def cleanup(self) -> None:
-        logger.info("Cleaning up ManualControlSink.")
+        self._closed = True
         self._stop_vad_monitor()
         with self._vad_lock:
             self._is_vad_enabled = False
@@ -319,9 +280,10 @@ class ManualControlSink(voice_recv.AudioSink):
             self._vad_resampled_buffer.clear()
         with self._buffer_lock:
             self._authority_buffer.clear()
-            self._drained_session_id = None
+            self._buffer_session_id = None
         with self._user_data_lock:
             self._detectors.clear()
+            self._detector_tokens.clear()
             self._user_audio_buffers.clear()
             self._ww_resampled_buffers.clear()
             self._audio_processor.clear_all_states()
@@ -357,20 +319,22 @@ class ManualControlSink(voice_recv.AudioSink):
         """
         expected_session_id = self._bot_state.current_session_id
         with self._vad_lock:
+            if self._closed and enabled:
+                return
+            self._vad_session_id = expected_session_id if enabled else None
             self._is_vad_enabled = enabled
             self._has_received_audio_for_vad = False
 
             if enabled:
                 self._vad_analyzer = VADAnalyzer(
-                    on_speech_end=lambda sid=expected_session_id: self._handle_vad_speech_end(
-                        sid
+                    on_speech_end=lambda sid=expected_session_id: (
+                        self._handle_vad_speech_end(sid)
                     ),
                     sample_rate=Config.VAD_SAMPLE_RATE,
                     frame_duration_ms=Config.VAD_FRAME_DURATION_MS,
                     min_speech_duration_ms=Config.VAD_MIN_SPEECH_DURATION_MS,
                     silence_timeout_ms=Config.VAD_SILENCE_TIMEOUT_MS,
                     grace_period_ms=Config.VAD_GRACE_PERIOD_MS,
-                    loop=self._loop,
                 )
             else:
                 self._vad_analyzer = None
@@ -385,52 +349,27 @@ class ManualControlSink(voice_recv.AudioSink):
         else:
             self._stop_vad_monitor()
 
-    def update_session_id(self) -> None:
-        """
-        Updates the active session ID to match the current bot state session.
+    def stop_and_get_audio(self, session_id: Optional[int] = None) -> bytes:
+        return self._close_recording(session_id, discard=False)
 
-        This should be called when a new recording starts to ensure the sink
-        is synchronized with the current session and prevent cross-session contamination.
-        """
-        new_session_id = self._bot_state.current_session_id
+    def abort_recording(self, session_id: Optional[int] = None) -> None:
+        self._close_recording(session_id, discard=True)
+
+    def _close_recording(self, session_id: Optional[int], *, discard: bool) -> bytes:
+        current = self._bot_state.current_session_id
+        target = current if session_id is None else session_id
         with self._buffer_lock:
-            if new_session_id != self._active_session_id:
-                logger.info(
-                    f"Updating ManualControlSink session ID: {self._active_session_id} -> {new_session_id}"
-                )
-                self._active_session_id = new_session_id
-
-    def stop_and_get_audio(self) -> bytes:
-        """
-        Stop recording and return captured audio with race condition protection.
-
-        Uses comprehensive cleanup to ensure complete clean state for next interaction.
-
-        Returns:
-            bytes: The captured audio data in Discord's native PCM format
-        """
-        current_session_id = self._bot_state.current_session_id
-        with self._buffer_lock:
-            if current_session_id != self._active_session_id:
-                raise SessionConsistencyError(
-                    f"Session ID mismatch in stop_and_get_audio: "
-                    f"sink={self._active_session_id}, state={current_session_id}"
-                )
-            audio_data = bytes(self._authority_buffer)
+            if target != current or target <= self._closed_through:
+                return b""
+            self._closed_through = target
+            audio = b""
+            if not discard and self._buffer_session_id == target:
+                audio = bytes(self._authority_buffer)
             self._authority_buffer.clear()
-            self._drained_session_id = current_session_id
-
-        captured_authority_id = self._bot_state.authority_user_id
+            self._buffer_session_id = None
         self.enable_vad(False)
         self._clear_all_wake_word_buffers()
-
-        logger.debug(
-            "Recording stopped: user_id=%s, audio_size=%d",
-            captured_authority_id,
-            len(audio_data),
-        )
-
-        return audio_data
+        return audio
 
     def wants_opus(self) -> bool:
         """
@@ -478,46 +417,18 @@ class ManualControlSink(voice_recv.AudioSink):
             state_key=f"wake_word_user_{user_id}",
         )
 
-    async def _handle_vad_speech_end(self, expected_session_id: Optional[int] = None):
-        """Handle VAD-detected speech end while preventing stale-session contamination."""
-        current_session_id = self._bot_state.current_session_id
-        session_id_to_match = (
-            self._active_session_id
-            if expected_session_id is None
-            else expected_session_id
-        )
-        if current_session_id != session_id_to_match:
-            logger.warning(
-                f"Ignoring stale VAD speech end: expected session {session_id_to_match}, "
-                f"current session is {current_session_id}."
-            )
-            return
-
-        authority_user_id_at_speech_end = self._bot_state.authority_user_id
-        self.enable_vad(False)
-
+    def _handle_vad_speech_end(self, sid: int) -> None:
+        """Called synchronously under _vad_lock on either thread."""
         with self._buffer_lock:
-            if current_session_id != self._bot_state.current_session_id:
+            if (
+                self._closed
+                or sid != self._vad_session_id
+                or sid <= self._closed_through
+                or sid == self._vad_triggered_session
+            ):
                 return
-            audio_data = bytes(self._authority_buffer)
-            self._authority_buffer.clear()
-            self._drained_session_id = current_session_id
-
-        self._clear_all_wake_word_buffers()
-
-        if not audio_data:
-            logger.debug(
-                "VAD cleanup with no audio: user_id=%s",
-                authority_user_id_at_speech_end,
-            )
-            return
-
-        logger.debug(
-            "VAD speech end cleanup completed: user_id=%s, audio_size=%d",
-            authority_user_id_at_speech_end,
-            len(audio_data),
-        )
-        asyncio.create_task(self._on_vad_speech_end(audio_data))
+            self._vad_triggered_session = sid
+        self._schedule_coro(lambda: self._on_vad_speech_end(sid))
 
     def _process_vad_locked(self, pcm_data: bytes):
         """Core VAD processing logic. Caller must hold `_vad_lock`."""
@@ -554,50 +465,40 @@ class ManualControlSink(voice_recv.AudioSink):
 
         Must stay fast, non-blocking, and thread-safe.
         """
-        if not user:
+        if self._closed or not user:
+            return
+        snap = self._bot_state.snapshot
+        if snap.state == BotStateEnum.STANDBY:
+            self._process_standby_audio(user, data)
+            return
+        if snap.state != BotStateEnum.RECORDING:
             return
 
-        current_session_id = self._bot_state.current_session_id
-        current_state = self._bot_state.current_state
-        recording_method = self._bot_state.recording_method
-        is_authorized = self._bot_state.is_authorized(user)
-
+        sid = snap.session_id
         with self._buffer_lock:
-            if current_session_id != self._active_session_id:
-                old_session_id = self._active_session_id
-                self._active_session_id = current_session_id
-                logger.debug(
-                    "Auto-updated ManualControlSink session ID: %s -> %s",
-                    old_session_id,
-                    current_session_id,
-                )
+            if (
+                self._closed
+                or not isinstance(snap.authority_user_id, int)
+                or snap.authority_user_id != user.id
+                or sid <= self._closed_through
+                or sid == self._vad_triggered_session
+            ):
+                return
+            if sid != self._buffer_session_id:
+                self._authority_buffer.clear()
+                self._buffer_session_id = sid
+            self._authority_buffer.extend(data.pcm)
 
-            if current_state == BotStateEnum.RECORDING:
-                if is_authorized and current_session_id != self._drained_session_id:
-                    self._authority_buffer.extend(data.pcm)
-                    buffer_size = len(self._authority_buffer)
-                else:
-                    return
-            else:
-                buffer_size = len(self._authority_buffer)
-
-        logger.debug(
-            "Audio write: user=%s, size=%d, state=%s, method=%s, buffer_size=%d",
-            user.id,
-            len(data.pcm),
-            current_state.value,
-            recording_method,
-            buffer_size,
-        )
-
-        if current_state == BotStateEnum.RECORDING:
-            if recording_method == RecordingMethod.WakeWord:
-                with self._vad_lock:
-                    if self._is_vad_enabled:
-                        self._has_received_audio_for_vad = True
-                        self._process_vad_locked(data.pcm)
-        elif current_state == BotStateEnum.STANDBY:
-            self._process_standby_audio(user, data)
+        if snap.recording_method == RecordingMethod.WakeWord:
+            with self._vad_lock:
+                if (
+                    self._is_vad_enabled
+                    and sid == self._vad_session_id
+                    and sid > self._closed_through
+                    and sid != self._vad_triggered_session
+                ):
+                    self._has_received_audio_for_vad = True
+                    self._process_vad_locked(data.pcm)
 
     def _process_standby_audio(self, user: discord.User, data: voice_recv.VoiceData):
         """Runs per-user wake word detection while the bot is in STANDBY."""
@@ -627,7 +528,11 @@ class ManualControlSink(voice_recv.AudioSink):
                 ww_chunk_np = np.frombuffer(ww_chunk_bytes, dtype=np.int16)
 
                 model = self._detectors[user.id]
-                prediction = model.predict(ww_chunk_np)
+                try:
+                    prediction = model.predict(ww_chunk_np)
+                except Exception:
+                    logger.exception("Wake word prediction failed for user %s", user.id)
+                    return
                 logger.debug(
                     "Wake word prediction for user %s: %s", user.id, prediction
                 )
@@ -639,11 +544,14 @@ class ManualControlSink(voice_recv.AudioSink):
                     and prediction[model_name] > Config.WAKE_WORD_THRESHOLD
                 ):
                     logger.info(f"Wake word detected for user {user.id}")
-                    model.reset()
-                    _schedule_coro(
-                        self._loop,
-                        lambda u=user: self._on_wake_word_detected(u),
+                    token = self._detector_tokens[user.id]
+                    self._schedule_coro(
+                        lambda: self._on_wake_word_detected(user, token)
                     )
+                    try:
+                        model.reset()
+                    except Exception:
+                        logger.exception("Wake word reset failed for user %s", user.id)
                     self._user_audio_buffers[user.id].clear()
                     self._ww_resampled_buffers[user.id].clear()
                     return

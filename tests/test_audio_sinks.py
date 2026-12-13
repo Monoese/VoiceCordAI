@@ -14,12 +14,16 @@ from discord.ext import voice_recv
 
 from src.audio.sinks import ManualControlSink, VADAnalyzer
 from src.bot.state import BotState, BotStateEnum, RecordingMethod
-from src.exceptions import SessionConsistencyError
+from types import SimpleNamespace
+from threading import Barrier, Thread
+from unittest.mock import Mock
 
 
 def _mock_loop():
     """Event-loop mock whose synchronous methods stay synchronous."""
-    return MagicMock(spec=asyncio.AbstractEventLoop)
+    loop = MagicMock(spec=asyncio.AbstractEventLoop)
+    loop.is_closed.return_value = False
+    return loop
 
 
 def _discard_coroutine(task):
@@ -37,7 +41,7 @@ class TestVADAnalyzer:
 
     @pytest.fixture
     def mock_callback(self):
-        return AsyncMock()
+        return Mock()
 
     @pytest.fixture
     def mock_loop(self):
@@ -53,13 +57,11 @@ class TestVADAnalyzer:
                 min_speech_duration_ms=100,
                 silence_timeout_ms=1000,
                 grace_period_ms=200,
-                loop=mock_loop,
             )
 
     def test_initialization(self, vad_analyzer, mock_callback, mock_loop):
         """Test VADAnalyzer initializes correctly."""
         assert vad_analyzer._on_speech_end == mock_callback
-        assert vad_analyzer._loop == mock_loop
         assert vad_analyzer._sample_rate == 16000
         assert vad_analyzer._frame_duration_ms == 20
         assert not vad_analyzer._is_speech
@@ -156,7 +158,7 @@ class TestManualControlSink:
         )
         assert 123 in manual_control_sink._detectors
         assert 456 in manual_control_sink._detectors
-        assert manual_control_sink._active_session_id == 100
+        assert manual_control_sink._buffer_session_id is None
         assert not manual_control_sink._is_vad_enabled
         assert manual_control_sink._vad_monitor_task is None
 
@@ -249,18 +251,13 @@ class TestManualControlSink:
         assert manual_control_sink._vad_monitor_task is None
         assert len(manual_control_sink._vad_raw_buffer) == 0
         assert len(manual_control_sink._vad_resampled_buffer) == 0
-        mock_task.cancel.assert_called_once()
-
-    def test_update_session_id(self, manual_control_sink):
-        """Test updating session ID."""
-        manual_control_sink._bot_state.current_session_id = 200
-
-        manual_control_sink.update_session_id()
-
-        assert manual_control_sink._active_session_id == 200
+        manual_control_sink._loop.call_soon_threadsafe.assert_called_once_with(
+            mock_task.cancel
+        )
 
     def test_stop_and_get_audio_returns_authority_buffer(self, manual_control_sink):
         """Test stop_and_get_audio returns and clears authority buffer."""
+        manual_control_sink._buffer_session_id = 100
         test_audio = b"test_audio_data"
         manual_control_sink._authority_buffer.extend(test_audio)
 
@@ -269,25 +266,14 @@ class TestManualControlSink:
         assert result == test_audio
         assert len(manual_control_sink._authority_buffer) == 0
 
-    def test_stop_and_get_audio_raises_on_session_mismatch(self, manual_control_sink):
-        """Test stop_and_get_audio raises SessionConsistencyError on session ID mismatch."""
-        test_audio = b"test_audio_data"
-        manual_control_sink._authority_buffer.extend(test_audio)
-
-        # Set up session ID mismatch: sink has ID 100, bot state has ID 200
-        manual_control_sink._active_session_id = 100
-        manual_control_sink._bot_state.current_session_id = 200
-
-        # Should raise SessionConsistencyError
-        with pytest.raises(SessionConsistencyError) as exc_info:
-            manual_control_sink.stop_and_get_audio()
-
-        # Verify error message contains session IDs
-        assert "100" in str(exc_info.value)
-        assert "200" in str(exc_info.value)
-
-        # Verify audio buffer was NOT cleared (exception raised before cleanup)
-        assert len(manual_control_sink._authority_buffer) == len(test_audio)
+    def test_stale_drain_preserves_current_buffer(self, manual_control_sink):
+        sink = manual_control_sink
+        sink._buffer_session_id = 100
+        sink._authority_buffer.extend(b"current")
+        assert sink.stop_and_get_audio(99) == b""
+        sink.abort_recording(101)
+        assert sink.stop_and_get_audio(100) == b"current"
+        assert sink.stop_and_get_audio(100) == b""
 
     def test_write_with_disallowed_user(self, manual_control_sink):
         """Test write method ignores disallowed users."""
@@ -306,31 +292,15 @@ class TestManualControlSink:
         voice_data = MagicMock(spec=voice_recv.VoiceData)
         voice_data.pcm = b"test_audio_data"
 
-        # Mock session state
-        manual_control_sink._bot_state.current_state = BotStateEnum.RECORDING
-        manual_control_sink._bot_state.recording_method = RecordingMethod.PushToTalk
-        manual_control_sink._bot_state.is_authorized.return_value = True
-        manual_control_sink._active_session_id = 100
-
+        manual_control_sink._bot_state.snapshot = SimpleNamespace(
+            state=BotStateEnum.RECORDING,
+            session_id=100,
+            authority_user_id=123,
+            recording_method=RecordingMethod.PushToTalk,
+        )
         # Should buffer the authorized user's audio synchronously
         manual_control_sink.write(user, voice_data)
         assert bytes(manual_control_sink._authority_buffer) == b"test_audio_data"
-
-    def test_write_session_id_mismatch_prevention(self, manual_control_sink):
-        """Test write method auto-updates session ID to prevent contamination."""
-        user = MagicMock(spec=discord.User)
-        user.id = 123
-        voice_data = MagicMock(spec=voice_recv.VoiceData)
-        voice_data.pcm = b"test_audio_data"
-
-        # Set up session ID mismatch
-        manual_control_sink._active_session_id = 100
-        manual_control_sink._bot_state.current_session_id = 200
-
-        manual_control_sink.write(user, voice_data)
-
-        # Should have auto-updated the session ID to prevent contamination
-        assert manual_control_sink._active_session_id == 200
 
     @pytest.mark.asyncio
     async def test_cleanup_comprehensive(self, manual_control_sink):
@@ -358,7 +328,9 @@ class TestManualControlSink:
         assert len(manual_control_sink._vad_resampled_buffer) == 0
         assert manual_control_sink._is_vad_enabled is False
         assert manual_control_sink._vad_analyzer is None
-        mock_task.cancel.assert_called_once()
+        manual_control_sink._loop.call_soon_threadsafe.assert_called_once_with(
+            mock_task.cancel
+        )
 
     def test_wants_opus_returns_false(self, manual_control_sink):
         """Test that wants_opus returns False."""
@@ -382,157 +354,80 @@ class TestManualControlSink:
         assert len(manual_control_sink._ww_resampled_buffers[user_id]) > initial_length
 
 
-class TestManualControlSinkIntegration:
-    """Integration tests for ManualControlSink with real-world scenarios."""
+@pytest.mark.asyncio
+async def test_threaded_session_isolation():
+    state = BotState()
+    await state.set_state(BotStateEnum.STANDBY)
+    sink = ManualControlSink(state, set(), AsyncMock(), AsyncMock())
+    barrier = Barrier(2, timeout=5)
+    users = [SimpleNamespace(id=i, name=str(i)) for i in (1, 2)]
 
-    @pytest.fixture
-    def mock_bot_state(self):
-        bot_state = MagicMock(spec=BotState)
-        bot_state.current_state = BotStateEnum.STANDBY
-        bot_state.current_session_id = 100
-        return bot_state
+    def write_frames():
+        for _ in range(100):
+            barrier.wait()
+            for user in users * 5:
+                sink.write(user, SimpleNamespace(pcm=bytes([user.id])))
+            barrier.wait()
 
-    @pytest.fixture
-    def mock_callbacks(self):
-        return {
-            "on_wake_word_detected": AsyncMock(),
-            "on_vad_speech_end": AsyncMock(),
-        }
+    writer = Thread(target=write_frames)
+    writer.start()
+    for i in range(100):
+        user = users[i % 2]
+        await state.start_recording(user, RecordingMethod.PushToTalk)
+        await asyncio.to_thread(barrier.wait)
+        audio = sink.stop_and_get_audio()
+        await state.stop_recording()
+        await asyncio.to_thread(barrier.wait)
+        assert set(audio) <= {user.id}
+        assert not sink._authority_buffer
+    await asyncio.to_thread(writer.join)
+    sink.cleanup()
 
-    @pytest.mark.asyncio
-    async def test_full_push_to_talk_scenario(self, mock_bot_state, mock_callbacks):
-        """Test complete push-to-talk recording scenario."""
-        with (
-            patch.multiple(
-                "src.audio.sinks",
-                UnifiedAudioProcessor=MagicMock(),
-                Config=MagicMock(),
-                Model=MagicMock(),
-            ),
-            patch("asyncio.get_running_loop", return_value=_mock_loop()),
-        ):
-            sink = ManualControlSink(
-                bot_state=mock_bot_state,
-                initial_consented_users={123},
-                on_wake_word_detected=mock_callbacks["on_wake_word_detected"],
-                on_vad_speech_end=mock_callbacks["on_vad_speech_end"],
-            )
 
-            # Start push-to-talk recording
-            mock_bot_state.current_state = BotStateEnum.RECORDING
-            mock_bot_state.recording_method = RecordingMethod.PushToTalk
-            mock_bot_state.is_authorized.return_value = True
+@pytest.mark.asyncio
+async def test_vad_single_drain_no_speech_and_trailing_frames():
+    state = BotState()
+    await state.set_state(BotStateEnum.STANDBY)
+    user = SimpleNamespace(id=1, name="user")
+    callback = AsyncMock()
+    sink = ManualControlSink(state, set(), AsyncMock(), callback)
+    await state.start_recording(user, RecordingMethod.WakeWord)
+    sink.enable_vad(True)
+    sink.write(user, SimpleNamespace(pcm=b"first"))
+    vad = sink._vad_analyzer
+    for _ in range(9000 // vad._frame_duration_ms):
+        vad.process(bytes(vad._frame_bytes))
+    sink.write(user, SimpleNamespace(pcm=b"tail"))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    callback.assert_awaited_once_with(1)
+    assert sink.stop_and_get_audio(1) == b"first"
+    assert sink._vad_monitor_task is None
+    await state.stop_recording()
+    await state.start_recording(user, RecordingMethod.PushToTalk)
+    sink.write(user, SimpleNamespace(pcm=b"second"))
+    assert sink.stop_and_get_audio() == b"second"
+    sink.cleanup()
 
-            user = MagicMock(spec=discord.User)
-            user.id = 123
-            voice_data = MagicMock(spec=voice_recv.VoiceData)
-            voice_data.pcm = b"audio_chunk_1"
 
-            # Write audio data directly under _buffer_lock (no tail-drop queue)
-            sink.write(user, voice_data)
-
-            # Stop recording and get audio
-            result = sink.stop_and_get_audio()
-
-            assert result == b"audio_chunk_1"
-
-    @pytest.mark.asyncio
-    async def test_full_wake_word_scenario(self, mock_bot_state, mock_callbacks):
-        """Test complete wake word detection scenario."""
-        with (
-            patch.multiple(
-                "src.audio.sinks",
-                UnifiedAudioProcessor=MagicMock(),
-                Config=MagicMock(),
-                Model=MagicMock(),
-            ),
-            patch("asyncio.get_running_loop", return_value=_mock_loop()),
-            patch("asyncio.create_task", side_effect=_discard_coroutine(MagicMock())),
-        ):
-            from src.audio.sinks import Config as MockConfig
-
-            MockConfig.DISCORD_CHUNK_SIZE = 3840
-            MockConfig.VAD_SAMPLE_RATE = 16000
-            MockConfig.VAD_FRAME_DURATION_MS = 30
-            MockConfig.SAMPLE_WIDTH = 2
-
-            sink = ManualControlSink(
-                bot_state=mock_bot_state,
-                initial_consented_users={123},
-                on_wake_word_detected=mock_callbacks["on_wake_word_detected"],
-                on_vad_speech_end=mock_callbacks["on_vad_speech_end"],
-            )
-            sink._loop = _mock_loop()
-
-            # Enable VAD for wake word detection
-            with patch("src.audio.sinks.VADAnalyzer"):
-                sink.enable_vad(True)
-
-            # Simulate wake word detection
-            mock_bot_state.current_state = BotStateEnum.RECORDING
-            mock_bot_state.recording_method = RecordingMethod.WakeWord
-            mock_bot_state.is_authorized.return_value = True
-
-            user = MagicMock(spec=discord.User)
-            user.id = 123
-            voice_data = MagicMock(spec=voice_recv.VoiceData)
-            voice_data.pcm = b"wake_word_audio"
-
-            sink.write(user, voice_data)
-
-            assert sink._is_vad_enabled is True
-            assert bytes(sink._authority_buffer) == b"wake_word_audio"
-
-    @pytest.mark.asyncio
-    async def test_vad_speech_end_ignores_stale_session_and_blocks_trailing_audio(
-        self, mock_bot_state, mock_callbacks
-    ):
-        """Trailing frames after VAD drain must not contaminate the next recording."""
-        with patch.multiple(
-            "src.audio.sinks",
-            UnifiedAudioProcessor=MagicMock(),
-            Model=MagicMock(),
-        ):
-            sink = ManualControlSink(
-                bot_state=mock_bot_state,
-                initial_consented_users={123},
-                on_wake_word_detected=mock_callbacks["on_wake_word_detected"],
-                on_vad_speech_end=mock_callbacks["on_vad_speech_end"],
-            )
-
-            mock_bot_state.current_state = BotStateEnum.RECORDING
-            mock_bot_state.recording_method = RecordingMethod.WakeWord
-            mock_bot_state.is_authorized.return_value = True
-            mock_bot_state.authority_user_id = 123
-
-            user = MagicMock(spec=discord.User)
-            user.id = 123
-            frame = MagicMock(spec=voice_recv.VoiceData)
-            frame.pcm = b"turn_1_audio"
-            sink.write(user, frame)
-
-            # Stale callback from an older session must be ignored
-            await sink._handle_vad_speech_end(expected_session_id=99)
-            mock_callbacks["on_vad_speech_end"].assert_not_called()
-            assert bytes(sink._authority_buffer) == b"turn_1_audio"
-
-            # Valid speech end drains buffer and marks session 100 drained
-            await sink._handle_vad_speech_end(expected_session_id=100)
-            await asyncio.sleep(0)
-            mock_callbacks["on_vad_speech_end"].assert_awaited_once_with(b"turn_1_audio")
-
-            # Trailing packet arriving before BotState leaves RECORDING is ignored
-            trailing = MagicMock(spec=voice_recv.VoiceData)
-            trailing.pcm = b"trailing_noise"
-            sink.write(user, trailing)
-            assert len(sink._authority_buffer) == 0
-
-            # Next session (101) captures normally again
-            mock_bot_state.current_session_id = 101
-            sink.update_session_id()
-            turn2 = MagicMock(spec=voice_recv.VoiceData)
-            turn2.pcm = b"turn_2_audio"
-            sink.write(user, turn2)
-            assert sink.stop_and_get_audio() == b"turn_2_audio"
-
-            sink.cleanup()
+@pytest.mark.asyncio
+async def test_prediction_failure_and_router_cleanup():
+    state = BotState()
+    await state.set_state(BotStateEnum.STANDBY)
+    user = SimpleNamespace(id=1, name="user")
+    token = await state.grant_consent(1)
+    with patch("src.audio.sinks.Model") as model:
+        sink = ManualControlSink(state, {1}, AsyncMock(), AsyncMock())
+    model.return_value.predict.side_effect = RuntimeError("bad model")
+    sink._ww_resampled_buffers[1].extend(bytes(sink._ww_chunk_size))
+    sink.write(user, SimpleNamespace(pcm=b""))
+    model.return_value.predict.assert_called_once()
+    assert sink._detector_tokens[1] == token
+    await state.start_recording(user, RecordingMethod.WakeWord)
+    sink.enable_vad(True)
+    task = sink._vad_monitor_task
+    await asyncio.to_thread(sink.cleanup)
+    await asyncio.sleep(0)
+    assert task.done()
+    sink.write(user, SimpleNamespace(pcm=b"ignored"))
+    assert not sink._authority_buffer

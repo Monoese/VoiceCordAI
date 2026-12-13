@@ -146,7 +146,8 @@ async def test_reset_to_idle(bot_state: BotState, mock_user: MagicMock):
     assert len(bot_state.get_consented_user_ids()) == 0
 
 
-def test_is_authorized(bot_state: BotState, mock_user: MagicMock):
+@pytest.mark.asyncio
+async def test_is_authorized(bot_state: BotState, mock_user: MagicMock):
     """
     Tests the authorization check for users.
     """
@@ -154,7 +155,8 @@ def test_is_authorized(bot_state: BotState, mock_user: MagicMock):
     assert bot_state.is_authorized(mock_user) is True
 
     # Set specific authority
-    bot_state._set_authority(mock_user)
+    await bot_state.set_state(BotStateEnum.STANDBY)
+    await bot_state.start_recording(mock_user, RecordingMethod.PushToTalk)
     assert bot_state.is_authorized(mock_user) is True
 
     # Different user
@@ -292,3 +294,44 @@ async def test_consent_management(bot_state: BotState):
     # Revoke consent
     await bot_state.revoke_consent(user_id)
     assert user_id not in bot_state.get_consented_user_ids()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_published_before_notification(bot_state):
+    from dataclasses import FrozenInstanceError
+    from src.exceptions import StateTransitionError
+
+    await bot_state.set_state(BotStateEnum.STANDBY)
+    with pytest.raises(StateTransitionError):
+        await bot_state.set_state(BotStateEnum.RECORDING)
+    seen = []
+
+    async def observe(event):
+        seen.append(bot_state.snapshot)
+
+    bot_state._notify_listeners = observe
+    await bot_state.start_recording(user_id=42, method=RecordingMethod.PushToTalk)
+    await bot_state.enter_connection_error_state()
+    recording, error = seen
+    assert (
+        recording.session_id,
+        recording.authority_user_id,
+        recording.authority_user_name,
+    ) == (1, 42, "42")
+    assert recording.recording_method == RecordingMethod.PushToTalk
+    assert error.authority_user_id == "anyone" and error.recording_method is None
+    with pytest.raises(FrozenInstanceError):
+        recording.session_id = 2
+
+
+@pytest.mark.asyncio
+async def test_consent_grant_lifetime(bot_state):
+    token = await bot_state.grant_consent(3)
+    assert token == await bot_state.grant_consent(3)
+    assert await bot_state.revoke_consent(3) == token
+    assert await bot_state.revoke_consent(3) is None
+    new = await bot_state.grant_consent(3)
+    assert new > token and not bot_state.is_consent_token_valid(3, token)
+    await bot_state.reset_to_idle()
+    assert bot_state.get_consent_token(3) is None
+    assert await bot_state.grant_consent(3) > new
