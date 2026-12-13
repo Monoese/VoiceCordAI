@@ -93,31 +93,24 @@ class VoiceConnectionManager:
             return False
 
     async def disconnect(self) -> bool:
-        """
-        Disconnect from the current voice channel and clean up resources.
-
-        Returns:
-            bool: True if disconnection was successful, False otherwise.
-        """
-        voice_client = self._get_voice_client()
-        if not (voice_client and voice_client.is_connected()):
-            logger.info("Not connected to a voice channel, no action needed.")
-            return True  # Already disconnected, so the goal is achieved.
-
-        channel_name = voice_client.channel.name if voice_client.channel else "Unknown"
-
-        try:
-            if voice_client.is_listening():
-                voice_client.stop_listening()
-                logger.info("Stopped listening.")
-
-            await self.audio_playback_manager.stop()
-
-            await voice_client.disconnect()
-            logger.info(f"Disconnected from voice channel: {channel_name}")
+        """Release even a half-connected client still registered with Discord."""
+        client = self.guild.voice_client
+        if client is None:
             return True
-        except Exception as e:
-            logger.error(f"Error disconnecting from voice channel: {e}", exc_info=True)
+        try:
+            if getattr(client, "is_listening", lambda: False)():
+                client.stop_listening()
+        except Exception:
+            logger.exception("Error stopping voice receive")
+        try:
+            await self.audio_playback_manager.stop()
+        except Exception:
+            logger.exception("Error stopping voice playback")
+        try:
+            await client.disconnect(force=True)
+            return True
+        except Exception:
+            logger.exception("Error disconnecting from voice channel")
             return False
 
     def start_listening(self, sink: voice_recv.AudioSink) -> bool:

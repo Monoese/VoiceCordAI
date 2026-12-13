@@ -7,8 +7,11 @@ proper cleanup and error handling.
 """
 
 import asyncio
+from types import SimpleNamespace
+from src.audio.sinks import ManualControlSink
 from unittest.mock import AsyncMock, MagicMock, patch, call
 import pytest
+import pytest_asyncio
 import discord
 from discord.ext import commands
 
@@ -240,32 +243,6 @@ class TestGuildSessionEventHandlers:
             return session
 
     @pytest.mark.asyncio
-    async def test_handle_reaction_add(self, guild_session_with_mocks):
-        """Test reaction add event delegation."""
-        session = guild_session_with_mocks
-        reaction = MagicMock(spec=discord.Reaction)
-        user = MagicMock(spec=discord.User)
-
-        await session.handle_reaction_add(reaction, user)
-
-        session.interaction_handler.handle_reaction_add.assert_called_once_with(
-            reaction, user
-        )
-
-    @pytest.mark.asyncio
-    async def test_handle_reaction_remove(self, guild_session_with_mocks):
-        """Test reaction remove event delegation."""
-        session = guild_session_with_mocks
-        reaction = MagicMock(spec=discord.Reaction)
-        user = MagicMock(spec=discord.User)
-
-        await session.handle_reaction_remove(reaction, user)
-
-        session.interaction_handler.handle_reaction_remove.assert_called_once_with(
-            reaction, user
-        )
-
-    @pytest.mark.asyncio
     async def test_handle_voice_connection_update_connected_ai_connected(
         self, guild_session_with_mocks
     ):
@@ -273,7 +250,7 @@ class TestGuildSessionEventHandlers:
         session = guild_session_with_mocks
         session.ai_coordinator.is_connected.return_value = True
 
-        await session.handle_voice_connection_update(True)
+        await session.handle_voice_connection_update(None, 7)
 
         session.bot_state.recover_to_standby.assert_called_once()
 
@@ -286,7 +263,7 @@ class TestGuildSessionEventHandlers:
         # Fix: Make is_connected a sync method that returns False
         session.ai_coordinator.is_connected = MagicMock(return_value=False)
 
-        await session.handle_voice_connection_update(True)
+        await session.handle_voice_connection_update(None, 7)
 
         # Should not call recover_to_standby when AI is not connected
         session.bot_state.recover_to_standby.assert_not_called()
@@ -300,7 +277,7 @@ class TestGuildSessionEventHandlers:
         """Test voice connection update when voice disconnected."""
         session = guild_session_with_mocks
 
-        await session.handle_voice_connection_update(False)
+        await session.handle_voice_connection_update(7, None)
 
         session.bot_state.enter_connection_error_state.assert_called_once()
 
@@ -373,7 +350,7 @@ class TestGuildSessionUserInteractions:
         mock_audio_sink = MagicMock()
         session._audio_sink = mock_audio_sink
 
-        await session.handle_consent_reaction(user, added=True)
+        await session.handle_consent_reaction(user.id, added=True)
 
         session.bot_state.grant_consent.assert_called_once_with(user.id)
         session.ui_manager.schedule_update.assert_called_once()
@@ -389,7 +366,7 @@ class TestGuildSessionUserInteractions:
         mock_audio_sink = MagicMock()
         session._audio_sink = mock_audio_sink
 
-        await session.handle_consent_reaction(user, added=False)
+        await session.handle_consent_reaction(user.id, added=False)
 
         session.bot_state.revoke_consent.assert_called_once_with(user.id)
         mock_audio_sink.remove_user.assert_called_once_with(user.id)
@@ -434,7 +411,7 @@ class TestGuildSessionPushToTalkInteractions:
         # Set up conditions for stopping recording
         session.bot_state.current_state = BotStateEnum.RECORDING
         session.bot_state.recording_method = RecordingMethod.PushToTalk
-        session.bot_state.is_authorized.return_value = True
+        session.bot_state.authority_user_id = user.id
 
         # Mock audio sink
         mock_audio_sink = MagicMock()
@@ -444,10 +421,10 @@ class TestGuildSessionPushToTalkInteractions:
         # Mock handle finished recording
         session._handle_finished_recording = MagicMock()
 
-        await session.handle_pushtotalk_reaction(user, added=False)
+        await session.handle_pushtotalk_reaction(user.id, added=False)
 
         mock_audio_sink.stop_and_get_audio.assert_called_once()
-        session._handle_finished_recording.assert_called_once_with(b"audio_data")
+        assert session._handle_finished_recording.call_args.args[0] == b"audio_data"
         session.bot_state.stop_recording.assert_called_once()
 
     @pytest.mark.asyncio
@@ -509,7 +486,7 @@ class TestGuildSessionWakeWordInteractions:
         # Wrong state - already recording
         session.bot_state.current_state = BotStateEnum.RECORDING
 
-        await session.on_wake_word_detected(user)
+        await session.on_wake_word_detected(user, 1)
 
         # Should not start recording
         session.bot_state.start_recording.assert_not_called()
@@ -520,6 +497,9 @@ class TestGuildSessionWakeWordInteractions:
         session = guild_session_with_mocks
         audio_data = b"test_audio_data"
 
+        session._audio_sink = MagicMock()
+        session._audio_sink.stop_and_get_audio.return_value = audio_data
+        session.bot_state.current_session_id = 1
         # Set up valid conditions
         session.bot_state.current_state = BotStateEnum.RECORDING
         session.bot_state.recording_method = RecordingMethod.WakeWord
@@ -527,16 +507,15 @@ class TestGuildSessionWakeWordInteractions:
         # Mock handle finished recording
         session._handle_finished_recording = MagicMock()
 
-        await session.on_vad_speech_end(audio_data)
+        await session.on_vad_speech_end(1)
 
-        session._handle_finished_recording.assert_called_once_with(audio_data)
+        assert session._handle_finished_recording.call_args.args[0] == audio_data
         session.bot_state.stop_recording.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_on_vad_speech_end_wrong_state(self, guild_session_with_mocks):
         """Test VAD speech end in wrong state."""
         session = guild_session_with_mocks
-        audio_data = b"test_audio_data"
 
         # Wrong state
         session.bot_state.current_state = BotStateEnum.STANDBY
@@ -544,7 +523,7 @@ class TestGuildSessionWakeWordInteractions:
 
         session._handle_finished_recording = MagicMock()
 
-        await session.on_vad_speech_end(audio_data)
+        await session.on_vad_speech_end(1)
 
         # Should not handle recording
         session._handle_finished_recording.assert_not_called()
@@ -649,8 +628,8 @@ class TestGuildSessionConcurrency:
         user2.id = 222
 
         # Start both tasks concurrently
-        task1 = asyncio.create_task(session.handle_consent_reaction(user1, True))
-        task2 = asyncio.create_task(session.handle_consent_reaction(user2, True))
+        task1 = asyncio.create_task(session.handle_consent_reaction(user1.id, True))
+        task2 = asyncio.create_task(session.handle_consent_reaction(user2.id, True))
 
         # Wait for both to complete
         await asyncio.gather(task1, task2)
@@ -668,13 +647,14 @@ class TestGuildSessionConcurrency:
 
         user = MagicMock(spec=discord.User)
         session.bot_state.current_state = BotStateEnum.STANDBY
+        session.voice_connection.current_channel.return_value.voice_states = {user.id: None}
 
         # Mock interrupt method
         session._interrupt_ongoing_playback = AsyncMock()
 
         # Start concurrent push-to-talk events
-        task1 = asyncio.create_task(session.handle_pushtotalk_reaction(user, True))
-        task2 = asyncio.create_task(session.handle_pushtotalk_reaction(user, True))
+        task1 = asyncio.create_task(session.handle_pushtotalk_reaction(user.id, True))
+        task2 = asyncio.create_task(session.handle_pushtotalk_reaction(user.id, True))
 
         # Wait for both to complete
         await asyncio.gather(task1, task2)
@@ -728,7 +708,7 @@ class TestGuildSessionErrorHandling:
     ):
         """Test safe enter error state with mismatched session ID."""
         session = guild_session_with_mocks
-        session.bot_state.session_id = 123
+        session.bot_state.current_session_id = 123
 
         await session._safe_enter_error_state(456)  # Different session ID
 
@@ -768,8 +748,9 @@ class TestGuildSessionRecordingLimits:
         return user
 
     async def _start_ptt(self, session, user):
+        session.voice_connection.current_channel.return_value.voice_states = {user.id: None}
         await session.bot_state.set_state(BotStateEnum.STANDBY)
-        await session.handle_pushtotalk_reaction(user, added=True)
+        await session.handle_pushtotalk_reaction(user.id, added=True, member=user)
         assert session.bot_state.current_state == BotStateEnum.RECORDING
 
     @pytest.mark.asyncio
@@ -779,13 +760,14 @@ class TestGuildSessionRecordingLimits:
             await asyncio.sleep(0.05)
 
         assert session.bot_state.current_state == BotStateEnum.STANDBY
-        session._handle_finished_recording.assert_called_once_with(b"captured")
+        session._handle_finished_recording.assert_called_once()
+        assert session._handle_finished_recording.call_args.args[0] == b"captured"
 
     @pytest.mark.asyncio
     async def test_time_limit_does_not_touch_a_finished_recording(self, session, user):
         with patch.object(Config, "MAX_RECORDING_SECONDS", 0.05):
             await self._start_ptt(session, user)
-            await session.handle_pushtotalk_reaction(user, added=False)
+            await session.handle_pushtotalk_reaction(user.id, added=False)
             await asyncio.sleep(0.1)
 
         assert session.bot_state.current_state == BotStateEnum.STANDBY
@@ -806,7 +788,7 @@ class TestGuildSessionRecordingLimits:
         await session.handle_member_voice_update(user, before, after)
 
         assert session.bot_state.current_state == BotStateEnum.STANDBY
-        session._audio_sink.stop_and_get_audio.assert_called_once()
+        session._audio_sink.abort_recording.assert_called_once_with(1)
         session._handle_finished_recording.assert_not_called()
 
     @pytest.mark.asyncio
@@ -822,3 +804,475 @@ class TestGuildSessionRecordingLimits:
         )
 
         assert session.bot_state.current_state == BotStateEnum.RECORDING
+
+
+@pytest_asyncio.fixture
+async def live_session():
+    guild = SimpleNamespace(id=55, voice_client=None)
+    session = GuildSession(guild, MagicMock(), {})
+    session.voice_connection = MagicMock(spec=VoiceConnectionManager)
+    session.voice_connection.current_channel.return_value = SimpleNamespace(id=7, voice_states={1: None, 2: None})
+    session.audio_playback_manager = MagicMock(spec=AudioPlaybackManager)
+    session.ai_coordinator = MagicMock(spec=AIServiceCoordinator)
+    session.ai_coordinator.active_ai_service_manager = MagicMock()
+    session.ai_coordinator.get_processing_audio_format.return_value = (24000, 1)
+    session._audio_processor.convert = AsyncMock(side_effect=lambda **kw: kw["audio_data"])
+    await session.bot_state.set_state(BotStateEnum.STANDBY)
+    session._audio_sink = ManualControlSink(session.bot_state, set(), session.on_wake_word_detected, session.on_vad_speech_end)
+    yield session
+    await session.cleanup()
+
+
+async def start_wake(session, uid=1):
+    token = await session.bot_state.grant_consent(uid)
+    user = SimpleNamespace(id=uid, name=str(uid))
+    await session.on_wake_word_detected(user, token)
+    assert session.bot_state.current_state == BotStateEnum.RECORDING
+    return user
+
+
+@pytest.mark.parametrize("reason", ["ai", "voice", "move"])
+@pytest.mark.asyncio
+async def test_interrupted_recording_isolated(live_session, reason):
+    session = live_session
+    sink = session._audio_sink
+    a = await start_wake(session)
+    sink.write(a, SimpleNamespace(pcm=b"A"))
+    if reason == "ai":
+        await session._on_ai_disconnect()
+        await session._on_ai_connect()
+    elif reason == "voice":
+        await session.handle_voice_connection_update(7, None)
+        await session.handle_voice_connection_update(None, 7)
+    else:
+        await session.handle_voice_connection_update(7, 8)
+    assert session._recording_timer is None and sink._vad_monitor_task is None
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+    b = await start_wake(session, 2)
+    await session.on_vad_speech_end(1)
+    sink.write(b, SimpleNamespace(pcm=b"B"))
+    await session.on_vad_speech_end(2)
+    await asyncio.gather(*tuple(session._background_tasks), return_exceptions=True)
+    assert session.ai_coordinator.send_audio_turn.await_args.args[0] == b"B"
+
+
+@pytest.mark.asyncio
+async def test_vad_empty_and_off_channel_users(live_session):
+    session = live_session
+    await session.handle_pushtotalk_reaction(3, True)
+    await session.on_wake_word_detected(SimpleNamespace(id=3), await session.bot_state.grant_consent(3))
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+    await start_wake(session)
+    await session.on_vad_speech_end(1)
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+    assert session._recording_timer is None
+    session.ai_coordinator.send_audio_turn.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_force_disconnect_stale_voice_client():
+    client = MagicMock()
+    client.is_connected.return_value = False
+    client.disconnect = AsyncMock()
+    manager = VoiceConnectionManager(SimpleNamespace(voice_client=client), AsyncMock())
+    assert await manager.disconnect()
+    client.disconnect.assert_awaited_once_with(force=True)
+
+
+@pytest.mark.parametrize("failure", ["left", "listen", "exception"])
+@pytest.mark.asyncio
+async def test_failed_initialization_rolls_back(failure):
+    from src.bot.cogs.voice_cog import VoiceCog
+    ctx = MagicMock()
+    ctx.guild.id = 5
+    ctx.send = AsyncMock()
+    cog = VoiceCog(MagicMock(), {})
+    session = GuildSession(ctx.guild, cog.bot, {})
+    session.ui_manager = MagicMock(spec=SessionUIManager)
+    session.voice_connection = MagicMock(spec=VoiceConnectionManager)
+    session.ai_coordinator = MagicMock(spec=AIServiceCoordinator)
+    session.audio_playback_manager = MagicMock(spec=AudioPlaybackManager)
+    async def connect(*args, **kwargs):
+        if failure == "left":
+            ctx.author.voice = None
+        return True
+    session.ai_coordinator.ensure_connected.side_effect = connect
+    session.voice_connection.start_listening.return_value = False
+    if failure == "exception":
+        session.voice_connection.start_listening.side_effect = RuntimeError("listen")
+    with patch("src.bot.cogs.voice_cog.GuildSession", return_value=session):
+        await cog._handle_connect_command(ctx)
+    assert not cog._sessions and session._closed
+    session.ai_coordinator.shutdown.assert_awaited_once()
+    session.voice_connection.disconnect.assert_awaited_once()
+    if failure == "left":
+        session.voice_connection.connect_to_channel.assert_not_called()
+
+
+# --- P0-3: per-grant consent revocation through upload ---
+
+from src.ai_services.interface import TurnSendResult  # noqa: E402
+
+
+async def drain_turns(session):
+    tasks = [task for _, task in session._turn_tasks.values()]
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def finish_wake(session, user, pcm):
+    session._audio_sink.write(user, SimpleNamespace(pcm=pcm))
+    await session.on_vad_speech_end(session.bot_state.current_session_id)
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+
+
+def gate_conversion(session):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def convert(**kwargs):
+        started.set()
+        await release.wait()
+        return kwargs["audio_data"]
+
+    session._audio_processor.convert = AsyncMock(side_effect=convert)
+    return started, release
+
+
+def gate_upload(session, result=TurnSendResult.SENT):
+    started, release = asyncio.Event(), asyncio.Event()
+    seen = {}
+
+    async def send(pcm, expected_format=None, *, should_abort=None, manager=None):
+        seen["pcm"] = pcm
+        started.set()
+        await release.wait()
+        seen["aborted"] = should_abort()
+        return TurnSendResult.ABORTED if seen["aborted"] else result
+
+    session.ai_coordinator.send_audio_turn = AsyncMock(side_effect=send)
+    return started, release, seen
+
+
+@pytest.mark.asyncio
+async def test_revoke_during_active_wake_recording_discards_it(live_session):
+    session = live_session
+    a = await start_wake(session, 1)
+    session._audio_sink.write(a, SimpleNamespace(pcm=b"A"))
+
+    await session.handle_consent_reaction(1, added=False)
+
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+    assert session._recording_timer is None
+    assert session._audio_sink._vad_monitor_task is None
+    assert not session._audio_sink._authority_buffer
+    assert not session._turn_tasks
+    session.ai_coordinator.send_audio_turn.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_other_users_revoke_does_not_touch_active_recording(live_session):
+    session = live_session
+    await session.bot_state.grant_consent(2)
+    a = await start_wake(session, 1)
+
+    await session.handle_consent_reaction(2, added=False)
+
+    assert session.bot_state.current_state == BotStateEnum.RECORDING
+    assert session.bot_state.authority_user_id == 1
+    await finish_wake(session, a, b"A")
+    await drain_turns(session)
+    assert session.ai_coordinator.send_audio_turn.await_args.args[0] == b"A"
+
+
+@pytest.mark.asyncio
+async def test_revoking_wake_consent_keeps_own_push_to_talk(live_session):
+    session = live_session
+    await session.bot_state.grant_consent(1)
+    await session.handle_pushtotalk_reaction(1, added=True)
+    session._audio_sink.write(SimpleNamespace(id=1), SimpleNamespace(pcm=b"P"))
+
+    await session.handle_consent_reaction(1, added=False)
+
+    assert session.bot_state.current_state == BotStateEnum.RECORDING
+    await session.handle_pushtotalk_reaction(1, added=False)
+    await drain_turns(session)
+    assert session.ai_coordinator.send_audio_turn.await_args.args[0] == b"P"
+
+
+@pytest.mark.asyncio
+async def test_queued_wake_word_from_revoked_grant_is_rejected_after_regrant(live_session):
+    session = live_session
+    user = SimpleNamespace(id=1, name="a")
+    with patch("src.audio.sinks.Model"):
+        await session.handle_consent_reaction(1, added=True)
+        old_token = session.bot_state.get_consent_token(1)
+        assert session._audio_sink._detector_tokens[1] == old_token
+        await session.handle_consent_reaction(1, added=False)
+        await session.handle_consent_reaction(1, added=True)
+    new_token = session.bot_state.get_consent_token(1)
+    assert new_token != old_token
+    assert session._audio_sink._detector_tokens[1] == new_token
+
+    await session.on_wake_word_detected(user, old_token)
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+
+    await session.on_wake_word_detected(user, new_token)
+    assert session.bot_state.current_state == BotStateEnum.RECORDING
+
+
+@pytest.mark.parametrize("interruption", ["revoke", "cleanup"])
+@pytest.mark.asyncio
+async def test_slow_model_load_cannot_install_revoked_grant(live_session, interruption):
+    import threading
+
+    session = live_session
+    sink = session._audio_sink
+    loading, gate = threading.Event(), threading.Event()
+
+    def slow_model(**kwargs):
+        loading.set()
+        gate.wait(5)
+        return MagicMock()
+
+    with patch("src.audio.sinks.Model", side_effect=slow_model):
+        grant = asyncio.create_task(session.handle_consent_reaction(1, added=True))
+        assert await asyncio.to_thread(loading.wait, 5)
+        assert not session._action_lock.locked()  # model loads outside the lock
+        if interruption == "revoke":
+            await session.handle_consent_reaction(1, added=False)
+        else:
+            await session.cleanup()
+        gate.set()
+        await asyncio.wait_for(grant, 5)
+
+    assert 1 not in sink._detectors and 1 not in sink._detector_tokens
+
+
+@pytest.mark.asyncio
+async def test_revoke_during_conversion_cancels_turn(live_session):
+    session = live_session
+    started, release = gate_conversion(session)
+    a = await start_wake(session, 1)
+    await finish_wake(session, a, b"A")
+    await asyncio.wait_for(started.wait(), 1)
+    (_, task), = session._turn_tasks.values()
+
+    await session.handle_consent_reaction(1, added=False)
+    # No release: the turn must be cancelled while still converting.
+    await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
+    release.set()
+
+    assert task.done() and not session._turn_tasks
+    session.ai_coordinator.send_audio_turn.assert_not_called()
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+
+
+@pytest.mark.asyncio
+async def test_revoke_mid_upload_aborts_without_connection_error(live_session):
+    session = live_session
+    started, release, seen = gate_upload(session)
+    a = await start_wake(session, 1)
+    await finish_wake(session, a, b"A")
+    await asyncio.wait_for(started.wait(), 1)
+
+    await session.handle_consent_reaction(1, added=False)
+    assert session._turn_tasks  # uploading turns are not cancelled mid-write
+    release.set()
+    await drain_turns(session)
+
+    assert seen == {"pcm": b"A", "aborted": True}
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+    assert session._last_sent_turn is None
+
+
+@pytest.mark.asyncio
+async def test_failed_upload_still_enters_connection_error(live_session):
+    session = live_session
+    session.ai_coordinator.send_audio_turn = AsyncMock(return_value=TurnSendResult.FAILED)
+    a = await start_wake(session, 1)
+    await finish_wake(session, a, b"A")
+    await drain_turns(session)
+    assert session.bot_state.current_state == BotStateEnum.CONNECTION_ERROR
+
+
+@pytest.mark.asyncio
+async def test_revoke_after_send_cancels_reply_only_for_that_user(live_session):
+    session = live_session
+    session.ai_coordinator.send_audio_turn = AsyncMock(return_value=TurnSendResult.SENT)
+    await session.bot_state.grant_consent(2)
+    a = await start_wake(session, 1)
+    await finish_wake(session, a, b"A")
+    await drain_turns(session)
+    session.ai_coordinator.cancel_ongoing_response.reset_mock()
+    session.voice_connection.stop_playback.reset_mock()
+
+    await session.handle_consent_reaction(2, added=False)
+    session.ai_coordinator.cancel_ongoing_response.assert_not_called()
+
+    await session.handle_consent_reaction(1, added=False)
+    session.ai_coordinator.cancel_ongoing_response.assert_awaited_once()
+    session.voice_connection.stop_playback.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_revoke_racing_send_completion_cancels_reply(live_session):
+    """Revoke lands after the last wire write but before send returns."""
+    session = live_session
+
+    async def send(*args, **kwargs):
+        await session.bot_state.revoke_consent(1)
+        return TurnSendResult.SENT
+
+    session.ai_coordinator.send_audio_turn = AsyncMock(side_effect=send)
+    a = await start_wake(session, 1)
+    await finish_wake(session, a, b"A")
+    session.ai_coordinator.cancel_ongoing_response.reset_mock()
+    await drain_turns(session)
+
+    session.ai_coordinator.cancel_ongoing_response.assert_awaited_once()
+    assert session._last_sent_turn is None
+
+
+# --- P0-2: latest turn wins ---
+
+
+@pytest.mark.asyncio
+async def test_new_recording_supersedes_converting_turn(live_session):
+    session = live_session
+    started, release = gate_conversion(session)
+    a = await start_wake(session, 1)
+    await finish_wake(session, a, b"A")
+    await asyncio.wait_for(started.wait(), 1)
+    (_, old_task), = session._turn_tasks.values()
+
+    await session.handle_pushtotalk_reaction(2, added=True)
+    await asyncio.wait_for(asyncio.gather(old_task, return_exceptions=True), 1)
+    assert old_task.done() and not session._turn_tasks  # cancelled while converting
+
+    session._audio_processor.convert = AsyncMock(side_effect=lambda **kw: kw["audio_data"])
+    session._audio_sink.write(SimpleNamespace(id=2), SimpleNamespace(pcm=b"B"))
+    await session.handle_pushtotalk_reaction(2, added=False)
+    await drain_turns(session)
+    release.set()
+    assert [c.args[0] for c in session.ai_coordinator.send_audio_turn.await_args_list] == [b"B"]
+
+
+@pytest.mark.asyncio
+async def test_new_recording_aborts_uploading_turn(live_session):
+    session = live_session
+    started, release, seen = gate_upload(session)
+    await session.handle_pushtotalk_reaction(1, added=True)
+    session._audio_sink.write(SimpleNamespace(id=1), SimpleNamespace(pcm=b"A"))
+    await session.handle_pushtotalk_reaction(1, added=False)
+    await asyncio.wait_for(started.wait(), 1)
+
+    await session.handle_pushtotalk_reaction(2, added=True)
+    release.set()
+    await drain_turns(session)
+
+    assert seen["aborted"] is True
+    assert session.bot_state.current_state == BotStateEnum.RECORDING
+
+
+# --- P0-3b: raw reaction events through InteractionHandler ---
+
+STATUS_ID = 77
+BOT_ID = 999
+
+
+@pytest_asyncio.fixture
+async def ui_session(live_session):
+    session = live_session
+    session.bot.user = SimpleNamespace(id=BOT_ID)
+    message = MagicMock(id=STATUS_ID)
+    message.add_reaction = AsyncMock()
+    session.ui_manager.standby_message = message
+    session.ui_manager.schedule_update = MagicMock()
+    with patch("src.audio.sinks.Model"):
+        yield session
+
+
+def raw(user_id, emoji, *, message_id=STATUS_ID, guild_id=55, member=None):
+    return SimpleNamespace(
+        guild_id=guild_id,
+        message_id=message_id,
+        user_id=user_id,
+        emoji=discord.PartialEmoji(name=emoji),
+        member=member,
+    )
+
+
+@pytest.mark.asyncio
+async def test_raw_remove_works_for_uncached_member(ui_session):
+    session, handler = ui_session, ui_session.interaction_handler
+    await handler.handle_raw_reaction(raw(1, Config.REACTION_GRANT_CONSENT), True)
+    assert session.bot_state.get_consent_token(1) is not None
+
+    await handler.handle_raw_reaction(raw(1, Config.REACTION_GRANT_CONSENT, member=None), False)
+    assert session.bot_state.get_consent_token(1) is None
+
+    # PTT emoji without the variation selector still matches.
+    await handler.handle_raw_reaction(raw(1, "🎙"), True)
+    assert session.bot_state.current_state == BotStateEnum.RECORDING
+    await handler.handle_raw_reaction(raw(1, "🎙", member=None), False)
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+
+
+@pytest.mark.asyncio
+async def test_raw_reactions_ignore_bot_other_messages_and_guilds(ui_session):
+    session, handler = ui_session, ui_session.interaction_handler
+    await handler.handle_raw_reaction(raw(BOT_ID, Config.REACTION_GRANT_CONSENT), True)
+    await handler.handle_raw_reaction(raw(1, Config.REACTION_GRANT_CONSENT, message_id=1), True)
+    await handler.handle_raw_reaction(raw(1, Config.REACTION_GRANT_CONSENT, guild_id=1), True)
+    await handler.handle_raw_reaction(raw(1, "👍"), True)
+    assert not session.bot_state.get_consented_user_ids()
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+
+
+@pytest.mark.asyncio
+async def test_clear_emoji_and_clear_revoke_and_restore_reactions(ui_session):
+    session, handler = ui_session, ui_session.interaction_handler
+    message = session.ui_manager.standby_message
+    for uid in (1, 2):
+        await handler.handle_raw_reaction(raw(uid, Config.REACTION_GRANT_CONSENT), True)
+    await handler.handle_raw_reaction(raw(1, Config.REACTION_TRIGGER_PTT), True)
+
+    await handler.handle_raw_reaction_clear_emoji(raw(0, Config.REACTION_GRANT_CONSENT))
+    assert not session.bot_state.get_consented_user_ids()
+    assert not session._audio_sink._detectors
+    assert session.bot_state.current_state == BotStateEnum.RECORDING  # PTT untouched
+    assert message.add_reaction.await_count == 2
+
+    session._audio_sink.write(SimpleNamespace(id=1), SimpleNamespace(pcm=b"P"))
+    await handler.handle_raw_reaction_clear(SimpleNamespace(guild_id=55, message_id=STATUS_ID))
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+    await drain_turns(session)
+    session.ai_coordinator.send_audio_turn.assert_not_called()
+    assert message.add_reaction.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_status_message_delete_fails_closed_and_ignores_own_cleanup(ui_session):
+    session, handler = ui_session, ui_session.interaction_handler
+    a = await start_wake(session, 1)
+    session._audio_sink.write(a, SimpleNamespace(pcm=b"A"))
+
+    assert not await handler.handle_raw_message_delete(55, {1, 2})
+    assert await handler.handle_raw_message_delete(55, {STATUS_ID, 3})
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+    assert not session.bot_state.get_consented_user_ids()
+    assert session.ui_manager.get_message_id() is None
+    session.ai_coordinator.send_audio_turn.assert_not_called()
+
+    session.ui_manager.standby_message = MagicMock(id=STATUS_ID)
+    session._closed = True
+    assert not await handler.handle_raw_message_delete(55, {STATUS_ID})
+
+
+def test_status_message_never_shows_an_empty_state():
+    state = BotState()
+    ui = SessionUIManager(SimpleNamespace(id=1, get_member=lambda _id: None), state)
+    assert "`Initializing...`" in ui.get_message_content()
+    state._snapshot = state.snapshot.__class__(
+        BotStateEnum.RECORDING, 1, 42, "", RecordingMethod.PushToTalk
+    )
+    assert "Recording 42" in ui.get_message_content()
