@@ -59,3 +59,32 @@ jobs:
 
       - name: Build Docker image
         run: docker build -t voicecordai .
+
+      - name: Verify offline logging as the runtime user
+        run: |
+          docker run --rm --network none -e DISCORD_TOKEN=ci_smoke voicecordai python -c "
+          import io
+          import logging
+          import os
+          from contextlib import redirect_stderr
+          from pathlib import Path
+          from uuid import uuid4
+          from src.utils.logger import configure_logging
+
+          assert os.geteuid() == 10001
+          console = io.StringIO()
+          markers = {name: uuid4().hex for name in ('src.smoke', 'discord.smoke')}
+          with redirect_stderr(console):
+              configure_logging()
+              for name, marker in markers.items():
+                  logging.getLogger(name).info(marker)
+              for handler in logging.getLogger().handlers:
+                  handler.flush()
+
+          path = Path('/app/logs/discord_bot.log')
+          assert path.stat().st_uid == 10001
+          contents = path.read_text()
+          for name, marker in markers.items():
+              assert contents.count(marker) == 1, name
+              assert console.getvalue().count(marker) == 1, name
+          "

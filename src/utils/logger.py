@@ -1,90 +1,87 @@
-"""
-Centralized logging configuration for the application.
-
-This module follows the recommended pattern of configuring handlers only on the root logger
-and letting module-specific loggers inherit this configuration through propagation.
-"""
+"""Root logging for VoiceCordAI, configured explicitly at startup."""
 
 import logging
-import sys
 from logging.handlers import RotatingFileHandler
-from pathlib import Path
 
-from src.config.config import Config
-from src.exceptions import ConfigurationError
-
-logs_dir: Path = Path(Config.BASE_DIR) / "logs"
-logs_dir.mkdir(exist_ok=True)
+from src.config.config import Config, parse_log_level
 
 
 def get_logger(name: str) -> logging.Logger:
-    """
-    Get a logger for the specified module.
-
-    This function just returns a logger for the given name without configuring
-    any handlers. The root logger is configured once at import time,
-    and all other loggers inherit from it.
-
-    Args:
-        name: Usually __name__ of the calling module
-
-    Returns:
-        A configured logger instance
-    """
+    """Return a module logger that inherits the root configuration."""
     return logging.getLogger(name)
 
 
-def _configure_root_logger() -> None:
-    """
-    Configure the root logger with a file handler.
-    Console logging is expected to be handled by discord.py.
-    This should be called only once during application startup.
-    """
-    root_logger = logging.getLogger()
+class _DebugFilter(logging.Filter):
+    """Keep library DEBUG records containing credentials out of both outputs."""
 
-    if root_logger.handlers:  # Avoid adding handlers multiple times
-        return
-
-    try:
-        # Resolve log level. Validation is now handled by the Config class.
-        log_level_value = Config.LOG_LEVEL
-        log_level = (
-            logging.getLevelName(log_level_value.upper())
-            if isinstance(log_level_value, str)
-            else log_level_value
+    def filter(self, record: logging.LogRecord) -> bool:
+        return (
+            record.levelno != logging.DEBUG
+            or Config.LOG_THIRD_PARTY_DEBUG
+            or record.name in {"src", "main", "__main__"}
+            or record.name.startswith("src.")
         )
-    except Exception as e:
-        # Fallback error handler for unexpected issues during logger setup.
-        print(f"CRITICAL: Logger setup failed unexpectedly: {e}", file=sys.stderr)
-        raise ConfigurationError(f"Logger setup failed: {e}") from e
 
-    root_logger.setLevel(log_level)
 
-    # File Handler for all logs (including dependencies)
-    log_file = logs_dir / "discord_bot.log"
-    file_handler = RotatingFileHandler(
-        log_file,
-        encoding="utf-8",
-        maxBytes=Config.LOG_MAX_SIZE,
-        backupCount=Config.LOG_BACKUP_COUNT,
-    )
-    # Formatter for file logs
+def configure_logging() -> None:
+    """Set up console and optional rotating file output without replacing host handlers."""
+    root = logging.getLogger()
+    console_level = parse_log_level("LOG_CONSOLE_LEVEL", Config.LOG_CONSOLE_LEVEL)
+    file_level = parse_log_level("LOG_LEVEL", Config.LOG_LEVEL)
     formatter = logging.Formatter(
         "[{asctime}] [{levelname:<8}] {name}: {message}", "%Y-%m-%d %H:%M:%S", style="{"
     )
-    file_handler.setFormatter(formatter)
-    file_handler.setLevel(log_level)  # File handler logs at the effective log level
-    root_logger.addHandler(file_handler)
+    owned = {
+        handler._voicecord_handler: handler
+        for handler in root.handlers
+        if hasattr(handler, "_voicecord_handler")
+    }
 
-    # Console logging is typically handled by discord.py's discord.utils.setup_logging(),
-    # which provides colored output. If this app were not using discord.py's setup,
-    # a StreamHandler for console output would be configured here.
+    console = owned.get("console")
+    if console is None:
+        console = logging.StreamHandler()
+        console._voicecord_handler = "console"
+        console.setFormatter(formatter)
+        console.addFilter(_DebugFilter())
+        root.addHandler(console)
+    console.setLevel(console_level)
+    root.setLevel(console_level)
 
-    # Log the outcome of the successful configuration
-    internal_logger = get_logger(__name__)
-    internal_logger.info(
-        "Root logger configured successfully with file handler. Console logging managed by discord.py setup."
-    )
+    path = Config.BASE_DIR / Config.LOG_FILE if Config.LOG_FILE else None
+    file_handler = owned.get("file")
+    if file_handler is not None and file_handler.baseFilename != str(path):
+        root.removeHandler(file_handler)
+        file_handler.close()
+        file_handler = None
+    if path is None:
+        return
 
-
-_configure_root_logger()  # Configure root logger on import
+    if file_handler is None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = RotatingFileHandler(
+                path,
+                encoding="utf-8",
+                maxBytes=Config.LOG_MAX_SIZE,
+                backupCount=Config.LOG_BACKUP_COUNT,
+            )
+        except OSError as exc:
+            # Report setup failures even when the console threshold is ERROR.
+            console.handle(
+                logging.LogRecord(
+                    __name__,
+                    logging.WARNING,
+                    __file__,
+                    0,
+                    "Cannot write log file %s (%s). Using console only.",
+                    (path, exc),
+                    None,
+                )
+            )
+            return
+        file_handler._voicecord_handler = "file"
+        file_handler.setFormatter(formatter)
+        file_handler.addFilter(_DebugFilter())
+        root.addHandler(file_handler)
+    file_handler.setLevel(file_level)
+    root.setLevel(min(file_level, console_level))

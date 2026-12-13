@@ -3,6 +3,8 @@
 
 FROM python:3.13-slim
 
+ENV PYTHONUNBUFFERED=1
+
 # Install system dependencies
 # - FFmpeg: Required for audio processing and playback
 # - Clean up apt cache to reduce image size
@@ -21,6 +23,13 @@ RUN pip install --no-cache-dir --no-deps --require-hashes -r requirements-linux-
 # Copy application code
 COPY . .
 
+# Keep application code root-owned and run all smoke checks as the runtime user.
+RUN useradd --create-home --uid 10001 voicecord \
+    && mkdir -p /app/logs \
+    && chown voicecord:voicecord /app/logs
+USER voicecord
+RUN test -w /app/logs && test ! -w /app && test ! -w /app/main.py
+
 # Offline build-time smoke check: verify pinned DAVE adapter versions and bundled ONNX wake-word model
 RUN DISCORD_TOKEN=build_smoke_check python -c "\
 import numpy as np; \
@@ -32,13 +41,6 @@ verify_dave_receive_environment(); \
 m = Model(**_build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH))); \
 p = m.predict(np.zeros(Config.WAKE_WORD_CHUNK_SIZE // 2, dtype=np.int16)); \
 assert Config.WAKE_WORD_MODEL_PATH.stem in p"
-
-# Run as an unprivileged user; it only needs to write to the logs directory
-RUN useradd --create-home --uid 10001 voicecord \
-    && mkdir -p /app/logs \
-    && chown voicecord:voicecord /app/logs
-USER voicecord
-RUN test -w /app/logs
 
 # Environment variables must be provided at runtime via:
 #   docker run --env-file .env <image>
