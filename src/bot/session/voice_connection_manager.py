@@ -8,6 +8,8 @@ This module provides the VoiceConnectionManager class which handles:
 - Setting up audio recording and playback
 """
 
+import asyncio
+from collections.abc import Callable
 from typing import Optional
 
 import discord
@@ -20,15 +22,17 @@ from src.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
-class VoiceConnectionManager:
-    """
-    Manages Discord voice channel connections and related functionality.
+def verify_opus_available() -> None:
+    """Exercise both codec paths before accepting a Discord connection."""
+    try:
+        discord.opus.Encoder()
+        discord.opus.Decoder()
+    except Exception as exc:
+        raise RuntimeError("Install libopus and make it visible to discord.py.") from exc
 
-    This class is designed to be stateless regarding the voice client object.
-    It retrieves the voice client directly from the guild object (`guild.voice_client`)
-    to ensure it always has the authoritative and up-to-date instance from discord.py,
-    preventing issues with stale references during reconnects.
-    """
+
+class VoiceConnectionManager:
+    """Own the exact Discord client and reader installed by this session."""
 
     def __init__(
         self,
@@ -45,15 +49,12 @@ class VoiceConnectionManager:
         self.guild = guild
         self.audio_playback_manager = audio_playback_manager
 
+        self._owned_client: voice_recv.VoiceRecvClient | None = None
+        self._listening_sink: voice_recv.AudioSink | None = None
+
     def _get_voice_client(self) -> voice_recv.VoiceRecvClient | None:
-        """Safely retrieves the voice client from the guild object."""
-        # The return type of guild.voice_client is discord.VoiceClient | None.
-        # We assume that if it's not None, it's the VoiceRecvClient we connected with.
-        # A type check could be added here if other client types were used.
         vc = self.guild.voice_client
-        if isinstance(vc, voice_recv.VoiceRecvClient):
-            return vc
-        return None
+        return vc if vc is self._owned_client else None
 
     async def connect_to_channel(self, voice_channel: discord.VoiceChannel) -> bool:
         """
@@ -65,7 +66,10 @@ class VoiceConnectionManager:
         Returns:
             bool: True if connection was successful, False otherwise.
         """
-        voice_client = self._get_voice_client()
+        voice_client = self.guild.voice_client
+        if voice_client is not None and not isinstance(voice_client, voice_recv.VoiceRecvClient):
+            return False
+        self._owned_client = voice_client
         try:
             if voice_client and voice_client.is_connected():
                 if voice_client.channel != voice_channel:
@@ -75,7 +79,14 @@ class VoiceConnectionManager:
                 # Install version-guarded in-repo DAVE inbound receive adapter before voice connect.
                 install_dave_receive_adapter()
                 # Let discord.py handle the state. It will set guild.voice_client.
-                await voice_channel.connect(cls=voice_recv.VoiceRecvClient)
+                try:
+                    self._owned_client = await voice_channel.connect(cls=voice_recv.VoiceRecvClient)
+                except BaseException:
+                    # discord.py can register a half-open client before connect raises.
+                    partial = self.guild.voice_client
+                    if isinstance(partial, voice_recv.VoiceRecvClient):
+                        self._owned_client = partial
+                    raise
                 logger.info(f"Connected to voice channel: {voice_channel.name}")
 
             # After connecting/moving, get the authoritative client again to start playback.
@@ -94,8 +105,10 @@ class VoiceConnectionManager:
 
     async def disconnect(self) -> bool:
         """Release even a half-connected client still registered with Discord."""
-        client = self.guild.voice_client
-        if client is None:
+        self._listening_sink = None
+        client = self._owned_client
+        self._owned_client = None
+        if client is None or (self.guild.voice_client is not None and self.guild.voice_client is not client):
             return True
         try:
             if getattr(client, "is_listening", lambda: False)():
@@ -113,35 +126,31 @@ class VoiceConnectionManager:
             logger.exception("Error disconnecting from voice channel")
             return False
 
-    def start_listening(self, sink: voice_recv.AudioSink) -> bool:
-        """
-        Start listening for audio from the voice channel with the provided sink.
-
-        Args:
-            sink: The initialized audio sink to receive audio data.
-
-        Returns:
-            bool: True if listening started successfully, False otherwise.
-        """
-        voice_client = self._get_voice_client()
-        if not (voice_client and voice_client.is_connected()):
-            logger.warning("Cannot start listening: Not connected to a voice channel.")
+    def start_listening(
+        self, sink: voice_recv.AudioSink, on_failure: Callable[[], None]
+    ) -> bool:
+        client = self._get_voice_client()
+        if not client or not client.is_connected():
             return False
+        loop = asyncio.get_running_loop()
 
+        def reader_stopped() -> None:
+            if self._listening_sink is sink and self._owned_client is client:
+                self._listening_sink = None
+                on_failure()
+
+        def after(error: Exception | None) -> None:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(reader_stopped)
+
+        self._listening_sink = sink
         try:
-            voice_client.listen(sink)
-            logger.info(f"Started listening with new audio sink: {type(sink).__name__}")
+            client.listen(sink, after=after)
             return True
-        except Exception as e:
-            logger.error(f"Error starting listening: {e}", exc_info=True)
+        except Exception:
+            self._listening_sink = None
+            logger.exception("Error starting voice reader")
             return False
-
-    def stop_listening(self) -> None:
-        """Stops listening for audio."""
-        voice_client = self._get_voice_client()
-        if voice_client and voice_client.is_listening():
-            voice_client.stop_listening()
-            logger.info("Stopped listening.")
 
     def stop_playback(self) -> None:
         """Stops any ongoing audio playback immediately without affecting audio reception."""
@@ -167,16 +176,3 @@ class VoiceConnectionManager:
             return None
         return voice_client.channel
 
-    def is_recording(self) -> bool:
-        """
-        Check if the bot is currently recording audio.
-
-        Returns:
-            bool: True if recording, False otherwise.
-        """
-        voice_client = self._get_voice_client()
-        return (
-            voice_client is not None
-            and voice_client.is_connected()
-            and voice_client.is_listening()
-        )

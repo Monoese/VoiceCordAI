@@ -8,8 +8,9 @@ state conflicts.
 """
 
 import asyncio
+import inspect
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional, Set
+from typing import Callable, ClassVar, Dict, Optional, Set
 
 import discord
 from discord.ext import commands
@@ -54,6 +55,17 @@ class TurnSubmission:
     voice_epoch: int
     channel_id: int | None
     owner_key: object
+    provider_name: str | None = None
+
+
+def _sink_has_detector(sink: object, user_id: int) -> bool:
+    check = getattr(sink, "has_detector", None)
+    if callable(check):
+        result = check(user_id)
+        if isinstance(result, bool):
+            return result
+    detectors = getattr(sink, "_detectors", None)
+    return user_id in detectors if isinstance(detectors, dict) else True
 
 
 class GuildSession:
@@ -68,6 +80,9 @@ class GuildSession:
     through ``_finish_recording_locked``; finished turns are frozen into a
     ``TurnSubmission`` before their background task starts.
     """
+
+    # (guild_id, user_id) pairs holding (or loading) a wake-word detector.
+    _global_detectors: ClassVar[set[tuple[int, int]]] = set()
 
     def __init__(
         self,
@@ -99,6 +114,13 @@ class GuildSession:
         self._background_tasks: Set[asyncio.Task] = set()
         self._audio_sink: Optional[ManualControlSink] = None
         self._recording_timer: Optional[asyncio.Task] = None
+        self._cleanup_task: asyncio.Task | None = None
+        self.origin_channel_id: int | None = None
+        # Set by the cog: asks it to end this session (fail-closed paths).
+        self.on_session_lost: Callable[[str], object] | None = None
+        self._resident_detectors: set[int] = set()
+        self._detector_loads = asyncio.Semaphore(2)
+        self._detector_notice_sent = False
 
         # Turn bookkeeping: latest-turn-wins and per-grant consent revocation.
         self._turn_tasks: Dict[int, tuple[TurnSubmission, asyncio.Task]] = {}
@@ -111,6 +133,7 @@ class GuildSession:
 
         self.bot_state = BotState()
         self.ui_manager = SessionUIManager(self.guild, self.bot_state)
+        self.ui_manager.on_control_lost = self._on_ui_control_lost
         self.audio_playback_manager = AudioPlaybackManager(self.guild)
         self.voice_connection = VoiceConnectionManager(
             self.guild, self.audio_playback_manager
@@ -138,16 +161,32 @@ class GuildSession:
         self.ui_manager.start()
         logger.info(f"Background tasks started for guild {self.guild.id}.")
 
-    async def cleanup(self) -> None:
-        """
-        Gracefully shuts down the session, ensuring each cleanup step is attempted.
+    @property
+    def cleanup_task(self) -> asyncio.Task | None:
+        """The single owned teardown task, once teardown has started."""
+        return self._cleanup_task
 
-        `_closed` is set before waiting for the lock so in-flight operations
-        (provider switch, consent grant, turn upload) stop promoting new state.
+    @property
+    def is_cleaned_up(self) -> bool:
+        return self._cleanup_task is not None and self._cleanup_task.done()
+
+    def start_cleanup(self) -> asyncio.Task:
+        """Start (or return) the one teardown task every caller joins.
+
+        `_closed` is set synchronously so in-flight operations (provider switch,
+        consent grant, turn upload) stop promoting new state immediately.
         """
-        if self._closed:
-            return
-        self._closed = True
+        if self._cleanup_task is None:
+            self._closed = True
+            self._release_detector_slots()
+            self._cleanup_task = asyncio.create_task(self._run_cleanup())
+        return self._cleanup_task
+
+    async def cleanup(self) -> None:
+        """Join the owned teardown. Cancelling the caller never interrupts it."""
+        await asyncio.shield(self.start_cleanup())
+
+    async def _run_cleanup(self) -> None:
         logger.info(f"Cleaning up session for guild {self.guild.id}")
         tasks: tuple[asyncio.Task, ...] = ()
         try:
@@ -254,32 +293,114 @@ class GuildSession:
         self,
         before_channel_id: int | None,
         after_channel_id: int | None,
-    ) -> None:
-        """Bot's own voice channel changed: disconnect, reconnect or move.
+    ) -> bool:
+        """Bot's own voice channel changed. Returns True if the session must end.
 
-        Any active recording is discarded on loss *and* on a move, since the
-        speaker is no longer in the channel the bot is listening to.
+        The session is bound to the channel it connected to. Landing in any
+        other channel (directly, or after a disconnect) fails closed: grants,
+        turns and responses are fenced synchronously and the caller ends the
+        session. Only a return to the origin channel is preserved.
         """
-        async with self._action_lock:
-            if self._closed or before_channel_id == after_channel_id:
-                return
-            self.voice_epoch += 1
-            self.voice_ok = after_channel_id is not None
-            if after_channel_id is None:
-                logger.warning(f"Voice connection lost for guild {self.guild.id}.")
-                await self._reconcile_locked()
-                return
-            if before_channel_id is not None:
-                logger.info(
-                    f"Bot moved voice channels in guild {self.guild.id}; "
-                    "discarding any active recording."
-                )
+        origin = self.origin_channel_id
+        if (
+            after_channel_id is not None
+            and origin is not None
+            and after_channel_id != origin
+            and not self._closed
+        ):
+            logger.warning(
+                f"Bot moved out of its session channel in guild {self.guild.id}; "
+                "ending the session."
+            )
+            self._fence_session_sync()
+            async with self._action_lock:
+                self.voice_epoch += 1
+                self.voice_ok = False
                 await self._finish_recording_locked(
                     self.bot_state.current_session_id,
                     send_audio=False,
                     target_state=BotStateEnum.STANDBY,
                 )
+            return True
+        async with self._action_lock:
+            if self._closed or before_channel_id == after_channel_id:
+                return False
+            self.voice_epoch += 1
+            self.voice_ok = after_channel_id is not None
+            if after_channel_id is None:
+                logger.warning(f"Voice connection lost for guild {self.guild.id}.")
+            elif not self.reader_ok:
+                self._restart_reader_locked()
             await self._reconcile_locked()
+            return False
+
+    def _fence_session_sync(self) -> None:
+        """Synchronously mute and invalidate everything before the session ends."""
+        if self._closed or self._control_lost:
+            return
+        self._control_lost = True
+        self._revoke_sync(all_turns=True)
+        self._track_control(
+            self.ai_coordinator.cancel_for_manager(
+                self.ai_coordinator.active_ai_service_manager
+            )
+        )
+        try:
+            self.voice_connection.stop_playback()
+        except Exception:
+            logger.exception("Failed to stop playback in guild %s", self.guild.id)
+
+    def _request_end(self, reason: str) -> None:
+        callback = self.on_session_lost
+        if callback is not None and not self._closed:
+            callback(reason)
+
+    def _on_ui_control_lost(self) -> None:
+        """The status message can no longer be edited: fail closed."""
+        if self._closed or self._control_lost:
+            return
+        logger.warning(f"Lost the status message in guild {self.guild.id}.")
+        self._fence_session_sync()
+        self._request_end("status message unavailable")
+
+    def fence_control_lost(self) -> None:
+        """Control plane (channel, thread or guild) disappeared."""
+        self._fence_session_sync()
+
+    # --- Voice reader supervision ---
+
+    def _on_reader_stopped(self) -> None:
+        """Called on the loop thread when the owned voice reader exits."""
+        if self._closed or self._control_lost:
+            return
+        task = asyncio.create_task(self._handle_reader_lost())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _handle_reader_lost(self) -> None:
+        async with self._action_lock:
+            if self._closed or self._control_lost or not self.reader_ok:
+                return
+            logger.error(f"Voice reader stopped unexpectedly in guild {self.guild.id}.")
+            self.reader_ok = False
+            await self._reconcile_locked()
+        await self.send_notice(
+            "I stopped receiving voice audio. "
+            f"Use `{Config.COMMAND_PREFIX}disconnect` and "
+            f"`{Config.COMMAND_PREFIX}connect` if it does not recover."
+        )
+
+    def _restart_reader_locked(self) -> None:
+        sink = self._audio_sink
+        if sink is None:
+            return
+        try:
+            self.reader_ok = bool(
+                self.voice_connection.start_listening(sink, self._on_reader_stopped)
+            )
+        except Exception:
+            logger.exception("Failed to restart voice reader in guild %s", self.guild.id)
+            self.reader_ok = False
 
     # --- Consent ---
 
@@ -360,20 +481,18 @@ class GuildSession:
         async with self._action_lock:
             if self._closed or self._control_lost:
                 return
-            sink = self._audio_sink
             if added:
                 if self._pending_grants.get(user_id) is not ticket:
                     return
                 del self._pending_grants[user_id]
-                token = await self.bot_state.grant_consent(user_id)
+                await self.bot_state.grant_consent(user_id)
             else:
                 await self._abort_wake_recording_locked(user_id)
             self.ui_manager.schedule_update()
-        if sink:
-            if added:
-                await asyncio.to_thread(sink.add_user, user_id, token)
-            else:
-                await asyncio.to_thread(sink.remove_user, user_id)
+        if added:
+            await self._ensure_detector(user_id)
+        else:
+            await self._evict_detector(user_id)
 
     async def handle_reactions_cleared(self, kind: str | None) -> None:
         if self._closed or self._control_lost:
@@ -394,9 +513,8 @@ class GuildSession:
                     target_state=BotStateEnum.STANDBY,
                 )
             self.ui_manager.schedule_update()
-        if self._audio_sink:
-            for user_id in users:
-                await asyncio.to_thread(self._audio_sink.remove_user, user_id)
+        for user_id in users:
+            await self._evict_detector(user_id)
         await self.ui_manager.restore_reactions()
 
     async def handle_status_message_deleted(self) -> bool:
@@ -414,22 +532,108 @@ class GuildSession:
             )
         return True
 
+    # --- Wake-word detector residency ---
+
+    def _detector_caps(self) -> tuple[int, int]:
+        return (
+            int(getattr(Config, "MAX_WAKE_WORD_DETECTORS_PER_GUILD", 10)),
+            int(getattr(Config, "MAX_WAKE_WORD_DETECTORS_GLOBAL", 25)),
+        )
+
+    def _release_detector_slot(self, user_id: int) -> None:
+        self._resident_detectors.discard(user_id)
+        GuildSession._global_detectors.discard((self.guild.id, user_id))
+
+    def _release_detector_slots(self) -> None:
+        for user_id in tuple(self._resident_detectors):
+            self._release_detector_slot(user_id)
+
+    async def _ensure_detector(self, user_id: int) -> None:
+        """Load a detector only for a consented user who is in the bot's channel.
+
+        Consent itself is cheap; detector residency is bounded per guild and
+        globally, and models load off the event loop with bounded concurrency.
+        """
+        sink = self._audio_sink
+        token = self.bot_state.get_consent_token(user_id)
+        if (
+            sink is None
+            or self._closed
+            or self._control_lost
+            or token is None
+            or user_id in self._resident_detectors
+            or not self._in_voice_channel(user_id, None)
+        ):
+            return
+        per_guild, global_cap = self._detector_caps()
+        if (
+            len(self._resident_detectors) >= per_guild
+            or len(GuildSession._global_detectors) >= global_cap
+        ):
+            logger.warning(
+                f"Wake-word detector budget reached in guild {self.guild.id}; "
+                f"user {user_id} can still use push-to-talk."
+            )
+            return
+        self._resident_detectors.add(user_id)
+        GuildSession._global_detectors.add((self.guild.id, user_id))
+        loaded = False
+        try:
+            async with self._detector_loads:
+                if self._audio_sink is sink and self.bot_state.is_consent_token_valid(
+                    user_id, token
+                ):
+                    await asyncio.to_thread(sink.add_user, user_id, token)
+                    loaded = _sink_has_detector(sink, user_id)
+        except Exception:
+            logger.exception("Wake-word detector load failed in guild %s", self.guild.id)
+        finally:
+            if not loaded:
+                self._release_detector_slot(user_id)
+        if not loaded:
+            if self.bot_state.is_consent_token_valid(user_id, token):
+                await self._detector_failed_notice()
+            return
+        if (
+            self._audio_sink is not sink
+            or self._closed
+            or user_id not in self._resident_detectors
+            or not self.bot_state.is_consent_token_valid(user_id, token)
+            or not self._in_voice_channel(user_id, None)
+        ):
+            # Revoked, left or torn down while loading: never keep it resident.
+            await self._evict_detector(user_id, sink)
+
+    async def _detector_failed_notice(self) -> None:
+        if self._detector_notice_sent or self._closed:
+            return
+        self._detector_notice_sent = True
+        await self.send_notice(
+            "Wake word detection could not start for a user. Push-to-talk still works."
+        )
+
+    async def _evict_detector(self, user_id: int, sink: object = None) -> None:
+        self._release_detector_slot(user_id)
+        sink = sink or self._audio_sink
+        if sink is not None:
+            await asyncio.to_thread(sink.remove_user, user_id)
+
     # --- Recording start ---
 
-    async def _interrupt_ongoing_playback(self) -> None:
-        """Interrupts any ongoing audio playback and AI response generation.
+    def _interrupt_ongoing_playback(self) -> None:
+        """Interrupt playback and the active response without awaiting the network.
 
-        This method stops audio playback without affecting the audio sink/reception,
-        and cancels any AI responses being generated to ensure clean state for recording.
+        Runs under `_action_lock`. The provider suppresses its response and
+        snapshots `played_ms` synchronously; the remote cancel/truncate runs in
+        a provider-owned control task ordered ahead of the next turn's first
+        write on the same socket.
         """
-        # Stop voice client playback immediately
-        self.voice_connection.stop_playback()
-
-        # Cancel any ongoing AI response generation
-        if not await self.ai_coordinator.cancel_ongoing_response():
-            logger.warning(
-                f"Failed to cancel ongoing AI response for guild {self.guild.id}"
+        self._track_control(
+            self.ai_coordinator.cancel_for_manager(
+                self.ai_coordinator.active_ai_service_manager
             )
+        )
+        self.voice_connection.stop_playback()
 
     def _in_voice_channel(self, user_id: int, member: discord.Member | None) -> bool:
         """True if `user_id` is in the bot's current voice channel."""
@@ -493,7 +697,7 @@ class GuildSession:
             or not self._in_voice_channel(user_id, member)
         ):
             return
-        await self._interrupt_ongoing_playback()
+        self._interrupt_ongoing_playback()
         if (
             self._closed
             or self.bot_state.current_state != BotStateEnum.STANDBY
@@ -521,8 +725,13 @@ class GuildSession:
 
     # --- Recording end ---
 
-    async def on_vad_speech_end(self, session_id: int) -> None:
-        """Sink callback: VAD ended `session_id`. Drains only that exact session."""
+    async def on_vad_speech_end(
+        self, session_id: int, speech_detected: bool = True
+    ) -> None:
+        """Sink callback: VAD ended `session_id`. Drains only that exact session.
+
+        A wake-word recording in which VAD never heard speech is discarded.
+        """
         async with self._action_lock:
             if (
                 self._closed
@@ -533,7 +742,9 @@ class GuildSession:
                 return
             logger.info("VAD detected end of speech. Transitioning to STANDBY.")
             await self._finish_recording_locked(
-                session_id, send_audio=True, target_state=BotStateEnum.STANDBY
+                session_id,
+                send_audio=speech_detected,
+                target_state=BotStateEnum.STANDBY,
             )
 
     def _freeze_submission(self) -> TurnSubmission:
@@ -549,6 +760,7 @@ class GuildSession:
             voice_epoch=self.voice_epoch,
             channel_id=getattr(self.voice_connection.current_channel(), "id", None),
             owner_key=object(),
+            provider_name=state.active_ai_provider_name,
         )
 
     async def _finish_recording_locked(
@@ -628,11 +840,18 @@ class GuildSession:
         before: discord.VoiceState,
         after: discord.VoiceState,
     ) -> None:
-        """Discards the recording if the person speaking leaves the bot's channel."""
+        """Keeps detector residency and the active recording in step with voice.
+
+        A consented user joining the bot's channel gets a detector; leaving it
+        evicts the detector and discards their recording.
+        """
         bot_channel = self.voice_connection.current_channel()
-        if bot_channel is None or before.channel != bot_channel:
+        if bot_channel is None or before.channel == after.channel:
             return
         if after.channel == bot_channel:
+            await self._ensure_detector(member.id)
+            return
+        if before.channel != bot_channel:
             return
         async with self._action_lock:
             if (
@@ -648,6 +867,8 @@ class GuildSession:
                     send_audio=False,
                     target_state=BotStateEnum.STANDBY,
                 )
+        if member.id in self._resident_detectors:
+            await self._evict_detector(member.id)
 
     # --- Turn submission ---
 
@@ -751,6 +972,10 @@ class GuildSession:
                 != sub.processing_format
             ):
                 return
+            if self._too_short_for_provider(sub, processed_audio):
+                logger.info("Turn %s too short; dropped locally.", sub.session_id)
+                await self.send_notice("That was too short to send. Please try again.")
+                return
             self._uploading_sessions.add(sub.session_id)
             result = await self.ai_coordinator.send_audio_turn(
                 processed_audio,
@@ -777,22 +1002,63 @@ class GuildSession:
                 "I couldn't process that recording. Please try again."
             )
 
+    @staticmethod
+    def _too_short_for_provider(sub: TurnSubmission, audio: bytes) -> bool:
+        """OpenAI rejects commits under ~100 ms; drop those before any write."""
+        if sub.provider_name != "openai" or sub.processing_format is None:
+            return False
+        sample_rate, channels = sub.processing_format
+        min_ms = int(getattr(Config, "MIN_OPENAI_TURN_DURATION_MS", 100))
+        min_bytes = sample_rate * channels * Config.SAMPLE_WIDTH * min_ms // 1000
+        return len(audio) < min_bytes
+
     # --- Session setup ---
 
     async def _initialize_sink(self) -> bool:
         """Creates and starts the audio sink for voice processing."""
-        consented_users = self.bot_state.get_consented_user_ids()
+        # Detectors are never loaded in the constructor (that would block the
+        # event loop); residency is granted per in-channel consented user.
         self._audio_sink = ManualControlSink(
             bot_state=self.bot_state,
-            initial_consented_users=consented_users,
+            initial_consented_users=set(),
             on_wake_word_detected=self.on_wake_word_detected,
             on_vad_speech_end=self.on_vad_speech_end,
         )
-        if not self.voice_connection.start_listening(self._audio_sink):
+        if not self.voice_connection.start_listening(
+            self._audio_sink, self._on_reader_stopped
+        ):
             logger.error(f"Failed to start listening in guild {self.guild.id}.")
             return False
+        self.reader_ok = True
         logger.info("Initialized ManualControlSink for voice processing")
+        await asyncio.gather(
+            *(
+                self._ensure_detector(user_id)
+                for user_id in self.bot_state.get_consented_user_ids()
+            )
+        )
         return True
+
+    def _prewarm_cue(self) -> None:
+        prewarm = getattr(self.audio_playback_manager, "prewarm_cue", None)
+        if not callable(prewarm):
+            return
+        try:
+            result = prewarm("start_recording")
+        except Exception:
+            logger.warning("Cue prewarm failed in guild %s", self.guild.id)
+            return
+        if inspect.isawaitable(result):
+
+            async def run() -> None:
+                try:
+                    await result
+                except Exception:
+                    logger.warning("Cue prewarm failed in guild %s", self.guild.id)
+
+            task = asyncio.create_task(run())
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
 
     async def initialize_session(self, ctx: commands.Context) -> bool:
         """
@@ -817,10 +1083,14 @@ class GuildSession:
         if getattr(ctx.author.voice, "channel", None) != voice_channel:
             await ctx.send("You left the voice channel before I could join.")
             return False
+        # Bind the session to this channel before joining, so the join's own
+        # voice-state update already compares against it.
+        self.origin_channel_id = voice_channel.id
         if not await self.voice_connection.connect_to_channel(voice_channel):
             await ctx.send("Failed to connect to the voice channel.")
             return False
 
+        self._prewarm_cue()
         if not await self.ui_manager.create(ctx.channel):
             return False
 

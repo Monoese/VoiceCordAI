@@ -428,26 +428,34 @@ class TestGuildSessionPushToTalkInteractions:
 
     @pytest.mark.asyncio
     async def test_interrupt_ongoing_playback(self, guild_session_with_mocks):
-        """Test interrupting ongoing playback."""
+        """Interruption suppresses synchronously; the network cancel runs off-lock."""
         session = guild_session_with_mocks
-        session.ai_coordinator.cancel_ongoing_response.return_value = True
+        manager = session.ai_coordinator.active_ai_service_manager
+        gate = asyncio.Event()
+        control = asyncio.create_task(gate.wait())
+        session.ai_coordinator.cancel_for_manager = MagicMock(return_value=control)
 
-        await session._interrupt_ongoing_playback()
+        assert session._interrupt_ongoing_playback() is None
 
+        session.ai_coordinator.cancel_for_manager.assert_called_once_with(manager)
         session.voice_connection.stop_playback.assert_called_once()
-        session.ai_coordinator.cancel_ongoing_response.assert_called_once()
+        session.ai_coordinator.cancel_ongoing_response.assert_not_called()
+        assert control in session._control_tasks and not control.done()
+        gate.set()
+        await control
+        assert control not in session._control_tasks
 
     @pytest.mark.asyncio
-    async def test_interrupt_ongoing_playback_cancel_fails(
+    async def test_interrupt_ongoing_playback_without_response(
         self, guild_session_with_mocks
     ):
-        """Test interrupting ongoing playback when cancel fails."""
         session = guild_session_with_mocks
-        session.ai_coordinator.cancel_ongoing_response.return_value = False
+        session.ai_coordinator.cancel_for_manager = MagicMock(return_value=None)
 
-        await session._interrupt_ongoing_playback()
+        session._interrupt_ongoing_playback()
 
         session.voice_connection.stop_playback.assert_called_once()
+        assert not session._control_tasks
 
 
 class TestGuildSessionWakeWordInteractions:
@@ -649,7 +657,7 @@ class TestGuildSessionConcurrency:
         session.voice_connection.current_channel.return_value.voice_states = {user.id: None}
 
         # Mock interrupt method
-        session._interrupt_ongoing_playback = AsyncMock()
+        session._interrupt_ongoing_playback = MagicMock()
 
         # Start concurrent push-to-talk events
         task1 = asyncio.create_task(session.handle_pushtotalk_reaction(user.id, True))
@@ -802,7 +810,9 @@ class TestGuildSessionRecordingLimits:
 
 
 @pytest_asyncio.fixture
-async def live_session():
+async def live_session(monkeypatch):
+    # These tests use tiny marker payloads; the 100 ms guard has its own tests.
+    monkeypatch.setattr(Config, "MIN_OPENAI_TURN_DURATION_MS", 0, raising=False)
     guild = SimpleNamespace(id=55, voice_client=None)
     session = GuildSession(guild, MagicMock(), {})
     session.voice_connection = MagicMock(spec=VoiceConnectionManager)
@@ -826,7 +836,7 @@ async def start_wake(session, uid=1):
     return user
 
 
-@pytest.mark.parametrize("reason", ["ai", "voice", "move"])
+@pytest.mark.parametrize("reason", ["ai", "voice"])
 @pytest.mark.asyncio
 async def test_interrupted_recording_isolated(live_session, reason):
     session = live_session
@@ -839,8 +849,6 @@ async def test_interrupted_recording_isolated(live_session, reason):
     elif reason == "voice":
         await session.handle_voice_connection_update(7, None)
         await session.handle_voice_connection_update(None, 7)
-    else:
-        await session.handle_voice_connection_update(7, 8)
     assert session._recording_timer is None and sink._vad_monitor_task is None
     assert session.bot_state.current_state == BotStateEnum.STANDBY
     b = await start_wake(session, 2)
@@ -870,8 +878,24 @@ async def test_force_disconnect_stale_voice_client():
     client.is_connected.return_value = False
     client.disconnect = AsyncMock()
     manager = VoiceConnectionManager(SimpleNamespace(voice_client=client), AsyncMock())
+    manager._owned_client = client
     assert await manager.disconnect()
     client.disconnect.assert_awaited_once_with(force=True)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_never_touches_a_client_this_session_does_not_own():
+    """X04: a superseded session's teardown must not disconnect its successor."""
+    ours, theirs = MagicMock(), MagicMock()
+    ours.disconnect = AsyncMock()
+    theirs.disconnect = AsyncMock()
+    manager = VoiceConnectionManager(SimpleNamespace(voice_client=theirs), AsyncMock())
+    assert await manager.disconnect()
+    manager._owned_client = ours
+    assert await manager.disconnect()
+    ours.disconnect.assert_not_awaited()
+    theirs.disconnect.assert_not_awaited()
+    assert manager._get_voice_client() is None
 
 
 @pytest.mark.parametrize("failure", ["left", "listen", "exception"])

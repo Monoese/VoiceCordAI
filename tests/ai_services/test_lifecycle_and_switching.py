@@ -667,7 +667,7 @@ class TestQuarantineReconnectIntegration:
         )
         # Return two OpenAI chunks for turn 1 so chunk 2 sees should_abort().
         session._audio_processor.convert = AsyncMock(
-            side_effect=[b"\x11" * (OPENAI_MAX_AUDIO_CHUNK_BYTES + 100), b"\x22" * 400]
+            side_effect=[b"\x11" * (OPENAI_MAX_AUDIO_CHUNK_BYTES + 100), b"\x22" * 4800]
         )
 
         seen_states: list[BotStateEnum] = []
@@ -781,7 +781,7 @@ class TestQuarantineReconnectIntegration:
             on_vad_speech_end=session.on_vad_speech_end,
         )
         session._audio_processor.convert = AsyncMock(
-            side_effect=[b"\x33" * (OPENAI_MAX_AUDIO_CHUNK_BYTES + 100), b"\x44" * 400]
+            side_effect=[b"\x33" * (OPENAI_MAX_AUDIO_CHUNK_BYTES + 100), b"\x44" * 4800]
         )
 
         seen_states: list[BotStateEnum] = []

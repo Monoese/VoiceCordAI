@@ -71,11 +71,15 @@ class VoiceCog(commands.Cog):
         """
         if guild.id not in self._sessions:
             logger.info(f"Creating new session for guild {guild.id} ({guild.name})")
-            self._sessions[guild.id] = GuildSession(
+            session = GuildSession(
                 guild=guild,
                 bot=self.bot,
                 ai_service_factories=self.ai_service_factories,
             )
+            session.on_session_lost = (
+                lambda reason, gid=guild.id, s=session: self._request_end(gid, s, reason)
+            )
+            self._sessions[guild.id] = session
         return self._sessions[guild.id]
 
     async def cog_unload(self) -> None:
@@ -85,11 +89,14 @@ class VoiceCog(commands.Cog):
         logger.info(f"Unloading VoiceCog, cleaning up {len(self._sessions)} sessions.")
         for guild_id in set(self._empty_channel_timers) | set(self._disconnect_timers):
             self._cancel_timers(guild_id)
-        cleanup_tasks = [session.cleanup() for session in self._sessions.values()]
+        sessions = list(self._sessions.values())
+        self._sessions.clear()
+        cleanup_tasks = [
+            self._cleanup_session(session.guild.id, session) for session in sessions
+        ]
         if cleanup_tasks:
             await asyncio.gather(*cleanup_tasks, return_exceptions=True)
-        self._sessions.clear()
-        if self._cleanup_tasks:
+        while self._cleanup_tasks:
             await asyncio.gather(*tuple(self._cleanup_tasks), return_exceptions=True)
         logger.info("All active sessions cleaned up.")
 
@@ -105,30 +112,72 @@ class VoiceCog(commands.Cog):
             del self._sessions[guild_id]
         self._cancel_timers(guild_id)
 
-    async def _cleanup_session(self, guild_id: int, session: GuildSession) -> None:
+    async def _cleanup_session(
+        self, guild_id: int, session: GuildSession
+    ) -> Exception | None:
         try:
             await session.cleanup()
-        except Exception:
+        except Exception as exc:
             logger.exception(f"Error cleaning up session for guild {guild_id}")
+            return exc
+        return None
 
-    async def _end_session(
-        self, guild_id: int, session: GuildSession, reason: str
-    ) -> None:
-        """Detaches `session`, then runs its cleanup as a shielded task.
-
-        The caller should hold the guild's session lock. Cancelling the caller
-        (e.g. a timer) never interrupts the cleanup itself.
-        """
-        logger.info(f"Ending session for guild {guild_id}: {reason}")
-        self._detach_session(guild_id, session)
+    def _start_cleanup(self, guild_id: int, session: GuildSession) -> asyncio.Task:
+        """Track the session's single owned teardown task in the cog."""
         task = asyncio.create_task(self._cleanup_session(guild_id, session))
         self._cleanup_tasks.add(task)
         task.add_done_callback(self._cleanup_tasks.discard)
+        return task
+
+    async def _end_session(
+        self, guild_id: int, session: GuildSession, reason: str
+    ) -> Exception | None:
+        """Detaches `session`, then joins its owned, shielded cleanup.
+
+        The caller should hold the guild's session lock. Cancelling the caller
+        (e.g. a timer or a command) never interrupts the cleanup itself; it
+        still waits for the teardown before propagating the cancellation.
+        """
+        logger.info(f"Ending session for guild {guild_id}: {reason}")
+        self._detach_session(guild_id, session)
+        task = self._start_cleanup(guild_id, session)
         try:
-            await asyncio.shield(task)
+            return await asyncio.shield(task)
         except asyncio.CancelledError:
             await asyncio.wait({task})
             raise
+
+    def _request_end(
+        self,
+        guild_id: int,
+        session: GuildSession,
+        reason: str,
+        notice: str | None = None,
+    ) -> asyncio.Task:
+        """End `session` from a non-command path, tracked so unload joins it."""
+
+        async def run() -> None:
+            async with self._session_locks[guild_id]:
+                if self._sessions.get(guild_id) is not session:
+                    return
+                if notice:
+                    try:
+                        await session.send_notice(notice)
+                    except Exception:
+                        logger.warning("Failed to send session-ended notice")
+                await self._end_session(guild_id, session, reason)
+
+        task = asyncio.create_task(run())
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
+        return task
+
+    @staticmethod
+    async def _safe_send(ctx: commands.Context, text: str) -> None:
+        try:
+            await ctx.send(text)
+        except Exception:
+            logger.warning("Failed to send command reply")
 
     async def _end_session_for_error(
         self, guild_id: int, session: GuildSession, error: Exception
@@ -159,26 +208,33 @@ class VoiceCog(commands.Cog):
                 return
 
             session = self._get_or_create_session(ctx.guild)
+            success = False
             try:
-                success = await session.initialize_session(ctx)
-            except StateTransitionError as e:
-                logger.critical(
-                    f"Caught unrecoverable state error in guild {ctx.guild.id} during connect: {e}",
-                    exc_info=True,
-                )
-                await ctx.send(
-                    "An unexpected internal error occurred. The session will now terminate."
-                )
-                success = False
-            except Exception:
-                logger.exception(f"Unexpected error during connect in guild {ctx.guild.id}")
-                await ctx.send("Failed to start the session due to an unexpected error.")
-                success = False
-            if not success:
-                logger.warning(
-                    f"Connection process failed for guild {ctx.guild.id}. Cleaning up session."
-                )
-                await self._end_session(ctx.guild.id, session, "connect failed")
+                try:
+                    success = await session.initialize_session(ctx)
+                except StateTransitionError as e:
+                    logger.critical(
+                        f"Caught unrecoverable state error in guild {ctx.guild.id} during connect: {e}",
+                        exc_info=True,
+                    )
+                    await self._safe_send(
+                        ctx,
+                        "An unexpected internal error occurred. The session will now terminate.",
+                    )
+                except Exception:
+                    logger.exception(
+                        f"Unexpected error during connect in guild {ctx.guild.id}"
+                    )
+                    await self._safe_send(
+                        ctx, "Failed to start the session due to an unexpected error."
+                    )
+            finally:
+                # Any failure, a send error or cancellation rolls the session back.
+                if not success or session.is_closed is True:
+                    logger.warning(
+                        f"Connection process failed for guild {ctx.guild.id}. Cleaning up session."
+                    )
+                    await self._end_session(ctx.guild.id, session, "connect failed")
 
     # --- Voice state ---
 
@@ -210,9 +266,20 @@ class VoiceCog(commands.Cog):
         if before.channel == after.channel or not session:
             return
 
-        await session.handle_voice_connection_update(
+        must_end = await session.handle_voice_connection_update(
             getattr(before.channel, "id", None), getattr(after.channel, "id", None)
         )
+        if must_end is True:
+            await asyncio.shield(
+                self._request_end(
+                    member.guild.id,
+                    session,
+                    "moved to another voice channel",
+                    "I was moved out of the session's voice channel, so the session "
+                    f"has ended. Use `{Config.COMMAND_PREFIX}connect` to start a new one.",
+                )
+            )
+            return
         if after.channel is None:
             self._start_disconnect_timer(member.guild, session)
         else:
@@ -259,6 +326,41 @@ class VoiceCog(commands.Cog):
                 await self._end_session(guild.id, session, "removed from guild")
             else:
                 self._cancel_timers(guild.id)
+
+    # --- Control-plane loss ---
+
+    async def _control_plane_lost(
+        self, guild_id: Optional[int], reason: str, *, channel_id: int | None = None
+    ) -> None:
+        if guild_id is None:
+            return
+        session = self._sessions.get(guild_id)
+        if session is None:
+            return
+        ui = session.ui_manager
+        if channel_id is not None and channel_id not in (
+            getattr(ui, "channel_id", None),
+            getattr(ui, "parent_channel_id", None),
+        ):
+            return
+        session.fence_control_lost()
+        await asyncio.shield(self._request_end(guild_id, session, reason))
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
+        await self._control_plane_lost(
+            channel.guild.id, "status channel deleted", channel_id=channel.id
+        )
+
+    @commands.Cog.listener()
+    async def on_raw_thread_delete(self, payload: discord.RawThreadDeleteEvent) -> None:
+        await self._control_plane_lost(
+            payload.guild_id, "status thread deleted", channel_id=payload.thread_id
+        )
+
+    @commands.Cog.listener()
+    async def on_guild_unavailable(self, guild: discord.Guild) -> None:
+        await self._control_plane_lost(guild.id, "guild unavailable")
 
     # --- Auto-leave when the voice channel is empty ---
 
@@ -495,41 +597,23 @@ class VoiceCog(commands.Cog):
         Args:
             ctx: The command context.
         """
-        # CONCURRENCY FIX: Atomic session operations per guild
         async with self._session_locks[ctx.guild.id]:
             session = self._sessions.get(ctx.guild.id)
             if not session:
                 await ctx.send("The bot is not currently in a session in this server.")
                 return
-
-            try:
-                await session.cleanup()
-            except StateTransitionError as e:
-                logger.critical(
-                    f"Caught unrecoverable state error in guild {ctx.guild.id} during disconnect: {e}",
-                    exc_info=True,
-                )
-                await ctx.send(
-                    "An unexpected internal error occurred during cleanup. The session has been forcefully removed."
-                )
-            except SessionError as e:
-                logger.error(
-                    f"Session error during cleanup for guild {ctx.guild.id}: {e}",
-                    exc_info=True,
-                )
-            except Exception as e:
-                logger.error(
-                    f"Unexpected error during session cleanup for guild {ctx.guild.id}: {e}",
-                    exc_info=True,
-                )
-                await ctx.send(
-                    "An error occurred during cleanup. The session has been forcefully removed."
-                )
-            finally:
-                self._detach_session(ctx.guild.id, session)
-                logger.info(
-                    f"Session for guild {ctx.guild.id} has been fully cleaned up and removed."
-                )
+            # Joins the session's single owned teardown; a cancelled command
+            # still waits for it instead of orphaning resources.
+            error = await self._end_session(ctx.guild.id, session, "disconnect command")
+        if isinstance(error, StateTransitionError):
+            await ctx.send(
+                "An unexpected internal error occurred during cleanup. "
+                "The session has been forcefully removed."
+            )
+        elif error is not None and not isinstance(error, SessionError):
+            await ctx.send(
+                "An error occurred during cleanup. The session has been forcefully removed."
+            )
 
 
 async def setup(bot: commands.Bot) -> None:
