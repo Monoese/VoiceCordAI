@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 from google.genai import types
 
-from src.audio.playback import AudioPlaybackManager
+from src.audio.playback import AudioPlaybackManager, PlaybackStreamHandle
 from src.config.config import Config
 from src.utils.logger import get_logger
 
@@ -60,9 +60,12 @@ class GeminiEventHandlerAdapter:
 
         self.owner_key: object = None
         self._active_turn_id: str | None = None
+        self._active_stream_handle: PlaybackStreamHandle | None = None
         # Retains the most recent started stream ID even after TurnEndEvent marks EOS,
         # so cancel or provider switchover while audio is still buffered clears it.
         self._last_playback_turn_id: str | None = None
+        self._last_playback_handle: PlaybackStreamHandle | None = None
+        self._pending_clear_handles: dict[str, PlaybackStreamHandle] = {}
         self._stream_started_for_turn: bool = False
         self._turn_closed: bool = False
         self._turn_interrupted: bool = False
@@ -90,15 +93,26 @@ class GeminiEventHandlerAdapter:
         if self._active_turn_id is None:
             self._turn_in_flight = False
 
-    async def _clear_turn_playback(self, turn_id: str) -> None:
+    async def _clear_turn_playback(
+        self, turn_id: str, handle: PlaybackStreamHandle | None = None
+    ) -> None:
         """Clears queued/active playback for `turn_id` without stopping future turns."""
+        resolved_handle = handle or self._pending_clear_handles.pop(turn_id, None)
         clear_fn = getattr(self.audio_playback_manager, "clear_stream_playback", None)
         if callable(clear_fn):
-            await clear_fn(turn_id)
+            if resolved_handle is not None:
+                await clear_fn(turn_id, handle=resolved_handle)
+            else:
+                await clear_fn(turn_id)
         else:
-            await self.audio_playback_manager.end_audio_stream(
-                stream_id_override=turn_id
-            )
+            if resolved_handle is not None:
+                await self.audio_playback_manager.end_audio_stream(
+                    stream_id_override=turn_id, handle=resolved_handle
+                )
+            else:
+                await self.audio_playback_manager.end_audio_stream(
+                    stream_id_override=turn_id
+                )
 
     @property
     def awaiting_turn(self) -> bool:
@@ -111,6 +125,7 @@ class GeminiEventHandlerAdapter:
         self.owner_key = None
         turn_id = self._active_turn_id
         stream_to_clear: str | None = None
+        handle_to_clear: PlaybackStreamHandle | None = None
 
         if turn_id is not None:
             self._turn_interrupted = True
@@ -118,33 +133,46 @@ class GeminiEventHandlerAdapter:
             if self._stream_started_for_turn and not self._turn_closed:
                 self._turn_closed = True
                 stream_to_clear = turn_id
+                handle_to_clear = self._active_stream_handle
             elif self._last_playback_turn_id is not None:
                 stream_to_clear = self._last_playback_turn_id
+                handle_to_clear = self._last_playback_handle
+            self._active_stream_handle = None
             self._last_playback_turn_id = None
+            self._last_playback_handle = None
         else:
             if self._turn_in_flight:
                 self._suppress_next_unstarted_turn = True
                 self._turn_in_flight = False
             if self._last_playback_turn_id is not None:
                 stream_to_clear = self._last_playback_turn_id
+                handle_to_clear = self._last_playback_handle
                 self._last_playback_turn_id = None
+                self._last_playback_handle = None
 
+        if stream_to_clear is not None and handle_to_clear is not None:
+            self._pending_clear_handles[stream_to_clear] = handle_to_clear
         return stream_to_clear
 
     async def reset_for_new_socket(self) -> None:
         """Clears per-socket turn state and stops any active or buffered playback stream."""
-        stream_to_clear = (
+        active_open = bool(
             self._active_turn_id
-            if (
-                self._active_turn_id
-                and self._stream_started_for_turn
-                and not self._turn_closed
-            )
-            else self._last_playback_turn_id
+            and self._stream_started_for_turn
+            and not self._turn_closed
+        )
+        stream_to_clear = (
+            self._active_turn_id if active_open else self._last_playback_turn_id
+        )
+        handle_to_clear = (
+            self._active_stream_handle if active_open else self._last_playback_handle
         )
         self.owner_key = None
         self._active_turn_id = None
+        self._active_stream_handle = None
         self._last_playback_turn_id = None
+        self._last_playback_handle = None
+        self._pending_clear_handles.clear()
         self._stream_started_for_turn = False
         self._turn_closed = False
         self._turn_interrupted = False
@@ -152,7 +180,7 @@ class GeminiEventHandlerAdapter:
         self._suppress_next_unstarted_turn = False
 
         if stream_to_clear is not None:
-            await self._clear_turn_playback(stream_to_clear)
+            await self._clear_turn_playback(stream_to_clear, handle=handle_to_clear)
 
     # --- Event Dispatch ---
 
@@ -175,6 +203,7 @@ class GeminiEventHandlerAdapter:
         """Initializes turn tracking, suppressing an orphaned pre-cancelled turn."""
         logger.info(f"GeminiEventHandler: New turn started with ID: {event.turn_id}")
         self._active_turn_id = event.turn_id
+        self._active_stream_handle = None
         self._stream_started_for_turn = False
         self._turn_closed = False
         self._turn_in_flight = False
@@ -205,9 +234,14 @@ class GeminiEventHandlerAdapter:
                     and not self._turn_closed
                 ):
                     self._turn_closed = True
+                    handle_to_clear = self._active_stream_handle
+                    self._active_stream_handle = None
                     if self._last_playback_turn_id == self._active_turn_id:
                         self._last_playback_turn_id = None
-                    await self._clear_turn_playback(self._active_turn_id)
+                        self._last_playback_handle = None
+                    await self._clear_turn_playback(
+                        self._active_turn_id, handle=handle_to_clear
+                    )
                 return
 
             if not self._turn_interrupted and not self._turn_closed:
@@ -225,10 +259,22 @@ class GeminiEventHandlerAdapter:
                             "Starting new audio stream."
                         )
                         self._stream_started_for_turn = True
+                        self._active_stream_handle = None
                         self._last_playback_turn_id = turn_id
-                        await self.audio_playback_manager.start_new_audio_stream(
-                            turn_id, self.response_audio_format
+                        self._last_playback_handle = None
+                        started = (
+                            await self.audio_playback_manager.start_new_audio_stream(
+                                turn_id, self.response_audio_format
+                            )
                         )
+                        if (
+                            isinstance(started, PlaybackStreamHandle)
+                            and self._active_turn_id == turn_id
+                            and not self._turn_interrupted
+                            and not self._turn_closed
+                        ):
+                            self._active_stream_handle = started
+                            self._last_playback_handle = started
 
                     # Re-check after await in case local cancel raced with stream start.
                     if self._turn_interrupted or self._turn_closed:
@@ -238,7 +284,14 @@ class GeminiEventHandlerAdapter:
                         return
 
                     try:
-                        await self.audio_playback_manager.add_audio_chunk(audio_data)
+                        if self._active_stream_handle is not None:
+                            await self.audio_playback_manager.add_audio_chunk(
+                                audio_data, handle=self._active_stream_handle
+                            )
+                        else:
+                            await self.audio_playback_manager.add_audio_chunk(
+                                audio_data
+                            )
                     except Exception:
                         logger.exception(
                             "Error adding audio chunk to AudioPlaybackManager"
@@ -247,7 +300,7 @@ class GeminiEventHandlerAdapter:
                     text_data = getattr(message, "text", None)
                     if text_data:
                         logger.debug("Gemini text chars=%d", len(text_data))
-                        if getattr(Config, "LOG_PROVIDER_CONTENT", False):
+                        if Config.LOG_PROVIDER_CONTENT:
                             logger.debug("Gemini text=%s", text_data)
             else:
                 logger.debug(
@@ -264,11 +317,18 @@ class GeminiEventHandlerAdapter:
                 logger.info(
                     f"GeminiEventHandler: Ending audio stream for turn: {event.turn_id}"
                 )
+                handle_to_end = self._active_stream_handle
                 self._turn_closed = True
-                await self.audio_playback_manager.end_audio_stream(
-                    stream_id_override=event.turn_id
-                )
+                if handle_to_end is not None:
+                    await self.audio_playback_manager.end_audio_stream(
+                        stream_id_override=event.turn_id, handle=handle_to_end
+                    )
+                else:
+                    await self.audio_playback_manager.end_audio_stream(
+                        stream_id_override=event.turn_id
+                    )
             self._active_turn_id = None
+            self._active_stream_handle = None
             self._stream_started_for_turn = False
             self._turn_closed = False
             self._turn_interrupted = False

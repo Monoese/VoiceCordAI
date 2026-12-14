@@ -21,7 +21,7 @@ from openai.types.realtime import (
     RealtimeServerEvent,
 )
 
-from src.audio.playback import AudioPlaybackManager
+from src.audio.playback import AudioPlaybackManager, PlaybackStreamHandle
 from src.audio.processing import decode_base64_to_pcm_async
 from src.config.config import Config
 from src.utils.logger import get_logger
@@ -51,6 +51,7 @@ class CancelSnapshot:
     stream_id: str | None
     played_ms: int | None
     received_ms: int
+    stream_handle: PlaybackStreamHandle | None = None
 
 
 def _get_field(obj: Any, key: str, default: Any = None) -> Any:
@@ -80,10 +81,12 @@ class OpenAIEventHandlerAdapter:
         self._active_item_id: str | None = None
         self._active_content_index: int = 0
         self._active_response_stream_id: str | None = None
+        self._active_response_handle: PlaybackStreamHandle | None = None
         self._active_received_bytes: int = 0
         # Tracks the most recent playable item even after response.done finishes,
         # so interrupting buffered local playback can still truncate the unplayed tail.
         self._last_playback_stream_id: str | None = None
+        self._last_playback_handle: PlaybackStreamHandle | None = None
         self._last_playback_item_id: str | None = None
         self._last_playback_content_index: int = 0
         self._last_playback_received_bytes: int = 0
@@ -191,12 +194,23 @@ class OpenAIEventHandlerAdapter:
             return 0
         return int((num_bytes * 1000) // bytes_per_sec)
 
-    async def _stop_stream_and_get_played_ms(self, stream_id: str) -> int | None:
+    async def _stop_stream_and_get_played_ms(
+        self, stream_id: str, handle: PlaybackStreamHandle | None = None
+    ) -> int | None:
         """Clears queued chunks and stops local playback, returning AudioSource-tracked ms."""
         clear_fn = getattr(self.audio_playback_manager, "clear_stream_playback", None)
         if callable(clear_fn):
+            if handle is not None:
+                return await clear_fn(stream_id, handle=handle)
             return await clear_fn(stream_id)
-        await self.audio_playback_manager.end_audio_stream(stream_id_override=stream_id)
+        if handle is not None:
+            await self.audio_playback_manager.end_audio_stream(
+                stream_id_override=stream_id, handle=handle
+            )
+        else:
+            await self.audio_playback_manager.end_audio_stream(
+                stream_id_override=stream_id
+            )
         get_ms = getattr(self.audio_playback_manager, "get_stream_played_ms", None)
         if callable(get_ms):
             return get_ms(stream_id)
@@ -210,6 +224,11 @@ class OpenAIEventHandlerAdapter:
         had_in_flight = self.has_in_flight_response()
         response_id = self._active_response_id
         stream_id = self._active_response_stream_id or self._last_playback_stream_id
+        stream_handle = (
+            self._active_response_handle
+            if self._active_response_stream_id is not None
+            else self._last_playback_handle
+        )
         item_id = self._active_item_id or self._last_playback_item_id
         content_index = (
             self._active_content_index
@@ -236,8 +255,10 @@ class OpenAIEventHandlerAdapter:
         self._active_item_id = None
         self._active_content_index = 0
         self._active_response_stream_id = None
+        self._active_response_handle = None
         self._active_received_bytes = 0
         self._last_playback_stream_id = None
+        self._last_playback_handle = None
         self._last_playback_item_id = None
         self._last_playback_content_index = 0
         self._last_playback_received_bytes = 0
@@ -259,21 +280,31 @@ class OpenAIEventHandlerAdapter:
             stream_id=stream_id,
             played_ms=played_ms,
             received_ms=self._bytes_to_ms(received_bytes),
+            stream_handle=stream_handle,
         )
 
     async def clear_snapshot(self, snapshot: CancelSnapshot) -> None:
         if snapshot.stream_id:
-            await self._stop_stream_and_get_played_ms(snapshot.stream_id)
+            await self._stop_stream_and_get_played_ms(
+                snapshot.stream_id, snapshot.stream_handle
+            )
 
     async def reset_for_new_socket(self) -> None:
         """Clears per-socket response tracking and closes any orphaned playback stream."""
         stream_id = self._active_response_stream_id or self._last_playback_stream_id
+        stream_handle = (
+            self._active_response_handle
+            if self._active_response_stream_id is not None
+            else self._last_playback_handle
+        )
         self._active_response_id = None
         self._active_item_id = None
         self._active_content_index = 0
         self._active_response_stream_id = None
+        self._active_response_handle = None
         self._active_received_bytes = 0
         self._last_playback_stream_id = None
+        self._last_playback_handle = None
         self._last_playback_item_id = None
         self._last_playback_content_index = 0
         self._last_playback_received_bytes = 0
@@ -288,7 +319,7 @@ class OpenAIEventHandlerAdapter:
         self._suppressed_turn_ids.clear()
 
         if stream_id:
-            await self._stop_stream_and_get_played_ms(stream_id)
+            await self._stop_stream_and_get_played_ms(stream_id, stream_handle)
 
     # --- Event Dispatch ---
 
@@ -318,7 +349,7 @@ class OpenAIEventHandlerAdapter:
             self.clear_unstarted_response_request(self._pending_turn_id)
         log = logger.info if code in _BENIGN_ERROR_CODES else logger.error
         log("OpenAI error code=%s event_id=%s", code, event_id)
-        if getattr(Config, "LOG_PROVIDER_CONTENT", False):
+        if Config.LOG_PROVIDER_CONTENT:
             logger.debug("OpenAI error message=%s", _get_field(details, "message"))
 
     def _reject_late_response(self, response_id: str) -> None:
@@ -431,8 +462,10 @@ class OpenAIEventHandlerAdapter:
 
         if self._active_response_stream_id != current_event_stream_id:
             self._active_response_stream_id = current_event_stream_id
+            self._active_response_handle = None
             self._active_received_bytes = 0
             self._last_playback_stream_id = current_event_stream_id
+            self._last_playback_handle = None
             self._last_playback_item_id = item_id
             self._last_playback_content_index = content_index
             self._last_playback_received_bytes = 0
@@ -440,9 +473,16 @@ class OpenAIEventHandlerAdapter:
                 f"OpenAIEventHandlerAdapter: Starting new audio stream "
                 f"'{self._active_response_stream_id}' for response.output_audio.delta."
             )
-            await self.audio_playback_manager.start_new_audio_stream(
+            started = await self.audio_playback_manager.start_new_audio_stream(
                 self._active_response_stream_id, self.response_audio_format
             )
+            if (
+                isinstance(started, PlaybackStreamHandle)
+                and self._active_response_stream_id == current_event_stream_id
+                and response_id not in self._suppressed_response_ids
+            ):
+                self._active_response_handle = started
+                self._last_playback_handle = started
 
         # Re-check after start_new_audio_stream in case cancellation occurred during await.
         if (
@@ -459,7 +499,12 @@ class OpenAIEventHandlerAdapter:
         self._last_playback_received_bytes = self._active_received_bytes
 
         try:
-            await self.audio_playback_manager.add_audio_chunk(decoded_audio)
+            if self._active_response_handle is not None:
+                await self.audio_playback_manager.add_audio_chunk(
+                    decoded_audio, handle=self._active_response_handle
+                )
+            else:
+                await self.audio_playback_manager.add_audio_chunk(decoded_audio)
         except Exception:
             logger.exception(
                 f"Error adding audio chunk for stream '{current_event_stream_id}'"
@@ -490,10 +535,17 @@ class OpenAIEventHandlerAdapter:
         )
 
         if self._active_response_stream_id == event_stream_id:
+            handle = self._active_response_handle
             self._active_response_stream_id = None
-            await self.audio_playback_manager.end_audio_stream(
-                stream_id_override=event_stream_id
-            )
+            self._active_response_handle = None
+            if handle is not None:
+                await self.audio_playback_manager.end_audio_stream(
+                    stream_id_override=event_stream_id, handle=handle
+                )
+            else:
+                await self.audio_playback_manager.end_audio_stream(
+                    stream_id_override=event_stream_id
+                )
         else:
             logger.debug(
                 f"OpenAIEventHandlerAdapter: Received output_audio.done for stream "
@@ -516,13 +568,16 @@ class OpenAIEventHandlerAdapter:
             self._suppress_response_id(response_id)
 
         stream_to_end: str | None = None
+        handle_to_end: PlaybackStreamHandle | None = None
         if self._active_response_stream_id and (
             response_id is None
             or self._active_response_id == response_id
             or self._active_response_stream_id.startswith(f"{response_id}-")
         ):
             stream_to_end = self._active_response_stream_id
+            handle_to_end = self._active_response_handle
             self._active_response_stream_id = None
+            self._active_response_handle = None
 
         if response_id is None or self._active_response_id == response_id:
             self._active_response_id = None
@@ -538,6 +593,11 @@ class OpenAIEventHandlerAdapter:
             pass
 
         if stream_to_end:
-            await self.audio_playback_manager.end_audio_stream(
-                stream_id_override=stream_to_end
-            )
+            if handle_to_end is not None:
+                await self.audio_playback_manager.end_audio_stream(
+                    stream_id_override=stream_to_end, handle=handle_to_end
+                )
+            else:
+                await self.audio_playback_manager.end_audio_stream(
+                    stream_id_override=stream_to_end
+                )

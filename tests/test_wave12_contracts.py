@@ -944,3 +944,170 @@ async def test_cue_is_prewarmed_on_connect():
     await asyncio.gather(*session._background_tasks)
     session.audio_playback_manager.prewarm_cue.assert_awaited_once_with("start_recording")
     await session.cleanup()
+
+
+# --- Cross-lane merged integration contracts ---
+
+
+@pytest.mark.asyncio
+async def test_merged_real_sink_no_speech_vad_discards_audio(monkeypatch):
+    """Real ManualControlSink passes speech_detected=False to GuildSession and discards audio."""
+    from src.audio.sinks import ManualControlSink
+
+    session = await live()
+    send = AsyncMock(return_value=TurnSendResult.SENT)
+    session.ai_coordinator.send_audio_turn = send
+
+    sink = ManualControlSink(
+        bot_state=session.bot_state,
+        initial_consented_users=set(),
+        on_wake_word_detected=session.on_wake_word_detected,
+        on_vad_speech_end=session.on_vad_speech_end,
+    )
+    session._audio_sink = sink
+    token = await session.bot_state.grant_consent(1)
+    await session.on_wake_word_detected(SimpleNamespace(id=1, name="Alice"), token)
+    assert session.bot_state.current_state == BotStateEnum.RECORDING
+    sid = session.bot_state.current_session_id
+
+    # Simulate captured audio without any speech ever detected by VAD.
+    with sink._buffer_lock:
+        sink._buffer_session_id = sid
+        sink._authority_buffer.extend(b"\x01\x02" * 4000)
+
+    # Trigger the real sink's VAD callback signature (sid, speech_detected=False).
+    assert sink._vad_end_takes_flag is True
+    await session.on_vad_speech_end(sid, False)
+    await asyncio.gather(*list(session._background_tasks), return_exceptions=True)
+
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+    send.assert_not_awaited()
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_merged_real_sink_has_user_tracks_detector_residency(monkeypatch):
+    """GuildSession._ensure_detector uses ManualControlSink.has_user() and frees slots on failure."""
+    from src.audio.sinks import ManualControlSink
+
+    session = await live()
+    sink = ManualControlSink(
+        bot_state=session.bot_state,
+        initial_consented_users=set(),
+        on_wake_word_detected=session.on_wake_word_detected,
+        on_vad_speech_end=session.on_vad_speech_end,
+    )
+    session._audio_sink = sink
+    session.send_notice = AsyncMock()
+
+    token = await session.bot_state.grant_consent(1)
+    monkeypatch.setattr("src.audio.sinks.Model", MagicMock(return_value=MagicMock()))
+    await session._ensure_detector(1)
+    assert sink.has_user(1) is True
+    assert 1 in session._resident_detectors
+
+    # Failed model load for user 2 must not retain a slot.
+    session.voice_connection.current_channel().voice_states[2] = object()
+    await session.bot_state.grant_consent(2)
+    monkeypatch.setattr(
+        "src.audio.sinks.Model", MagicMock(side_effect=RuntimeError("bad model"))
+    )
+    await session._ensure_detector(2)
+    assert sink.has_user(2) is False
+    assert 2 not in session._resident_detectors
+    assert (session.guild.id, 2) not in GuildSession._global_detectors
+    assert token is not None
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_merged_provider_event_handlers_use_playback_handles():
+    """OpenAI and Gemini event handlers carry PlaybackStreamHandle so stale clears cannot touch reused IDs."""
+    import base64
+    from src.ai_services.providers.gemini.event_handler import (
+        GeminiEventHandlerAdapter,
+        TurnMessageEvent,
+        TurnStartEvent,
+    )
+    from src.ai_services.providers.openai.event_mapper import OpenAIEventHandlerAdapter
+    from src.audio.playback import AudioPlaybackManager
+
+    guild = SimpleNamespace(id=777, voice_client=None)
+    pm = AudioPlaybackManager(guild)
+
+    # OpenAI: stream 1 starts, gets suppressed -> snapshot holds handle 1.
+    # A new stream reusing the exact same stream_id starts -> handle 2.
+    # Clearing snapshot 1 must NOT discard stream 2's queued audio.
+    oa = OpenAIEventHandlerAdapter(pm, (24000, 1))
+    delta_b64 = base64.b64encode(b"\x10\x20" * 16).decode("ascii")
+    await oa.dispatch_event(
+        {
+            "type": "response.output_audio.delta",
+            "response_id": "resp-same",
+            "item_id": "item-1",
+            "content_index": 0,
+            "delta": delta_b64,
+        }
+    )
+    snap1 = oa.suppress_owner()
+    assert snap1 is not None and snap1.stream_handle is not None
+
+    handle2 = await pm.start_new_audio_stream("resp-same-item-1", (24000, 1))
+    await pm.add_audio_chunk(b"fresh-stream", handle=handle2)
+    await oa.clear_snapshot(snap1)
+    assert pm._stream_queues["resp-same-item-1"].get_nowait() == b"fresh-stream"
+
+    # Gemini: same handle protection on suppress + clear.
+    ga = GeminiEventHandlerAdapter(pm, (24000, 1))
+    await ga.dispatch_event(TurnStartEvent("turn-same"))
+    await ga.dispatch_event(
+        TurnMessageEvent(
+            SimpleNamespace(
+                server_content=SimpleNamespace(interrupted=False),
+                data=b"gem-old",
+                text=None,
+            )
+        )
+    )
+    cleared_id = ga.suppress_owner()
+    assert cleared_id == "turn-same"
+
+    gem_handle2 = await pm.start_new_audio_stream("turn-same", (24000, 1))
+    await pm.add_audio_chunk(b"gem-new", handle=gem_handle2)
+    await ga._clear_turn_playback(cleared_id)
+    assert pm._stream_queues["turn-same"].get_nowait() == b"gem-new"
+
+
+@pytest.mark.asyncio
+async def test_merged_real_playback_prewarm_and_cue_protection(monkeypatch):
+    """GuildSession._prewarm_cue warms real AudioPlaybackManager and is_playing_cue protects cues."""
+    from src.audio.playback import AudioPlaybackManager
+    from src.audio.processing import AudioFormat
+
+    session = await live()
+    pm = AudioPlaybackManager(session.guild)
+    session.audio_playback_manager = pm
+    session.voice_connection.stop_playback = MagicMock()
+
+    monkeypatch.setattr(
+        "src.audio.playback.load_audio_file",
+        AsyncMock(return_value=(b"\x01\x02" * 64, AudioFormat(24000, 1, 2))),
+    )
+    session._prewarm_cue()
+    pending = list(pm._cue_loads.values())
+    assert pending
+    await asyncio.gather(*pending)
+    assert pm._cue_cache
+
+    # Active/pending cue prevents _stop_response_playback from calling stop_playback.
+    await pm.start_new_audio_stream("cue_start_recording_1", (24000, 1))
+    assert pm.is_playing_cue() is True
+    session._stop_response_playback()
+    session.voice_connection.stop_playback.assert_not_called()
+
+    # Non-cue stream allows _stop_response_playback to stop playback.
+    await pm.start_new_audio_stream("resp-1-item-1", (24000, 1))
+    assert pm.is_playing_cue() is False
+    session._stop_response_playback()
+    session.voice_connection.stop_playback.assert_called_once()
+    await session.cleanup()

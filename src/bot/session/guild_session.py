@@ -59,11 +59,12 @@ class TurnSubmission:
 
 
 def _sink_has_detector(sink: object, user_id: int) -> bool:
-    check = getattr(sink, "has_detector", None)
-    if callable(check):
-        result = check(user_id)
-        if isinstance(result, bool):
-            return result
+    for method_name in ("has_user", "has_detector"):
+        check = getattr(sink, method_name, None)
+        if callable(check):
+            result = check(user_id)
+            if isinstance(result, bool):
+                return result
     detectors = getattr(sink, "_detectors", None)
     return user_id in detectors if isinstance(detectors, dict) else True
 
@@ -536,8 +537,8 @@ class GuildSession:
 
     def _detector_caps(self) -> tuple[int, int]:
         return (
-            int(getattr(Config, "MAX_WAKE_WORD_DETECTORS_PER_GUILD", 10)),
-            int(getattr(Config, "MAX_WAKE_WORD_DETECTORS_GLOBAL", 25)),
+            Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD,
+            Config.MAX_WAKE_WORD_DETECTORS_GLOBAL,
         )
 
     def _release_detector_slot(self, user_id: int) -> None:
@@ -1008,7 +1009,7 @@ class GuildSession:
         if sub.provider_name != "openai" or sub.processing_format is None:
             return False
         sample_rate, channels = sub.processing_format
-        min_ms = int(getattr(Config, "MIN_OPENAI_TURN_DURATION_MS", 100))
+        min_ms = Config.MIN_OPENAI_TURN_DURATION_MS
         min_bytes = sample_rate * channels * Config.SAMPLE_WIDTH * min_ms // 1000
         return len(audio) < min_bytes
 

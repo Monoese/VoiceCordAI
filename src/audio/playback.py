@@ -158,11 +158,6 @@ class AudioPlaybackManager:
         Initialize the AudioPlaybackManager for streaming playback.
         """
         self.guild = guild
-        # Transitional shim: legacy tagged entries can still be cleared, but
-        # feeders never read here. Remove once callers stop touching it.
-        self.audio_chunk_queue: asyncio.Queue[Tuple[str, Optional[bytes]]] = (
-            asyncio.Queue(maxsize=Config.AUDIO_PLAYBACK_QUEUE_SIZE)
-        )
         self._stream_queues: dict[str, asyncio.Queue[Optional[bytes]]] = {}
         self._playback_control_event = asyncio.Event()
         self._current_stream_id: Optional[str] = None
@@ -245,23 +240,6 @@ class AudioPlaybackManager:
         """True if a newer stream has reused `handle.stream_id`."""
         live = self._stream_tokens.get(handle.stream_id)
         return live is not None and live != handle.token
-
-    def _drain_stream_chunks(self, stream_id: str) -> None:
-        """Removes queued chunks for `stream_id` while preserving chunks for other streams.
-
-        Transitional shim for the legacy shared `audio_chunk_queue`.
-        """
-        preserved: list[Tuple[str, Optional[bytes]]] = []
-        while not self.audio_chunk_queue.empty():
-            try:
-                queued_id, chunk = self.audio_chunk_queue.get_nowait()
-                self.audio_chunk_queue.task_done()
-            except asyncio.QueueEmpty:
-                break
-            if queued_id != stream_id:
-                preserved.append((queued_id, chunk))
-        for item in preserved:
-            self.audio_chunk_queue.put_nowait(item)
 
     def _discard_stream(self, stream_id: str) -> None:
         queue = self._stream_queues.pop(stream_id, None)
@@ -348,7 +326,6 @@ class AudioPlaybackManager:
 
         played_ms = self.get_stream_played_ms(target_id)
         self._discard_stream(target_id)
-        self._drain_stream_chunks(target_id)
 
         active = self._active_playback_stream
         if active is not None and active.stream_id == target_id:
