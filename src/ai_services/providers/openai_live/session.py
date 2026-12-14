@@ -109,7 +109,6 @@ class OpenAILiveWindowSession:
         # pre-roll (250 x 40 ms chunks) on top of steady-state capacity, then
         # tighten back to steady-state once the writer drains below 64.
         self._burst_allowance = max(math.ceil(max(0, preroll_ms) / 40), 250)
-        self._burst_used = False
         self._audio_ready = asyncio.Event()
         self._started = False
         self._gate_open = False
@@ -211,8 +210,6 @@ class OpenAILiveWindowSession:
             ):
                 return False
             self._audio.append(pcm)
-            if len(self._audio) > self._steady_audio_max:
-                self._burst_used = True
             self._wake_writer_locked()
             return True
 
@@ -250,10 +247,10 @@ class OpenAILiveWindowSession:
                         return
                     if self._audio:
                         pcm = self._audio.popleft()
-                        if self._burst_used and len(self._audio) <= self._steady_audio_max:
+                        if self._burst_allowance and len(self._audio) <= self._steady_audio_max:
                             self._burst_allowance = 0
                     else:
-                        if self._burst_used:
+                        if self._burst_allowance:
                             self._burst_allowance = 0
                         self._audio_ready.clear()
                 if pcm is None:
