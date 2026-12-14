@@ -24,6 +24,8 @@ from src.ai_services.providers.openai import config as openai
 from src.ai_services.providers.openai.connection import validate_session_updated
 from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
 from src.audio.playback import AudioPlaybackManager
+from src.bot.session.guild_session import GuildSession
+from src.bot.state import BotStateEnum, RecordingMethod
 from src.exceptions import AIConnectionError, ConfigurationError
 
 PCM = bytes(9600)  # 200 ms, 24 kHz mono
@@ -270,3 +272,178 @@ async def test_replacement_waits_for_new_socket_even_on_close_error(exit_mode):
     assert not await asyncio.wait_for(socket.wait_for_quarantine_reconnect(), 1)
     lost.assert_awaited_once()
     await socket.disconnect()
+
+
+def provider():
+    return SimpleNamespace(
+        is_connected=lambda: True,
+        processing_audio_format=(24000, 1),
+        connect=AsyncMock(return_value=True),
+        disconnect=AsyncMock(),
+        cancel_ongoing_response=AsyncMock(return_value=True),
+        suppress_callbacks=MagicMock(),
+        suppress_owner=MagicMock(return_value=None),
+        send_audio_turn=AsyncMock(return_value=TurnSendResult.SENT),
+    )
+
+
+async def live(manager=None):
+    guild = SimpleNamespace(id=1, voice_client=None)
+    session = GuildSession(guild, MagicMock(), {})
+    session.voice_connection.is_connected = MagicMock(return_value=True)
+    session.voice_connection.current_channel = MagicMock(
+        return_value=SimpleNamespace(id=7, voice_states={1: None})
+    )
+    session.voice_connection.stop_playback = MagicMock()
+    session.ai_coordinator.active_ai_service_manager = manager or provider()
+    session._audio_processor.convert = AsyncMock(return_value=PCM)
+    session.send_notice = AsyncMock()
+    session._audio_sink = MagicMock()
+    session._audio_sink.stop_and_get_audio.return_value = PCM
+    await session.bot_state.set_state(BotStateEnum.STANDBY)
+    await session.bot_state.set_active_ai_provider_name("openai")
+    return session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["remove", "clear", "delete"])
+async def test_stalled_switch_and_revoke_fence_during_create(operation):
+    wire = FaultTransport("create")
+    session = await live(wire.attach())
+    manager = provider()
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def connect(**kwargs):
+        entered.set()
+        await resume.wait()
+        return True
+
+    manager.connect = connect
+    session.ai_coordinator.ai_service_factories["gemini"] = (lambda **kw: manager, {})
+    token = await session.bot_state.grant_consent(1)
+    session._active_grant_token = token
+    await session.bot_state.start_recording(user_id=1, method=RecordingMethod.WakeWord)
+    await session.on_vad_speech_end(1)
+    await asyncio.wait_for(wire.entered.wait(), 1)
+    switch = asyncio.create_task(session.set_provider(AsyncMock(), "gemini"))
+    await asyncio.wait_for(entered.wait(), 1)
+    assert not session._action_lock.locked()
+    async with session._action_lock:
+        if operation == "remove":
+            action = session.handle_consent_reaction(1, False)
+        elif operation == "clear":
+            action = session.handle_reactions_cleared("consent")
+        else:
+            action = session.handle_status_message_deleted()
+        revoke = asyncio.create_task(action)
+        await asyncio.sleep(0)
+        assert not session.bot_state.is_consent_token_valid(1, token)
+        await wire.reply()
+        wire.pm.add_audio_chunk.assert_not_awaited()
+    wire.release.set()
+    await revoke
+    await asyncio.gather(*(t for _, t in session._turn_tasks.values()))
+    resume.set()
+    await switch
+    assert session._last_sent_turn is None
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_queued_grant_does_not_resurrect_after_remove():
+    session = await live()
+    session._audio_sink = None
+    async with session._action_lock:
+        first = asyncio.create_task(session.handle_consent_reaction(1, True))
+        remove = asyncio.create_task(session.handle_consent_reaction(1, False))
+        await asyncio.sleep(0)
+    await asyncio.gather(first, remove)
+    assert session.bot_state.get_consent_token(1) is None
+    await session.handle_consent_reaction(1, True)
+    assert session.bot_state.get_consent_token(1) is not None
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result",
+    [
+        TurnSendResult.FAILED,
+        TurnSendResult.SENT,
+        TurnSendResult.ABORTED,
+        RuntimeError(MARKER),
+    ],
+)
+async def test_switch_mid_upload_frozen_owner(result):
+    old, new = provider(), provider()
+    session = await live(old)
+    session.ai_coordinator.ai_service_factories["gemini"] = (lambda **kw: new, {})
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    old.send_audio_turn = delayed
+    session._handle_finished_recording(PCM)
+    await asyncio.wait_for(entered.wait(), 1)
+    await session.set_provider(AsyncMock(), "gemini")
+    resume.set()
+    await asyncio.gather(*(t for _, t in session._turn_tasks.values()))
+    assert session.ai_coordinator.active_ai_service_manager is new
+    assert session._last_sent_turn is None
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+    new.suppress_owner.assert_not_called()
+    new.cancel_ongoing_response.assert_not_called()
+    session.send_notice.assert_not_awaited()
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["convert", "send"])
+async def test_bad_turn_does_not_wedge_next_ptt(stage, caplog):
+    manager = provider()
+    session = await live(manager)
+    if stage == "convert":
+        session._audio_processor.convert.side_effect = [ValueError(MARKER), PCM]
+    else:
+        manager.send_audio_turn.side_effect = [
+            TurnSendResult.FAILED,
+            TurnSendResult.SENT,
+        ]
+    for _ in range(2):
+        await session.handle_pushtotalk_reaction(1, True)
+        assert session.bot_state.current_state == BotStateEnum.RECORDING
+        await session.handle_pushtotalk_reaction(1, False)
+        await asyncio.gather(*(t for _, t in session._turn_tasks.values()))
+        assert session.bot_state.current_state == BotStateEnum.STANDBY
+    assert session._last_sent_turn.session_id == 2
+    session.send_notice.assert_awaited_once()
+    assert MARKER not in str(session.send_notice.await_args) + caplog.text
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_offline_switch_and_same_provider_recovery(caplog):
+    session = await live()
+    ctx = AsyncMock()
+    new = provider()
+    factory = MagicMock(return_value=new)
+    session.ai_coordinator.ai_service_factories["openai"] = (factory, {})
+    await session.bot_state.enter_connection_error_state()
+    session.voice_connection.is_connected.return_value = False
+    await session.set_provider(ctx, "openai")
+    factory.assert_not_called()
+    session.voice_connection.is_connected.return_value = True
+    factory.side_effect = ValueError(MARKER)
+    await session.set_provider(ctx, "openai")
+    assert MARKER not in caplog.text + str(ctx.send.await_args_list)
+    assert "Reference" in str(ctx.send.await_args)
+    factory.side_effect = None
+    await session.set_provider(ctx, "openai")
+    assert session.ai_coordinator.active_ai_service_manager is new
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+    await session.cleanup()
