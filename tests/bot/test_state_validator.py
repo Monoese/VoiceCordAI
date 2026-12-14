@@ -125,6 +125,7 @@ class TestStateTransitionValidator:
         )
         expected_from_standby = {
             BotStateEnum.RECORDING,
+            BotStateEnum.LIVE_OPENING,
             BotStateEnum.IDLE,
             BotStateEnum.CONNECTION_ERROR,
         }

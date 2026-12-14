@@ -109,7 +109,9 @@ class Config:
     """
 
     # Supported AI service providers
-    SUPPORTED_AI_PROVIDERS: frozenset[str] = frozenset({"openai", "gemini"})
+    SUPPORTED_AI_PROVIDERS: frozenset[str] = frozenset(
+        {"openai", "gemini", "openai-live"}
+    )
 
     BASE_DIR: Path = (
         Path(__file__).resolve().parent.parent.parent
@@ -296,6 +298,8 @@ class Config:
                 f"Unsupported AI_SERVICE_PROVIDER: '{cls.AI_SERVICE_PROVIDER}'. "
                 f"Must be one of: {', '.join(sorted(cls.SUPPORTED_AI_PROVIDERS))}"
             )
+        if cls.AI_SERVICE_PROVIDER == "openai-live":
+            cls.validate_live_provider()
 
         # Validate logging configuration
         if not isinstance(cls.LOG_MAX_SIZE, int):
@@ -335,6 +339,20 @@ class Config:
             raise ConfigurationError(
                 "MAX_WAKE_WORD_DETECTORS_PER_GUILD must not exceed "
                 "MAX_WAKE_WORD_DETECTORS_GLOBAL."
+            )
+
+    @classmethod
+    def validate_live_provider(cls) -> None:
+        """Validate OpenAI Live settings lazily when openai-live is selected."""
+        if not cls.OPENAI_API_KEY:
+            raise ConfigurationError(
+                "OPENAI_API_KEY is required for openai-live. See .env.example."
+            )
+        if cls.LIVE_ENABLE_WEB_SEARCH and not cls.LIVE_BACKEND_MODEL:
+            raise ConfigurationError(
+                "LIVE_BACKEND_MODEL is required when LIVE_ENABLE_WEB_SEARCH=1. "
+                "Set LIVE_BACKEND_MODEL (e.g. gpt-6-luna) or set LIVE_ENABLE_WEB_SEARCH=0. "
+                "See .env.example."
             )
 
 

@@ -15,8 +15,10 @@ from discord.ext import commands
 
 from src.ai_services.interface import (
     IRealtimeAIServiceManager,
+    LiveProvider,
     ShouldAbort,
     TurnSendResult,
+    is_live_provider,
 )
 from src.audio.contracts import OutputPort
 from src.bot.state import BotState, BotStateEnum
@@ -29,7 +31,7 @@ logger = get_logger(__name__)
 class AIServiceCoordinator:
     """Manages the lifecycle and interactions with AI service providers."""
 
-    active_ai_service_manager: IRealtimeAIServiceManager | None = None
+    active_ai_service_manager: IRealtimeAIServiceManager | LiveProvider | None = None
 
     def __init__(
         self,
@@ -42,7 +44,9 @@ class AIServiceCoordinator:
         self.audio_playback_manager = audio_playback_manager
         self.ai_service_factories = ai_service_factories
         self.guild_id = guild_id
-        self.active_ai_service_manager: IRealtimeAIServiceManager | None = None
+        self.active_ai_service_manager: (
+            IRealtimeAIServiceManager | LiveProvider | None
+        ) = None
 
     def _guard_callbacks(
         self,
@@ -64,7 +68,7 @@ class AIServiceCoordinator:
 
     async def _teardown_manager(
         self,
-        manager: IRealtimeAIServiceManager | None,
+        manager: IRealtimeAIServiceManager | LiveProvider | None,
         provider_label: str = "provider",
     ) -> None:
         """Suppresses callbacks, stops playback/generation, and disconnects even if retrying."""
@@ -72,16 +76,17 @@ class AIServiceCoordinator:
             return
 
         manager.suppress_callbacks()
-        try:
-            await manager.disconnect()
-            logger.info(
-                f"Disconnected from {provider_label} for guild {self.guild_id}."
-            )
-        except Exception:
-            logger.exception(
-                f"Error disconnecting '{provider_label}' for guild {self.guild_id}"
-            )
-        if isinstance(manager, IRealtimeAIServiceManager):
+        if not is_live_provider(manager):
+            try:
+                await manager.disconnect()
+                logger.info(
+                    f"Disconnected from {provider_label} for guild {self.guild_id}."
+                )
+            except Exception:
+                logger.exception(
+                    f"Error disconnecting '{provider_label}' for guild {self.guild_id}"
+                )
+        if isinstance(manager, IRealtimeAIServiceManager) or is_live_provider(manager):
             try:
                 await manager.aclose()
             except Exception:
@@ -89,12 +94,18 @@ class AIServiceCoordinator:
                     f"Error closing '{provider_label}' client for guild {self.guild_id}"
                 )
 
+    @property
+    def is_live_mode(self) -> bool:
+        return is_live_provider(self.active_ai_service_manager)
+
     def is_connected(self) -> bool:
-        """Checks if the active AI service manager is connected."""
-        return (
-            self.active_ai_service_manager is not None
-            and self.active_ai_service_manager.is_connected()
-        )
+        """Checks if the active AI service manager is connected (or configured if Live)."""
+        manager = self.active_ai_service_manager
+        if manager is None:
+            return False
+        if is_live_provider(manager):
+            return True
+        return manager.is_connected()
 
     def get_processing_audio_format(self) -> tuple[int, int] | None:
         """Gets the audio format required by the current AI service for processing."""
@@ -104,14 +115,21 @@ class AIServiceCoordinator:
 
     def is_healthy(self) -> bool:
         manager = self.active_ai_service_manager
+        if manager is None:
+            return False
+        if is_live_provider(manager):
+            # Live providers are intentionally disconnected between windows ($0 idle).
+            return True
         replacing = getattr(manager, "is_replacing_socket", None)
         return self.is_connected() or (callable(replacing) and replacing() is True)
 
     def cancel_for_manager(
-        self, manager: IRealtimeAIServiceManager | None, owner_key: object = None
+        self,
+        manager: IRealtimeAIServiceManager | LiveProvider | None,
+        owner_key: object = None,
     ) -> asyncio.Task[bool] | None:
         """Synchronously suppress local output and return the remote control task."""
-        if manager is None:
+        if manager is None or is_live_provider(manager):
             return None
         suppress = getattr(manager, "suppress_owner", None)
         if callable(suppress):
@@ -121,7 +139,7 @@ class AIServiceCoordinator:
     async def cancel_ongoing_response(self) -> bool:
         """Cancels any ongoing response from the AI service."""
         manager = self.active_ai_service_manager
-        if manager:
+        if manager and not is_live_provider(manager):
             return await manager.cancel_ongoing_response()
         return False
 
@@ -146,7 +164,7 @@ class AIServiceCoordinator:
                 f"Dropping audio turn for guild {self.guild_id}: provider changed."
             )
             return TurnSendResult.ABORTED
-        if not active:
+        if not active or is_live_provider(active):
             logger.error(f"Cannot send audio for guild {self.guild_id}: Not connected.")
             return TurnSendResult.FAILED
         if not active.is_connected():
@@ -231,6 +249,17 @@ class AIServiceCoordinator:
 
             manager = self.active_ai_service_manager
             assert manager is not None
+            if is_live_provider(manager):
+                try:
+                    manager.validate_ready()
+                    return True
+                except Exception:
+                    await self._report_failure(ctx, "configuration")
+                    await self._teardown_manager(
+                        manager, provider_label=self.bot_state.active_ai_provider_name
+                    )
+                    self.active_ai_service_manager = None
+                    return False
             guarded_connect, guarded_disconnect = self._guard_callbacks(
                 manager, on_connect, on_disconnect
             )
@@ -260,7 +289,9 @@ class AIServiceCoordinator:
         )
         if candidate is None:
             return False
-        if is_closed() or not candidate.is_connected():
+        if is_closed() or (
+            not is_live_provider(candidate) and not candidate.is_connected()
+        ):
             await self._teardown_manager(candidate, provider_name)
             return False
         old = await self.promote_candidate_provider(provider_name, candidate)
@@ -311,7 +342,7 @@ class AIServiceCoordinator:
         is_voice_connected: bool,
         on_connect: Callable[[IRealtimeAIServiceManager], Awaitable[None]],
         on_disconnect: Callable[[IRealtimeAIServiceManager], Awaitable[None]],
-    ) -> IRealtimeAIServiceManager | None:
+    ) -> IRealtimeAIServiceManager | LiveProvider | None:
         """Open a candidate without disturbing the active provider."""
         if not is_voice_connected:
             await ctx.send("Connect to voice before switching providers.")
@@ -333,6 +364,15 @@ class AIServiceCoordinator:
         except Exception:
             await self._report_failure(ctx, "configuration")
             return None
+
+        if is_live_provider(candidate):
+            try:
+                candidate.validate_ready()
+                return candidate
+            except Exception:
+                await self._teardown_manager(candidate, provider_name)
+                await self._report_failure(ctx, "configuration")
+                return None
 
         guarded_connect, guarded_disconnect = self._guard_callbacks(
             candidate, on_connect, on_disconnect

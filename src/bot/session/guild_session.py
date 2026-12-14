@@ -15,7 +15,12 @@ from typing import Callable, ClassVar, Dict, Optional, Set
 import discord
 from discord.ext import commands
 
-from src.ai_services.interface import IRealtimeAIServiceManager, TurnSendResult
+from src.ai_services.interface import (
+    IRealtimeAIServiceManager,
+    TurnSendResult,
+    is_live_provider,
+)
+from src.audio.output import create_output_port
 from src.audio.playback import AudioPlaybackManager
 from src.audio.processing import (
     UnifiedAudioProcessor,
@@ -135,7 +140,12 @@ class GuildSession:
         self.bot_state = BotState()
         self.ui_manager = SessionUIManager(self.guild, self.bot_state)
         self.ui_manager.on_control_lost = self._on_ui_control_lost
-        self.audio_playback_manager = AudioPlaybackManager(self.guild)
+        if Config.AUDIO_OUTPUT_BACKEND == "pcm":
+            self.audio_playback_manager = create_output_port(
+                self.guild, backend="pcm"
+            )
+        else:
+            self.audio_playback_manager = AudioPlaybackManager(self.guild)
         self.voice_connection = VoiceConnectionManager(
             self.guild, self.audio_playback_manager
         )
@@ -1226,11 +1236,18 @@ class GuildSession:
         async with self._action_lock:
             if self._closed or self._control_lost:
                 return
-            recording = self.bot_state.current_state == BotStateEnum.RECORDING
+            busy = self.bot_state.current_state in (
+                BotStateEnum.RECORDING,
+                BotStateEnum.LIVE_OPENING,
+                BotStateEnum.LIVE_ACTIVE,
+                BotStateEnum.LIVE_CLOSING,
+            )
             epochs = self.provider_epoch, self.voice_epoch
             voice_connected = self.voice_ok and self.voice_connection.is_connected()
-        if recording:
-            await ctx.send("Finish the current recording before switching providers.")
+        if busy:
+            await ctx.send(
+                "Finish the current recording or Live window before switching providers."
+            )
             return
         candidate = await coord.prepare_candidate_provider(
             provider_name,
@@ -1247,13 +1264,18 @@ class GuildSession:
             async with self._action_lock:
                 if self._closed or self._control_lost:
                     return
-                if self.bot_state.current_state == BotStateEnum.RECORDING:
-                    cancel_reason = "a recording started while connecting"
+                if self.bot_state.current_state in (
+                    BotStateEnum.RECORDING,
+                    BotStateEnum.LIVE_OPENING,
+                    BotStateEnum.LIVE_ACTIVE,
+                    BotStateEnum.LIVE_CLOSING,
+                ):
+                    cancel_reason = "a recording or Live window started while connecting"
                     return
                 if not self.voice_ok or not self.voice_connection.is_connected():
                     cancel_reason = "the voice connection dropped"
                     return
-                if not candidate.is_connected():
+                if not is_live_provider(candidate) and not candidate.is_connected():
                     cancel_reason = "the new provider connection closed before activation"
                     return
                 if epochs != (self.provider_epoch, self.voice_epoch):
