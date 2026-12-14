@@ -2,6 +2,12 @@ MIT License
 
 Copyright (c) 2025 Monoese
 
+This MIT License applies to the original VoiceCordAI source code and documentation
+in this repository. Third-party assets and pre-trained model weights bundled in
+`assets/` or loaded at runtime (including the non-commercial CC BY-NC-SA 4.0
+wake-word model) are governed by their respective licenses; see
+`THIRD_PARTY_NOTICES.md` for full attribution and licensing terms.
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
