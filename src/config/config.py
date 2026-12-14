@@ -148,6 +148,9 @@ class Config:
 
     # Audio playback and processing constants
     AUDIO_PLAYBACK_QUEUE_SIZE: int = 1000  # Max audio chunks in playback queue
+    # Most unplayed audio buffered per playback stream. Beyond this (or the
+    # chunk limit) later chunks are dropped, keeping a contiguous prefix.
+    AUDIO_PLAYBACK_MAX_BUFFERED_SECONDS: float = 300.0
     FFMPEG_PROCESS_CLEANUP_TIMEOUT: float = 2.0  # Seconds to wait for FFmpeg cleanup
 
     # --- Wake Word & VAD Settings ---

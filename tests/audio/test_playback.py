@@ -62,19 +62,22 @@ async def test_old_feeder_cannot_consume_new_stream_audio_or_eos(audio_playback_
 
 
 @pytest.mark.asyncio
-async def test_full_queue_without_consumer_preserves_eos(mock_guild, monkeypatch):
+async def test_full_queue_keeps_contiguous_prefix_and_eos(mock_guild, monkeypatch):
+    """Overflow drops the newest chunks, never the unplayed head, and EOS still fits."""
     monkeypatch.setattr(Config, "AUDIO_PLAYBACK_QUEUE_SIZE", 2)
     pm = AudioPlaybackManager(mock_guild)
     await pm.start_new_audio_stream("full", (24000, 1))
+    assert not pm.stream_overflowed("full")
     async with asyncio.timeout(1):
-        for chunk in (b"one", b"two", b"three"):
+        for chunk in (b"A", b"B", b"C"):
             await pm.add_audio_chunk(chunk)
         await pm.end_audio_stream()
         await pm.add_audio_chunk(b"late")
     queue = pm._stream_queues["full"]
-    assert queue.get_nowait() == b"three"
+    assert queue.get_nowait() == b"A"
     assert queue.get_nowait() is None
     assert queue.empty()
+    assert pm.stream_overflowed("full")
 
 
 @pytest.mark.asyncio
@@ -377,3 +380,344 @@ async def test_play_cue_skips_disconnected_voice_client_and_generates_unique_ids
             assert audio_playback_manager._current_response_format == (48000, 2)
         mock_load.assert_awaited_once()
     assert stream_ids[0] != stream_ids[1]
+
+
+# --- Explicit stream handles (G5) --------------------------------------------
+
+import dataclasses  # noqa: E402
+import logging  # noqa: E402
+import threading  # noqa: E402
+
+from src.audio.playback import PlaybackStreamHandle  # noqa: E402
+
+
+def _drain(queue):
+    items = []
+    while not queue.empty():
+        items.append(queue.get_nowait())
+    return items
+
+
+@pytest.mark.asyncio
+async def test_handle_rejects_stale_stream_even_when_id_is_reused(audio_playback_manager):
+    pm = audio_playback_manager
+    old = await pm.start_new_audio_stream("resp", (24000, 1))
+    new = await pm.start_new_audio_stream("resp", (24000, 1))
+    assert isinstance(old, PlaybackStreamHandle)
+    assert old.stream_id == new.stream_id and old.token != new.token
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        old.token = new.token
+
+    await pm.add_audio_chunk(b"stale", handle=old)
+    await pm.end_audio_stream(handle=old)
+    assert await pm.clear_stream_playback(handle=old) is None
+    await pm.add_audio_chunk(b"fresh", handle=new)
+
+    queue = pm._stream_queues["resp"]
+    assert _drain(queue) == [b"fresh"]
+    assert "resp" not in pm._eos_queued_for_streams
+
+    await pm.end_audio_stream(handle=new)
+    assert _drain(queue) == [None]
+
+
+@pytest.mark.asyncio
+async def test_handle_and_stream_id_must_agree(audio_playback_manager):
+    pm = audio_playback_manager
+    handle = await pm.start_new_audio_stream("a", (24000, 1))
+    await pm.add_audio_chunk(b"x", stream_id="b", handle=handle)
+    assert pm._stream_queues["a"].empty()
+
+
+@pytest.mark.asyncio
+async def test_stream_id_targets_only_that_stream(audio_playback_manager):
+    pm = audio_playback_manager
+    first = await pm.start_new_audio_stream("first", (24000, 1))
+    pm._active_playback_stream = _PlaybackStream(
+        "first", MagicMock(), -1, write_fd_claimed=True, queue=pm._stream_queues["first"]
+    )
+    await pm.start_new_audio_stream("second", (48000, 2))
+
+    await pm.add_audio_chunk(b"to-first", stream_id="first")
+    await pm.add_audio_chunk(b"to-second", stream_id="second")
+    await pm.add_audio_chunk(b"nowhere", stream_id="unknown")
+    await pm.end_audio_stream(handle=first)
+
+    assert _drain(pm._stream_queues["first"]) == [b"to-first", None]
+    assert _drain(pm._stream_queues["second"]) == [b"to-second"]
+    pm._active_playback_stream = None
+
+
+@pytest.mark.asyncio
+async def test_finished_stream_handle_still_reports_played_ms(audio_playback_manager):
+    pm = audio_playback_manager
+    handle = await pm.start_new_audio_stream("done", (24000, 1))
+    pm._discard_stream("done")  # As after a normal EOS drain.
+    pm._record_stream_played_ms("done", 640)
+    assert await pm.clear_stream_playback(handle=handle) == 640
+
+
+@pytest.mark.asyncio
+async def test_prepare_uses_each_streams_own_format(audio_playback_manager):
+    pm = audio_playback_manager
+    await pm.start_new_audio_stream("stereo", (48000, 2))
+    await pm.start_new_audio_stream("mono", (24000, 1))
+    with patch("src.audio.playback.FFmpegPCMAudio") as ffmpeg:
+        stream = pm._prepare_new_playback_stream("mono")
+    try:
+        assert "-ar 24000 -ac 1" in ffmpeg.call_args.kwargs["before_options"]
+        assert stream.token == pm._stream_tokens["mono"]
+    finally:
+        stream.ffmpeg_audio_source.cleanup()
+        os.close(stream.pipe_write_fd)
+
+
+# --- Contiguous-prefix overflow (X24/C10) ------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_byte_budget_overflow_is_sticky_and_warns_once(mock_guild, monkeypatch, caplog):
+    # 0.01 s of 24 kHz mono s16 = 480 bytes of budget.
+    monkeypatch.setattr(Config, "AUDIO_PLAYBACK_MAX_BUFFERED_SECONDS", 0.01)
+    pm = AudioPlaybackManager(mock_guild)
+    handle = await pm.start_new_audio_stream("long", (24000, 1))
+    queue = pm._stream_queues["long"]
+    with caplog.at_level(logging.WARNING, logger="src.audio.playback"):
+        await pm.add_audio_chunk(b"A" * 300, handle=handle)
+        await pm.add_audio_chunk(b"B" * 300, handle=handle)  # Would exceed budget.
+        assert queue.get_nowait() == b"A" * 300  # Playback drains; space frees up...
+        assert queue.queued_bytes == 0
+        await pm.add_audio_chunk(b"C" * 10, handle=handle)  # ...but no hole is allowed.
+    await pm.end_audio_stream(handle=handle)
+    assert _drain(queue) == [None]
+    assert pm.stream_overflowed("long")
+    assert caplog.text.count("playback buffer for stream 'long' is full") == 1
+
+    await pm.start_new_audio_stream("long", (24000, 1))
+    assert not pm.stream_overflowed("long")
+
+
+@pytest.mark.asyncio
+async def test_overflow_preserves_prefix_with_real_feeder(mock_guild, monkeypatch):
+    monkeypatch.setattr(Config, "AUDIO_PLAYBACK_QUEUE_SIZE", 3)
+    pm = AudioPlaybackManager(mock_guild)
+    handle = await pm.start_new_audio_stream("prefix", (24000, 1))
+    for chunk in (b"A", b"B", b"C", b"D"):
+        await pm.add_audio_chunk(chunk, handle=handle)
+    await pm.end_audio_stream(handle=handle)
+    reader, writer = os.pipe()
+    stream = _PlaybackStream("prefix", MagicMock(), writer, queue=pm._stream_queues["prefix"])
+    async with asyncio.timeout(1):
+        await pm._feed_audio_to_pipe(stream)
+    with os.fdopen(reader, "rb") as read_fp:
+        assert read_fp.read() == b"AB"
+    assert pm.stream_overflowed("prefix")
+
+
+# --- G8 interrupt ordering ---------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_interrupt_kills_ffmpeg_before_joining_blocked_feeder(
+    audio_playback_manager, connected_client
+):
+    pm = audio_playback_manager
+    order = []
+    raw = MagicMock()
+    raw.cleanup.side_effect = lambda: order.append("ffmpeg_killed")
+    read_fd, write_fd = os.pipe()
+    reader = os.fdopen(read_fd, "rb", buffering=0)
+    source = _TrackedAudioSource(raw, pipe_reader=reader)
+    handle = await pm.start_new_audio_stream("g8", (24000, 1))
+    stream = _PlaybackStream(
+        "g8", source, write_fd, queue=pm._stream_queues["g8"], token=handle.token
+    )
+    # Far larger than any OS pipe buffer and nobody reads: the write blocks.
+    await pm.add_audio_chunk(b"\x00" * (8 << 20), handle=handle)
+    connected_client.is_playing.return_value = True
+    pm._active_playback_stream = stream
+    pm._monitor_task = asyncio.create_task(pm._monitor_playback(stream, connected_client))
+    for _ in range(200):  # Until the feeder has taken the chunk (<= 2 s).
+        if stream.feeder_task is not None and stream.queue.empty():
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
+    assert not stream.feeder_task.done()  # Blocked in the pipe write.
+    stream.feeder_task.add_done_callback(lambda _: order.append("feeder_joined"))
+
+    async with asyncio.timeout(3):
+        await pm._stop_monitor_task()
+
+    assert order == ["ffmpeg_killed", "feeder_joined"]
+    raw.cleanup.assert_called_once()
+    assert reader.closed
+    assert pm._active_playback_stream is None
+    with pytest.raises(OSError):
+        os.fstat(write_fd)
+
+
+@pytest.mark.asyncio
+async def test_normal_eos_drain_cleans_up_after_feeder(audio_playback_manager, connected_client):
+    pm = audio_playback_manager
+    order = []
+    raw = MagicMock()
+    raw.cleanup.side_effect = lambda: order.append("source_cleanup")
+    read_fd, write_fd = os.pipe()
+    reader = os.fdopen(read_fd, "rb", buffering=0)
+    handle = await pm.start_new_audio_stream("eos", (24000, 1))
+    stream = _PlaybackStream(
+        "eos",
+        _TrackedAudioSource(raw, pipe_reader=reader),
+        write_fd,
+        queue=pm._stream_queues["eos"],
+    )
+    await pm.add_audio_chunk(b"pcm", handle=handle)
+    await pm.end_audio_stream(handle=handle)
+    stream.feeder_task = asyncio.create_task(pm._feed_audio_to_pipe(stream))
+    stream.feeder_task.add_done_callback(lambda _: order.append("feeder_done"))
+    async with asyncio.timeout(1):
+        await stream.feeder_task
+        await pm._cleanup_playback_stream(stream)
+    assert order == ["feeder_done", "source_cleanup"]
+
+
+def test_tracked_source_cleanup_is_thread_safe_and_idempotent():
+    raw = MagicMock()
+    read_fd, write_fd = os.pipe()
+    reader = os.fdopen(read_fd, "rb", buffering=0)
+    source = _TrackedAudioSource(raw, pipe_reader=reader)
+    barrier = threading.Barrier(8)
+
+    def cleanup():
+        barrier.wait()
+        source.cleanup()
+
+    threads = [threading.Thread(target=cleanup) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    source.cleanup()
+    raw.cleanup.assert_called_once()
+    assert reader.closed and source.closed
+    assert source.read() == b""
+    raw.read.assert_not_called()
+    os.close(write_fd)
+
+
+def test_tracked_source_read_errors_propagate_until_cleaned_up():
+    raw = MagicMock()
+    raw.read.side_effect = AttributeError("_stdout")
+    source = _TrackedAudioSource(raw)
+    with pytest.raises(AttributeError):
+        source.read()
+
+    def cleanup_then_fail():
+        source.cleanup()
+        raise AttributeError("_stdout")
+
+    raw.read.side_effect = cleanup_then_fail
+    source = _TrackedAudioSource(raw)
+    assert source.read() == b""
+
+
+# --- Cue prewarm and cue detection (C18, G2) ---------------------------------
+
+
+@pytest.fixture
+def cue_file(tmp_path, monkeypatch):
+    path = tmp_path / "start.mp3"
+    path.write_bytes(b"cue")
+    monkeypatch.setattr(Config, "AUDIO_CUE_START_RECORDING", path)
+    return path
+
+
+@pytest.mark.asyncio
+async def test_prewarm_cue_loads_once_outside_play_cue(
+    audio_playback_manager, connected_client, cue_file
+):
+    pm = audio_playback_manager
+    fmt = MagicMock(sample_rate=48000, channels=2)
+    with patch(
+        "src.audio.playback.load_audio_file",
+        new_callable=AsyncMock,
+        return_value=(b"cue-pcm", fmt),
+    ) as load:
+        pm.prewarm_cue()
+        pm.prewarm_cue()  # Already loading: no second load.
+        await asyncio.gather(*pm._cue_loads.values())
+        load.assert_awaited_once_with(cue_file.resolve())
+        assert not pm._cue_loads
+
+        await pm.play_cue("start_recording")
+        load.assert_awaited_once()
+    stream_id = pm._current_stream_id
+    assert _drain(pm._stream_queues[stream_id]) == [b"cue-pcm", None]
+
+
+@pytest.mark.asyncio
+async def test_play_cue_joins_in_flight_prewarm(
+    audio_playback_manager, connected_client, cue_file
+):
+    pm = audio_playback_manager
+    release = asyncio.Event()
+    fmt = MagicMock(sample_rate=24000, channels=1)
+
+    async def slow_load(_path):
+        await release.wait()
+        return b"pcm", fmt
+
+    with patch("src.audio.playback.load_audio_file", side_effect=slow_load) as load:
+        pm.prewarm_cue("start_recording")
+        playing = asyncio.create_task(pm.play_cue("start_recording"))
+        await asyncio.sleep(0)
+        release.set()
+        async with asyncio.timeout(1):
+            await playing
+    assert load.call_count == 1
+    assert pm._stream_formats[pm._current_stream_id] == (24000, 1)
+
+
+@pytest.mark.asyncio
+async def test_prewarm_failure_is_logged_and_retried(
+    audio_playback_manager, connected_client, cue_file, caplog
+):
+    pm = audio_playback_manager
+    fmt = MagicMock(sample_rate=24000, channels=1)
+    with patch(
+        "src.audio.playback.load_audio_file",
+        new_callable=AsyncMock,
+        side_effect=[OSError("disk"), (b"pcm", fmt)],
+    ) as load:
+        with caplog.at_level(logging.WARNING, logger="src.audio.playback"):
+            pm.prewarm_cue()
+            await asyncio.gather(*pm._cue_loads.values(), return_exceptions=True)
+            await asyncio.sleep(0)
+        assert "Prewarming audio cue" in caplog.text
+        await pm.play_cue("start_recording")
+        assert load.await_count == 2
+
+
+def test_prewarm_missing_cue_is_a_logged_noop(audio_playback_manager, monkeypatch, tmp_path):
+    monkeypatch.setattr(Config, "AUDIO_CUE_START_RECORDING", tmp_path / "missing.mp3")
+    audio_playback_manager.prewarm_cue()
+    audio_playback_manager.prewarm_cue("unknown")
+    assert not audio_playback_manager._cue_loads
+
+
+@pytest.mark.asyncio
+async def test_is_playing_cue_tracks_active_and_pending_streams(audio_playback_manager):
+    pm = audio_playback_manager
+    assert not pm.is_playing_cue()
+    await pm.start_new_audio_stream("cue_start_recording_1", (48000, 2))
+    assert pm.is_playing_cue()  # Pending cue.
+    pm._active_playback_stream = _PlaybackStream(
+        "cue_start_recording_1", MagicMock(), -1, write_fd_claimed=True,
+        queue=pm._stream_queues["cue_start_recording_1"],
+    )
+    await pm.start_new_audio_stream("resp-1", (24000, 1))
+    assert pm.is_playing_cue()  # The cue is still the one playing.
+    pm._active_playback_stream = None
+    assert not pm.is_playing_cue()
+    await pm.clear_stream_playback("resp-1")
+    assert not pm.is_playing_cue()
