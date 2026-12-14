@@ -15,7 +15,7 @@ Voice chat with ChatGPT or Gemini normally happens inside their own apps, one pe
 3. When the recording ends, the bot sends it to OpenAI's or Google's real-time voice model and plays the spoken reply back into the channel.
 4. Starting a new turn while the bot is still talking cuts off the current reply.
 
-You can switch between OpenAI and Gemini at any time with `/set`.
+You can switch between OpenAI and Gemini while idle in standby with `/set`.
 
 ## Getting Started
 
@@ -23,11 +23,11 @@ You can run the bot on your own computer or on a server/VM.
 
 ### 1. Prerequisites
 
-- **Python 3.13** (tested on Linux `x86_64`/`aarch64` and macOS 14+ on Apple Silicon)
-- **FFmpeg**:
+- **[uv](https://docs.astral.sh/uv/)** (manages Python 3.13, virtual environment, and locked dependencies automatically via `pyproject.toml` + `uv.lock` + `.python-version`)
+- **FFmpeg** (and `libopus` for Discord voice):
   - **Windows**: `winget install -e --id Gyan.FFmpeg`
-  - **macOS**: `brew install ffmpeg`
-  - **Debian/Ubuntu**: `sudo apt-get install ffmpeg`
+  - **macOS**: `brew install ffmpeg opus`
+  - **Debian/Ubuntu**: `sudo apt-get install ffmpeg` (pulls `libopus0`)
 
 You will also need a Discord bot and at least one AI API key.
 
@@ -46,7 +46,7 @@ You will also need a Discord bot and at least one AI API key.
         - `View Channels`
         - `Send Messages`
         - `Add Reactions`
-        - `Read Message History` (needed to keep the control reactions on the status message)
+        - `Read Message History` (needed to keep and reconcile the control reactions on the status message)
         - `Connect`
         - `Speak`
       - Make sure you have sufficient permission to invite bot to the server you want to use the bot within.
@@ -66,24 +66,13 @@ You will also need a Discord bot and at least one AI API key.
     cd VoiceCordAI
     ```
 
-2.  **Create and activate a virtual environment**
+2.  **Install Python 3.13 and locked dependencies with `uv`**
     ```bash
-    # macOS/Linux
-    python -m venv .venv
-    source .venv/bin/activate
-
-    # Windows
-    py -m venv .venv
-    .\.venv\Scripts\activate
+    uv sync --no-dev
     ```
-    *You should see `(.venv)` at the beginning of your command prompt.*
+    *For development (pytest, ruff, pip-audit): run `uv sync`.*
 
-3.  **Install dependencies**
-    ```bash
-    pip install -r requirements.txt
-    ```
-
-4.  **Configure API keys**
+3.  **Configure API keys**
     - Create a file named `.env` in the project's root directory (see `.env.example` for all options).
     - Add your credentials to it like this:
       ```
@@ -97,17 +86,11 @@ You will also need a Discord bot and at least one AI API key.
 
 ### 3. Running the Bot
 
-With your virtual environment still activated:
-
 ```bash
-# macOS/Linux
-python main.py
-
-# Windows
-py main.py
+uv run python main.py
 ```
 
-**Or run it with Docker** (no local Python or FFmpeg needed):
+**Or run it with Docker** (no local Python, `uv`, or FFmpeg needed):
 
 ```bash
 docker build -t voicecordai .
@@ -124,7 +107,7 @@ Commands are typed as normal chat messages. The prefix is `/` by default and can
 |---|---|---|
 | `/connect` | Joins your voice channel and enters standby mode. | `/connect` |
 | `/disconnect` | Leaves the voice channel and resets the bot. | `/disconnect` |
-| `/set` | Sets the AI provider (`openai` or `gemini`). | `/set openai` |
+| `/set` | Switches the AI provider (`openai` or `gemini`) while idle and connected to voice. Calling `/set <current>` while unhealthy reconnects the current provider. | `/set openai` |
 
 ### Voice Controls
 
@@ -136,19 +119,28 @@ After using `/connect`, the bot posts a status message. Use reactions on that me
 
 2.  **Wake Word:**
     - Say the wake word ("Alexa") to start recording.
-    - The bot will automatically detect when you stop speaking and send your audio to the AI.
-    - *Note: You can use a custom wake word by replacing the file in `assets/wakeword_models` with any model compatible with [openWakeWord](https://github.com/dscripka/openWakeWord).*
+    - The bot will automatically detect when you stop speaking and send your audio to the AI (wake-word recordings where no speech is detected are discarded without uploading).
+    - *Note on custom wake words:* VoiceCordAI loads the single ONNX model path configured in `Config.WAKE_WORD_MODEL_PATH` (`assets/wakeword_models/alexa_v0.1.onnx` by default) via ONNX Runtime. To use a custom wake word, replace it with an [openWakeWord](https://github.com/dscripka/openWakeWord)-compatible `.onnx` model (`.tflite` models are not used) and update `WAKE_WORD_MODEL_PATH` if you rename the file.
 
-**Other Controls:**
-- **Add 👂 Reaction:** Give consent for the wake word to listen for your voice. You must grant consent to use the wake word feature.
+**Other Controls & Safety Boundaries:**
+- **Add 👂 Reaction:** Give consent for the wake word to listen for your voice while you are in the bot's voice channel. You must grant consent to use the wake word feature.
 - **Remove 👂 Reaction:** Revoke consent. This takes effect immediately: wake-word detection for you stops, any wake-word recording of you is discarded, and an audio turn of yours that has not finished uploading is stopped before it is completed (a provider connection that already received part of it is reset so it is never answered). If your last turn was already sent, the reply to it is cancelled.
-  - *Consent boundary:* audio that already reached the AI provider before you revoked cannot be recalled from the provider; revocation only guarantees that nothing more is sent and that no reply to that turn is played. Push-to-talk is an explicit action and is not affected by the 👂 reaction.
-- Clearing the reactions on the status message revokes everyone's consent and stops a push-to-talk recording; the bot then re-adds its reactions. Deleting the status message ends the session.
+  - *Consent boundary:* audio that already reached the AI provider before you revoked cannot be recalled from the provider; revocation guarantees that nothing more is sent and that no reply to that turn is played. Push-to-talk is an explicit action and is not affected by the 👂 reaction.
+- **Clearing / deleting controls:** Clearing the reactions on the status message revokes everyone's consent and stops a push-to-talk recording; the bot then re-adds its reactions. Deleting the status message (or its channel/thread) ends the session immediately.
+- **Moving voice channels:** Moving the bot to a different voice channel ends the session immediately so pending audio and conversation context are never carried into another room. Temporary Discord voice reconnects back to the same channel recover automatically.
+
+## Development
+
+```bash
+uv sync
+uv run ruff check .
+DISCORD_TOKEN=test uv run pytest
+```
 
 ## Troubleshooting
 
 - **The bot ignores your commands:** check that "Message Content Intent" is enabled in the Discord Developer Portal and that you're using the right prefix.
-- **No sound or audio errors:** make sure FFmpeg is installed and on your `PATH` (not needed with Docker).
+- **No sound, Opus, or audio errors:** make sure FFmpeg (and on macOS, `brew install opus`) is installed and on your `PATH` (not needed with Docker).
 - **"API key is missing" or connect fails when you only have a Gemini key:** set `AI_SERVICE_PROVIDER=gemini` in `.env` and restart the bot. `/set gemini` only works inside an active session, which `/connect` cannot start while the default provider (OpenAI) has no key.
 - **Reactions do nothing:** make sure the bot has `Add Reactions` and `Read Message History` in that channel.
 
@@ -158,6 +150,7 @@ After using `/connect`, the bot posts a status message. Use reactions on that me
 - [discord.py](https://github.com/Rapptz/discord.py) and [discord-ext-voice-recv](https://github.com/imayhaveborkedit/discord-ext-voice-recv)
 - [openWakeWord](https://github.com/dscripka/openWakeWord)
 
-## License
+## License & Third-Party Notices
 
-This project is licensed under the MIT License - see the [LICENSE.md](LICENSE.md) file for details.
+- **Original source code:** MIT License — see [LICENSE.md](LICENSE.md).
+- **Bundled & runtime models:** `assets/wakeword_models/alexa_v0.1.onnx` is redistributed unmodified from openWakeWord under **CC BY-NC-SA 4.0** (**NonCommercial**). **Commercial deployments must replace this wake-word model** (or use push-to-talk only). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices and checksums.
