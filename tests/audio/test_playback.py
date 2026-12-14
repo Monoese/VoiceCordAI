@@ -179,7 +179,7 @@ def test_audio_playback_manager_initialization(
     audio_playback_manager: AudioPlaybackManager,
 ):
     """Tests that the AudioPlaybackManager initializes with the correct default state."""
-    assert isinstance(audio_playback_manager.audio_chunk_queue, asyncio.Queue)
+    assert audio_playback_manager._stream_queues == {}
     assert audio_playback_manager._current_stream_id is None
     assert not audio_playback_manager._playback_control_event.is_set()
     assert audio_playback_manager._current_response_format is None
@@ -240,7 +240,6 @@ async def test_add_audio_chunk_no_stream(audio_playback_manager: AudioPlaybackMa
 
     await audio_playback_manager.add_audio_chunk(audio_chunk)
 
-    assert audio_playback_manager.audio_chunk_queue.empty()
     assert not audio_playback_manager._stream_queues
 
 

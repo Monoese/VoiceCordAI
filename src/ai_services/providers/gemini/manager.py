@@ -246,9 +246,12 @@ class GeminiRealtimeManager(BaseRealtimeManager):
         return await asyncio.shield(task) if task else True
 
     async def disconnect(self) -> None:
+        for task in tuple(self._controls):
+            task.cancel()
         await super().disconnect()
         if self._controls:
             await asyncio.wait(tuple(self._controls))
+        await self._handle_socket_reset()
 
     async def aclose(self) -> None:
         """Closes the google-genai client's async transport after final teardown."""

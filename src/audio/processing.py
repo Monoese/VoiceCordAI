@@ -167,7 +167,7 @@ class BaseAudioProcessor(ABC):
 
 
 def _pcm_to_frames(audio_data: bytes, audio_format: AudioFormat) -> np.ndarray:
-    """Decode interleaved s16le PCM into a float64 (frames, channels) array."""
+    """Decode interleaved s16le PCM into a float32 (frames, channels) array."""
     if audio_format.sample_width != 2:
         raise AudioProcessingError(
             f"Unsupported sample width: {audio_format.sample_width} bytes "
@@ -180,7 +180,7 @@ def _pcm_to_frames(audio_data: bytes, audio_format: AudioFormat) -> np.ndarray:
             f"{frame_bytes}-byte frames for {audio_format}."
         )
     samples = np.frombuffer(audio_data, dtype="<i2")
-    return samples.reshape(-1, audio_format.channels).astype(np.float64)
+    return samples.reshape(-1, audio_format.channels).astype(np.float32)
 
 
 def _mix_channels(
@@ -191,10 +191,72 @@ def _mix_channels(
     if source == target:
         return frames
     if source == 2 and target == 1:
-        return 0.5 * frames[:, :1] + 0.5 * frames[:, 1:2]
+        return np.float32(0.5) * frames[:, :1] + np.float32(0.5) * frames[:, 1:2]
     if source == 1 and target == 2:
         return np.repeat(frames, 2, axis=1)
     raise AudioProcessingError(f"Unsupported channel conversion: {source} -> {target}")
+
+
+def _resample_poly_chunked(
+    audio_data: bytes,
+    source_format: AudioFormat,
+    target_format: AudioFormat,
+) -> bytes:
+    """Bounded-memory overlap-save polyphase resampling in float32.
+
+    For short recordings (<= 10 s), processes in one float32 pass. For longer
+    recordings (up to 600 s), processes in 10 s blocks with filter overlap so
+    peak memory stays ~15 MiB instead of scaling linearly to hundreds of MiB.
+    """
+    frame_bytes = source_format.channels * source_format.sample_width
+    if len(audio_data) % frame_bytes:
+        raise AudioProcessingError(
+            f"PCM length {len(audio_data)} is not a whole number of "
+            f"{frame_bytes}-byte frames for {source_format}."
+        )
+    total_frames = len(audio_data) // frame_bytes
+    if source_format.sample_rate == target_format.sample_rate:
+        frames = _mix_channels(
+            _pcm_to_frames(audio_data, source_format), source_format, target_format
+        )
+        return _frames_to_pcm(frames)
+
+    up, down = _resample_ratio(source_format.sample_rate, target_format.sample_rate)
+    # Chunk size is a multiple of `down` so output sample boundaries are exact.
+    chunk_frames = max(down, (10 * source_format.sample_rate // down) * down)
+    if total_frames <= chunk_frames:
+        frames = _mix_channels(
+            _pcm_to_frames(audio_data, source_format), source_format, target_format
+        )
+        resampled = signal.resample_poly(frames, up, down, axis=0)
+        return _frames_to_pcm(resampled)
+
+    # Half-length of scipy's default Kaiser FIR filter is 10 * max(up, down) in
+    # upsampled coordinates; padding >= 32 * down input frames eliminates edge
+    # transients completely.
+    pad_in = max(down, (max(256, 32 * max(up, down)) // down) * down)
+    samples_view = np.frombuffer(audio_data, dtype="<i2").reshape(
+        total_frames, source_format.channels
+    )
+    out_parts: list[bytes] = []
+    pos = 0
+    while pos < total_frames:
+        end = min(pos + chunk_frames, total_frames)
+        win_start = max(0, pos - pad_in)
+        win_end = min(total_frames, end + pad_in)
+        window = samples_view[win_start:win_end].astype(np.float32)
+        window = _mix_channels(window, source_format, target_format)
+        resampled = signal.resample_poly(window, up, down, axis=0)
+
+        trim_left = ((pos - win_start) * up) // down
+        expected_out = (
+            ((end - pos) * up + down - 1) // down
+            if end == total_frames
+            else ((end - pos) * up) // down
+        )
+        out_parts.append(_frames_to_pcm(resampled[trim_left : trim_left + expected_out]))
+        pos = end
+    return b"".join(out_parts)
 
 
 def _frames_to_pcm(frames: np.ndarray) -> bytes:
@@ -463,15 +525,12 @@ class QualityAudioProcessor(BaseAudioProcessor):
                 return audio_data
 
             _check_widths(source_format, target_format)
-            frames = _mix_channels(
-                _pcm_to_frames(audio_data, source_format), source_format, target_format
-            )
-            if source_format.sample_rate != target_format.sample_rate:
-                up, down = _resample_ratio(
-                    source_format.sample_rate, target_format.sample_rate
+            if source_format.sample_width != 2:
+                raise AudioProcessingError(
+                    f"Unsupported sample width: {source_format.sample_width} bytes "
+                    "(only 16-bit PCM is supported)."
                 )
-                frames = signal.resample_poly(frames, up, down, axis=0)
-            result = _frames_to_pcm(frames)
+            result = _resample_poly_chunked(audio_data, source_format, target_format)
 
             self._stats["conversions_processed"] += 1
             self._stats["total_bytes"] += len(audio_data)

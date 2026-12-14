@@ -5,7 +5,7 @@ Configuration for the Gemini Live service adapter.
 import os
 from typing import Any
 
-from src.config.config import Config, _parse_positive_float_env
+from src.config.config import Config, parse_positive_float_env
 
 # Default Gemini Live model, overridable via environment variable.
 GEMINI_REALTIME_MODEL_NAME: str = os.getenv(
@@ -25,10 +25,10 @@ GEMINI_OUTPUT_CHANNELS: int = 1
 GEMINI_MAX_AUDIO_CHUNK_BYTES: int = GEMINI_INPUT_SAMPLE_RATE * Config.SAMPLE_WIDTH // 10
 
 # Bounded timeouts for socket open and outbound send operations.
-GEMINI_SESSION_SETUP_TIMEOUT: float = _parse_positive_float_env(
+GEMINI_SESSION_SETUP_TIMEOUT: float = parse_positive_float_env(
     "GEMINI_SESSION_SETUP_TIMEOUT", "10.0"
 )
-GEMINI_REQUEST_TIMEOUT: float = _parse_positive_float_env(
+GEMINI_REQUEST_TIMEOUT: float = parse_positive_float_env(
     "GEMINI_REQUEST_TIMEOUT", "10.0"
 )
 

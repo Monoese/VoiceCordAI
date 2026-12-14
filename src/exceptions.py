@@ -70,20 +70,8 @@ class DiscordBotError(VoiceCordAIError):
     pass
 
 
-class VoiceConnectionError(DiscordBotError):
-    """Raised when Discord voice connection operations fail."""
-
-    pass
-
-
 class SessionError(DiscordBotError):
     """Raised when guild session operations fail."""
-
-    pass
-
-
-class SessionConsistencyError(SessionError):
-    """Raised when session state becomes inconsistent (e.g., ID mismatch during recording)."""
 
     pass
 

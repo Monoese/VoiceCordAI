@@ -509,6 +509,34 @@ class VoiceCog(commands.Cog):
             payload.guild_id, payload.channel_id, set(payload.message_ids)
         )
 
+    async def _reconcile_sessions_after_gateway_event(self, event_name: str) -> None:
+        if not self._sessions:
+            return
+        for guild_id, session in list(self._sessions.items()):
+            if session.is_closed:
+                continue
+            try:
+                alive = await session.reconcile_after_gateway_reset()
+            except Exception:
+                logger.exception(
+                    "Gateway %s reconciliation failed in guild %s", event_name, guild_id
+                )
+                continue
+            if not alive and self._sessions.get(guild_id) is session:
+                self._request_end(
+                    guild_id,
+                    session,
+                    f"status message lost during gateway {event_name}",
+                )
+
+    @commands.Cog.listener()
+    async def on_ready(self) -> None:
+        await self._reconcile_sessions_after_gateway_event("ready")
+
+    @commands.Cog.listener()
+    async def on_resumed(self) -> None:
+        await self._reconcile_sessions_after_gateway_event("resumed")
+
     # --- Commands ---
 
     async def cog_command_error(
@@ -556,33 +584,38 @@ class VoiceCog(commands.Cog):
         """
         Delegates the 'set' command to an active GuildSession.
 
-        Runs under the guild's session lock so it can never race `disconnect`
-        into promoting a provider on a session that is being torn down.
+        Runs without holding the guild's cog session lock across candidate
+        staging (up to 30s) so `/disconnect` and fail-closed session ends never
+        stall behind a slow provider connect. Promotion checks `session.is_closed`
+        and epochs under `_action_lock` and tears down stale candidates in `finally`.
 
         Args:
             ctx: The command context.
             provider_name: The name of the AI provider to switch to.
         """
-        async with self._session_locks[ctx.guild.id]:
-            session = self._sessions.get(ctx.guild.id)
-            if not session:
-                await ctx.send(
-                    "The bot is not currently in a session. "
-                    f"Use `{Config.COMMAND_PREFIX}connect` first."
-                )
-                return
+        session = self._sessions.get(ctx.guild.id)
+        if not session or session.is_closed is True:
+            await ctx.send(
+                "The bot is not currently in a session. "
+                f"Use `{Config.COMMAND_PREFIX}connect` first."
+            )
+            return
 
-            try:
-                await session.set_provider(ctx, provider_name)
-            except StateTransitionError as e:
-                logger.critical(
-                    f"Caught unrecoverable state error in guild {ctx.guild.id} during set provider: {e}",
-                    exc_info=True,
-                )
-                await ctx.send(
-                    "An unexpected internal error occurred. The session will now terminate."
-                )
-                await self._end_session(ctx.guild.id, session, "state error during set")
+        try:
+            await session.set_provider(ctx, provider_name)
+        except StateTransitionError as e:
+            logger.critical(
+                f"Caught unrecoverable state error in guild {ctx.guild.id} during set provider: {e}",
+                exc_info=True,
+            )
+            await ctx.send(
+                "An unexpected internal error occurred. The session will now terminate."
+            )
+            async with self._session_locks[ctx.guild.id]:
+                if self._sessions.get(ctx.guild.id) is session:
+                    await self._end_session(
+                        ctx.guild.id, session, "state error during set"
+                    )
 
     @commands.command(name="disconnect")
     @commands.guild_only()
