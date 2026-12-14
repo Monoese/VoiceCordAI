@@ -75,3 +75,23 @@ async def test_audio_pipeline_integration(mock_guild: MagicMock):
 
     # Verify EOS marker is queued
     assert queue.get_nowait() is None
+
+
+@pytest.mark.asyncio
+async def test_handle_based_pipeline_ignores_late_audio_from_replaced_stream(
+    mock_guild: MagicMock,
+):
+    """A late chunk from a replaced response never reaches the next one."""
+    playback_manager = AudioPlaybackManager(mock_guild)
+    first = await playback_manager.start_new_audio_stream("turn", (24000, 1))
+    second = await playback_manager.start_new_audio_stream("turn", (24000, 1))
+
+    await playback_manager.add_audio_chunk(b"late-from-first", handle=first)
+    await playback_manager.add_audio_chunk(b"second", handle=second)
+    await playback_manager.end_audio_stream(handle=first)
+    await playback_manager.end_audio_stream(handle=second)
+
+    queue = playback_manager._stream_queues["turn"]
+    assert queue.get_nowait() == b"second"
+    assert queue.get_nowait() is None
+    assert queue.empty()
