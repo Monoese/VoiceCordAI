@@ -1,0 +1,304 @@
+"""Per-reader PCM routing. The router never runs DSP or waits for a consumer."""
+
+from __future__ import annotations
+
+import itertools
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+
+from discord.ext import voice_recv
+
+from src.audio.contracts import CaptureIdentity
+from src.audio.dave_adapter import PacketArrivals
+from src.bot.session.consent import ConsentGrant, ConsentRegistry
+from src.config.config import Config
+
+PREROLL_FRAMES = min(3000, Config.LIVE_PREROLL_MAX_MS) // 20
+
+
+@dataclass(frozen=True, slots=True)
+class IngressPacket:
+    user_id: int
+    ssrc: int
+    rtp_ts: int
+    seq: int
+    arrival_at: float
+    reader_epoch: int
+    pcm: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class PrerollFrame:
+    """One converted 24 kHz mono frame. serial is independent of RTP wrap."""
+
+    serial: int
+    ssrc: int
+    rtp_ts: int
+    arrival_at: float
+    pcm: bytes
+    filter_seed: bytes = b""
+
+
+class ScanQueue:
+    """Only the wake worker consumes pending. Keep its head until DSP commits."""
+
+    def __init__(self, grant: ConsentGrant, capacity: int):
+        self.grant = grant
+        self.pending: deque[tuple[int, IngressPacket]] = deque(maxlen=capacity)
+        self.preroll: deque[PrerollFrame] = deque(maxlen=PREROLL_FRAMES)
+        self.serial = 0
+        self.invalid_through = 0
+        self.last_pcm = b""
+        self.dropped = 0
+
+    def invalidate(self) -> None:
+        self.pending.clear()
+        self.preroll.clear()
+        self.last_pcm = b""
+        self.serial += 1  # Force a feature reset before the next frame.
+        self.invalid_through = self.serial
+
+    def history(self, after_seq: int) -> tuple[PrerollFrame, ...]:
+        cutoff = time.monotonic() - PREROLL_FRAMES * 0.020
+        return tuple(
+            frame
+            for frame in self.preroll
+            if frame.serial > after_seq and frame.arrival_at >= cutoff
+        )
+
+
+@dataclass(slots=True)
+class OwnerQueue:
+    grant: ConsentGrant
+    started_at: float
+    pending: deque[IngressPacket]
+    prefix: tuple[PrerollFrame | IngressPacket, ...]
+    muted: bool
+
+
+class VoiceIngress(voice_recv.AudioSink):
+    """Use a fresh sink per reader. Lock order is publication, then routing.
+
+    The routing lock only protects queue operations and the exact cut between
+    wake history and live input. write never acquires the publication lock.
+    """
+
+    _epochs = itertools.count(1)
+
+    def __init__(
+        self,
+        registry: ConsentRegistry,
+        reader_epoch: int | None = None,
+        *,
+        owner_capacity: int = 32,
+        scan_capacity: int = 24,
+    ):
+        super().__init__()
+        self.registry = registry
+        self.reader_epoch = next(self._epochs) if reader_epoch is None else reader_epoch
+        self.arrivals = PacketArrivals(self.reader_epoch)
+        self._owner_capacity = owner_capacity
+        self._scan_capacity = scan_capacity
+        self.routing_lock = threading.Lock()
+        self.scan_ready = threading.Event()
+        self._scans: dict[int, ScanQueue] = {}
+        self._owner: OwnerQueue | None = None
+        self._on_close: set[Callable[[], None]] = set()
+        self.closed = False
+        self._wake_enabled = True
+        if min(owner_capacity, scan_capacity) <= 0:
+            raise ValueError("Queue capacities must be positive")
+        registry.subscribe(self._revoke)
+
+    def wants_opus(self) -> bool:
+        return False
+
+    @property
+    def wake_enabled(self) -> bool:
+        return self._wake_enabled
+
+    @wake_enabled.setter
+    def wake_enabled(self, enabled: bool) -> None:
+        with self.registry.publication_lock, self.routing_lock:
+            self._wake_enabled = enabled
+            if not enabled:
+                for scan in self._scans.values():
+                    scan.invalidate()
+
+    def on_close(self, callback: Callable[[], None]) -> None:
+        with self.registry.publication_lock:
+            if self.closed:
+                raise RuntimeError("Reader is closed")
+            self._on_close.add(callback)
+
+    def remove_close_callback(self, callback: Callable[[], None]) -> None:
+        with self.registry.publication_lock:
+            self._on_close.discard(callback)
+
+    def _revoke(self, grant: ConsentGrant) -> None:
+        with self.routing_lock:
+            scan = self._scans.get(grant.user_id)
+            if scan and scan.grant is grant:
+                self._drop_scan(scan)
+            if self._owner and self._owner.grant is grant:
+                self._drop_owner()
+
+    def add_scan(self, grant: ConsentGrant) -> ScanQueue:
+        with self.routing_lock:
+            if (
+                self.closed
+                or self.registry.snapshot.grants.get(grant.user_id) is not grant
+            ):
+                raise ValueError("Inactive wake grant")
+            if grant.user_id in self._scans:
+                raise ValueError("Scan queue already has a consumer")
+            queue = ScanQueue(grant, self._scan_capacity)
+            self._scans[grant.user_id] = queue
+            return queue
+
+    def _drop_scan(self, queue: ScanQueue) -> None:
+        if self._scans.get(queue.grant.user_id) is queue:
+            del self._scans[queue.grant.user_id]
+        queue.invalidate()
+
+    def remove_scan(self, queue: ScanQueue) -> None:
+        with self.routing_lock:
+            self._drop_scan(queue)
+
+    def open_owner(
+        self,
+        identity: CaptureIdentity,
+        *,
+        after_seq: int | None = None,
+        muted: bool = False,
+    ) -> OwnerQueue:
+        """after_seq opts into wake audio strictly after the detection window.
+
+        Snapshot the in-flight raw tail along with committed pre-roll. The
+        worker remains the sole scan consumer. Subsequent packets go directly
+        to the owner queue even while inference is blocked.
+        """
+        with self.routing_lock:
+            grant = self.registry.snapshot.get(
+                identity.user_id, identity.consent_source
+            )
+            if (
+                self.closed
+                or identity.reader_epoch != self.reader_epoch
+                or grant is None
+                or grant.token != identity.grant_token
+                or grant.disclosure_epoch != identity.disclosure_epoch
+            ):
+                raise ValueError("Stale capture identity")
+            if self._owner is not None:
+                raise RuntimeError("Owner already active")
+            prefix: tuple[PrerollFrame | IngressPacket, ...] = ()
+            if after_seq is not None:
+                scan = self._scans.get(identity.user_id)
+                if (
+                    scan is None
+                    or scan.grant is not grant
+                    or not scan.invalid_through < after_seq <= scan.serial
+                ):
+                    raise ValueError("Invalid wake boundary")
+                history = list(scan.history(after_seq))
+                if history:
+                    # Preserve the FIR history across the converted/raw seam
+                    # without storing stereo input for the entire ring.
+                    history[-1] = replace(history[-1], filter_seed=scan.last_pcm)
+                cutoff = time.monotonic() - PREROLL_FRAMES * 0.020
+                tail = [
+                    packet
+                    for serial, packet in scan.pending
+                    if serial > after_seq and packet.arrival_at >= cutoff
+                ]
+                if PREROLL_FRAMES:
+                    prefix = tuple((history + tail)[-PREROLL_FRAMES:])
+            self._owner = OwnerQueue(
+                grant,
+                max(identity.captured_at, grant.granted_at),
+                deque(maxlen=self._owner_capacity),
+                prefix,
+                muted,
+            )
+            return self._owner
+
+    def _drop_owner(self) -> None:
+        if self._owner is not None:
+            self._owner.pending.clear()
+            self._owner.prefix = ()
+            self._owner = None
+
+    def close_owner(self, queue: OwnerQueue) -> None:
+        with self.routing_lock:
+            if self._owner is queue:
+                self._drop_owner()
+
+    def write(self, user, data: voice_recv.VoiceData) -> None:
+        if self.closed or (packet := getattr(data, "packet", None)) is None:
+            return
+        arrival = self.arrivals.take(packet)
+        uid = getattr(user, "id", None)
+        if (
+            arrival is None
+            or arrival.reader_epoch != self.reader_epoch
+            or uid is None
+            or arrival.user_id != uid
+            or len(data.pcm) != Config.DISCORD_CHUNK_SIZE
+        ):
+            return
+        at = arrival.arrival_at
+        with self.routing_lock:
+            snap = self.registry.snapshot
+            owner = self._owner
+            scan = self._scans.get(uid) if self.wake_enabled else None
+            send_owner = (
+                owner is not None
+                and not owner.muted
+                and owner.grant.user_id == uid
+                and at >= owner.started_at
+                and snap.get(uid, owner.grant.source) is owner.grant
+            )
+            send_scan = (
+                scan is not None
+                and at >= scan.grant.granted_at
+                and snap.grants.get(uid) is scan.grant
+            )
+            if not (send_owner or send_scan):
+                return
+            frame = IngressPacket(
+                uid,
+                packet.ssrc,
+                packet.timestamp,
+                packet.sequence,
+                at,
+                self.reader_epoch,
+                bytes(data.pcm),
+            )
+            if send_owner:
+                owner.pending.append(frame)
+            if send_scan:
+                scan.serial += 1
+                if len(scan.pending) == scan.pending.maxlen:
+                    scan.dropped += 1
+                scan.pending.append((scan.serial, frame))
+                self.scan_ready.set()
+
+    def cleanup(self) -> None:
+        with self.registry.publication_lock:
+            if self.closed:
+                return
+            with self.routing_lock:
+                self.closed = True
+                self._drop_owner()
+                for queue in tuple(self._scans.values()):
+                    self._drop_scan(queue)
+            self.arrivals.close()
+            self.registry.unsubscribe(self._revoke)
+            for callback in tuple(self._on_close):
+                callback()
+            self._on_close.clear()
+            self.scan_ready.set()

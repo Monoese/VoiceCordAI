@@ -1,0 +1,110 @@
+"""Consent must survive cross-thread snapshot reads and never reuse permission."""
+
+import threading
+import time
+from dataclasses import FrozenInstanceError
+
+import pytest
+
+from src.bot.session.consent import ConsentRegistry
+
+
+def test_monotonic_tokens_and_independent_ptt(monkeypatch):
+    registry = ConsentRegistry()
+    ticks = iter([1.0, 2.0, 3.0, 4.0, 5.0])
+    monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+    wake = registry.grant(1)
+    assert registry.grant(1) is wake
+    permit = registry.issue_ptt_permit(1)
+    assert registry.revoke_sync(1) is wake
+    assert registry.snapshot.permits[1] is permit
+    new = registry.grant(1)
+    second = registry.issue_ptt_permit(1)
+    assert registry.revoke_ptt_permit_sync(1) is second
+    assert registry.snapshot.grants[1] is new
+    registry.revoke_all_sync()
+    ptt_only = registry.issue_ptt_permit(2)
+    assert not registry.snapshot.grants
+    for i, grant in enumerate((wake, permit, new, second, ptt_only), start=1):
+        assert grant.token == i
+        assert grant.granted_at == float(i)
+    assert ptt_only.source == "ptt"
+    assert wake.source == "wake_word"
+
+
+def test_disclosure_epoch_atomically_replaces_both_maps():
+    registry = ConsentRegistry()
+    revoked = []
+    registry.subscribe(revoked.append)
+    for epoch, version in enumerate(
+        ("live.v1", "live_stored.v1", "live.v1", "turn.v1"), 1
+    ):
+        wake = registry.grant(9)
+        ptt = registry.issue_ptt_permit(9)
+        old = registry.snapshot
+        assert registry.advance_disclosure_epoch(version) == epoch
+        assert registry.snapshot.disclosure_version == version
+        assert not registry.snapshot.grants and not registry.snapshot.permits
+        assert revoked[-2:] == [wake, ptt]
+        assert old.get(9) is wake and old.get(9, "ptt") is ptt
+        assert wake.disclosure_epoch == ptt.disclosure_epoch == epoch - 1
+        assert (
+            wake.disclosure_version == ptt.disclosure_version == old.disclosure_version
+        )
+        assert ptt.token == 2 * epoch
+    with pytest.raises(ValueError):
+        registry.advance_disclosure_epoch("unknown")
+    assert registry.disclosure_epoch == 4
+
+
+def test_cow_old_snapshot_is_immutable_and_reader_never_waits_for_writer():
+    registry = ConsentRegistry()
+    original = registry.grant(1)
+    old = registry.snapshot
+    with pytest.raises(TypeError):
+        old.grants[1] = None
+    with pytest.raises(FrozenInstanceError):
+        original.token = 7
+
+    inside_revoke = threading.Event()
+    release = threading.Event()
+
+    def pause(_grant):
+        inside_revoke.set()
+        release.wait(3)
+
+    registry.subscribe(pause)
+    writer = threading.Thread(target=registry.revoke_sync, args=(1,))
+    writer.start()
+    try:
+        assert inside_revoke.wait(2)
+        assert registry.snapshot.get(1) is None
+        assert old.get(1) is original
+        assert writer.is_alive()
+    finally:
+        release.set()
+        writer.join(3)
+    assert registry.grant(1).token > original.token
+
+
+def test_concurrent_disclosure_snapshots_are_self_consistent():
+    registry = ConsentRegistry()
+    barrier = threading.Barrier(2)
+
+    def write():
+        barrier.wait()
+        for i in range(500):
+            registry.grant(4)
+            registry.issue_ptt_permit(4)
+            registry.advance_disclosure_epoch("live.v1" if i % 2 else "turn.v1")
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    barrier.wait()
+    while writer.is_alive():
+        snap = registry.snapshot
+        for grant in (*snap.grants.values(), *snap.permits.values()):
+            assert grant.disclosure_epoch == snap.disclosure_epoch
+            assert grant.disclosure_version == snap.disclosure_version
+    writer.join()
+    assert registry.disclosure_epoch == 500
