@@ -175,7 +175,11 @@ class BotState:
 
         old = self.current_state
         StateTransitionValidator.validate(old, snapshot.state)
-        if old == snapshot.state:
+        if (
+            old == snapshot.state
+            and self._snapshot.authority_user_id == snapshot.authority_user_id
+            and self._snapshot.authority_user_name == snapshot.authority_user_name
+        ):
             return False
         self._snapshot = snapshot
         await self._notify_listeners(StateChangedEvent(old, snapshot.state))

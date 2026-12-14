@@ -1092,7 +1092,7 @@ class GuildSession:
         added: bool,
         member: discord.Member | None = None,
     ) -> None:
-        if self._switching_provider:
+        if added and self._switching_provider:
             return
         if self._live_runtime is not None:
             if self._closed or self._control_lost:
@@ -1118,6 +1118,8 @@ class GuildSession:
             if self._closed:
                 return
             if added:
+                if self._switching_provider or self.ai_coordinator.is_live_mode is True:
+                    return
                 await self._start_recording_locked(
                     user_id, member, RecordingMethod.PushToTalk
                 )
