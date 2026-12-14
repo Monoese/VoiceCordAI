@@ -23,7 +23,7 @@ dependencies = [
     "websockets==17.4",
 
     # AI Service Providers
-    "openai==3.65.0",
+    "openai==3.66.0",
     "google-genai==3.7.0",
 
     # Wake Word & Voice Activity Detection
