@@ -958,6 +958,7 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
     # 5. B5 & NB1: Hangup during soft handoff cancels pending handoff (1 socket, STANDBY); active output between ticks rejects handoff.
     async with FakeLiveWSServer() as server:
         h = await make_harness(disclosure="live.v1", store=False, scope="user")
+        h.clock.now = time.monotonic()
         h.rt._provider = OpenAILiveProvider(h.output, LiveTestWindow(server).config)
         try:
             g_a = h.consent.grant(ALICE)
