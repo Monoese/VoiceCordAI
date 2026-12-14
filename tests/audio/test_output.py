@@ -800,3 +800,55 @@ def test_superseding_stream_freezes_previous_played_ms(ctrl, vc, loop):
     drive(loop, vc, 3)
     assert ctrl.get_played_ms("a") == 40
     assert ctrl.get_played_ms("b") == 60
+
+
+def test_b3_same_stream_enqueue_during_empty_read_preserves_next_drain(guild, vc, loop):
+    """B3 regression: enqueuing on the active handle while an empty read is mid-DSP must not lose the next drain."""
+    ctrl = OutputController(guild, loop=loop)
+    ctrl.start()
+    h = ctrl.begin("live-drain", (24000, 1), profile=OutputProfile.LIVE)
+    pcm_60ms = (np.ones(24000 * 60 // 1000, dtype=np.int16) * 2000).tobytes()
+    ctrl.enqueue(h, pcm_60ms)
+    loop.advance(0.1)
+    vc.pump(3)
+    assert ctrl.snapshot().queued_ms == 0
+
+    orig_gain = ctrl._source._gain_curve
+    injected = {"done": False}
+
+    def _hook_gain(*args, **kwargs):
+        if not injected["done"]:
+            injected["done"] = True
+            ctrl.enqueue(h, pcm_60ms)
+        return orig_gain(*args, **kwargs)
+
+    ctrl._source._gain_curve = _hook_gain  # type: ignore[method-assign]
+    vc.pump(1)  # Empty read sees concurrent enqueue before commit.
+    loop.run_pending()
+    vc.pump(4)  # Consume the second 60 ms + trailing empty read.
+    loop.advance(0.6)
+    assert ctrl.snapshot().state == "idle"
+    assert vc.calls == ["play", "pause"]
+    assert ctrl.get_played_ms("live-drain") == 120
+
+
+def test_nb2_reset_owner_vad_allows_first_barge_in_on_new_window(guild, vc, loop):
+    """NB2 regression: reset_owner_vad clears latched speaking state across window boundaries."""
+    ctrl = OutputController(guild, loop=loop)
+    ctrl.start()
+    ident1 = CaptureIdentity(1, 1, 1, 42, "wake_word", 1, 0, loop.time(), 0)
+    ctrl.on_owner_vad(OwnerVadChanged(ident1, True, loop.time()))
+    # Window ends without a falling VAD edge from the pump.
+    ctrl.reset_owner_vad()
+
+    h = ctrl.begin("live-2", (24000, 1), profile=OutputProfile.LIVE)
+    pcm_400ms = (np.ones(24000 * 400 // 1000, dtype=np.int16) * 2000).tobytes()
+    ctrl.enqueue(h, pcm_400ms)
+    loop.advance(0.1)
+    vc.pump(1)
+    assert ctrl.snapshot().state == "playing"
+
+    ident2 = CaptureIdentity(1, 1, 1, 42, "wake_word", 1, 0, loop.time(), 1)
+    ctrl.on_owner_vad(OwnerVadChanged(ident2, True, loop.time()))
+    loop.advance((Config.LIVE_BARGE_MIN_SPEECH_MS + 40) / 1000.0)
+    assert ctrl._ducked is True

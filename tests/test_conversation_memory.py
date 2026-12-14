@@ -439,3 +439,17 @@ def test_default_scope_follows_config(monkeypatch):
     assert ConversationMemory().scope == "channel"
     monkeypatch.setattr(Config, "LIVE_CONTEXT_SCOPE", "user")
     assert ConversationMemory().scope == "user"
+
+
+def test_b1_clear_user_returns_removed_keys_and_nb3_caps_initial_cjk_delta():
+    memory = ConversationMemory("channel")
+    key = memory.key_for(GUILD, user_id=ALICE, channel_id=CHANNEL)
+    _say(memory, key, "user", "你" * 50_000, 1.0)
+    entry = memory.entry(key)
+    assert entry is not None and entry.open_segment is not None
+    # NB3: oversized initial delta is capped immediately, not left unbounded until flush.
+    assert entry.open_segment.size <= 30_000
+    _settle(memory, key, token=7, user_id=ALICE)
+    removed = memory.clear_user(GUILD, ALICE)
+    assert removed == {key}
+    assert memory.clear_user(GUILD, ALICE) == set()

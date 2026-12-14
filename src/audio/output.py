@@ -354,7 +354,9 @@ class PcmOutputSource(discord.AudioSource):
             self._frames_read += 1
             self._fade_armed = False
             self._last_sample = pcm[-1].astype(np.float64)
-            if (audio_n == 0 or finished_now) and stream_empty and not self._drain_notified:
+            still_empty = stream is None or stream.queued_bytes == 0
+            finished_now = stream_eos and still_empty and not len(rest)
+            if (audio_n == 0 or finished_now) and still_empty and not self._drain_notified:
                 self._drain_notified = True
                 post = True
         self._carry = rest
@@ -1047,6 +1049,11 @@ class OutputController:
             self._source.set_gain(1.0, 0)
         self._ducked = False
         self._duck_at = None
+
+    def reset_owner_vad(self) -> None:
+        """Reset owner speaking latch and barge-in timers at a window boundary."""
+        self._owner_speaking = False
+        self._reset_barge()
 
     def on_owner_vad(self, event: OwnerVadChanged) -> None:
         if self._closed:

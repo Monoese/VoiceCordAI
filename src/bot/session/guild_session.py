@@ -707,7 +707,10 @@ class GuildSession:
             return
         rt.hangup("user_hangup")
         await rt.wait_idle()
-        await ctx.send("Live conversation window ended. Still listening in standby.")
+        if rt.state is LiveWindowState.STANDBY:
+            await ctx.send("Live conversation window ended. Still listening in standby.")
+        else:
+            await ctx.send("Closing the Live conversation window...")
 
     # --- Consent ---
 
