@@ -252,7 +252,7 @@ async def test_replacement_waits_for_new_socket_even_on_close_error(exit_mode):
                     await asyncio.Event().wait()
                 except asyncio.CancelledError:
                     if exit_mode == "error":
-                        raise OSError("close failed")
+                        raise OSError("close failed") from None
                     return
             replacing.set()
             await resume.wait()
@@ -1111,3 +1111,198 @@ async def test_merged_real_playback_prewarm_and_cue_protection(monkeypatch):
     session._stop_response_playback()
     session.voice_connection.stop_playback.assert_called_once()
     await session.cleanup()
+
+
+# --- Wave 1+2 diff-review regression tests (B1, B2, N1, N2, N3) ---
+
+
+@pytest.mark.asyncio
+async def test_reader_restart_replaces_closed_sink_and_reloads_detectors(monkeypatch):
+    """B1: voice_recv calls sink.cleanup() when AudioReader stops; A->None->A must install a fresh open sink."""
+    from src.audio.sinks import ManualControlSink
+
+    session = await live()
+    session.origin_channel_id = 7
+    old_sink = ManualControlSink(
+        bot_state=session.bot_state,
+        initial_consented_users=set(),
+        on_wake_word_detected=session.on_wake_word_detected,
+        on_vad_speech_end=session.on_vad_speech_end,
+    )
+    session._audio_sink = old_sink
+    monkeypatch.setattr("src.audio.sinks.Model", MagicMock(return_value=MagicMock()))
+    await session.bot_state.grant_consent(1)
+    await session._ensure_detector(1)
+    assert old_sink.has_user(1) is True
+
+    attached: list[object] = []
+
+    def fake_listen(sink, _cb):
+        attached.append(sink)
+        return True
+
+    session.voice_connection.start_listening = fake_listen
+
+    # Simulate voice_recv AudioReader._stop(): after() then sink.cleanup().
+    session._on_reader_stopped()
+    old_sink.cleanup()
+    await asyncio.gather(*list(session._background_tasks), return_exceptions=True)
+    assert old_sink._closed is True
+    assert session.reader_ok is False
+    assert session.bot_state.current_state == BotStateEnum.CONNECTION_ERROR
+
+    # discord.py voice reconnect emits A -> None -> A on the same client.
+    await session.handle_voice_connection_update(7, None)
+    await session.handle_voice_connection_update(None, 7)
+
+    assert session.reader_ok is True
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
+    assert session._audio_sink is not old_sink
+    assert session._audio_sink._closed is False
+    assert attached[-1] is session._audio_sink
+    assert session._audio_sink.has_user(1) is True
+
+    # PTT on the restarted sink actually captures audio.
+    await session.handle_pushtotalk_reaction(1, True)
+    assert session.bot_state.current_state == BotStateEnum.RECORDING
+    sid = session.bot_state.current_session_id
+    pkt = SimpleNamespace(pcm=b"\x01\x02" * 960)
+    session._audio_sink.write(SimpleNamespace(id=1, name="Alice"), pkt)
+    captured = session._audio_sink.stop_and_get_audio(sid)
+    assert len(captured) == len(pkt.pcm)
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_message(monkeypatch):
+    """B2 (X04 part 2): on_ready / on_resumed reconciles missed consent revokes and deleted status messages."""
+    from src.bot.cogs.voice_cog import VoiceCog
+
+    bot = MagicMock()
+    bot.user = SimpleNamespace(id=999)
+    cog = VoiceCog(bot, {})
+
+    session = await live()
+    cog._sessions[session.guild.id] = session
+    session.on_session_lost = lambda reason: cog._request_end(
+        session.guild.id, session, reason
+    )
+
+    await session.bot_state.grant_consent(1)
+    await session.bot_state.grant_consent(2)
+    session._resident_detectors.update({1, 2})
+
+    async def _users(ids):
+        for uid in ids:
+            yield SimpleNamespace(id=uid)
+
+    # User 2 removed 👂 while gateway was down; only user 1 and bot remain.
+    channel = SimpleNamespace(fetch_message=None)
+    fetched = SimpleNamespace(
+        id=42,
+        channel=channel,
+        reactions=[
+            SimpleNamespace(
+                emoji=Config.REACTION_GRANT_CONSENT,
+                users=lambda: _users([999, 1]),
+            ),
+            SimpleNamespace(
+                emoji=Config.REACTION_TRIGGER_PTT,
+                users=lambda: _users([999]),
+            ),
+        ],
+    )
+    channel.fetch_message = AsyncMock(return_value=fetched)
+    session.ui_manager.standby_message = SimpleNamespace(id=42, channel=channel)
+
+    await cog.on_ready()
+    assert session.bot_state.get_consented_user_ids() == {1}
+    assert 2 not in session._resident_detectors
+    assert session.guild.id in cog._sessions
+
+    # Now status message was deleted during outage -> NotFound fails closed and ends session.
+    channel.fetch_message = AsyncMock(
+        side_effect=discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "gone")
+    )
+    await cog.on_resumed()
+    if cog._cleanup_tasks:
+        await asyncio.gather(*tuple(cog._cleanup_tasks), return_exceptions=True)
+    assert session.is_closed is True
+    assert session.guild.id not in cog._sessions
+
+
+@pytest.mark.asyncio
+async def test_disconnect_does_not_wait_behind_slow_set_provider_staging():
+    """N2: /disconnect must complete immediately even while /set is staging a candidate off-lock."""
+    from src.bot.cogs.voice_cog import VoiceCog
+
+    old = MagicMock()
+    old.is_connected.return_value = True
+    old.disconnect = AsyncMock()
+    old.suppress_callbacks = MagicMock()
+    old.aclose = AsyncMock()
+
+    started, release = asyncio.Event(), asyncio.Event()
+    new = MagicMock()
+    new.is_connected.return_value = False
+    new.disconnect = AsyncMock()
+    new.suppress_callbacks = MagicMock()
+    new.aclose = AsyncMock()
+
+    async def slow_connect(**_kwargs):
+        started.set()
+        await release.wait()
+        new.is_connected.return_value = True
+        return True
+
+    new.connect = slow_connect
+    cog = VoiceCog(MagicMock(), {"gemini": (lambda **_: new, {})})
+    ctx = MagicMock()
+    ctx.guild.id = 123
+    ctx.guild.name = "G"
+    ctx.guild.voice_client = None
+    ctx.send = AsyncMock()
+
+    session = cog._get_or_create_session(ctx.guild)
+    session.voice_connection.is_connected = MagicMock(return_value=True)
+    session.ai_coordinator.active_ai_service_manager = old
+    await session.bot_state.set_active_ai_provider_name("openai")
+    await session.bot_state.set_state(BotStateEnum.STANDBY)
+
+    switch = asyncio.create_task(cog.set_provider_command.callback(cog, ctx, "gemini"))
+    await asyncio.wait_for(started.wait(), 1)
+
+    # Disconnect finishes BEFORE candidate staging even releases!
+    await asyncio.wait_for(cog.disconnect_command.callback(cog, ctx), 1)
+    assert session.is_closed is True
+    assert 123 not in cog._sessions
+
+    release.set()
+    await asyncio.wait_for(switch, 1)
+    new.disconnect.assert_awaited_once()
+
+
+def test_quality_conversion_chunked_float32_preserves_length_and_bounds_memory():
+    """N1: Long QUALITY conversions use bounded-memory float32 chunked resampling."""
+    import tracemalloc
+    import numpy as np
+    from src.audio.processing import DISCORD_FORMAT, OPENAI_FORMAT, QualityAudioProcessor
+
+    # 15 seconds of 48kHz stereo (triggers the >10s chunked path).
+    duration_s = 15
+    n_samples = 48000 * duration_s
+    t = np.arange(n_samples, dtype=np.float32) / 48000.0
+    mono = (16000.0 * np.sin(2.0 * np.pi * 1000.0 * t)).astype("<i2")
+    stereo = np.column_stack([mono, mono]).tobytes()
+
+    proc = QualityAudioProcessor()
+    tracemalloc.start()
+    try:
+        out = proc.convert_sync(stereo, DISCORD_FORMAT, OPENAI_FORMAT)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert len(out) == 24000 * duration_s * 2
+    # Must stay well below the old ~8x float64 blowup (<20 MiB vs >45 MiB for 15s).
+    assert peak < 25 * 1024 * 1024

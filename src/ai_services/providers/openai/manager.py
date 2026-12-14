@@ -328,5 +328,8 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
                 return False
 
     async def disconnect(self) -> None:
+        for task in tuple(self._controls):
+            task.cancel()
         await super().disconnect()
         await self._drain_controls()
+        await self._handle_socket_reset()

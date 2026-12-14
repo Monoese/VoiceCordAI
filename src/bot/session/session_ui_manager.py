@@ -203,6 +203,18 @@ class SessionUIManager:
         """Drops the reference to a status message that was deleted externally."""
         self.standby_message = None
 
+    async def fetch_status_message(self) -> Optional[discord.Message]:
+        """Re-fetches the live standby message from Discord for gateway reconciliation."""
+        message = self.standby_message
+        if message is None:
+            return None
+        channel = getattr(message, "channel", None)
+        if channel is None:
+            return None
+        fetched = await channel.fetch_message(message.id)
+        self.standby_message = fetched
+        return fetched
+
     async def restore_reactions(self) -> None:
         """Re-adds the bot's control reactions after they were cleared."""
         message = self.standby_message

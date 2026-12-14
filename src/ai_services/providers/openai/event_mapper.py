@@ -362,7 +362,7 @@ class OpenAIEventHandlerAdapter:
         response = _get_field(event, "response", None)
         response_id = _get_field(response, "id", None) if response is not None else None
         if not response_id:
-            logger.warning(f"response.created event missing response.id")
+            logger.warning("response.created event missing response.id")
             return
 
         if response_id in self._suppressed_response_ids:
@@ -413,8 +413,8 @@ class OpenAIEventHandlerAdapter:
 
         if not (base64_audio_chunk and item_id is not None and response_id is not None):
             logger.warning(
-                f"response.output_audio.delta event with missing fields "
-                f"(delta, item_id, or response_id)"
+                "response.output_audio.delta event with missing fields "
+                "(delta, item_id, or response_id)"
             )
             return
 
@@ -517,8 +517,8 @@ class OpenAIEventHandlerAdapter:
 
         if item_id is None or response_id is None:
             logger.warning(
-                f"response.output_audio.done event with missing fields "
-                f"(item_id or response_id)"
+                "response.output_audio.done event with missing fields "
+                "(item_id or response_id)"
             )
             return
 

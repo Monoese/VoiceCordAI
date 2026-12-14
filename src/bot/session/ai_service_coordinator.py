@@ -73,12 +73,6 @@ class AIServiceCoordinator:
 
         manager.suppress_callbacks()
         try:
-            await manager.cancel_ongoing_response()
-        except Exception:
-            logger.exception(
-                f"Error cancelling ongoing response for '{provider_label}' in guild {self.guild_id}"
-            )
-        try:
             await manager.disconnect()
             logger.info(
                 f"Disconnected from {provider_label} for guild {self.guild_id}."
