@@ -1,0 +1,58 @@
+[project]
+name = "voicecordai"
+version = "0.1.0"
+description = "Real-time Discord voice chat bot powered by OpenAI Realtime and Google Gemini Live"
+readme = "README.md"
+license = { file = "LICENSE.md" }
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    # Discord Bot Framework & Voice (exact DAVE-verified pins for Python 3.13)
+    "discord.py[voice]==2.7.1",
+    "discord-ext-voice-recv==0.5.2a179",
+    "davey==0.1.7",
+    "PyNaCl==1.5.0",
+
+    # Configuration & Environment
+    "python-dotenv==1.2.4",
+
+    # Audio Processing & Realtime Transport
+    "numpy==2.5.5",
+    "scipy==1.18.1",
+    "pydub==0.25.1",
+    "audioop-lts==0.2.2; python_version >= '3.13'",
+    "websockets==17.4",
+
+    # AI Service Providers
+    "openai==3.65.0",
+    "google-genai==3.7.0",
+
+    # Wake Word & Voice Activity Detection
+    # openwakeword 0.4.0 bundles ONNX feature extractor models and avoids tflite-runtime on Linux Python 3.13
+    # onnxruntime 1.32.0 supports Linux x86_64/aarch64 and macOS 14+ arm64
+    "openwakeword==0.4.0",
+    "onnxruntime==1.32.0",
+    "webrtcvad-wheels==2.0.14.post1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
+    "pytest-cov==7.1.0",
+    "ruff==0.17.6",
+    "pip-audit==2.10.1",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "RUF006", "ASYNC"]
+ignore = ["E501"]
