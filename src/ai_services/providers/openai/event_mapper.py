@@ -18,9 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from openai.types.realtime import (
-    RealtimeError,
     RealtimeServerEvent,
-    RealtimeSessionCreateRequest,
 )
 
 from src.audio.playback import AudioPlaybackManager
@@ -62,13 +60,6 @@ def _get_field(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
-def _serialize_event(event: Any) -> str:
-    """Best-effort serialization of a Realtime event for diagnostic logs."""
-    if hasattr(event, "model_dump_json"):
-        return event.model_dump_json(indent=2)
-    return str(event)
-
-
 class OpenAIEventHandlerAdapter:
     """
     Handles and processes GA events received from the OpenAI Realtime API.
@@ -83,6 +74,8 @@ class OpenAIEventHandlerAdapter:
         self.audio_playback_manager: AudioPlaybackManager = audio_playback_manager
         self.response_audio_format: tuple[int, int] = response_audio_format
 
+        self.owner_key: object = None
+        self.cancel_late: Callable[[str], None] | None = None
         self._active_response_id: str | None = None
         self._active_item_id: str | None = None
         self._active_content_index: int = 0
@@ -105,8 +98,8 @@ class OpenAIEventHandlerAdapter:
 
         self.EVENT_HANDLERS: dict[str, Callable[[RealtimeEvent], Awaitable[None]]] = {
             "error": self._handle_error,
-            "session.created": self._handle_session_created,
-            "session.updated": self._handle_session_updated,
+            "session.created": self._handle_noop_debug,
+            "session.updated": self._handle_noop_debug,
             "response.created": self._handle_response_created,
             "response.output_audio.delta": self._handle_response_output_audio_delta,
             "response.output_audio.done": self._handle_response_output_audio_done,
@@ -150,9 +143,14 @@ class OpenAIEventHandlerAdapter:
         self._suppressed_turn_ids.add(turn_id)
 
     def register_pending_turn(
-        self, turn_id: str, create_event_id: str | None = None
+        self,
+        turn_id: str,
+        create_event_id: str | None = None,
+        *,
+        owner_key: object = None,
     ) -> None:
         """Records a newly sent `response.create` turn with its correlation IDs."""
+        self.owner_key = owner_key
         self._pending_turn_id = turn_id
         self._pending_create_event_id = create_event_id
         self._response_in_flight = True
@@ -204,8 +202,11 @@ class OpenAIEventHandlerAdapter:
             return get_ms(stream_id)
         return None
 
-    async def cancel_active_response(self) -> CancelSnapshot:
+    def suppress_owner(self, owner_key: object = None) -> CancelSnapshot | None:
         """Suppresses active/in-flight generation, stops local playback, and returns truncate metadata."""
+        if owner_key is not None and self.owner_key != owner_key:
+            return None
+        self.owner_key = None
         had_in_flight = self.has_in_flight_response()
         response_id = self._active_response_id
         stream_id = self._active_response_stream_id or self._last_playback_stream_id
@@ -246,7 +247,9 @@ class OpenAIEventHandlerAdapter:
 
         played_ms: int | None = None
         if stream_id:
-            played_ms = await self._stop_stream_and_get_played_ms(stream_id)
+            get_ms = getattr(self.audio_playback_manager, "get_stream_played_ms", None)
+            if callable(get_ms):
+                played_ms = get_ms(stream_id)
 
         return CancelSnapshot(
             had_in_flight=had_in_flight,
@@ -257,6 +260,10 @@ class OpenAIEventHandlerAdapter:
             played_ms=played_ms,
             received_ms=self._bytes_to_ms(received_bytes),
         )
+
+    async def clear_snapshot(self, snapshot: CancelSnapshot) -> None:
+        if snapshot.stream_id:
+            await self._stop_stream_and_get_played_ms(snapshot.stream_id)
 
     async def reset_for_new_socket(self) -> None:
         """Clears per-socket response tracking and closes any orphaned playback stream."""
@@ -273,6 +280,7 @@ class OpenAIEventHandlerAdapter:
         self._pending_turn_id = None
         self._pending_create_event_id = None
         self._response_in_flight = False
+        self.owner_key = None
         self._unmatched_cancelled_without_metadata = False
         self._suppressed_response_order.clear()
         self._suppressed_response_ids.clear()
@@ -295,97 +303,35 @@ class OpenAIEventHandlerAdapter:
             if handler:
                 await handler(event)
             else:
-                logger.warning(
-                    f"No handler found for OpenAI event type: {event_type}. "
-                    f"Event data: {_serialize_event(event)}"
-                )
+                logger.debug("Unhandled OpenAI event type=%s", event_type)
         except Exception:
-            logger.exception(f"Error in handler for OpenAI event type {event_type}")
+            logger.error("Error handling OpenAI event type=%s", event_type)
 
     async def _handle_noop_debug(self, event: RealtimeEvent) -> None:
-        """Logs expected non-playback GA lifecycle events at debug level."""
-        logger.debug(f"OpenAI lifecycle event: {_get_field(event, 'type', None)}")
+        logger.debug("OpenAI lifecycle event type=%s", _get_field(event, "type"))
 
     async def _handle_error(self, event: RealtimeEvent) -> None:
-        """Handles GA `error` events from the OpenAI Realtime API."""
-        error_details = _get_field(event, "error", None)
-        if error_details is not None and (
-            isinstance(error_details, RealtimeError)
-            or _get_field(error_details, "message", None) is not None
-        ):
-            err_type = _get_field(error_details, "type", None)
-            err_code = _get_field(error_details, "code", None)
-            err_message = _get_field(error_details, "message", None)
-            err_param = _get_field(error_details, "param", None)
-            err_event_id = _get_field(error_details, "event_id", None)
-            if (
-                err_event_id is not None
-                and self._pending_create_event_id is not None
-                and err_event_id == self._pending_create_event_id
-            ):
-                self.clear_unstarted_response_request(self._pending_turn_id)
+        details = _get_field(event, "error")
+        code = _get_field(details, "code")
+        event_id = _get_field(details, "event_id")
+        if event_id and event_id == self._pending_create_event_id:
+            self.clear_unstarted_response_request(self._pending_turn_id)
+        log = logger.info if code in _BENIGN_ERROR_CODES else logger.error
+        log("OpenAI error code=%s event_id=%s", code, event_id)
+        if getattr(Config, "LOG_PROVIDER_CONTENT", False):
+            logger.debug("OpenAI error message=%s", _get_field(details, "message"))
 
-            if err_code in _BENIGN_ERROR_CODES:
-                logger.info(
-                    f"Expected OpenAI Realtime control notice: Code='{err_code}', "
-                    f"Message='{err_message}', EventID='{err_event_id}'"
-                )
-            else:
-                logger.error(
-                    f"OpenAI Realtime API Error: Type='{err_type}', Code='{err_code}', "
-                    f"Message='{err_message}', Param='{err_param}', EventID='{err_event_id}'"
-                )
-        else:
-            logger.error(
-                f"OpenAI Realtime API Error event received with unexpected structure: "
-                f"{_serialize_event(event)}"
-            )
-
-    async def _handle_session_created(self, event: RealtimeEvent) -> None:
-        """Handles GA `session.created` events."""
-        session_details = _get_field(event, "session", None)
-        if session_details is not None and (
-            isinstance(session_details, RealtimeSessionCreateRequest)
-            or _get_field(session_details, "type", None) is not None
-        ):
-            session_id = _get_field(session_details, "id", None)
-            session_type = _get_field(session_details, "type", None)
-            model = _get_field(session_details, "model", None)
-            logger.info(
-                f"OpenAI Session Created: Type='{session_type}', Model='{model}', ID='{session_id}'"
-            )
-        else:
-            logger.warning(
-                f"session.created event with unexpected structure: {_serialize_event(event)}"
-            )
-
-    async def _handle_session_updated(self, event: RealtimeEvent) -> None:
-        """Handles GA `session.updated` events."""
-        session_details = _get_field(event, "session", None)
-        if session_details is not None and (
-            isinstance(session_details, RealtimeSessionCreateRequest)
-            or _get_field(session_details, "type", None) is not None
-        ):
-            session_id = _get_field(session_details, "id", None)
-            session_type = _get_field(session_details, "type", None)
-            modalities = _get_field(session_details, "output_modalities", None)
-            logger.info(
-                f"OpenAI Session Updated: Type='{session_type}', "
-                f"OutputModalities={modalities}, ID='{session_id}'"
-            )
-        else:
-            logger.warning(
-                f"session.updated event with unexpected structure: {_serialize_event(event)}"
-            )
+    def _reject_late_response(self, response_id: str) -> None:
+        self._suppress_response_id(response_id)
+        if self.cancel_late:
+            self.cancel_late(response_id)
 
     async def _handle_response_created(self, event: RealtimeEvent) -> None:
         """Handles GA `response.created` events with client turn metadata correlation."""
         response = _get_field(event, "response", None)
         response_id = _get_field(response, "id", None) if response is not None else None
         if not response_id:
-            logger.warning(
-                f"response.created event missing response.id: {_serialize_event(event)}"
-            )
+            logger.warning(f"response.created event missing response.id")
             return
 
         if response_id in self._suppressed_response_ids:
@@ -401,7 +347,7 @@ class OpenAIEventHandlerAdapter:
 
         if turn_id is not None:
             if turn_id in self._suppressed_turn_ids:
-                self._suppress_response_id(response_id)
+                self._reject_late_response(response_id)
                 logger.info(
                     f"Suppressing response '{response_id}' matching cancelled turn '{turn_id}'."
                 )
@@ -411,12 +357,15 @@ class OpenAIEventHandlerAdapter:
                 self._pending_create_event_id = None
         elif self._unmatched_cancelled_without_metadata:
             self._unmatched_cancelled_without_metadata = False
-            self._suppress_response_id(response_id)
+            self._reject_late_response(response_id)
             logger.info(
                 f"Suppressing metadata-less response '{response_id}' due to prior cancellation."
             )
             return
 
+        if turn_id is None:
+            self._pending_turn_id = None
+            self._pending_create_event_id = None
         self._active_response_id = response_id
         self._response_in_flight = True
         logger.debug(f"OpenAI response created: response_id='{response_id}'")
@@ -434,7 +383,7 @@ class OpenAIEventHandlerAdapter:
         if not (base64_audio_chunk and item_id is not None and response_id is not None):
             logger.warning(
                 f"response.output_audio.delta event with missing fields "
-                f"(delta, item_id, or response_id): {_serialize_event(event)}"
+                f"(delta, item_id, or response_id)"
             )
             return
 
@@ -449,7 +398,7 @@ class OpenAIEventHandlerAdapter:
             and self._active_response_id != response_id
         ):
             self._unmatched_cancelled_without_metadata = False
-            self._suppress_response_id(response_id)
+            self._reject_late_response(response_id)
             logger.info(
                 f"Dropping stale audio delta for unassigned cancelled response '{response_id}'."
             )
@@ -464,10 +413,8 @@ class OpenAIEventHandlerAdapter:
 
         try:
             decoded_audio = await decode_base64_to_pcm_async(base64_audio_chunk)
-        except (ValueError, TypeError) as e:
-            logger.error(
-                f"Invalid base64 audio data for response '{response_id}': {e}"
-            )
+        except (ValueError, TypeError):
+            logger.error(f"Invalid base64 audio data for response '{response_id}'")
             return
         except Exception:
             logger.exception(f"Error decoding audio chunk for response '{response_id}'")
@@ -526,7 +473,7 @@ class OpenAIEventHandlerAdapter:
         if item_id is None or response_id is None:
             logger.warning(
                 f"response.output_audio.done event with missing fields "
-                f"(item_id or response_id): {_serialize_event(event)}"
+                f"(item_id or response_id)"
             )
             return
 
@@ -563,24 +510,7 @@ class OpenAIEventHandlerAdapter:
         status: str | None = (
             _get_field(response, "status", None) if response is not None else None
         )
-        status_details = (
-            _get_field(response, "status_details", None)
-            if response is not None
-            else None
-        )
-
-        if status == "failed":
-            logger.error(
-                f"OpenAI response '{response_id}' failed: status_details={status_details}"
-            )
-        elif status == "incomplete":
-            logger.warning(
-                f"OpenAI response '{response_id}' incomplete: status_details={status_details}"
-            )
-        else:
-            logger.info(
-                f"OpenAI response '{response_id}' finished with status='{status}'."
-            )
+        logger.debug("OpenAI response_id=%s status=%s", response_id, status)
 
         if status == "cancelled" and response_id:
             self._suppress_response_id(response_id)

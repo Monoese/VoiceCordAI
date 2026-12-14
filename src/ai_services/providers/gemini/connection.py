@@ -96,8 +96,25 @@ class GeminiRealtimeConnection(BaseConnectionHandler):
                                 TurnMessageEvent(message=message)
                             )
                             if getattr(message, "go_away", None) is not None:
-                                go_away_received = True
-                                break
+                                if not go_away_received:
+                                    self.request_planned_rotation()
+                                    go_away_received = True
+                                    # Finish the current SDK turn within the advertised
+                                    # grace period. Idle sockets rotate immediately.
+                                    remaining = getattr(
+                                        message.go_away, "time_left", None
+                                    )
+                                    try:
+                                        seconds = float(
+                                            str(remaining).removesuffix("s")
+                                        )
+                                    except ValueError:
+                                        seconds = 0.0
+                                    if not turn_id or not 0 < seconds < float("inf"):
+                                        break
+                                    setup_timeout.reschedule(
+                                        asyncio.get_running_loop().time() + seconds
+                                    )
 
                         if turn_id is not None:
                             await self._dispatch_event(TurnEndEvent(turn_id=turn_id))
@@ -113,6 +130,8 @@ class GeminiRealtimeConnection(BaseConnectionHandler):
                                 )
                             break
         except TimeoutError as exc:
+            if self._planned_rotation:
+                return
             raise AIConnectionError(
                 f"Timed out connecting to Gemini Live API after {self._setup_timeout:.1f}s."
             ) from exc

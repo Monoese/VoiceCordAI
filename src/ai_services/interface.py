@@ -157,45 +157,6 @@ class IRealtimeAIServiceManager(ABC):
         pass
 
     @abstractmethod
-    async def send_audio_chunk(self, audio_data: bytes) -> bool:
-        """
-        Sends a chunk of raw audio data to the AI service.
-
-        Implementations are responsible for any necessary encoding (e.g., to base64
-        for some services) or formatting (e.g., wrapping in a specific JSON structure
-        or Blob type) required by the underlying AI service API.
-
-        Args:
-            audio_data: Raw bytes of the audio data (e.g., PCM).
-
-        Returns:
-            True if the audio chunk was successfully sent or queued for sending,
-            False otherwise (e.g., if not connected, or an error occurred during sending).
-        """
-        pass
-
-    @abstractmethod
-    async def finalize_input_and_request_response(self) -> bool:
-        """
-        Signals to the AI service that all input for the current turn has been provided
-        and a response is now expected from the AI.
-
-        This is particularly relevant for turns involving a stream of audio chunks.
-        Implementations will map this to the specific mechanism of their AI service:
-        - For OpenAI: This would typically involve operations like 'commit_audio_buffer'
-          and then 'create_response'.
-        - For Gemini (if primarily audio was sent):
-            - If automatic Voice Activity Detection (VAD) is used by the service, this might
-              involve sending an `audio_stream_end=True` signal.
-            - If manual VAD is used, this might involve sending an `activity_end=True` signal.
-
-        Returns:
-            True if the signal was successfully sent and a response is anticipated,
-            False otherwise.
-        """
-        pass
-
-    @abstractmethod
     async def cancel_ongoing_response(self) -> bool:
         """
         Attempts to cancel any AI response that is currently being generated or streamed.
@@ -211,25 +172,18 @@ class IRealtimeAIServiceManager(ABC):
         """
         pass
 
+    @abstractmethod
     async def send_audio_turn(
-        self, audio_data: bytes, should_abort: ShouldAbort = None
+        self,
+        audio_data: bytes,
+        should_abort: ShouldAbort = None,
+        *,
+        owner_key: object = None,
     ) -> TurnSendResult:
-        """Sends a complete recorded audio turn and requests a response.
+        """Submit a whole turn on one socket, quarantining ambiguous writes."""
 
-        Providers should override this to serialize the full turn on a single
-        active socket/session so partial turns cannot span across reconnects,
-        and to poll `should_abort` before every wire write. A turn aborted
-        after partial input reached the server must quarantine that socket.
-        """
-        if should_abort is not None and should_abort():
-            return TurnSendResult.ABORTED
-        if not await self.send_audio_chunk(audio_data):
-            return TurnSendResult.FAILED
-        if should_abort is not None and should_abort():
-            return TurnSendResult.ABORTED
-        if not await self.finalize_input_and_request_response():
-            return TurnSendResult.FAILED
-        return TurnSendResult.SENT
+    def is_replacing_socket(self) -> bool:
+        return False
 
     def suppress_callbacks(self) -> None:
         """Suppresses stale lifecycle/audio callbacks when switching or shutting down."""

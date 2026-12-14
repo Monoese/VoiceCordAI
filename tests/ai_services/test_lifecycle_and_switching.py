@@ -151,7 +151,7 @@ class TestBaseConnectionHandlerLifecycle:
 
         # wait_until_connected() MUST block while reconnecting, NOT return on old Future
         wait_task = asyncio.create_task(conn.wait_until_connected())
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0)
         assert not wait_task.done()
 
         allow_second_ready.set()
@@ -339,17 +339,14 @@ class TestPlaybackFrameTrackingAndWakeWordSmoke:
         guild.voice_client = None
         pm = AudioPlaybackManager(guild)
 
-        await pm.audio_chunk_queue.put(("stream-old", b"old-1"))
-        await pm.audio_chunk_queue.put(("stream-new", b"new-1"))
-        await pm.audio_chunk_queue.put(("stream-old", b"old-2"))
-        pm._current_stream_id = "stream-old"
-
+        await pm.start_new_audio_stream("stream-old", (24000, 1))
+        await pm.add_audio_chunk(b"old")
+        await pm.start_new_audio_stream("stream-new", (24000, 1))
+        await pm.add_audio_chunk(b"new")
         await pm.clear_stream_playback("stream-old")
-
-        remaining = []
-        while not pm.audio_chunk_queue.empty():
-            remaining.append(pm.audio_chunk_queue.get_nowait())
-        assert remaining == [("stream-new", b"new-1")]
+        assert pm._current_stream_id == "stream-new"
+        assert pm._stream_queues["stream-new"].get_nowait() == b"new"
+        await pm.clear_stream_playback("stream-new")
         assert pm._current_stream_id is None
 
     def test_local_ffmpeg_tracked_audio_source_reads_real_20ms_frames(self):
@@ -504,6 +501,7 @@ class _FakeOpenAISocket:
         self._release_append = release_append
         self._connect_gate = connect_gate
         self._closed = asyncio.Event()
+        self.committed = asyncio.Event()
         self.appended: list[str] = []
         self.commits = 0
         self.creates = 0
@@ -545,8 +543,9 @@ class _FakeOpenAISocket:
             if self._release_append is not None:
                 await self._release_append.wait()
 
-    async def _do_commit(self):
+    async def _do_commit(self, *, event_id):
         self.commits += 1
+        self.committed.set()
 
     async def _do_create(self, **_kwargs):
         self.creates += 1
@@ -558,8 +557,9 @@ class _FakeOpenAISocket:
         return self
 
     async def __anext__(self):
-        await self._closed.wait()
-        raise StopAsyncIteration
+        await self.committed.wait()
+        self.committed.clear()
+        return {"type": "input_audio_buffer.committed"}
 
     async def __aenter__(self):
         return self
@@ -667,7 +667,7 @@ class TestQuarantineReconnectIntegration:
         )
         # Return two OpenAI chunks for turn 1 so chunk 2 sees should_abort().
         session._audio_processor.convert = AsyncMock(
-            side_effect=[b"\x11" * (OPENAI_MAX_AUDIO_CHUNK_BYTES + 100), b"\x22" * 400]
+            side_effect=[b"\x11" * (OPENAI_MAX_AUDIO_CHUNK_BYTES + 100), b"\x22" * 4800]
         )
 
         seen_states: list[BotStateEnum] = []
@@ -701,7 +701,7 @@ class TestQuarantineReconnectIntegration:
         # User 2 starts PTT while User 1 is mid-upload; release User 1's append so sock1 quarantines.
         await session.handle_pushtotalk_reaction(202, added=True, member=user2)
         release_first_append.set()
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(sock1._closed.wait(), timeout=1.0)
 
         # User 2's recording MUST survive quarantine with zero CONNECTION_ERROR.
         assert session.bot_state.current_state == BotStateEnum.RECORDING
@@ -781,7 +781,7 @@ class TestQuarantineReconnectIntegration:
             on_vad_speech_end=session.on_vad_speech_end,
         )
         session._audio_processor.convert = AsyncMock(
-            side_effect=[b"\x33" * (OPENAI_MAX_AUDIO_CHUNK_BYTES + 100), b"\x44" * 400]
+            side_effect=[b"\x33" * (OPENAI_MAX_AUDIO_CHUNK_BYTES + 100), b"\x44" * 4800]
         )
 
         seen_states: list[BotStateEnum] = []

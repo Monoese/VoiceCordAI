@@ -119,7 +119,14 @@ class BotState:
         return self._consent_tokens[user_id]
 
     async def revoke_consent(self, user_id: int) -> Optional[int]:
+        return self.revoke_consent_sync(user_id)
+
+    def revoke_consent_sync(self, user_id: int) -> Optional[int]:
+        """Invalidate a grant in the gateway callback before any lock wait."""
         return self._consent_tokens.pop(user_id, None)
+
+    def revoke_all_consent_sync(self) -> None:
+        self._consent_tokens.clear()
 
     def get_consent_token(self, user_id: int) -> Optional[int]:
         return self._consent_tokens.get(user_id)
