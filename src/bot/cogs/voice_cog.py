@@ -617,6 +617,19 @@ class VoiceCog(commands.Cog):
                         ctx.guild.id, session, "state error during set"
                     )
 
+    @commands.command(name="hangup")
+    @commands.guild_only()
+    async def hangup_command(self, ctx: commands.Context) -> None:
+        """Ends the current Live conversation window while staying in voice standby."""
+        session = self._sessions.get(ctx.guild.id)
+        if not session or session.is_closed is True:
+            await ctx.send(
+                "The bot is not currently in a session. "
+                f"Use `{Config.COMMAND_PREFIX}connect` first."
+            )
+            return
+        await session.hangup_live_window(ctx)
+
     @commands.command(name="disconnect")
     @commands.guild_only()
     async def disconnect_command(self, ctx: commands.Context) -> None:

@@ -17,10 +17,13 @@ from discord.ext import commands
 
 from src.ai_services.interface import (
     IRealtimeAIServiceManager,
+    LiveProvider,
     TurnSendResult,
     is_live_provider,
 )
-from src.audio.output import create_output_port
+from src.audio.ingress import VoiceIngress
+from src.audio.output import OutputController, create_output_port
+from src.audio.owner_pump import OwnerStreamPump
 from src.audio.playback import AudioPlaybackManager
 from src.audio.processing import (
     UnifiedAudioProcessor,
@@ -29,8 +32,17 @@ from src.audio.processing import (
     DISCORD_FORMAT,
 )
 from src.audio.sinks import ManualControlSink
+from src.audio.wakeword import WakeWordPool
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
+from src.bot.session.consent import ConsentRegistry
+from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.interaction_handler import InteractionHandler
+from src.bot.session.live_window import (
+    BusyNotice,
+    LiveWindowRuntime,
+    LiveWindowState,
+    LiveWindowStatus,
+)
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState, BotStateEnum, RecordingMethod
@@ -113,12 +125,19 @@ class GuildSession:
         self._control_tasks: set[asyncio.Task] = set()
         self.provider_epoch = 0
         self.voice_epoch = 0
+        self._reader_epoch = 0
         self.voice_ok = True
         self.reader_ok = True
         self.ai_ok = True
         self._active_grant_token: int | None = None
         self._background_tasks: Set[asyncio.Task] = set()
         self._audio_sink: Optional[ManualControlSink] = None
+        self._consent_registry = ConsentRegistry(disclosure_version="turn.v1")
+        self._conversation_memory = ConversationMemory(scope=Config.LIVE_CONTEXT_SCOPE)
+        self._live_ingress: Optional[VoiceIngress] = None
+        self._live_pump: Optional[OwnerStreamPump] = None
+        self._live_wake_pool: Optional[WakeWordPool] = None
+        self._live_runtime: Optional[LiveWindowRuntime] = None
         self._recording_timer: Optional[asyncio.Task] = None
         self._cleanup_task: asyncio.Task | None = None
         self.origin_channel_id: int | None = None
@@ -228,6 +247,7 @@ class GuildSession:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             for teardown in (
+                self._teardown_live_mode,
                 self.ui_manager.cleanup,
                 self.interaction_handler.cleanup,
                 self.ai_coordinator.shutdown,
@@ -323,6 +343,8 @@ class GuildSession:
                 f"Bot moved out of its session channel in guild {self.guild.id}; "
                 "ending the session."
             )
+            if self._live_runtime is not None:
+                self._live_runtime.on_channel_moved()
             self._fence_session_sync()
             async with self._action_lock:
                 self.voice_epoch += 1
@@ -341,8 +363,15 @@ class GuildSession:
             self.voice_ok = after_channel_id is not None
             if after_channel_id is None:
                 logger.warning(f"Voice connection lost for guild {self.guild.id}.")
+                if self._live_runtime is not None:
+                    self._live_runtime.on_voice_lost()
             elif not self.reader_ok:
-                restarted_reader = self._restart_reader_locked()
+                if self._live_runtime is not None:
+                    restarted_reader = self._start_live_capture_locked()
+                else:
+                    restarted_reader = self._restart_reader_locked()
+            elif self._live_runtime is not None and self._live_pump is None:
+                restarted_reader = self._start_live_capture_locked()
             await self._reconcile_locked()
         if restarted_reader and not self._closed:
             await asyncio.gather(
@@ -358,6 +387,9 @@ class GuildSession:
         if self._closed or self._control_lost:
             return
         self._control_lost = True
+        self._consent_registry.revoke_all_sync()
+        if self._live_runtime is not None:
+            self._live_runtime.on_disconnect()
         self._revoke_sync(all_turns=True)
         self._track_control(
             self.ai_coordinator.cancel_for_manager(
@@ -439,6 +471,211 @@ class GuildSession:
             return False
         return True
 
+    # --- Live conversation window mode ---
+
+    @staticmethod
+    def _target_disclosure_version(provider: object) -> str:
+        if not is_live_provider(provider):
+            return "turn.v1"
+        return "live_stored.v1" if Config.LIVE_STORE_SESSIONS else "live.v1"
+
+    async def _ensure_pcm_output_for_live(self) -> None:
+        """OpenAI Live requires the in-process PCM OutputController."""
+        if isinstance(self.audio_playback_manager, OutputController):
+            self.audio_playback_manager.start()
+            return
+        old = self.audio_playback_manager
+        new_output = create_output_port(self.guild, backend="pcm")
+        self.audio_playback_manager = new_output
+        self.voice_connection.audio_playback_manager = new_output
+        self.ai_coordinator.audio_playback_manager = new_output
+        new_output.start()
+        try:
+            await old.stop()
+        except Exception:
+            logger.warning(
+                "Error stopping legacy playback manager during Live switch in guild %s",
+                self.guild.id,
+            )
+
+    async def _on_live_status_change(self, status: LiveWindowStatus) -> None:
+        """Mirror LiveWindowRuntime state onto BotState and UI."""
+        self.ui_manager.live_status = status
+        async with self._action_lock:
+            if self._closed or self._control_lost:
+                return
+            current = self.bot_state.current_state
+            if current in (BotStateEnum.IDLE, BotStateEnum.CONNECTION_ERROR):
+                self.ui_manager.schedule_update()
+                return
+            target_map = {
+                LiveWindowState.STANDBY: BotStateEnum.STANDBY,
+                LiveWindowState.OPENING: BotStateEnum.LIVE_OPENING,
+                LiveWindowState.ACTIVE: BotStateEnum.LIVE_ACTIVE,
+                LiveWindowState.CLOSING: BotStateEnum.LIVE_CLOSING,
+                LiveWindowState.QUARANTINE_CLOSE: BotStateEnum.LIVE_CLOSING,
+            }
+            target = target_map[status.state]
+            try:
+                if target is BotStateEnum.STANDBY:
+                    if current is not BotStateEnum.STANDBY:
+                        await self.bot_state.set_state(BotStateEnum.STANDBY)
+                elif current is not target:
+                    await self.bot_state.set_live_state(
+                        target,
+                        user_id=status.owner_user_id,
+                        user_name=status.owner_user_name,
+                    )
+            except Exception:
+                logger.debug(
+                    "Skipped Live BotState sync %s -> %s in guild %s",
+                    current,
+                    target,
+                    self.guild.id,
+                )
+        self.ui_manager.schedule_update()
+
+    async def _on_live_busy(self, notice: BusyNotice) -> None:
+        owner_name = None
+        if notice.active_owner_user_id is not None:
+            member = self.guild.get_member(notice.active_owner_user_id)
+            owner_name = getattr(member, "display_name", None)
+        who = owner_name or "another user"
+        await self.send_notice(
+            f"A Live conversation window is currently active with {who}. "
+            f"Please wait or use `{Config.COMMAND_PREFIX}hangup`."
+        )
+
+    def _on_live_wake_detected(
+        self,
+        user_id: int,
+        grant_token: int,
+        disclosure_epoch: int,
+        detected_at: float,
+        serial: int,
+    ) -> None:
+        """Loop-thread callback from WakeWordPool for Live mode."""
+        if (
+            self._closed
+            or self._control_lost
+            or self._live_runtime is None
+            or disclosure_epoch != self._consent_registry.disclosure_epoch
+            or not self._in_voice_channel(user_id, None)
+        ):
+            return
+        member = self.guild.get_member(user_id)
+        name = getattr(member, "display_name", f"User {user_id}")
+        self._live_runtime.on_wake_word_detected(
+            user_id, grant_token, user_name=name, after_seq=serial
+        )
+
+    def _stop_live_capture_sync(self) -> None:
+        pump, self._live_pump = self._live_pump, None
+        pool, self._live_wake_pool = self._live_wake_pool, None
+        ingress, self._live_ingress = self._live_ingress, None
+        if pump is not None:
+            try:
+                pump.close()
+            except Exception:
+                logger.exception("Error closing OwnerStreamPump in guild %s", self.guild.id)
+        if pool is not None:
+            try:
+                pool.close()
+            except Exception:
+                logger.exception("Error closing WakeWordPool in guild %s", self.guild.id)
+        if ingress is not None:
+            try:
+                ingress.cleanup()
+            except Exception:
+                logger.exception("Error cleaning up VoiceIngress in guild %s", self.guild.id)
+        self._release_detector_slots()
+
+    def _start_live_capture_locked(self) -> bool:
+        """Create and attach VoiceIngress + WakeWordPool + OwnerStreamPump."""
+        rt = self._live_runtime
+        if rt is None:
+            return False
+        self._stop_live_capture_sync()
+        self._reader_epoch += 1
+        ingress = VoiceIngress(
+            self._consent_registry,
+            reader_epoch=self._reader_epoch,
+        )
+        wake_pool = WakeWordPool(ingress, on_detected=self._on_live_wake_detected)
+        target_rate = rt._provider.processing_audio_format[0]
+        pump = OwnerStreamPump(ingress, target_rate=target_rate)
+        pump.start()
+        try:
+            started = bool(
+                self.voice_connection.start_listening(ingress, self._on_reader_stopped)
+            )
+        except Exception:
+            logger.exception("Failed to start Live voice ingress in guild %s", self.guild.id)
+            started = False
+        if not started:
+            pump.close()
+            wake_pool.close()
+            ingress.cleanup()
+            self.reader_ok = False
+            return False
+        self._live_ingress = ingress
+        self._live_wake_pool = wake_pool
+        self._live_pump = pump
+        self.reader_ok = True
+        channel = self.voice_connection.current_channel()
+        rt.attach_capture(
+            pump,
+            guild_session_id=self.guild.id,
+            voice_epoch=self.voice_epoch,
+            reader_epoch=self._reader_epoch,
+            channel_id=getattr(channel, "id", None),
+        )
+        return True
+
+    async def _start_live_mode_locked(self, provider: LiveProvider) -> bool:
+        """Activate LiveWindowRuntime and decoupled Live audio capture."""
+        if self._audio_sink is not None:
+            try:
+                self._audio_sink.cleanup()
+            except Exception:
+                logger.exception("Error cleaning up Turn sink in guild %s", self.guild.id)
+            self._audio_sink = None
+        await self._ensure_pcm_output_for_live()
+        rt = LiveWindowRuntime(
+            guild_id=self.guild.id,
+            provider=provider,
+            output=self.audio_playback_manager,
+            consent=self._consent_registry,
+            memory=self._conversation_memory,
+            on_status_change=self._on_live_status_change,
+            on_busy=self._on_live_busy,
+        )
+        self._live_runtime = rt
+        if not self._start_live_capture_locked():
+            await self._teardown_live_mode()
+            return False
+        return True
+
+    async def _teardown_live_mode(self) -> None:
+        rt, self._live_runtime = self._live_runtime, None
+        self._stop_live_capture_sync()
+        self.ui_manager.live_status = None
+        if rt is not None:
+            await rt.shutdown()
+
+    async def hangup_live_window(self, ctx: commands.Context) -> None:
+        """End an active/opening Live conversation window while remaining in STANDBY."""
+        rt = self._live_runtime
+        if rt is None:
+            await ctx.send("Live mode is not active in this session.")
+            return
+        if rt.state is LiveWindowState.STANDBY:
+            await ctx.send("No active Live conversation window to hang up.")
+            return
+        rt.hangup("user_hangup")
+        await rt.wait_idle()
+        await ctx.send("Live conversation window ended. Still listening in standby.")
+
     # --- Consent ---
 
     def _track_control(self, task: asyncio.Task | None) -> None:
@@ -469,10 +706,12 @@ class GuildSession:
             users = self.bot_state.get_consented_user_ids()
             self._pending_grants.clear()
             self.bot_state.revoke_all_consent_sync()
+            self._consent_registry.revoke_all_sync()
         else:
             users = {user_id}
             self._pending_grants.pop(user_id, None)
             self.bot_state.revoke_consent_sync(user_id)
+            self._consent_registry.revoke_sync(user_id)
 
         def matches(sub: TurnSubmission) -> bool:
             return all_turns or (
@@ -523,6 +762,7 @@ class GuildSession:
                     return
                 del self._pending_grants[user_id]
                 await self.bot_state.grant_consent(user_id)
+                self._consent_registry.grant(user_id)
             else:
                 await self._abort_wake_recording_locked(user_id)
             self.ui_manager.schedule_update()
@@ -549,6 +789,14 @@ class GuildSession:
                     send_audio=False,
                     target_state=BotStateEnum.STANDBY,
                 )
+            if kind in (None, "ptt") and self._live_runtime is not None:
+                status = self._live_runtime.status
+                if (
+                    status.consent_source == "ptt"
+                    and status.owner_user_id is not None
+                ):
+                    self._live_runtime.on_ptt_removed(status.owner_user_id)
+                    self._consent_registry.revoke_ptt_permit_sync(status.owner_user_id)
             self.ui_manager.schedule_update()
         for user_id in users:
             await self._evict_detector(user_id)
@@ -578,9 +826,12 @@ class GuildSession:
             return False
         if self.ui_manager.standby_message is None:
             return True
+        msg_epoch = self.ui_manager.message_epoch
         try:
             message = await self.ui_manager.fetch_status_message()
         except (discord.NotFound, discord.Forbidden):
+            if self.ui_manager.message_epoch != msg_epoch:
+                return True
             await self.handle_status_message_deleted()
             return False
         except Exception:
@@ -640,6 +891,15 @@ class GuildSession:
                     send_audio=False,
                     target_state=BotStateEnum.STANDBY,
                 )
+            if self._live_runtime is not None:
+                status = self._live_runtime.status
+                if (
+                    status.consent_source == "ptt"
+                    and status.owner_user_id is not None
+                    and status.owner_user_id not in live_ptt
+                ):
+                    self._live_runtime.on_ptt_removed(status.owner_user_id)
+                    self._consent_registry.revoke_ptt_permit_sync(status.owner_user_id)
             if revoked:
                 self.ui_manager.schedule_update()
 
@@ -669,6 +929,33 @@ class GuildSession:
         Consent itself is cheap; detector residency is bounded per guild and
         globally, and models load off the event loop with bounded concurrency.
         """
+        if self._live_wake_pool is not None:
+            pool = self._live_wake_pool
+            grant = self._consent_registry.snapshot.grants.get(user_id)
+            if (
+                self._closed
+                or self._control_lost
+                or grant is None
+                or user_id in self._resident_detectors
+                or not self._in_voice_channel(user_id, None)
+            ):
+                return
+            per_guild, global_cap = self._detector_caps()
+            if (
+                len(self._resident_detectors) >= per_guild
+                or len(GuildSession._global_detectors) >= global_cap
+            ):
+                logger.warning(
+                    f"Wake-word detector budget reached in guild {self.guild.id}; "
+                    f"user {user_id} can still use push-to-talk."
+                )
+                return
+            self._resident_detectors.add(user_id)
+            GuildSession._global_detectors.add((self.guild.id, user_id))
+            if not pool.add_user(user_id, grant.token):
+                self._release_detector_slot(user_id)
+            return
+
         sink = self._audio_sink
         token = self.bot_state.get_consent_token(user_id)
         if (
@@ -728,6 +1015,12 @@ class GuildSession:
         )
 
     async def _evict_detector(self, user_id: int, sink: object = None) -> None:
+        if sink is None and self._live_wake_pool is not None:
+            try:
+                self._live_wake_pool.remove_user(user_id)
+            finally:
+                self._release_detector_slot(user_id)
+            return
         sink = sink or self._audio_sink
         try:
             if sink is not None:
@@ -769,6 +1062,25 @@ class GuildSession:
         added: bool,
         member: discord.Member | None = None,
     ) -> None:
+        if self._live_runtime is not None:
+            if self._closed or self._control_lost:
+                return
+            rt = self._live_runtime
+            if added:
+                if not self._in_voice_channel(user_id, member):
+                    return
+                self._consent_registry.issue_ptt_permit(user_id)
+                name = getattr(
+                    member or self.guild.get_member(user_id),
+                    "display_name",
+                    f"User {user_id}",
+                )
+                rt.on_ptt_added(user_id, user_name=name)
+            else:
+                rt.on_ptt_removed(user_id)
+                self._consent_registry.revoke_ptt_permit_sync(user_id)
+            return
+
         async with self._action_lock:
             if self._closed:
                 return
@@ -984,6 +1296,15 @@ class GuildSession:
                     send_audio=False,
                     target_state=BotStateEnum.STANDBY,
                 )
+            elif (
+                self._live_runtime is not None
+                and self._live_runtime.status.owner_user_id == member.id
+            ):
+                logger.info(
+                    f"User {member.id} left the voice channel during Live window; "
+                    "ending window."
+                )
+                self._live_runtime.hangup("voice_lost")
         if member.id in self._resident_detectors:
             await self._evict_detector(member.id)
 
@@ -1207,11 +1528,23 @@ class GuildSession:
             await ctx.send("Failed to connect to the voice channel.")
             return False
 
+        version = self._target_disclosure_version(
+            self.ai_coordinator.active_ai_service_manager
+        )
+        self.ui_manager.disclosure_version = version
+        if version != self._consent_registry.disclosure_version:
+            self._consent_registry.advance_disclosure_epoch(version)
+
         self._prewarm_cue()
         if not await self.ui_manager.create(ctx.channel):
             return False
 
-        if self._closed or not await self._initialize_sink():
+        if self.ai_coordinator.is_live_mode:
+            provider = self.ai_coordinator.active_ai_service_manager
+            if self._closed or not await self._start_live_mode_locked(provider):  # type: ignore[arg-type]
+                await ctx.send("Failed to start Live listening in the voice channel.")
+                return False
+        elif self._closed or not await self._initialize_sink():
             await ctx.send("Failed to start listening in the voice channel.")
             return False
         await self.bot_state.set_state(BotStateEnum.STANDBY)
@@ -1260,6 +1593,10 @@ class GuildSession:
             return
         dispose = candidate
         cancel_reason: str | None = None
+        new_version = self._target_disclosure_version(candidate)
+        disclosure_changed = False
+        was_live = False
+        had_capture = False
         try:
             async with self._action_lock:
                 if self._closed or self._control_lost:
@@ -1281,9 +1618,15 @@ class GuildSession:
                 if epochs != (self.provider_epoch, self.voice_epoch):
                     cancel_reason = "the session changed while connecting"
                     return
+                was_live = self._live_runtime is not None
+                had_capture = was_live or self._audio_sink is not None
+                disclosure_changed = new_version != self._consent_registry.disclosure_version
                 self.provider_epoch += 1
                 self._abort_turns_locked(lambda _: True)
                 self._last_sent_turn = None
+                if disclosure_changed:
+                    self._revoke_sync(all_turns=True)
+                    self._consent_registry.advance_disclosure_epoch(new_version)
                 dispose = await coord.promote_candidate_provider(
                     provider_name, candidate
                 )
@@ -1296,4 +1639,15 @@ class GuildSession:
             if not self._closed:
                 await ctx.send(f"Provider switch cancelled: {cancel_reason}.")
             return
+        if was_live:
+            await self._teardown_live_mode()
+        if is_live_provider(candidate) and had_capture:
+            await self._start_live_mode_locked(candidate)  # type: ignore[arg-type]
+        elif was_live and not is_live_provider(candidate):
+            await self._initialize_sink()
+        if disclosure_changed:
+            if self.ui_manager.standby_message is not None:
+                await self.ui_manager.rebuild_for_disclosure(new_version)
+            else:
+                self.ui_manager.disclosure_version = new_version
         await ctx.send(f"AI provider switched to '{provider_name.upper()}'.")

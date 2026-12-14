@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import math
+import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -94,7 +96,15 @@ class OpenAILiveWindowSession:
         self._reader: asyncio.Task[None] | None = None
         self._writer: asyncio.Task[None] | None = None
         self._settlement: asyncio.Task[WindowCloseResult] | None = None
-        self._audio: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
+        self._gate_lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._loop = None
+        self._audio: deque[bytes] = deque()
+        self._audio_max = 64
+        self._audio_ready = asyncio.Event()
         self._started = False
         self._gate_open = False
         self._quarantined = False
@@ -160,33 +170,69 @@ class OpenAILiveWindowSession:
                 raise AIConnectionError("Live session.start rejected")
             self._unknown(kind)
 
+    def _wake_writer_locked(self) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            if asyncio.get_running_loop() is loop:
+                self._audio_ready.set()
+                return
+        except RuntimeError:
+            pass
+        try:
+            loop.call_soon_threadsafe(self._audio_ready.set)
+        except RuntimeError:
+            pass
+
     def activate(self) -> None:
         if self._settlement is not None:
             return
-        self._gate_open = True
+        self._loop = asyncio.get_running_loop()
+        with self._gate_lock:
+            self._gate_open = True
         self._reader = asyncio.create_task(self._read())
         self._writer = asyncio.create_task(self._write())
 
     def push(self, pcm: bytes) -> bool:
-        if not self._gate_open or not self._started or self._settlement or self._audio.full():
-            return False
-        self._audio.put_nowait(pcm)
-        return True
+        with self._gate_lock:
+            if (
+                not self._gate_open
+                or not self._started
+                or self._settlement is not None
+                or len(self._audio) >= self._audio_max
+            ):
+                return False
+            self._audio.append(pcm)
+            self._wake_writer_locked()
+            return True
 
     def gate_close_sync(self, *, quarantine: bool = False) -> None:
-        self._gate_open = False
-        self._quarantined |= quarantine
-        while not self._audio.empty():
-            self._audio.get_nowait()
-        if self._output_handle is not None:
-            self._output.flush(self._output_handle)
+        with self._gate_lock:
+            self._gate_open = False
+            self._quarantined |= quarantine
+            self._audio.clear()
+            handle = self._output_handle
             self._output_handle = None
+            self._wake_writer_locked()
+        if handle is not None:
+            self._output.flush(handle)
 
     async def _write(self) -> None:
         assert self._conn is not None
         try:
-            while self._gate_open:
-                pcm = await self._audio.get()
+            while True:
+                pcm: bytes | None = None
+                with self._gate_lock:
+                    if not self._gate_open:
+                        return
+                    if self._audio:
+                        pcm = self._audio.popleft()
+                    else:
+                        self._audio_ready.clear()
+                if pcm is None:
+                    await self._audio_ready.wait()
+                    continue
                 if self._gate_open:
                     await self._conn.session.input_audio.append(
                         audio=base64.b64encode(pcm).decode()
@@ -275,21 +321,23 @@ class OpenAILiveWindowSession:
                     self._events(UsageUpdatedEvent(*self._epochs, seconds))
                     return
             case "session.output_audio.delta":
-                if not self._gate_open:
-                    return
                 delta = getattr(event, "delta", None)
                 if isinstance(delta, str) and delta:
                     try:
                         pcm = base64.b64decode(delta, validate=True)
                     except ValueError:
                         return self._unknown(kind)
-                    if self._output_handle is None:
-                        self._output_handle = self._output.begin(
-                            f"live-{self.window_epoch}-{self.socket_epoch}",
-                            self.response_audio_format,
-                            profile=OutputProfile.LIVE,
-                        )
-                    self._output.enqueue(self._output_handle, pcm)
+                    with self._gate_lock:
+                        if not self._gate_open:
+                            return
+                        if self._output_handle is None:
+                            self._output_handle = self._output.begin(
+                                f"live-{self.window_epoch}-{self.socket_epoch}",
+                                self.response_audio_format,
+                                profile=OutputProfile.LIVE,
+                            )
+                        handle = self._output_handle
+                    self._output.enqueue(handle, pcm)
                     return
             case "session.input_transcript.delta" | "session.output_transcript.delta":
                 delta = getattr(event, "delta", None)

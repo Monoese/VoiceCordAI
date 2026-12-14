@@ -288,6 +288,8 @@ class VoiceIngress(voice_recv.AudioSink):
                 self.scan_ready.set()
 
     def cleanup(self) -> None:
+        if not hasattr(self, "registry"):
+            return
         with self.registry.publication_lock:
             if self.closed:
                 return

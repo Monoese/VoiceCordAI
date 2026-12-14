@@ -9,6 +9,7 @@ from typing import Optional
 
 import discord
 
+from src.bot.session.live_window import LiveWindowStatus
 from src.config.config import Config
 from src.bot.state import BotState, BotStateEnum, StateEvent
 from src.utils.logger import get_logger
@@ -24,6 +25,9 @@ class SessionUIManager:
         self.guild_id = guild.id
         self.bot_state = bot_state
         self.standby_message: Optional[discord.Message] = None
+        self.disclosure_version: str = "turn.v1"
+        self.message_epoch: int = 0
+        self.live_status: Optional[LiveWindowStatus] = None
         self._dirty = asyncio.Event()
         self.on_control_lost: Callable[[], None] | None = None
         self.channel_id: int | None = None
@@ -67,10 +71,49 @@ class SessionUIManager:
             # Inside a code span: markdown cannot render, only a backtick escapes it.
             name = str(auth_user or self.bot_state.authority_user_id).replace("`", "ʼ")
             state_info = f"🔴 Recording {name}..."[:100]
+        elif state == BotStateEnum.LIVE_OPENING:
+            auth_user = self.bot_state.get_authority_user_name()
+            name = str(auth_user or self.bot_state.authority_user_id).replace("`", "ʼ")
+            state_info = f"🟡 Opening Live window for {name}..."[:100]
+        elif state == BotStateEnum.LIVE_ACTIVE:
+            auth_user = self.bot_state.get_authority_user_name()
+            name = str(auth_user or self.bot_state.authority_user_id).replace("`", "ʼ")
+            extra = ""
+            if self.live_status is not None:
+                parts = []
+                if self.live_status.usage_seconds is not None:
+                    parts.append(f"{int(self.live_status.usage_seconds)}s")
+                if self.live_status.pending_delegations:
+                    parts.append("searching...")
+                if parts:
+                    extra = f" ({', '.join(parts)})"
+            state_info = f"🟢 Live with {name}{extra}"[:100]
+        elif state == BotStateEnum.LIVE_CLOSING:
+            state_info = "🟠 Closing Live window..."
 
         # Dynamically get the wake word from the model filename
         model_filename = os.path.basename(Config.WAKE_WORD_MODEL_PATH)
         wake_word = model_filename.split("_")[0].capitalize()
+
+        disclosure_lines = ""
+        if self.disclosure_version == "live.v1":
+            disclosure_lines = (
+                f"- **Live Privacy (`live.v1`)**: Full-duplex audio streams to OpenAI while a window is open "
+                f"(auto-hangup after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s idle; OpenAI session audio storage is OFF). "
+                f"Use `{Config.COMMAND_PREFIX}hangup` to end early.\n"
+            )
+        elif self.disclosure_version == "live_stored.v1":
+            disclosure_lines = (
+                f"- **Live Privacy (`live_stored.v1`)**: Full-duplex audio streams to OpenAI while a window is open, "
+                f"and **OpenAI retains session audio & transcripts (~30 days, non-deletable via API)** for fork continuity. "
+                f"Use `{Config.COMMAND_PREFIX}hangup` to end early.\n"
+            )
+
+        stale_ptt_line = ""
+        if self.live_status is not None and self.live_status.stale_ptt_hint:
+            stale_ptt_line = (
+                f"- **Tip**: Window closed after idle; remove and re-add {Config.REACTION_TRIGGER_PTT} to start a new one.\n"
+            )
 
         return (
             f"**🎙️ Voice Chat Session**\n\n"
@@ -79,6 +122,8 @@ class SessionUIManager:
             f"- **Push-to-Talk**: React with {Config.REACTION_TRIGGER_PTT} to start/stop recording.\n"
             f"- **Wake Word**: Say '{wake_word}' to start recording.\n"
             f"- **Give Consent**: React with {Config.REACTION_GRANT_CONSENT} to grant/revoke consent.\n"
+            f"{disclosure_lines}"
+            f"{stale_ptt_line}"
             f"---\n"
             f"### Status\n"
             f"- **State**: `{state_info}`\n"
@@ -101,7 +146,7 @@ class SessionUIManager:
         shared_content = (
             f"---\n"
             f"### 🤖 AI Provider: `{self.bot_state.active_ai_provider_name.upper()}`\n"
-            f"Use `{Config.COMMAND_PREFIX}set <name>` (e.g., openai, gemini) to switch."
+            f"Use `{Config.COMMAND_PREFIX}set <name>` (e.g., openai, openai-live, gemini) to switch."
         )
 
         budget = 2000 - len(status_content) - len(shared_content) - 1
@@ -118,13 +163,14 @@ class SessionUIManager:
             await self._dirty.wait()
             self._dirty.clear()
             message = self.standby_message
+            epoch = self.message_epoch
             if message is None:
                 continue
             try:
                 await message.edit(content=self.get_message_content())
                 forbidden = False
             except (discord.Forbidden, discord.NotFound) as exc:
-                if message is not self.standby_message:
+                if message is not self.standby_message or epoch != self.message_epoch:
                     continue
                 if isinstance(exc, discord.Forbidden) and not forbidden:
                     forbidden = True
@@ -203,15 +249,38 @@ class SessionUIManager:
         """Drops the reference to a status message that was deleted externally."""
         self.standby_message = None
 
+    async def rebuild_for_disclosure(self, new_version: str) -> bool:
+        """Replace the status message when disclosure tier changes so prior reactions cannot carry over."""
+        old_message = self.standby_message
+        channel = getattr(old_message, "channel", None)
+        self.message_epoch += 1
+        self.disclosure_version = new_version
+        self.standby_message = None
+        if old_message is not None:
+            try:
+                await old_message.delete()
+            except discord.NotFound:
+                pass
+            except discord.DiscordException as e:
+                logger.warning(
+                    f"Failed to delete superseded standby message in guild {self.guild_id}: {e}"
+                )
+        if channel is None:
+            return True
+        return await self.create(channel)
+
     async def fetch_status_message(self) -> Optional[discord.Message]:
         """Re-fetches the live standby message from Discord for gateway reconciliation."""
         message = self.standby_message
+        epoch = self.message_epoch
         if message is None:
             return None
         channel = getattr(message, "channel", None)
         if channel is None:
             return None
         fetched = await channel.fetch_message(message.id)
+        if self.message_epoch != epoch:
+            return None
         self.standby_message = fetched
         return fetched
 

@@ -19,6 +19,10 @@ from src.ai_services.providers.gemini.config import GEMINI_SERVICE_CONFIG
 from src.ai_services.providers.gemini.manager import GeminiRealtimeManager
 from src.ai_services.providers.openai.config import OPENAI_SERVICE_CONFIG
 from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
+from src.ai_services.providers.openai_live import (
+    OpenAILiveProvider,
+    get_openai_live_service_config,
+)
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.voice_connection_manager import verify_opus_available
 from src.audio.dave_adapter import verify_dave_receive_environment
@@ -31,6 +35,7 @@ logger = get_logger(__name__)
 # Instead of instances, we create a factory registry.
 ai_service_factories: dict[str, tuple] = {
     "openai": (OpenAIRealtimeManager, OPENAI_SERVICE_CONFIG),
+    "openai-live": (OpenAILiveProvider, get_openai_live_service_config()),
     "gemini": (GeminiRealtimeManager, GEMINI_SERVICE_CONFIG),
 }
 
