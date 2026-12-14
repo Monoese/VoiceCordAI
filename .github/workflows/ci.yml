@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -15,36 +18,54 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10
         with:
-          python-version: '3.13'
+          version: "0.13.13"
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
-      - name: Install Python dependencies
-        run: |
-          pip install --no-deps --require-hashes -r requirements-linux-py313.lock
-          pip install -r requirements-dev.txt
+      - name: Install locked dependencies
+        run: uv sync --locked
 
-      - name: Lint (syntax errors, undefined names, and async/task safety)
-        run: ruff check --select E9,F63,F7,F82,RUF006,ASYNC .
+      - name: Lint (Ruff rules in pyproject.toml)
+        run: uv run --no-sync ruff check .
 
       - name: Run tests
-        run: pytest
+        run: uv run --no-sync pytest
 
-      - name: Offline startup, DAVE adapter, and wake-word model smoke check
+      - name: Audit runtime dependencies (pip-audit)
         run: |
-          python -c "
+          # PyNaCl 1.5.0 is pinned by discord.py==2.7.1 (<1.6) for DAVE compatibility;
+          # PYSEC-2026-1448 / PYSEC-2026-3002 (CVE-2025-69277, fixed in PyNaCl 1.6.2)
+          # affects crypto_core_ed25519_is_valid_point which Discord voice does not invoke.
+          # Re-evaluate when discord.py lifts its PyNaCl<1.6 constraint (review by 2027-03-31).
+          uv export --frozen --no-dev --format requirements-txt -o /tmp/prod-requirements.txt
+          uv run --no-sync pip-audit \
+            -r /tmp/prod-requirements.txt \
+            --no-deps \
+            --disable-pip \
+            --ignore-vuln PYSEC-2026-1448 \
+            --ignore-vuln PYSEC-2026-3002
+
+      - name: Offline startup, Opus, DAVE adapter, and wake-word model smoke check
+        run: |
+          uv run --no-sync python -c "
           import numpy as np
           from openwakeword.model import Model
           import main
           from src.audio.dave_adapter import verify_dave_receive_environment
           from src.audio.sinks import _build_wake_word_model_kwargs
+          from src.bot.session.voice_connection_manager import verify_opus_available
           from src.config.config import Config
 
           verify_dave_receive_environment()
+          verify_opus_available()
           assert Config.WAKE_WORD_MODEL_PATH.exists(), f'Missing {Config.WAKE_WORD_MODEL_PATH}'
           model = Model(**_build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH)))
           prediction = model.predict(np.zeros(Config.WAKE_WORD_CHUNK_SIZE // 2, dtype=np.int16))
@@ -60,7 +81,7 @@ jobs:
       - name: Build Docker image
         run: docker build -t voicecordai .
 
-      - name: Verify offline logging as the runtime user
+      - name: Verify runtime user logging, license notices, and image hygiene
         run: |
           docker run --rm --network none -e DISCORD_TOKEN=ci_smoke voicecordai python -c "
           import io
@@ -72,6 +93,12 @@ jobs:
           from src.utils.logger import configure_logging
 
           assert os.geteuid() == 10001
+          assert Path('/app/LICENSE.md').is_file()
+          assert Path('/app/THIRD_PARTY_NOTICES.md').is_file()
+          assert not Path('/app/.claude').exists()
+          assert not Path('/app/CLAUDE.md').exists()
+          assert not Path('/app/tests').exists()
+
           console = io.StringIO()
           markers = {name: uuid4().hex for name in ('src.smoke', 'discord.smoke')}
           with redirect_stderr(console):
@@ -88,3 +115,34 @@ jobs:
               assert contents.count(marker) == 1, name
               assert console.getvalue().count(marker) == 1, name
           "
+
+      - name: Verify graceful SIGTERM shutdown under docker stop
+        run: |
+          cid=$(docker run -d --network none -e DISCORD_TOKEN=ci_smoke voicecordai python -c "
+          import asyncio
+          import main
+          from unittest.mock import AsyncMock, MagicMock
+
+          bot = MagicMock()
+          bot.__aenter__ = AsyncMock(return_value=bot)
+          bot.__aexit__ = AsyncMock(return_value=False)
+          bot.add_cog = AsyncMock()
+          async def wait_forever(_token):
+              print('READY_FOR_SIGTERM', flush=True)
+              await asyncio.Event().wait()
+          bot.start = wait_forever
+          main.bot = bot
+          asyncio.run(main.main())
+          ")
+          trap "docker rm -f $cid >/dev/null 2>&1 || true" EXIT
+          for _ in $(seq 1 30); do
+            if docker logs "$cid" 2>&1 | grep -q READY_FOR_SIGTERM; then
+              break
+            fi
+            sleep 0.2
+          done
+          docker logs "$cid" 2>&1 | grep -q READY_FOR_SIGTERM
+          docker stop --time 5 "$cid"
+          code=$(docker inspect -f '{{.State.ExitCode}}' "$cid")
+          echo "Container exit code after SIGTERM: $code"
+          test "$code" -eq 0

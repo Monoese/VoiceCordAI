@@ -1,8 +1,19 @@
 version: 2
 updates:
-  # Keep CI actions current. Python dependencies are intentionally excluded:
-  # the Discord voice pins are tied to the DAVE adapter and must be upgraded by hand.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: monthly
+
+  # Keep non-voice Python dependencies current via uv (pyproject.toml + uv.lock).
+  # The four Discord voice / DAVE pins are excluded because they are tightly coupled
+  # to the in-repo DAVE receive adapter and must be upgraded and verified together.
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: monthly
+    ignore:
+      - dependency-name: "discord.py"
+      - dependency-name: "discord-ext-voice-recv"
+      - dependency-name: "davey"
+      - dependency-name: "PyNaCl"

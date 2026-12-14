@@ -1,8 +1,9 @@
-# Git
+# Git & CI
 .git
 .gitignore
+.github
 
-# Python
+# Python & virtual environments
 __pycache__
 *.py[cod]
 *$py.class
@@ -12,9 +13,12 @@ __pycache__
 venv
 ENV
 
-# IDE
+# IDE & local AI assistant files
 .idea
 .vscode
+.claude
+CLAUDE.md
+.aider*
 *.swp
 *.swo
 
@@ -24,14 +28,18 @@ ENV
 *.pem
 *.key
 
-# Testing and development
+# Testing, linting & development
 .pytest_cache
+.ruff_cache
+.mypy_cache
 .coverage
 htmlcov
 tests
 
-# Documentation
+# Documentation (keep license and third-party notices in the image)
 *.md
+!LICENSE.md
+!THIRD_PARTY_NOTICES.md
 docs
 
 # Logs
