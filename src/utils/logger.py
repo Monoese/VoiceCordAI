@@ -6,6 +6,17 @@ from logging.handlers import RotatingFileHandler
 from src.config.config import Config, parse_log_level
 
 
+# Libraries whose DEBUG output is noisy or can carry credentials/payloads.
+THIRD_PARTY_LOGGERS: tuple[str, ...] = (
+    "websockets",
+    "httpx",
+    "httpcore",
+    "openai",
+    "google_genai",
+    "discord.gateway",
+)
+
+
 def get_logger(name: str) -> logging.Logger:
     """Return a module logger that inherits the root configuration."""
     return logging.getLogger(name)
@@ -23,9 +34,31 @@ class _DebugFilter(logging.Filter):
         )
 
 
+def _clamp_third_party_loggers(root_level: int) -> None:
+    """Keep library loggers at INFO or above unless third-party DEBUG is opted in.
+
+    Records below the threshold are dropped before a LogRecord is even built;
+    `_DebugFilter` on each handler remains as defense in depth.
+    """
+    level = (
+        logging.NOTSET
+        if Config.LOG_THIRD_PARTY_DEBUG
+        else max(logging.INFO, root_level)
+    )
+    for name in THIRD_PARTY_LOGGERS:
+        logging.getLogger(name).setLevel(level)
+
+
 def configure_logging() -> None:
     """Set up console and optional rotating file output without replacing host handlers."""
     root = logging.getLogger()
+    try:
+        _configure_handlers(root)
+    finally:
+        _clamp_third_party_loggers(root.level)
+
+
+def _configure_handlers(root: logging.Logger) -> None:
     console_level = parse_log_level("LOG_CONSOLE_LEVEL", Config.LOG_CONSOLE_LEVEL)
     file_level = parse_log_level("LOG_LEVEL", Config.LOG_LEVEL)
     formatter = logging.Formatter(
