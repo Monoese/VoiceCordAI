@@ -4,6 +4,7 @@ UI Manager module for handling GuildSession UI components.
 
 import asyncio
 import os
+from collections.abc import Callable
 from typing import Optional
 
 import discord
@@ -23,7 +24,10 @@ class SessionUIManager:
         self.guild_id = guild.id
         self.bot_state = bot_state
         self.standby_message: Optional[discord.Message] = None
-        self._update_queue: asyncio.Queue[None] = asyncio.Queue()
+        self._dirty = asyncio.Event()
+        self.on_control_lost: Callable[[], None] | None = None
+        self.channel_id: int | None = None
+        self.parent_channel_id: int | None = None
         self._updater_task: Optional[asyncio.Task[None]] = None
         self.bot_state.subscribe_to_state_changes(self._on_state_change)
 
@@ -31,18 +35,24 @@ class SessionUIManager:
         """Callback for when bot state changes, which schedules a UI update."""
         self.schedule_update()
 
-    def _get_consented_user_list(self) -> str:
-        """Generates a formatted string of consented user names."""
-        user_ids = self.bot_state.get_consented_user_ids()
-        if not user_ids:
-            return "No one has consented yet."
+    @staticmethod
+    def _escape(name: str) -> str:
+        return discord.utils.escape_mentions(discord.utils.escape_markdown(name.replace("\n", " ")))
 
+    def _get_consented_user_list(self, budget: int) -> str:
+        users = sorted(self.bot_state.get_consented_user_ids())
+        if not users:
+            return "No one has consented yet."
         names = []
-        for user_id in user_ids:
+        for index, user_id in enumerate(users):
             member = self.guild.get_member(user_id)
-            names.append(
-                member.display_name if member else f"Unknown User (ID: {user_id})"
-            )
+            name = self._escape(member.display_name) if member else f"Unknown User (ID: {user_id})"
+            remaining = len(users) - index - 1
+            suffix = f", +{remaining} more" if remaining else ""
+            if len(", ".join([*names, name]) + suffix) > budget:
+                names.append(f"+{remaining + 1} more")
+                break
+            names.append(name)
         return ", ".join(names)
 
     def _get_status_content(self) -> str:
@@ -54,10 +64,9 @@ class SessionUIManager:
             state_info = "Listening for wake word or Push-to-Talk..."
         elif state == BotStateEnum.RECORDING:
             auth_user = self.bot_state.get_authority_user_name()
+            # Inside a code span: markdown cannot render, only a backtick escapes it.
             name = str(auth_user or self.bot_state.authority_user_id).replace("`", "ʼ")
-            state_info = f"🔴 Recording {name}..."
-
-        consented_users = self._get_consented_user_list()
+            state_info = f"🔴 Recording {name}..."[:100]
 
         # Dynamically get the wake word from the model filename
         model_filename = os.path.basename(Config.WAKE_WORD_MODEL_PATH)
@@ -73,7 +82,7 @@ class SessionUIManager:
             f"---\n"
             f"### Status\n"
             f"- **State**: `{state_info}`\n"
-            f"- **Consented Users for Wake Word**: {consented_users}"
+            f"- **Consented Users for Wake Word**: "
         )
 
     def get_message_content(self) -> str:
@@ -95,45 +104,37 @@ class SessionUIManager:
             f"Use `{Config.COMMAND_PREFIX}set <name>` (e.g., openai, gemini) to switch."
         )
 
-        return f"{status_content}\n{shared_content}"
-
-    async def _update_message(self) -> None:
-        """Update the standby message with the current state."""
-        if self.standby_message:
-            try:
-                await self.standby_message.edit(content=self.get_message_content())
-            except discord.DiscordException as e:
-                logger.error("Failed to update standby message: %s", e, exc_info=True)
-                # Re-raise to allow the updater loop to handle it.
-                raise
+        budget = 2000 - len(status_content) - len(shared_content) - 1
+        users = self._get_consented_user_list(budget)
+        return f"{status_content}{users}\n{shared_content}"[:2000]
 
     def schedule_update(self) -> None:
-        """Schedules a UI update by putting an item in the queue."""
-        self._update_queue.put_nowait(None)
+        self._dirty.set()
 
     async def _updater_loop(self) -> None:
-        """Background loop to process UI update requests from a queue."""
+        """Coalesce updates even when Discord is rate limiting an in-flight edit."""
+        forbidden = False
         while True:
+            await self._dirty.wait()
+            self._dirty.clear()
+            message = self.standby_message
+            if message is None:
+                continue
             try:
-                await self._update_queue.get()
-            except asyncio.CancelledError:
-                logger.info("UI updater task cancelled while waiting for queue.")
-                break
-
-            try:
-                await self._update_message()
-            except discord.DiscordException as e:
-                logger.warning(
-                    f"Failed to update standby message in background loop: {e}"
-                )
-            except Exception as e:
-                logger.error(
-                    "Unexpected error during UI update in background loop: %s",
-                    e,
-                    exc_info=True,
-                )
-            finally:
-                self._update_queue.task_done()
+                await message.edit(content=self.get_message_content())
+                forbidden = False
+            except (discord.Forbidden, discord.NotFound) as exc:
+                if message is not self.standby_message:
+                    continue
+                if isinstance(exc, discord.Forbidden) and not forbidden:
+                    forbidden = True
+                    self.schedule_update()
+                    continue
+                if self.on_control_lost:
+                    self.on_control_lost()
+                return
+            except Exception:
+                logger.warning("Status update failed in guild %s", self.guild_id)
 
     def start(self) -> None:
         """Start the background UI updater task if it is not already running."""
@@ -155,6 +156,8 @@ class SessionUIManager:
 
     async def create(self, channel: discord.TextChannel) -> bool:
         """Creates and sends the initial standby message."""
+        self.channel_id = channel.id
+        self.parent_channel_id = getattr(channel, "parent_id", None)
         try:
             self.standby_message = await channel.send(self.get_message_content())
             await self.standby_message.add_reaction(Config.REACTION_GRANT_CONSENT)

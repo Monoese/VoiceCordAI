@@ -40,6 +40,8 @@ class ConnectionHandler(Protocol):
 
     def suppress_callbacks(self) -> None: ...
 
+    def is_quarantine_reconnecting(self) -> bool: ...
+
 
 class BaseRealtimeManager(IRealtimeAIServiceManager):
     """
@@ -154,10 +156,7 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
             await self.disconnect()
             return False
         except Exception as e:
-            logger.error(
-                f"{manager_name}: An unexpected error occurred during connection: {e}",
-                exc_info=True,
-            )
+            logger.error("%s: Connection failed (%s)", manager_name, type(e).__name__)
             await self.disconnect()
             return False
 
@@ -193,6 +192,9 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
             self._connection_handler.suppress_callbacks()
         except AttributeError:
             return None
+
+    def is_replacing_socket(self) -> bool:
+        return self._connection_handler.is_quarantine_reconnecting()
 
     async def wait_for_quarantine_reconnect(self) -> bool:
         """Waits for a deliberate socket quarantine reconnect to become ready."""

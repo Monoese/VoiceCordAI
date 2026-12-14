@@ -14,12 +14,20 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
+from enum import Enum, auto
 from typing import Any
 
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+class AttemptExitReason(Enum):
+    SHUTDOWN = auto()
+    QUARANTINE_REPLACE = auto()
+    PLANNED_ROTATION = auto()
+    UNEXPECTED_LOSS = auto()
 
 
 def _consume_future_exception(fut: asyncio.Future[None]) -> None:
@@ -46,7 +54,8 @@ class BaseConnectionHandler(ABC):
         self._callbacks_suppressed: bool = False
         self._first_connect_future: asyncio.Future[None] | None = None
         self._attempt_task: asyncio.Task[None] | None = None
-        self._reconnect_requested: bool = False
+        self._reconnect_requested = False
+        self._planned_rotation = False
         self._quarantine_reconnecting: bool = False
         self._quarantine_done_event = asyncio.Event()
         self._quarantine_done_event.set()
@@ -93,8 +102,27 @@ class BaseConnectionHandler(ABC):
         attempt.cancel()
         return True
 
+    def request_planned_rotation(self) -> None:
+        """The provider is retiring this socket. Its receive loop will exit cleanly."""
+        self._planned_rotation = True
+        self._quarantine_reconnecting = True
+        self._quarantine_done_event.clear()
+        self._connected_event.clear()
+
+    def _exit_reason(self, cancelled: bool) -> AttemptExitReason:
+        parent = asyncio.current_task()
+        if self._shutdown_signal.is_set() or (parent and parent.cancelling()):
+            return AttemptExitReason.SHUTDOWN
+        if self._reconnect_requested:
+            return AttemptExitReason.QUARANTINE_REPLACE
+        if self._planned_rotation:
+            return AttemptExitReason.PLANNED_ROTATION
+        if cancelled:
+            return AttemptExitReason.SHUTDOWN
+        return AttemptExitReason.UNEXPECTED_LOSS
+
     def is_quarantine_reconnecting(self) -> bool:
-        """True while replacing a deliberately quarantined socket."""
+        """True during either deliberate socket replacement."""
         return self._quarantine_reconnecting and not self._shutdown_signal.is_set()
 
     async def wait_for_quarantine_reconnect(self) -> bool:
@@ -126,6 +154,7 @@ class BaseConnectionHandler(ABC):
             self._event_callback
             and not self._shutdown_signal.is_set()
             and not self._callbacks_suppressed
+            and not self._reconnect_requested
         ):
             await self._event_callback(event)
 
@@ -173,88 +202,53 @@ class BaseConnectionHandler(ABC):
             self._attempt_became_ready = False
             self._reconnect_requested = False
             attempt_error: Exception | None = None
-            reconnect_now = False
-            attempt = asyncio.create_task(self._connection_logic())
-            self._attempt_task = attempt
+            self._planned_rotation = False
+            cancelled = False
+            self._attempt_task = asyncio.create_task(self._connection_logic())
             try:
-                await attempt
-                logger.info(
-                    f"{class_name}: Event stream ended. Connection likely closed by server."
-                )
+                await self._attempt_task
             except asyncio.CancelledError:
-                current = asyncio.current_task()
-                if (
-                    self._reconnect_requested
-                    and attempt.cancelled()
-                    and current is not None
-                    and not current.cancelling()
-                ):
-                    logger.info(f"{class_name}: Socket quarantined; reconnecting.")
-                    reconnect_now = True
-                else:
-                    attempt.cancel()
-                    await asyncio.gather(attempt, return_exceptions=True)
-                    logger.info(f"{class_name}: Connection attempt cancelled.")
-                    raise
-            except AIConnectionError as e:
-                attempt_error = e
-                logger.exception(
-                    f"{class_name} AI connection error. Will attempt to reconnect."
-                )
-            except Exception as e:
-                attempt_error = e
-                logger.exception(
-                    f"{class_name} unexpected connection error. Will attempt to reconnect."
-                )
-            finally:
-                self._attempt_task = None
-                was_ready = self._attempt_became_ready
-                was_quarantine = self._quarantine_reconnecting
-                self._attempt_became_ready = False
-                self._connected_event.clear()
+                cancelled = True
+            except Exception as exc:
+                attempt_error = exc
 
-                if not reconnect_now:
-                    self._quarantine_reconnecting = False
-                    self._quarantine_done_event.set()
-
-                if (
-                    not reconnect_now
-                    and (was_ready or was_quarantine)
-                    and not self._shutdown_signal.is_set()
-                    and not self._callbacks_suppressed
-                    and self._on_disconnect_callback
-                ):
-                    try:
-                        await self._on_disconnect_callback()
-                    except Exception:
-                        logger.exception(
-                            f"{class_name}: Error in on_disconnect callback."
-                        )
-
-                if (
-                    not was_ready
-                    and self._first_connect_future
-                    and not self._first_connect_future.done()
-                ):
-                    if self._shutdown_signal.is_set():
-                        self._first_connect_future.set_exception(
-                            AIConnectionError(
-                                f"{class_name}: Shut down before connection became ready."
-                            )
-                        )
-                    else:
-                        err = attempt_error or AIConnectionError(
-                            f"{class_name}: Connection closed before becoming ready."
-                        )
-                        self._first_connect_future.set_exception(err)
-
-            if self._shutdown_signal.is_set():
-                logger.info(
-                    f"{class_name}: Shutdown signal detected. Halting reconnection attempts."
-                )
-                break
-            if reconnect_now:
+            # SDK cleanup may swallow cancellation or replace it with a close
+            # error. Intent takes precedence over how the context manager exited.
+            reason = self._exit_reason(cancelled)
+            self._attempt_task = None
+            self._connected_event.clear()
+            notify = self._attempt_became_ready or self._quarantine_reconnecting
+            self._attempt_became_ready = False
+            logger.info("%s socket exit: %s", class_name, reason.name)
+            if reason in (
+                AttemptExitReason.QUARANTINE_REPLACE,
+                AttemptExitReason.PLANNED_ROTATION,
+            ):
                 continue
+
+            self._quarantine_reconnecting = False
+            self._quarantine_done_event.set()
+            if reason is AttemptExitReason.SHUTDOWN:
+                if self._first_connect_future and not self._first_connect_future.done():
+                    self._first_connect_future.cancel()
+                raise asyncio.CancelledError
+
+            if self._first_connect_future and not self._first_connect_future.done():
+                self._first_connect_future.set_exception(
+                    attempt_error
+                    or AIConnectionError(
+                        f"{class_name}: Connection closed before becoming ready."
+                    )
+                )
+            if (
+                notify
+                and not self._callbacks_suppressed
+                and self._on_disconnect_callback
+            ):
+                try:
+                    await self._on_disconnect_callback()
+                except Exception:
+                    logger.error("%s: Disconnect callback failed.", class_name)
 
             logger.info(
                 f"Waiting {self._retry_delay:.1f} seconds before next connection attempt."

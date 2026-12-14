@@ -21,7 +21,6 @@ from src.ai_services.base_manager import BaseRealtimeManager
 from src.ai_services.interface import ShouldAbort, TurnSendResult
 from src.audio.playback import AudioPlaybackManager
 from src.audio.processing import encode_pcm_to_base64_async
-from src.exceptions import AIServiceError
 from src.utils.logger import get_logger
 
 from .config import (
@@ -32,7 +31,7 @@ from .config import (
     OPENAI_SESSION_SETUP_TIMEOUT,
 )
 from .connection import OpenAIRealtimeConnection
-from .event_mapper import OpenAIEventHandlerAdapter
+from .event_mapper import CancelSnapshot, OpenAIEventHandlerAdapter, _get_field
 
 logger = get_logger(__name__)
 
@@ -53,8 +52,10 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
 
         self._openai_client: AsyncOpenAI = AsyncOpenAI(api_key=self._api_key)
         self._turn_lock = asyncio.Lock()
-        self._input_buffer_dirty: bool = False
-        self._staged_input_conn: AsyncRealtimeConnection | None = None
+        self._commit: tuple[str, asyncio.Future[bool]] | None = None
+        self._writing_owner: object = None
+        self._controls: set[asyncio.Task[bool]] = set()
+        self._control_lock = asyncio.Lock()
 
         connection_timeout = float(self._service_config.get("connection_timeout", 30.0))
         configured_setup_timeout = float(
@@ -76,6 +77,7 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
                 response_audio_format=self.response_audio_format,
             )
         )
+        self._event_handler_adapter.cancel_late = self._cancel_late
         self._connection_handler_inst: OpenAIRealtimeConnection = (
             OpenAIRealtimeConnection(
                 client=self._openai_client,
@@ -92,12 +94,27 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
 
     @property
     def _event_callback(self) -> Callable[[Any], Awaitable[None]]:
-        return self._event_handler_adapter.dispatch_event
+        return self._dispatch
+
+    def _resolve_commit(self, accepted: bool) -> None:
+        if self._commit and not self._commit[1].done():
+            self._commit[1].set_result(accepted)
+
+    async def _dispatch(self, event: Any) -> None:
+        if self._commit:
+            kind = _get_field(event, "type")
+            if kind == "input_audio_buffer.committed":
+                self._resolve_commit(True)
+            elif (
+                kind == "error"
+                and _get_field(_get_field(event, "error"), "event_id")
+                == self._commit[0]
+            ):
+                self._resolve_commit(False)
+        await self._event_handler_adapter.dispatch_event(event)
 
     async def _handle_socket_reset(self) -> None:
-        """Clears per-socket buffer state and resets adapter playback/turn state."""
-        self._input_buffer_dirty = False
-        self._staged_input_conn = None
+        self._resolve_commit(False)
         await self._event_handler_adapter.reset_for_new_socket()
 
     async def _post_connect_hook(self) -> bool:
@@ -116,240 +133,117 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
             )
         return None
 
-    async def _clear_input_buffer(self, conn: AsyncRealtimeConnection) -> bool:
-        """Clears any uncommitted audio residue on `conn` if it is still active."""
-        if self._connection_handler.get_active_connection() is not conn:
-            self._input_buffer_dirty = False
-            self._staged_input_conn = None
-            return False
-
-        try:
-            await asyncio.wait_for(
-                conn.input_audio_buffer.clear(),
-                timeout=self._request_timeout,
-            )
-            self._input_buffer_dirty = False
-            self._staged_input_conn = None
-            logger.debug("Cleared OpenAI input_audio_buffer residue.")
-            return True
-        except TimeoutError:
-            logger.warning(
-                f"Timed out clearing OpenAI input_audio_buffer after {self._request_timeout:.1f}s."
-            )
-            return False
-        except Exception:
-            logger.exception("Error clearing OpenAI input_audio_buffer")
-            return False
-
-    async def _append_pcm_on_conn(
-        self,
-        conn: AsyncRealtimeConnection,
-        audio_data: bytes,
-        should_abort: Callable[[], bool] = _never_abort,
-    ) -> TurnSendResult:
-        """Sends sample-aligned base64 PCM chunks over a single pinned socket.
-
-        Returns ABORTED as soon as `should_abort()` turns true; the caller then
-        quarantines the socket if any chunk already reached it.
-        """
-        if not audio_data:
-            logger.warning("Cannot send empty audio chunk to OpenAI.")
-            return TurnSendResult.FAILED
-
-        appended_any = False
-        try:
-            for offset in range(0, len(audio_data), OPENAI_MAX_AUDIO_CHUNK_BYTES):
-                if should_abort():
-                    return TurnSendResult.ABORTED
-                if self._connection_handler.get_active_connection() is not conn:
-                    logger.warning(
-                        "Aborting OpenAI audio append: active socket changed mid-turn."
-                    )
-                    return TurnSendResult.FAILED
-                chunk = audio_data[offset : offset + OPENAI_MAX_AUDIO_CHUNK_BYTES]
-                audio_b64 = await encode_pcm_to_base64_async(chunk)
-                if should_abort():
-                    return TurnSendResult.ABORTED
-                await asyncio.wait_for(
-                    conn.input_audio_buffer.append(audio=audio_b64),
-                    timeout=self._request_timeout,
-                )
-                appended_any = True
-                self._input_buffer_dirty = True
-                self._staged_input_conn = conn
-            return TurnSendResult.SENT
-        except TimeoutError:
-            logger.error(
-                f"Timed out sending input_audio_buffer.append after {self._request_timeout:.1f}s."
-            )
-            if appended_any:
-                await self._clear_input_buffer(conn)
-            return TurnSendResult.FAILED
-        except AIServiceError:
-            logger.exception("AI service error sending input_audio_buffer.append")
-            if appended_any:
-                await self._clear_input_buffer(conn)
-            return TurnSendResult.FAILED
-        except Exception:
-            logger.exception("Unexpected error sending input_audio_buffer.append")
-            if appended_any:
-                await self._clear_input_buffer(conn)
-            return TurnSendResult.FAILED
-
-    async def _finalize_on_conn(
-        self,
-        conn: AsyncRealtimeConnection,
-        should_abort: Callable[[], bool] = _never_abort,
-    ) -> TurnSendResult:
-        """Commits audio and requests an audio reply with turn correlation metadata.
-
-        ABORTED here always means revoked input is staged or committed on
-        `conn`, so the caller must quarantine the socket.
-        """
-        if should_abort():
-            return TurnSendResult.ABORTED
-        if self._connection_handler.get_active_connection() is not conn:
-            logger.warning(
-                "Aborting OpenAI finalize: active socket changed before commit."
-            )
-            return TurnSendResult.FAILED
-
-        turn_id: str | None = None
-        committed = False
-        try:
-            await asyncio.wait_for(
-                conn.input_audio_buffer.commit(),
-                timeout=self._request_timeout,
-            )
-            committed = True
-            self._input_buffer_dirty = False
-            self._staged_input_conn = None
-
-            if should_abort():
-                return TurnSendResult.ABORTED
-            if self._connection_handler.get_active_connection() is not conn:
-                logger.warning(
-                    "Aborting OpenAI response.create: active socket changed after commit."
-                )
-                return TurnSendResult.FAILED
-
-            base_response_data = self._service_config.get(
-                "response_creation_data", OPENAI_SERVICE_RESPONSE_CREATION_DATA
-            )
-            turn_id = uuid.uuid4().hex
-            create_event_id = f"resp-create-{turn_id}"
-            merged_metadata = dict(base_response_data.get("metadata") or {})
-            merged_metadata["voicecord_turn_id"] = turn_id
-            response_payload = {**base_response_data, "metadata": merged_metadata}
-
-            self._event_handler_adapter.register_pending_turn(turn_id, create_event_id)
-            await asyncio.wait_for(
-                conn.response.create(
-                    response=response_payload,
-                    event_id=create_event_id,
-                ),
-                timeout=self._request_timeout,
-            )
-            logger.info(
-                f"Sent commit + response.create (turn_id={turn_id}, data={base_response_data})"
-            )
-            return TurnSendResult.SENT
-        except TimeoutError:
-            if turn_id is not None:
-                self._event_handler_adapter.clear_unstarted_response_request(turn_id)
-            if not committed and self._input_buffer_dirty:
-                await self._clear_input_buffer(conn)
-            logger.error(
-                f"Timed out finalizing OpenAI input/response after {self._request_timeout:.1f}s."
-            )
-            return TurnSendResult.FAILED
-        except Exception:
-            if turn_id is not None:
-                self._event_handler_adapter.clear_unstarted_response_request(turn_id)
-            if not committed and self._input_buffer_dirty:
-                await self._clear_input_buffer(conn)
-            logger.exception("Error in finalize_input_and_request_response")
-            return TurnSendResult.FAILED
-
     async def send_audio_turn(
-        self, audio_data: bytes, should_abort: ShouldAbort = None
+        self,
+        audio_data: bytes,
+        should_abort: ShouldAbort = None,
+        *,
+        owner_key: object = None,
     ) -> TurnSendResult:
-        """Atomically clears residue if needed, then runs `append` -> `commit` -> `response.create` on one socket.
-
-        `should_abort` is polled before the lock, after it, after each base64
-        encode and before every wire write. An abort before any audio reaches
-        the socket leaves it healthy; an abort after partial input quarantines
-        the socket (forced reconnect) so revoked audio is never committed or
-        answered.
-        """
+        """Serialize turns. A commit acknowledgement has no client correlation ID."""
         aborted = should_abort or _never_abort
         if aborted():
             return TurnSendResult.ABORTED
-        if not self.is_connected():
-            await self.wait_for_quarantine_reconnect()
-            if aborted():
-                return TurnSendResult.ABORTED
-        quarantine: AsyncRealtimeConnection | None = None
+        if not audio_data:
+            return TurnSendResult.FAILED
         async with self._turn_lock:
+            await self._drain_controls()
+            if not self.is_connected():
+                await self.wait_for_quarantine_reconnect()
             if aborted():
                 return TurnSendResult.ABORTED
             conn = await self._get_active_conn()
-            if not conn and await self.wait_for_quarantine_reconnect():
+            if conn is None:
+                return TurnSendResult.FAILED
+            self._writing_owner = owner_key
+            try:
+                return await self._write_turn(conn, audio_data, aborted, owner_key)
+            finally:
+                self._writing_owner = None
+
+    async def _write_turn(self, conn, audio, aborted, owner_key) -> TurnSendResult:
+        turn_id = uuid.uuid4().hex
+        started = sent = registered = False
+        adapter = self._event_handler_adapter
+
+        def current() -> bool:
+            return (
+                self.is_connected()
+                and self._connection_handler.get_active_connection() is conn
+            )
+
+        try:
+            for offset in range(0, len(audio), OPENAI_MAX_AUDIO_CHUNK_BYTES):
                 if aborted():
                     return TurnSendResult.ABORTED
-                conn = await self._get_active_conn()
-            if not conn:
-                logger.error("Cannot send audio turn: Not connected.")
-                return TurnSendResult.FAILED
-            if self._input_buffer_dirty and not await self._clear_input_buffer(conn):
-                logger.error(
-                    "Aborting OpenAI audio turn: failed to clear prior input buffer residue."
+                data = await encode_pcm_to_base64_async(
+                    audio[offset : offset + OPENAI_MAX_AUDIO_CHUNK_BYTES]
                 )
+                if not started:
+                    await self._drain_controls()
+                if aborted():
+                    return TurnSendResult.ABORTED
+                if not current():
+                    return TurnSendResult.FAILED
+                # A failed first write may already have reached the server.
+                started = True
+                async with asyncio.timeout(self._request_timeout):
+                    await conn.input_audio_buffer.append(audio=data)
+
+            if aborted():
+                return TurnSendResult.ABORTED
+            if not current():
                 return TurnSendResult.FAILED
-            result = await self._append_pcm_on_conn(conn, audio_data, aborted)
-            if result is TurnSendResult.ABORTED:
-                if self._input_buffer_dirty:
-                    quarantine = conn
-            elif result is TurnSendResult.SENT:
-                result = await self._finalize_on_conn(conn, aborted)
-                if result is TurnSendResult.ABORTED:
-                    quarantine = conn
-            if quarantine is not None:
-                self._quarantine_socket(quarantine)
-        return result
+            commit_id = f"commit-{turn_id}"
+            waiter = asyncio.get_running_loop().create_future()
+            self._commit = commit_id, waiter
+            try:
+                async with asyncio.timeout(self._request_timeout):
+                    await conn.input_audio_buffer.commit(event_id=commit_id)
+                    if aborted():
+                        return TurnSendResult.ABORTED
+                    if not current():
+                        return TurnSendResult.FAILED
+                    accepted = await waiter
+            finally:
+                waiter.cancel()
+                self._commit = None
+            if aborted():
+                return TurnSendResult.ABORTED
+            if not accepted or not current():
+                return TurnSendResult.FAILED
 
-    def _quarantine_socket(self, conn: AsyncRealtimeConnection) -> None:
-        """Forces a reconnect so partially submitted input on `conn` is discarded."""
-        logger.warning("OpenAI audio turn aborted after partial upload; resetting socket.")
-        self._input_buffer_dirty = False
-        self._staged_input_conn = None
-        if self._connection_handler.get_active_connection() is conn:
-            self._connection_handler.request_reconnect()
-
-    async def send_audio_chunk(self, audio_data: bytes) -> bool:
-        """Sends raw 24 kHz mono PCM audio to OpenAI via `input_audio_buffer.append`."""
-        async with self._turn_lock:
-            conn = await self._get_active_conn()
-            if not conn:
-                logger.error("Cannot send audio chunk: Not connected.")
-                return False
-            return bool(await self._append_pcm_on_conn(conn, audio_data))
-
-    async def finalize_input_and_request_response(self) -> bool:
-        """Commits the buffered audio and requests an audio response on the same socket."""
-        async with self._turn_lock:
-            conn = await self._get_active_conn()
-            if not conn:
-                logger.error("Cannot finalize input and request response: Not connected.")
-                return False
-            if self._staged_input_conn is not None and self._staged_input_conn is not conn:
-                logger.warning(
-                    "Aborting OpenAI finalize: socket changed after staged audio append."
+            base = self._service_config.get(
+                "response_creation_data", OPENAI_SERVICE_RESPONSE_CREATION_DATA
+            )
+            metadata = {**(base.get("metadata") or {}), "voicecord_turn_id": turn_id}
+            event_id = f"resp-create-{turn_id}"
+            adapter.register_pending_turn(turn_id, event_id, owner_key=owner_key)
+            registered = True
+            async with asyncio.timeout(self._request_timeout):
+                await conn.response.create(
+                    response={**base, "metadata": metadata}, event_id=event_id
                 )
-                self._staged_input_conn = None
-                self._input_buffer_dirty = False
-                return False
-            return bool(await self._finalize_on_conn(conn))
+            if aborted():
+                return TurnSendResult.ABORTED
+            if not current():
+                return TurnSendResult.FAILED
+            sent = True
+            return TurnSendResult.SENT
+        except Exception as exc:
+            logger.error("OpenAI turn_id=%s failed (%s)", turn_id, type(exc).__name__)
+            return TurnSendResult.FAILED
+        finally:
+            if (
+                started
+                and not sent
+                and self._connection_handler.get_active_connection() is conn
+            ):
+                if registered:
+                    snapshot = adapter.suppress_owner(owner_key)
+                    if snapshot and snapshot.stream_id:
+                        self._queue_control(conn, snapshot)
+                self._connection_handler.request_reconnect()
 
     async def aclose(self) -> None:
         """Closes the underlying AsyncOpenAI HTTP client after final teardown."""
@@ -361,85 +255,78 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
         except Exception:
             logger.exception("Error closing AsyncOpenAI client")
 
+    async def _drain_controls(self) -> None:
+        while self._controls:
+            await asyncio.wait(tuple(self._controls))
+
+    def _queue_control(self, conn, snapshot: CancelSnapshot) -> asyncio.Task[bool]:
+        task = asyncio.create_task(self._finish_cancel(conn, snapshot))
+        self._controls.add(task)
+        task.add_done_callback(self._controls.discard)
+        return task
+
+    def _cancel_late(self, response_id: str) -> None:
+        conn = self._connection_handler.get_active_connection()
+        if conn and self.is_connected():
+            self._queue_control(
+                conn, CancelSnapshot(True, response_id, None, 0, None, None, 0)
+            )
+
+    def suppress_owner(self, owner_key: object = None) -> asyncio.Task[bool] | None:
+        """Fence event delivery now and publish a control barrier before returning."""
+        if owner_key is not None and owner_key == self._writing_owner:
+            self._resolve_commit(False)
+        snapshot = self._event_handler_adapter.suppress_owner(owner_key)
+        if snapshot and (snapshot.had_in_flight or snapshot.stream_id):
+            return self._queue_control(
+                self._connection_handler.get_active_connection(), snapshot
+            )
+        return None
+
     async def cancel_ongoing_response(self) -> bool:
-        """Stops playback, suppresses stale deltas, cancels active generation, and truncates."""
-        snapshot = await self._event_handler_adapter.cancel_active_response()
+        task = self.suppress_owner()
+        return await asyncio.shield(task) if task else True
 
-        should_truncate = (
-            snapshot.item_id is not None
-            and snapshot.played_ms is not None
-            and (
-                snapshot.had_in_flight
-                or (
-                    snapshot.received_ms > 0
-                    and snapshot.played_ms < snapshot.received_ms
-                )
+    async def _finish_cancel(self, conn, snapshot: CancelSnapshot) -> bool:
+        def current() -> bool:
+            return (
+                conn is not None
+                and self.is_connected()
+                and self._connection_handler.get_active_connection() is conn
             )
-        )
 
-        if not snapshot.had_in_flight and not should_truncate:
-            logger.debug("No in-flight OpenAI response or unplayed item to cancel.")
-            return True
-
-        conn = await self._get_active_conn()
-        if not conn:
-            logger.warning(
-                "Stopped local OpenAI playback, but not connected to send cancel/truncate."
-            )
-            return False
-
-        ok = True
-        if snapshot.had_in_flight:
+        async with self._control_lock:
             try:
-                if snapshot.response_id:
-                    await asyncio.wait_for(
-                        conn.response.cancel(response_id=snapshot.response_id),
-                        timeout=self._request_timeout,
-                    )
-                    logger.info(
-                        f"Sent response.cancel (response_id={snapshot.response_id})"
-                    )
-                else:
-                    await asyncio.wait_for(
-                        conn.response.cancel(),
-                        timeout=self._request_timeout,
-                    )
-                    logger.info("Sent response.cancel for unassigned in-flight response")
-            except TimeoutError:
-                logger.error(
-                    f"Timed out sending response.cancel after {self._request_timeout:.1f}s."
-                )
-                ok = False
-            except Exception:
-                logger.exception("Error sending response.cancel")
-                ok = False
+                await self._event_handler_adapter.clear_snapshot(snapshot)
+                if not current():
+                    return False
+                async with asyncio.timeout(self._request_timeout):
+                    if snapshot.had_in_flight:
+                        if snapshot.response_id:
+                            await conn.response.cancel(response_id=snapshot.response_id)
+                        else:
+                            await conn.response.cancel()
+                    played = snapshot.played_ms
+                    if (
+                        current()
+                        and snapshot.item_id
+                        and played is not None
+                        and (snapshot.had_in_flight or played < snapshot.received_ms)
+                    ):
+                        await conn.conversation.item.truncate(
+                            item_id=snapshot.item_id,
+                            content_index=snapshot.content_index,
+                            audio_end_ms=min(played, snapshot.received_ms or played),
+                        )
+                return True
+            except (Exception, asyncio.CancelledError) as exc:
+                if current():
+                    self._connection_handler.request_reconnect()
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                logger.warning("OpenAI interruption failed (%s)", type(exc).__name__)
+                return False
 
-        if should_truncate and snapshot.item_id is not None and snapshot.played_ms is not None:
-            audio_end_ms = (
-                min(snapshot.played_ms, snapshot.received_ms)
-                if snapshot.received_ms > 0
-                else snapshot.played_ms
-            )
-            try:
-                await asyncio.wait_for(
-                    conn.conversation.item.truncate(
-                        item_id=snapshot.item_id,
-                        content_index=snapshot.content_index,
-                        audio_end_ms=audio_end_ms,
-                    ),
-                    timeout=self._request_timeout,
-                )
-                logger.info(
-                    f"Sent conversation.item.truncate (item_id={snapshot.item_id}, "
-                    f"content_index={snapshot.content_index}, audio_end_ms={audio_end_ms})"
-                )
-            except TimeoutError:
-                logger.error(
-                    f"Timed out sending conversation.item.truncate after {self._request_timeout:.1f}s."
-                )
-                ok = False
-            except Exception:
-                logger.exception("Error sending conversation.item.truncate")
-                ok = False
-
-        return ok
+    async def disconnect(self) -> None:
+        await super().disconnect()
+        await self._drain_controls()

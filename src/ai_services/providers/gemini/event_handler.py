@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from google.genai import types
 
 from src.audio.playback import AudioPlaybackManager
+from src.config.config import Config
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -57,6 +58,7 @@ class GeminiEventHandlerAdapter:
         self.audio_playback_manager: AudioPlaybackManager = audio_playback_manager
         self.response_audio_format: tuple[int, int] = response_audio_format
 
+        self.owner_key: object = None
         self._active_turn_id: str | None = None
         # Retains the most recent started stream ID even after TurnEndEvent marks EOS,
         # so cancel or provider switchover while audio is still buffered clears it.
@@ -77,8 +79,9 @@ class GeminiEventHandlerAdapter:
 
     # --- Interruption & Lifecycle Helpers ---
 
-    def mark_turn_requested(self) -> None:
+    def mark_turn_requested(self, owner_key: object = None) -> None:
         """Marks a newly committed `activity_end` and advances past stale pre-start cancels."""
+        self.owner_key = owner_key
         self._turn_in_flight = True
         self._suppress_next_unstarted_turn = False
 
@@ -97,8 +100,15 @@ class GeminiEventHandlerAdapter:
                 stream_id_override=turn_id
             )
 
-    async def cancel_active_turn(self) -> bool:
+    @property
+    def awaiting_turn(self) -> bool:
+        return self._turn_in_flight
+
+    def suppress_owner(self, owner_key: object = None) -> str | None:
         """Suppresses active/unstarted turn locally and clears active or buffered playback."""
+        if owner_key is not None and owner_key != self.owner_key:
+            return None
+        self.owner_key = None
         turn_id = self._active_turn_id
         stream_to_clear: str | None = None
 
@@ -119,9 +129,7 @@ class GeminiEventHandlerAdapter:
                 stream_to_clear = self._last_playback_turn_id
                 self._last_playback_turn_id = None
 
-        if stream_to_clear is not None:
-            await self._clear_turn_playback(stream_to_clear)
-        return True
+        return stream_to_clear
 
     async def reset_for_new_socket(self) -> None:
         """Clears per-socket turn state and stops any active or buffered playback stream."""
@@ -134,6 +142,7 @@ class GeminiEventHandlerAdapter:
             )
             else self._last_playback_turn_id
         )
+        self.owner_key = None
         self._active_turn_id = None
         self._last_playback_turn_id = None
         self._stream_started_for_turn = False
@@ -237,29 +246,16 @@ class GeminiEventHandlerAdapter:
                 else:
                     text_data = getattr(message, "text", None)
                     if text_data:
-                        logger.info(f"Gemini text response: {text_data}")
+                        logger.debug("Gemini text chars=%d", len(text_data))
+                        if getattr(Config, "LOG_PROVIDER_CONTENT", False):
+                            logger.debug("Gemini text=%s", text_data)
             else:
                 logger.debug(
                     f"Suppressing Gemini message for interrupted/closed turn '{self._active_turn_id}'."
                 )
 
-            if (
-                getattr(server_content, "turn_complete", False)
-                and self._active_turn_id
-                and self._stream_started_for_turn
-                and not self._turn_closed
-            ):
-                self._turn_closed = True
-                await self.audio_playback_manager.end_audio_stream(
-                    stream_id_override=self._active_turn_id
-                )
-
-        if getattr(message, "go_away", None) is not None:
-            logger.warning(f"Received 'go_away' message from Gemini: {message.go_away}")
-        if getattr(message, "usage_metadata", None) is not None:
-            logger.debug(
-                f"Received 'usage_metadata' from Gemini: {message.usage_metadata}"
-            )
+        # The SDK iterator owns the interaction boundary. Intermediate
+        # turn_complete messages can still have interaction_status IN_PROGRESS.
 
     async def _handle_turn_end(self, event: TurnEndEvent) -> None:
         """Closes the turn stream once if not already closed, then clears turn state."""

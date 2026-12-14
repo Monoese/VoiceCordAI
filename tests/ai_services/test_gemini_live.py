@@ -5,7 +5,7 @@ Focused contract tests for the Gemini Live adapter (`v1beta`, `gemini-4-live`, m
 from __future__ import annotations
 
 import asyncio
-import importlib
+import runpy
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -141,8 +141,10 @@ async def wait_until(predicate, limit_s: float = 1.5, interval: float = 0.01) ->
 
 
 class TestGeminiConfigContract:
-    def test_default_model_v1beta_audio_only_manual_vad(self):
-        assert GEMINI_REALTIME_MODEL_NAME == "gemini-4-live"
+    def test_default_model_v1beta_audio_only_manual_vad(self, monkeypatch):
+        monkeypatch.delenv("GEMINI_REALTIME_MODEL_NAME", raising=False)
+        defaults = runpy.run_path(gemini_config_mod.__file__)
+        assert defaults["GEMINI_REALTIME_MODEL_NAME"] == "gemini-4-live"
         assert GEMINI_LIVE_API_VERSION == "v1beta"
         assert GEMINI_DEFAULT_LIVE_CONNECT_CONFIG == {
             "response_modalities": ["AUDIO"],
@@ -161,13 +163,9 @@ class TestGeminiConfigContract:
 
     def test_model_env_override_preserved(self, monkeypatch):
         monkeypatch.setenv("GEMINI_REALTIME_MODEL_NAME", "gemini-4-live-custom")
-        reloaded = importlib.reload(gemini_config_mod)
-        try:
-            assert reloaded.GEMINI_REALTIME_MODEL_NAME == "gemini-4-live-custom"
-            assert reloaded.GEMINI_SERVICE_CONFIG["model_name"] == "gemini-4-live-custom"
-        finally:
-            monkeypatch.delenv("GEMINI_REALTIME_MODEL_NAME", raising=False)
-            importlib.reload(gemini_config_mod)
+        reloaded = runpy.run_path(gemini_config_mod.__file__)
+        assert reloaded["GEMINI_REALTIME_MODEL_NAME"] == "gemini-4-live-custom"
+        assert reloaded["GEMINI_SERVICE_CONFIG"]["model_name"] == "gemini-4-live-custom"
 
     def test_client_initialized_with_explicit_v1beta(self):
         fake_client = FakeGeminiClient([])
@@ -198,7 +196,7 @@ class TestGeminiLiveTurnContract:
             manager = GeminiRealtimeManager(pm, make_gemini_service_config())
 
         assert await manager.connect(AsyncMock(), AsyncMock()) is True
-        assert fake_client.connect_calls[0]["model"] == "gemini-4-live"
+        assert fake_client.connect_calls[0]["model"] == GEMINI_REALTIME_MODEL_NAME
         cfg = fake_client.connect_calls[0]["config"]
         assert isinstance(cfg, types.LiveConnectConfig)
         assert cfg.realtime_input_config.automatic_activity_detection.disabled is True
@@ -235,7 +233,6 @@ class TestGeminiLiveTurnContract:
         )
 
         await wait_until(lambda: pm.end_audio_stream.await_count == 1)
-        await asyncio.sleep(0.05)
         pm.start_new_audio_stream.assert_awaited_once()
         assert pm.start_new_audio_stream.await_args.args[1] == (24000, 1)
         assert [c.args[0] for c in pm.add_audio_chunk.await_args_list] == [
@@ -378,7 +375,7 @@ class TestGeminiLiveTurnContract:
             lambda: manager.is_connected()
             and manager._connection_handler.get_active_session() is session2
         )
-        assert on_disconnect.await_count == 1
+        on_disconnect.assert_not_awaited()
         assert on_connect.await_count == 2
         # No automatic replay sent on session2
         assert session2.sent_inputs == []
@@ -451,7 +448,7 @@ class TestGeminiLiveTurnContract:
         )
 
         # Wait until turn 1 finishes; stale_reply MUST still be suppressed (usage_only didn't eat cancel!)
-        await asyncio.sleep(0.05)
+        await wait_until(lambda: session.closed)
         pm.add_audio_chunk.assert_not_awaited()
         pm.start_new_audio_stream.assert_not_awaited()
 
@@ -460,7 +457,8 @@ class TestGeminiLiveTurnContract:
     @pytest.mark.asyncio
     async def test_cancelled_silent_turn_never_eats_subsequent_committed_turn(self):
         session = FakeGeminiSession()
-        fake_client = FakeGeminiClient([session])
+        replacement = FakeGeminiSession()
+        fake_client = FakeGeminiClient([session, replacement])
         pm = make_playback_mock()
 
         with patch(
@@ -478,7 +476,8 @@ class TestGeminiLiveTurnContract:
         # Turn 2 committed -> advances pending state so Turn 2 reply plays cleanly
         assert await manager.send_audio_turn(b"\x03\x04" * 100) is TurnSendResult.SENT
         turn2_pcm = b"\x44\x55" * 32
-        await session.push_turn([make_audio_message(turn2_pcm, turn_complete=True)])
+        assert session.closed
+        await replacement.push_turn([make_audio_message(turn2_pcm, turn_complete=True)])
 
         await wait_until(lambda: pm.end_audio_stream.await_count == 1)
         assert [c.args[0] for c in pm.add_audio_chunk.await_args_list] == [turn2_pcm]

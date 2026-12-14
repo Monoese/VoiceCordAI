@@ -40,11 +40,10 @@ def _format_error(event: Any) -> str:
     """Build a concise summary from a Realtime `error` event."""
     err = _get_field(event, "error", None)
     if err is None:
-        return str(event)
+        return "missing error details"
     return (
         f"type={_get_field(err, 'type', None)!r}, "
         f"code={_get_field(err, 'code', None)!r}, "
-        f"message={_get_field(err, 'message', None)!r}, "
         f"event_id={_get_field(err, 'event_id', None)!r}"
     )
 
@@ -63,7 +62,11 @@ def validate_session_updated(
 
     expected_type = expected_session_data.get("type")
     actual_type = _get_field(session_obj, "type", None)
-    if expected_type is not None and actual_type is not None and actual_type != expected_type:
+    if (
+        expected_type is not None
+        and actual_type is not None
+        and actual_type != expected_type
+    ):
         raise AIConnectionError(
             f"OpenAI session.updated type mismatch: expected {expected_type!r}, got {actual_type!r}."
         )
@@ -87,17 +90,38 @@ def validate_session_updated(
     if "turn_detection" in expected_input and expected_input["turn_detection"] is None:
         actual_audio = _get_field(session_obj, "audio", None)
         actual_input = (
-            _get_field(actual_audio, "input", None) if actual_audio is not None else None
+            _get_field(actual_audio, "input", None)
+            if actual_audio is not None
+            else None
         )
         if actual_input is None:
             raise AIConnectionError(
                 "OpenAI session.updated missing 'audio.input' to confirm disabled turn_detection."
             )
         actual_td = _get_field(actual_input, "turn_detection", _MISSING)
+        fields = getattr(actual_input, "model_fields_set", None)
+        if fields is not None and "turn_detection" not in fields:
+            raise AIConnectionError("OpenAI session.updated omitted turn_detection.")
         if actual_td is not None:
             raise AIConnectionError(
                 f"OpenAI session.updated left turn_detection enabled: {actual_td!r}."
             )
+
+    for side in ("input", "output"):
+        expected = (
+            (expected_session_data.get("audio") or {}).get(side, {}).get("format")
+        )
+        actual = _get_field(_get_field(session_obj, "audio", None), side, None)
+        fmt = _get_field(actual, "format", None)
+        if not expected or fmt is None:
+            continue
+        codec = fmt if isinstance(fmt, str) else _get_field(fmt, "type", None)
+        if codec is not None and codec != expected.get("type"):
+            raise AIConnectionError(f"OpenAI audio.{side} format mismatch.")
+        if _get_field(fmt, "rate", None) not in (None, expected.get("rate")):
+            raise AIConnectionError(f"OpenAI audio.{side} rate mismatch.")
+        if _get_field(fmt, "codec", None) not in (None, "pcm", "audio/pcm", "pcm16"):
+            raise AIConnectionError(f"OpenAI audio.{side} codec mismatch.")
 
 
 class OpenAIRealtimeConnection(BaseConnectionHandler):

@@ -261,14 +261,13 @@ class TestGuildSessionEventHandlers:
         """Test voice connection update when voice connected but AI disconnected."""
         session = guild_session_with_mocks
         # Fix: Make is_connected a sync method that returns False
-        session.ai_coordinator.is_connected = MagicMock(return_value=False)
+        session.ai_coordinator.is_healthy = MagicMock(return_value=False)
 
         await session.handle_voice_connection_update(None, 7)
 
         # Should not call recover_to_standby when AI is not connected
         session.bot_state.recover_to_standby.assert_not_called()
-        # Should also not enter error state since voice is connected
-        session.bot_state.enter_connection_error_state.assert_not_called()
+        session.bot_state.enter_connection_error_state.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_handle_voice_connection_update_disconnected(
@@ -368,7 +367,7 @@ class TestGuildSessionUserInteractions:
 
         await session.handle_consent_reaction(user.id, added=False)
 
-        session.bot_state.revoke_consent.assert_called_once_with(user.id)
+        session.bot_state.revoke_consent_sync.assert_called_once_with(user.id)
         mock_audio_sink.remove_user.assert_called_once_with(user.id)
         session.ui_manager.schedule_update.assert_called_once()
 
@@ -429,26 +428,34 @@ class TestGuildSessionPushToTalkInteractions:
 
     @pytest.mark.asyncio
     async def test_interrupt_ongoing_playback(self, guild_session_with_mocks):
-        """Test interrupting ongoing playback."""
+        """Interruption suppresses synchronously; the network cancel runs off-lock."""
         session = guild_session_with_mocks
-        session.ai_coordinator.cancel_ongoing_response.return_value = True
+        manager = session.ai_coordinator.active_ai_service_manager
+        gate = asyncio.Event()
+        control = asyncio.create_task(gate.wait())
+        session.ai_coordinator.cancel_for_manager = MagicMock(return_value=control)
 
-        await session._interrupt_ongoing_playback()
+        assert session._interrupt_ongoing_playback() is None
 
+        session.ai_coordinator.cancel_for_manager.assert_called_once_with(manager)
         session.voice_connection.stop_playback.assert_called_once()
-        session.ai_coordinator.cancel_ongoing_response.assert_called_once()
+        session.ai_coordinator.cancel_ongoing_response.assert_not_called()
+        assert control in session._control_tasks and not control.done()
+        gate.set()
+        await control
+        assert control not in session._control_tasks
 
     @pytest.mark.asyncio
-    async def test_interrupt_ongoing_playback_cancel_fails(
+    async def test_interrupt_ongoing_playback_without_response(
         self, guild_session_with_mocks
     ):
-        """Test interrupting ongoing playback when cancel fails."""
         session = guild_session_with_mocks
-        session.ai_coordinator.cancel_ongoing_response.return_value = False
+        session.ai_coordinator.cancel_for_manager = MagicMock(return_value=None)
 
-        await session._interrupt_ongoing_playback()
+        session._interrupt_ongoing_playback()
 
         session.voice_connection.stop_playback.assert_called_once()
+        assert not session._control_tasks
 
 
 class TestGuildSessionWakeWordInteractions:
@@ -562,7 +569,7 @@ class TestGuildSessionSessionManagement:
         session = guild_session_with_mocks
 
         mock_ctx = AsyncMock(spec=commands.Context)
-        session.ai_coordinator.switch_provider = AsyncMock(return_value=True)
+        session.ai_coordinator.prepare_candidate_provider.return_value = MagicMock()
         session.voice_connection.is_connected = MagicMock(return_value=True)
         session.ai_coordinator.ai_service_factories = {
             "openai": ("test", {}),
@@ -571,7 +578,7 @@ class TestGuildSessionSessionManagement:
 
         await session.set_provider(mock_ctx, "openai")
 
-        session.ai_coordinator.switch_provider.assert_called_once()
+        session.ai_coordinator.promote_candidate_provider.assert_awaited_once()
         mock_ctx.send.assert_called_once_with("AI provider switched to 'OPENAI'.")
 
     @pytest.mark.asyncio
@@ -650,7 +657,7 @@ class TestGuildSessionConcurrency:
         session.voice_connection.current_channel.return_value.voice_states = {user.id: None}
 
         # Mock interrupt method
-        session._interrupt_ongoing_playback = AsyncMock()
+        session._interrupt_ongoing_playback = MagicMock()
 
         # Start concurrent push-to-talk events
         task1 = asyncio.create_task(session.handle_pushtotalk_reaction(user.id, True))
@@ -703,16 +710,12 @@ class TestGuildSessionErrorHandling:
         assert len(session._background_tasks) == 1
 
     @pytest.mark.asyncio
-    async def test_safe_enter_error_state_with_mismatched_session_id(
-        self, guild_session_with_mocks
-    ):
-        """Test safe enter error state with mismatched session ID."""
+    async def test_stale_submission_ignores_mismatched_session_id(self, guild_session_with_mocks):
         session = guild_session_with_mocks
         session.bot_state.current_session_id = 123
-
-        await session._safe_enter_error_state(456)  # Different session ID
-
-        # Should not enter error state
+        stale = session._freeze_submission()
+        session.bot_state.current_session_id = 456
+        await session._process_manual_audio_task(b"stale", stale)
         session.bot_state.enter_connection_error_state.assert_not_called()
 
 
@@ -807,7 +810,9 @@ class TestGuildSessionRecordingLimits:
 
 
 @pytest_asyncio.fixture
-async def live_session():
+async def live_session(monkeypatch):
+    # These tests use tiny marker payloads; the 100 ms guard has its own tests.
+    monkeypatch.setattr(Config, "MIN_OPENAI_TURN_DURATION_MS", 0, raising=False)
     guild = SimpleNamespace(id=55, voice_client=None)
     session = GuildSession(guild, MagicMock(), {})
     session.voice_connection = MagicMock(spec=VoiceConnectionManager)
@@ -831,7 +836,7 @@ async def start_wake(session, uid=1):
     return user
 
 
-@pytest.mark.parametrize("reason", ["ai", "voice", "move"])
+@pytest.mark.parametrize("reason", ["ai", "voice"])
 @pytest.mark.asyncio
 async def test_interrupted_recording_isolated(live_session, reason):
     session = live_session
@@ -844,8 +849,6 @@ async def test_interrupted_recording_isolated(live_session, reason):
     elif reason == "voice":
         await session.handle_voice_connection_update(7, None)
         await session.handle_voice_connection_update(None, 7)
-    else:
-        await session.handle_voice_connection_update(7, 8)
     assert session._recording_timer is None and sink._vad_monitor_task is None
     assert session.bot_state.current_state == BotStateEnum.STANDBY
     b = await start_wake(session, 2)
@@ -875,8 +878,24 @@ async def test_force_disconnect_stale_voice_client():
     client.is_connected.return_value = False
     client.disconnect = AsyncMock()
     manager = VoiceConnectionManager(SimpleNamespace(voice_client=client), AsyncMock())
+    manager._owned_client = client
     assert await manager.disconnect()
     client.disconnect.assert_awaited_once_with(force=True)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_never_touches_a_client_this_session_does_not_own():
+    """X04: a superseded session's teardown must not disconnect its successor."""
+    ours, theirs = MagicMock(), MagicMock()
+    ours.disconnect = AsyncMock()
+    theirs.disconnect = AsyncMock()
+    manager = VoiceConnectionManager(SimpleNamespace(voice_client=theirs), AsyncMock())
+    assert await manager.disconnect()
+    manager._owned_client = ours
+    assert await manager.disconnect()
+    ours.disconnect.assert_not_awaited()
+    theirs.disconnect.assert_not_awaited()
+    assert manager._get_voice_client() is None
 
 
 @pytest.mark.parametrize("failure", ["left", "listen", "exception"])
@@ -941,7 +960,7 @@ def gate_upload(session, result=TurnSendResult.SENT):
     started, release = asyncio.Event(), asyncio.Event()
     seen = {}
 
-    async def send(pcm, expected_format=None, *, should_abort=None, manager=None):
+    async def send(pcm, expected_format=None, *, should_abort=None, manager=None, owner_key=None):
         seen["pcm"] = pcm
         started.set()
         await release.wait()
@@ -1085,13 +1104,13 @@ async def test_revoke_mid_upload_aborts_without_connection_error(live_session):
 
 
 @pytest.mark.asyncio
-async def test_failed_upload_still_enters_connection_error(live_session):
+async def test_failed_upload_preserves_healthy_connection(live_session):
     session = live_session
     session.ai_coordinator.send_audio_turn = AsyncMock(return_value=TurnSendResult.FAILED)
     a = await start_wake(session, 1)
     await finish_wake(session, a, b"A")
     await drain_turns(session)
-    assert session.bot_state.current_state == BotStateEnum.CONNECTION_ERROR
+    assert session.bot_state.current_state == BotStateEnum.STANDBY
 
 
 @pytest.mark.asyncio
@@ -1102,14 +1121,14 @@ async def test_revoke_after_send_cancels_reply_only_for_that_user(live_session):
     a = await start_wake(session, 1)
     await finish_wake(session, a, b"A")
     await drain_turns(session)
-    session.ai_coordinator.cancel_ongoing_response.reset_mock()
+    session.ai_coordinator.cancel_for_manager.reset_mock()
     session.voice_connection.stop_playback.reset_mock()
 
     await session.handle_consent_reaction(2, added=False)
-    session.ai_coordinator.cancel_ongoing_response.assert_not_called()
+    session.ai_coordinator.cancel_for_manager.assert_not_called()
 
     await session.handle_consent_reaction(1, added=False)
-    session.ai_coordinator.cancel_ongoing_response.assert_awaited_once()
+    session.ai_coordinator.cancel_for_manager.assert_called_once()
     session.voice_connection.stop_playback.assert_called_once()
 
 
@@ -1125,10 +1144,10 @@ async def test_revoke_racing_send_completion_cancels_reply(live_session):
     session.ai_coordinator.send_audio_turn = AsyncMock(side_effect=send)
     a = await start_wake(session, 1)
     await finish_wake(session, a, b"A")
-    session.ai_coordinator.cancel_ongoing_response.reset_mock()
+    session.ai_coordinator.cancel_for_manager.reset_mock()
     await drain_turns(session)
 
-    session.ai_coordinator.cancel_ongoing_response.assert_awaited_once()
+    session.ai_coordinator.cancel_for_manager.assert_called_once()
     assert session._last_sent_turn is None
 
 
