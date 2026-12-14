@@ -126,6 +126,16 @@ class VoiceConnectionManager:
             logger.exception("Error disconnecting from voice channel")
             return False
 
+    def stop_listening(self) -> None:
+        """Stops the active voice reader without triggering the failure callback."""
+        client = self._get_voice_client()
+        self._listening_sink = None
+        if client is not None and getattr(client, "is_listening", lambda: False)():
+            try:
+                client.stop_listening()
+            except Exception:
+                logger.exception("Error stopping voice reader")
+
     def start_listening(
         self, sink: voice_recv.AudioSink, on_failure: Callable[[], None]
     ) -> bool:

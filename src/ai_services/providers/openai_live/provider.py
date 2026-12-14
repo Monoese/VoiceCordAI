@@ -1,6 +1,7 @@
 """On-demand Live sockets. The SDK client is shared, the sockets never are."""
 
 import asyncio
+import os
 from collections.abc import Callable
 from copy import deepcopy
 from itertools import count
@@ -27,6 +28,9 @@ from .config import (
     compute_safety_identifier,
 )
 from .session import OpenAILiveWindowSession
+
+
+_EPHEMERAL_SAFETY_HMAC_KEY = os.urandom(32)
 
 
 class LiveWindowOpenCancelledError(AIConnectionError):
@@ -72,7 +76,7 @@ class OpenAILiveProvider:
         if fork:
             return params
 
-        secret = config.get("safety_hmac_key") or config["api_key"]
+        secret = config.get("safety_hmac_key") or _EPHEMERAL_SAFETY_HMAC_KEY
         if isinstance(secret, str):
             secret = secret.encode()
         params.update(

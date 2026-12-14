@@ -49,6 +49,7 @@ class StateTransitionValidator:
         },
         BotStateEnum.LIVE_CLOSING: {
             BotStateEnum.STANDBY,  # Window finalized
+            BotStateEnum.LIVE_OPENING,  # Soft handoff directly into next owner
             BotStateEnum.IDLE,  # Disconnect during close
             BotStateEnum.CONNECTION_ERROR,  # Voice/reader loss
         },
