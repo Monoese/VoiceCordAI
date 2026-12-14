@@ -34,7 +34,6 @@ the policy lock.
 from __future__ import annotations
 
 import asyncio
-import functools
 import threading
 import time
 from collections import deque
@@ -623,6 +622,15 @@ def _covers(applied: Optional[bool], quarantine: bool) -> bool:
     return applied is not None and (applied or not quarantine)
 
 
+def _plan_has_history(plan: ContinuityPlan) -> bool:
+    """True when a continuity plan carries prior transcript text or a fork ID."""
+    return (
+        plan.mode in ("fork", "input")
+        or bool(plan.fork_session_id)
+        or bool(plan.initial_input)
+    )
+
+
 class LiveWindowRuntime:
     """Per-guild coordinator executing `LiveWindowPolicy` decisions.
 
@@ -680,7 +688,7 @@ class LiveWindowRuntime:
         self._status_pending: Optional[LiveWindowStatus] = None
         self._status_task: Optional[asyncio.Task[None]] = None
         self.last_result: Optional[WindowCloseResult] = None
-        self.last_plan: Optional[ContinuityPlan] = None
+        self.last_plan_mode: Optional[str] = None
         consent.subscribe(self._on_consent_revoked_sync)
 
     # ================================================================ queries
@@ -865,21 +873,22 @@ class LiveWindowRuntime:
         return self._grant_matches(self._consent.snapshot, owner)
 
     def _push(self, ctx: _WindowContext, pcm: bytes) -> bool:
-        """The only path to ``session.push``. Re-checks the live grant every time."""
-        session = ctx.session
-        if session is None or ctx.fenced or ctx.closing:
+        """The only path to ``session.push``. Serialized against revoke under publication_lock."""
+        with self._consent.publication_lock:
+            session = ctx.session
+            if session is None or ctx.fenced or ctx.closing or self._ctx is not ctx:
+                return False
+            if not self._grant_valid(ctx.owner):
+                # The revoke callback should already have fenced us. Fail closed.
+                self._revoke_window_sync(
+                    ctx, *self._revocation_kind(ctx, ctx.owner.consent_source)
+                )
+                return False
+            if session.push(pcm):
+                ctx.pushed_chunks += 1
+                ctx.pushed_bytes += len(pcm)
+                return True
             return False
-        if not self._grant_valid(ctx.owner):
-            # The revoke callback should already have fenced us. Fail closed.
-            self._revoke_window_sync(
-                ctx, *self._revocation_kind(ctx, ctx.owner.consent_source)
-            )
-            return False
-        if session.push(pcm):
-            ctx.pushed_chunks += 1
-            ctx.pushed_bytes += len(pcm)
-            return True
-        return False
 
     def _revocation_kind(
         self, ctx: _WindowContext, source: ConsentSource
@@ -899,15 +908,24 @@ class LiveWindowRuntime:
         if self._closed:
             return
         snap = self._consent.snapshot
+        guild_wiped = False
         if snap.disclosure_epoch != self._known_disclosure_epoch:
             self._known_disclosure_epoch = snap.disclosure_epoch
             self._memory.clear_guild(self.guild_id)
+            guild_wiped = True
+        cleared_keys: set[ScopeKey] = set()
         if grant.source == "wake_word":
-            self._memory.clear_user(self.guild_id, grant.user_id)
+            cleared_keys = self._memory.clear_user(self.guild_id, grant.user_id)
         ctx = self._ctx
-        if ctx is not None and grant.source == "wake_word" and grant.user_id == ctx.owner.user_id:
-            # Even a PTT window must not retain a user's speech after they
-            # withdraw consent.
+        key_cleared = ctx is not None and (guild_wiped or ctx.key in cleared_keys)
+        owner_wake_revoked = (
+            ctx is not None
+            and grant.source == "wake_word"
+            and grant.user_id == ctx.owner.user_id
+        )
+        if ctx is not None and (owner_wake_revoked or key_cleared):
+            # Even a PTT or shared-channel window must not retain history after
+            # a contributor withdraws consent.
             ctx.discard_memory = True
         owner_hit = (
             ctx is not None
@@ -917,9 +935,18 @@ class LiveWindowRuntime:
         stale_epoch = (
             ctx is not None and snap.disclosure_epoch != ctx.owner.disclosure_epoch
         )
+        continuity_tainted = (
+            ctx is not None
+            and grant.source == "wake_word"
+            and _plan_has_history(ctx.plan)
+            and (owner_wake_revoked or key_cleared)
+        )
         with self._lock:
             self._policy.drop_pending_handoff(grant.user_id, grant.token)
-        if ctx is None or not (owner_hit or stale_epoch):
+        if ctx is None or not (owner_hit or stale_epoch or continuity_tainted):
+            return
+        if continuity_tainted and not owner_hit:
+            self._revoke_window_sync(ctx, "consent_revoked", True)
             return
         reason, quarantine = self._revocation_kind(ctx, grant.source)
         self._revoke_window_sync(ctx, reason, quarantine)
@@ -986,8 +1013,14 @@ class LiveWindowRuntime:
             disclosure_epoch=grant.disclosure_epoch,
             disclosure_version=snap.disclosure_version,
         )
+        # Refresh live playback state outside the policy lock so an admission
+        # arriving between ticks cannot mistake active speech for idle output.
+        output_snap = self._output.snapshot()
+        cue_playing = self._output.is_playing_cue()
+        now = self._clock()
         with self._lock:
-            decision = self._policy.request_open(owner, self._clock(), after_seq=after_seq)
+            self._policy.observe_output(output_snap.state, cue_playing, now)
+            decision = self._policy.request_open(owner, now, after_seq=after_seq)
         self._dispatch(decision.actions)
         return decision.admission
 
@@ -1002,8 +1035,13 @@ class LiveWindowRuntime:
         return bool(actions)
 
     def hangup(self, reason: CloseReason = "user_hangup") -> bool:
-        """Close the window cleanly. Conversation memory is kept."""
-        return self._close_now(reason)
+        """Close the window cleanly and cancel any queued handoff. Memory is kept."""
+        with self._lock:
+            had_handoff = self._policy.pending_handoff is not None
+            self._policy.drop_pending_handoff()
+            actions = self._policy.request_close(reason, self._clock(), quarantine=False)
+        self._dispatch(actions)
+        return bool(actions) or had_handoff
 
     def on_voice_lost(self) -> None:
         """``A -> None`` reconnect: close, keep memory for a later ``A -> A``."""
@@ -1147,68 +1185,78 @@ class LiveWindowRuntime:
     def _start_open(self, action: OpenWindowAction) -> None:
         owner = action.owner
         capture = self._capture
-        snap = self._consent.snapshot
         now = self._clock()
-        if self._closed or capture is None or not self._grant_matches(snap, owner):
+        ctx: Optional[_WindowContext] = None
+        with self._consent.publication_lock:
+            snap = self._consent.snapshot
+            if self._closed or capture is None or not self._grant_matches(snap, owner):
+                ctx = None
+            else:
+                if owner.consent_source == "wake_word":
+                    continuity_token = owner.grant_token
+                else:
+                    wake = snap.grants.get(owner.user_id)
+                    continuity_token = wake.token if wake is not None else 0
+                try:
+                    key = self._memory.key_for(
+                        self.guild_id, user_id=owner.user_id, channel_id=capture.channel_id
+                    )
+                    fingerprint = self._provider.config_fingerprint()
+                except Exception as exc:
+                    logger.error(
+                        "Guild %s: cannot open Live window: %r", self.guild_id, exc
+                    )
+                    ctx = None
+                else:
+                    plan = self._memory.build_continuity_plan(
+                        key,
+                        store=self._store_for(snap),
+                        config_fingerprint=fingerprint,
+                        grant_token=continuity_token,
+                        disclosure_epoch=owner.disclosure_epoch,
+                        ttl_s=self.settings.context_ttl_s,
+                        now=now,
+                        user_id=owner.user_id,
+                    )
+                    candidate = _WindowContext(
+                        epoch=action.window_epoch,
+                        owner=owner,
+                        key=key,
+                        continuity_token=continuity_token,
+                        plan=plan,
+                        signal=AttemptCancelSignal(),
+                        capture=capture,
+                    )
+                    identity = CaptureIdentity(
+                        guild_session_id=capture.guild_session_id,
+                        voice_epoch=capture.voice_epoch,
+                        reader_epoch=capture.reader_epoch,
+                        user_id=owner.user_id,
+                        consent_source=owner.consent_source,
+                        grant_token=owner.grant_token,
+                        disclosure_epoch=owner.disclosure_epoch,
+                        captured_at=now,
+                        seq=0,
+                    )
+                    try:
+                        try:
+                            capture.pump.activate(identity, after_seq=action.after_seq)
+                        except ValueError:
+                            if action.after_seq is None:
+                                raise
+                            capture.pump.activate(identity)  # Wake boundary aged out.
+                    except (ValueError, RuntimeError) as exc:
+                        logger.info(
+                            "Guild %s: Live capture refused: %s", self.guild_id, exc
+                        )
+                        ctx = None
+                    else:
+                        self._ctx = candidate
+                        self.last_plan_mode = plan.mode
+                        ctx = candidate
+        if ctx is None:
             self._fail_open_sync(action.window_epoch)
             return
-        if owner.consent_source == "wake_word":
-            continuity_token = owner.grant_token
-        else:
-            wake = snap.grants.get(owner.user_id)
-            continuity_token = wake.token if wake is not None else 0
-        try:
-            key = self._memory.key_for(
-                self.guild_id, user_id=owner.user_id, channel_id=capture.channel_id
-            )
-            fingerprint = self._provider.config_fingerprint()
-        except Exception as exc:
-            logger.error("Guild %s: cannot open Live window: %r", self.guild_id, exc)
-            self._fail_open_sync(action.window_epoch)
-            return
-        plan = self._memory.build_continuity_plan(
-            key,
-            store=self._store_for(snap),
-            config_fingerprint=fingerprint,
-            grant_token=continuity_token,
-            disclosure_epoch=owner.disclosure_epoch,
-            ttl_s=self.settings.context_ttl_s,
-            now=now,
-            user_id=owner.user_id,
-        )
-        ctx = _WindowContext(
-            epoch=action.window_epoch,
-            owner=owner,
-            key=key,
-            continuity_token=continuity_token,
-            plan=plan,
-            signal=AttemptCancelSignal(),
-            capture=capture,
-        )
-        identity = CaptureIdentity(
-            guild_session_id=capture.guild_session_id,
-            voice_epoch=capture.voice_epoch,
-            reader_epoch=capture.reader_epoch,
-            user_id=owner.user_id,
-            consent_source=owner.consent_source,
-            grant_token=owner.grant_token,
-            disclosure_epoch=owner.disclosure_epoch,
-            captured_at=now,
-            seq=0,
-        )
-        try:
-            try:
-                capture.pump.activate(identity, after_seq=action.after_seq)
-            except ValueError:
-                if action.after_seq is None:
-                    raise
-                capture.pump.activate(identity)  # Wake boundary aged out.
-        except (ValueError, RuntimeError) as exc:
-            logger.info("Guild %s: Live capture refused: %s", self.guild_id, exc)
-            self._fail_open_sync(action.window_epoch)
-            return
-        self._ctx = ctx
-        self.last_plan = plan
         self._spawn(self._open_window(ctx), "live-open", opening=True)
         self._ensure_ticker()
 
@@ -1277,11 +1325,26 @@ class LiveWindowRuntime:
             return
         # Flush pre-roll in capture order inside this synchronous step, so no
         # live chunk can interleave ahead of it.
+        dropped = 0
         while ctx.preroll:
             if not self._push(ctx, ctx.preroll.popleft()):
+                dropped = 1 + len(ctx.preroll)
+                ctx.dropped_preroll += dropped
                 ctx.preroll.clear()
                 break
         ctx.preroll_ms = 0.0
+        if dropped and not ctx.fenced and not ctx.closing:
+            logger.warning(
+                "Guild %s: Live window %s dropped %d pre-roll chunks on push backpressure.",
+                self.guild_id,
+                ctx.epoch,
+                dropped,
+            )
+            self._notify_health(
+                LiveHealthNotice(
+                    ctx.epoch, "preroll_dropped", f"dropped={dropped}"
+                )
+            )
         self._emit_status()
 
     async def _close_orphan(
@@ -1305,6 +1368,15 @@ class LiveWindowRuntime:
             self._output.flush()
         else:
             self._loop.call_soon_threadsafe(self._output.flush)
+
+    def _reset_output_owner_vad(self) -> None:
+        reset = getattr(self._output, "reset_owner_vad", None)
+        if not callable(reset):
+            return
+        if self._on_loop_thread():
+            reset()
+        else:
+            self._loop.call_soon_threadsafe(reset)
 
     def _sync_gates(
         self,
@@ -1331,14 +1403,9 @@ class LiveWindowRuntime:
             return
         ctx.gate_level = quarantine
         if session is None:
-            if self._on_loop_thread():
-                ctx.signal.cancel(reason, quarantine=quarantine)
-            else:
-                # asyncio.Event is loop-affine. `ctx.fenced` already makes
-                # on_ready_check fail synchronously until the hop lands.
-                self._loop.call_soon_threadsafe(
-                    functools.partial(ctx.signal.cancel, reason, quarantine=quarantine)
-                )
+            # AttemptCancelSignal.cancel is thread-safe and sets flags under its
+            # own lock immediately before waking the event loop.
+            ctx.signal.cancel(reason, quarantine=quarantine)
         ctx.capture.pump.gate_close_sync()
         ctx.preroll.clear()
         ctx.preroll_ms = 0.0
@@ -1387,6 +1454,11 @@ class LiveWindowRuntime:
         self._settle(ctx, result)
 
     def _teardown(self, ctx: _WindowContext) -> None:
+        with self._consent.publication_lock:
+            self._teardown_locked(ctx)
+        self._reset_output_owner_vad()
+
+    def _teardown_locked(self, ctx: _WindowContext) -> None:
         ctx.closing = True
         ctx.preroll.clear()
         ctx.preroll_ms = 0.0
@@ -1398,24 +1470,26 @@ class LiveWindowRuntime:
 
     def _settle(self, ctx: _WindowContext, result: WindowCloseResult) -> None:
         now = self._clock()
-        with self._lock:
-            accepted, actions = self._policy.on_window_closed(ctx.epoch, result, now)
-        if not accepted:
-            return
-        self._teardown(ctx)
-        self.last_result = result
-        if ctx.discard_memory:
-            self._memory.wipe(ctx.key)
-        else:
-            self._memory.record_window_closed(
-                ctx.key,
-                result,
-                config_fingerprint=ctx.plan.config_fingerprint,
-                grant_token=ctx.continuity_token,
-                disclosure_epoch=ctx.owner.disclosure_epoch,
-                now=now,
-                user_id=ctx.owner.user_id,
-            )
+        with self._consent.publication_lock:
+            with self._lock:
+                accepted, actions = self._policy.on_window_closed(ctx.epoch, result, now)
+            if not accepted:
+                return
+            self.last_result = result
+            if ctx.discard_memory:
+                self._memory.wipe(ctx.key)
+            else:
+                self._memory.record_window_closed(
+                    ctx.key,
+                    result,
+                    config_fingerprint=ctx.plan.config_fingerprint,
+                    grant_token=ctx.continuity_token,
+                    disclosure_epoch=ctx.owner.disclosure_epoch,
+                    now=now,
+                    user_id=ctx.owner.user_id,
+                )
+            self._teardown_locked(ctx)
+        self._reset_output_owner_vad()
         logger.info(
             "Guild %s: Live window %s settled (%s, server=%s, usage=%s).",
             self.guild_id,
@@ -1443,10 +1517,15 @@ class LiveWindowRuntime:
             return  # Stale window epoch: silently discarded.
         match event:
             case TranscriptDeltaEvent():
-                if not ctx.fenced and not ctx.discard_memory:
-                    self._memory.record_transcript_delta(
-                        ctx.key, event.role, event.delta, now=now
-                    )
+                with self._consent.publication_lock:
+                    if (
+                        self._ctx is ctx
+                        and not ctx.fenced
+                        and not ctx.discard_memory
+                    ):
+                        self._memory.record_transcript_delta(
+                            ctx.key, event.role, event.delta, now=now
+                        )
             case ToolCallRequestedEvent():
                 if self._on_tool_call is not None and ctx.session is not None and not ctx.fenced:
                     self._spawn(self._on_tool_call(ctx.session, event), "live-tool")

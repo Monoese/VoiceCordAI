@@ -22,7 +22,7 @@ OPENAI_LIVE_CAPABILITIES = ProviderCapabilities(
     abort_semantics="close",
 )
 
-# The pinned SDK models pcm_24khz as AudioPCM with an explicit rate.
+# The OpenAI Live SDK models pcm_24khz as AudioPCM with an explicit rate.
 PCM_24KHZ = {"type": "audio/pcm", "rate": 24000}
 
 
@@ -36,6 +36,7 @@ def get_openai_live_service_config() -> dict[str, Any]:
         "enable_web_search": Config.LIVE_ENABLE_WEB_SEARCH,
         "store_sessions": Config.LIVE_STORE_SESSIONS,
         "fork_timeout_ms": Config.LIVE_FORK_TIMEOUT_MS,
+        "preroll_max_ms": Config.LIVE_PREROLL_MAX_MS,
         "instructions": getattr(Config, "SYSTEM_INSTRUCTION", ""),
         "log_provider_content": Config.LOG_PROVIDER_CONTENT,
         "websocket_base_url": getattr(Config, "LIVE_WEBSOCKET_BASE_URL", None),

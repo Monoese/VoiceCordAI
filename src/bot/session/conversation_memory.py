@@ -255,6 +255,8 @@ class ConversationMemory:
                 self._entries[key] = entry
             entry.flush()
             text = delta.lstrip()
+            if len(text.encode("utf-8")) > _MAX_SEGMENT_BYTES:
+                text = _keep_tail_within(text, MAX_CONTINUITY_TOKENS)
             entry.open_segment = _OpenSegment(
                 role, [text], len(text.encode("utf-8")), at
             )
@@ -381,15 +383,15 @@ class ConversationMemory:
         with self._lock:
             self._entries.pop(key, None)
 
-    def clear_user(self, guild_id: int, user_id: int) -> None:
-        """Forget `user_id` in `guild_id`. Safe to call inside a revoke callback.
+    def clear_user(self, guild_id: int, user_id: int) -> set[ScopeKey]:
+        """Forget `user_id` in `guild_id` and return removed keys.
 
         Under channel scope, any shared entry the user contributed to is
         wiped, because their speech is interleaved with everyone else's. So is
         any entry still collecting its first window, whose owner is unknown.
         """
         with self._lock:
-            doomed = [
+            doomed = {
                 key
                 for key, entry in self._entries.items()
                 if key[0] == guild_id
@@ -400,9 +402,10 @@ class ConversationMemory:
                         and (user_id in entry.participant_tokens or not entry.settled)
                     )
                 )
-            ]
+            }
             for key in doomed:
                 del self._entries[key]
+            return doomed
 
     def clear_guild(self, guild_id: int) -> None:
         """Forget all continuity for `guild_id`.
