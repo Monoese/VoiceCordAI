@@ -5,7 +5,7 @@ Configuration for the OpenAI Realtime GA service adapter.
 import os
 from typing import Any
 
-from src.config.config import Config
+from src.config.config import Config, _parse_positive_float_env
 
 # Default OpenAI Realtime GA model, overridable via environment variable.
 OPENAI_REALTIME_MODEL_NAME: str = os.getenv(
@@ -19,12 +19,14 @@ OPENAI_AUDIO_CHANNELS: int = 1
 OPENAI_MAX_AUDIO_CHUNK_BYTES: int = OPENAI_AUDIO_SAMPLE_RATE * Config.SAMPLE_WIDTH
 
 # Bounded wait for initial socket handshake and session.updated validation.
-OPENAI_SESSION_SETUP_TIMEOUT: float = float(
-    os.getenv("OPENAI_SESSION_SETUP_TIMEOUT", "10.0")
+OPENAI_SESSION_SETUP_TIMEOUT: float = _parse_positive_float_env(
+    "OPENAI_SESSION_SETUP_TIMEOUT", "10.0"
 )
 
 # Bounded wait for individual outbound Realtime client operations (append/commit/create/cancel).
-OPENAI_REQUEST_TIMEOUT: float = float(os.getenv("OPENAI_REQUEST_TIMEOUT", "10.0"))
+OPENAI_REQUEST_TIMEOUT: float = _parse_positive_float_env(
+    "OPENAI_REQUEST_TIMEOUT", "10.0"
+)
 
 # Default GA Realtime session.update payload for manual push-to-talk turn control.
 OPENAI_SERVICE_INITIAL_SESSION_DATA: dict[str, Any] = {
