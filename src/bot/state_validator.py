@@ -24,7 +24,8 @@ class StateTransitionValidator:
             BotStateEnum.STANDBY,  # Connect to voice channel
         },
         BotStateEnum.STANDBY: {
-            BotStateEnum.RECORDING,  # PTT/wake word activated
+            BotStateEnum.RECORDING,  # PTT/wake word activated (turn mode)
+            BotStateEnum.LIVE_OPENING,  # PTT/wake word opening Live window
             BotStateEnum.IDLE,  # Disconnect
             BotStateEnum.CONNECTION_ERROR,  # Connection issues
         },
@@ -32,6 +33,24 @@ class StateTransitionValidator:
             BotStateEnum.STANDBY,  # Recording finished
             BotStateEnum.IDLE,  # Disconnect mid-recording
             BotStateEnum.CONNECTION_ERROR,  # Connection issues
+        },
+        BotStateEnum.LIVE_OPENING: {
+            BotStateEnum.LIVE_ACTIVE,  # Live session started
+            BotStateEnum.LIVE_CLOSING,  # Cancelled/aborted during open
+            BotStateEnum.STANDBY,  # Open failed or aborted cleanly
+            BotStateEnum.IDLE,  # Disconnect mid-open
+            BotStateEnum.CONNECTION_ERROR,  # Voice/reader loss
+        },
+        BotStateEnum.LIVE_ACTIVE: {
+            BotStateEnum.LIVE_CLOSING,  # Idle/hangup/revoke closing window
+            BotStateEnum.STANDBY,  # Window closed cleanly
+            BotStateEnum.IDLE,  # Disconnect mid-window
+            BotStateEnum.CONNECTION_ERROR,  # Voice/reader loss
+        },
+        BotStateEnum.LIVE_CLOSING: {
+            BotStateEnum.STANDBY,  # Window finalized
+            BotStateEnum.IDLE,  # Disconnect during close
+            BotStateEnum.CONNECTION_ERROR,  # Voice/reader loss
         },
         BotStateEnum.CONNECTION_ERROR: {
             BotStateEnum.STANDBY,  # Recovery

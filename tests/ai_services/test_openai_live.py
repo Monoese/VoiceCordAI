@@ -1,0 +1,627 @@
+"""Wire and lifecycle tests against the installed SDK, without an API endpoint."""
+
+import asyncio
+import inspect
+import time
+from typing import get_args
+from unittest.mock import Mock
+
+import openai
+import pytest
+import pytest_asyncio
+from openai.resources.live.forks import AsyncForks, AsyncForksConnection
+from openai.resources.live.live import AsyncLive, AsyncLiveConnection
+from openai.types import live
+from pydantic import TypeAdapter
+
+from src.ai_services.events import (
+    AttemptCancelSignal,
+    ContinuityMessage,
+    ContinuityPlan,
+    DelegationFinishedEvent,
+    DelegationStartedEvent,
+    ToolCallRequestedEvent,
+    TranscriptDeltaEvent,
+    UsageUpdatedEvent,
+    WindowClosedEvent,
+    WindowHealthEvent,
+    WindowOwner,
+    WindowStartedEvent,
+)
+from src.ai_services.interface import LiveProvider, LiveWindowSession, is_live_provider
+from src.ai_services.providers.openai_live import (
+    LiveWindowOpenCancelledError,
+    OpenAILiveProvider,
+    get_openai_live_service_config,
+)
+from src.ai_services.providers.openai_live.config import (
+    build_delegation_param,
+    compute_config_fingerprint,
+    compute_safety_identifier,
+)
+from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
+from src.exceptions import ConfigurationError
+from tests.ai_services.fake_live_server import FakeLiveWSServer
+
+
+OWNER = WindowOwner(321, 123456789, "owner", "ptt", 10, 1, "v1")
+FRESH = "/v1/live/sessions"
+FRESH_PLAN = ContinuityPlan("fresh")
+FORK = FRESH + "/prior/fork"
+FORK_PLAN = ContinuityPlan(
+    "fork",
+    fork_session_id="prior",
+    store=True,
+    initial_input=(
+        ContinuityMessage("developer", "be brief"),
+        ContinuityMessage("user", "hello"),
+        ContinuityMessage("assistant", "hi"),
+    ),
+)
+AUDIO_FORMAT = {"type": "audio/pcm", "rate": 24000}
+DELEGATION = {
+    "type": "responses",
+    "responses": {
+        "model": "gpt-6-luna",
+        "tools": [{"type": "web_search"}],
+        "reasoning": {"effort": "low"},
+    },
+    "acknowledgement_delay_ms": 123,
+}
+OUTPUT = {"type": "session.output_audio.delta", "delta": "AQI="}
+
+
+class Window:
+    def __init__(self, server):
+        self.server = server
+        self.config = dict(
+            get_openai_live_service_config(),
+            api_key="local-only",
+            websocket_base_url=server.base_url,
+            websocket_connection_options={"proxy": None, "close_timeout": 1},
+            safety_hmac_key=b"test-secret",
+            model="gpt-live-1.1",
+            voice="marin",
+            backend_model="gpt-6-luna",
+            backend_reasoning_effort="low",
+            instructions="Be helpful",
+            acknowledgement_delay_ms=123,
+            enable_web_search=True,
+            log_provider_content=False,
+            close_timeout_s=1,
+        )
+        self.output = Mock(spec=OutputPort)
+        self.output.begin.side_effect = lambda stream, fmt, profile: PlaybackStreamHandle(
+            stream, 1, fmt, profile
+        )
+        self.events = []
+        self.changed = asyncio.Event()
+        self.signal = AttemptCancelSignal()
+        self.provider = None
+
+    def emit(self, event):
+        self.events.append(event)
+        self.changed.set()
+
+    def of_type(self, cls):
+        return [event for event in self.events if isinstance(event, cls)]
+
+    async def wait_for(self, cls, count=1):
+        async with asyncio.timeout(3):
+            while len(self.of_type(cls)) < count:
+                self.changed.clear()
+                await self.changed.wait()
+        return self.of_type(cls)[count - 1]
+
+    async def open(self, plan=FRESH_PLAN, ready=None):
+        if self.provider is None:
+            self.provider = OpenAILiveProvider(self.output, self.config)
+        return await self.provider.open_window(
+            window_epoch=45,
+            continuity=plan,
+            output=self.output,
+            events=self.emit,
+            owner=OWNER,
+            cancel_signal=self.signal,
+            on_ready_check=ready,
+        )
+
+    @property
+    def types(self):
+        return [frame["type"] for frame in self.server.frames]
+
+
+@pytest_asyncio.fixture
+async def window():
+    async with FakeLiveWSServer() as server:
+        window = Window(server)
+        try:
+            yield window
+        finally:
+            server.allow_started.set()
+            server.allow_closed.set()
+            server.allow_upgrade.set()
+            if window.provider is not None:
+                await window.provider.aclose()
+
+
+def test_sdk_drift_guard():
+    assert openai.__version__ == "3.65.0"
+    for cls, literal in (
+        (live.SessionStartedEvent, "session.started"),
+        (live.SessionClosedEvent, "session.closed"),
+        (live.SessionUsageUpdatedEvent, "session.usage.updated"),
+        (live.DelegationCreatedEvent, "session.delegation.created"),
+        (live.OutputAudioDeltaEvent, "session.output_audio.delta"),
+        (live.InputTranscriptDeltaEvent, "session.input_transcript.delta"),
+        (live.OutputTranscriptDeltaEvent, "session.output_transcript.delta"),
+        (live.ResponseEvent, "response.event"),
+        (live.ErrorEvent, "error"),
+    ):
+        assert get_args(cls.model_fields["type"].annotation) == (literal,)
+    assert "delta" in live.OutputAudioDeltaEvent.model_fields
+    assert "input" in live.SessionConfigParam.__annotations__
+    assert "input" not in live.ForkSessionConfigParam.__annotations__
+    # The SDK serializes unchecked dictionaries, so matching frames alone
+    # wouldn't catch an invalid audio format or a silently ignored voice.
+    for schema, params in (
+        (
+            live.SessionConfigParam,
+            {
+                "model": "gpt-live-1.1",
+                "audio": {"format": AUDIO_FORMAT, "output": {"voice": "marin"}},
+            },
+        ),
+        (live.ForkSessionConfigParam, {"audio": {"format": AUDIO_FORMAT}}),
+    ):
+        assert TypeAdapter(schema).validate_python(params) == params
+    for resource, connection in (
+        (AsyncLive, AsyncLiveConnection),
+        (AsyncForks, AsyncForksConnection),
+    ):
+        assert {"on_reconnecting", "websocket_connection_options"} <= set(
+            inspect.signature(resource.connect).parameters
+        )
+        assert callable(connection.recv) and callable(connection.parse_event)
+
+
+@pytest.mark.asyncio
+async def test_fresh_audio_transcript_usage_and_concurrent_close(window):
+    server = window.server
+    server.allow_started.clear()
+    opening = asyncio.create_task(window.open())
+    await asyncio.wait_for(server.start_received.wait(), 3)
+    assert not opening.done() and not window.events
+    assert server.paths == [FRESH] and server.queries == [{}]
+    assert {k.lower(): v for k, v in server.headers[0].items()}[
+        "authorization"
+    ] == "Bearer local-only"
+    safety = compute_safety_identifier(OWNER.guild_id, OWNER.user_id, b"test-secret")
+    assert str(OWNER.user_id) not in safety
+    assert server.frames == [
+        {
+            "type": "session.start",
+            "session": {
+                "model": "gpt-live-1.1",
+                "instructions": "Be helpful",
+                "audio": {"format": AUDIO_FORMAT, "output": {"voice": "marin"}},
+                "store": False,
+                "safety_identifier": safety,
+                "delegation": DELEGATION,
+            },
+        }
+    ]
+    server.allow_started.set()
+    session = await opening
+    assert isinstance(window.provider, LiveProvider) and is_live_provider(window.provider)
+    assert isinstance(session, LiveWindowSession)
+    (started,) = window.events
+    assert isinstance(started, WindowStartedEvent)
+    assert started.expires_at_mono == pytest.approx(time.monotonic() + 600, abs=2)
+    assert (started.window_epoch, started.socket_epoch, started.session_id) == (45, 1, "sess_1")
+    assert session.push(b"\x00\x01")
+    await server.wait_frames(2)
+    assert server.frames[1] == {"type": "session.input_audio.append", "audio": "AAE="}
+    for direction, text in (("input", "hello"), ("output", "howdy")):
+        await server.send(
+            {
+                "type": f"session.{direction}_transcript.delta",
+                "delta": text,
+                "start_ms": 1,
+                "end_ms": 42,
+            }
+        )
+        await server.send(OUTPUT)
+    for seconds in (1, 3.5):
+        await server.send({"type": "session.usage.updated", "usage": {"seconds": seconds}})
+    await window.wait_for(UsageUpdatedEvent, 2)
+    assert window.of_type(TranscriptDeltaEvent) == [
+        TranscriptDeltaEvent(45, 1, "user", "hello", 1, 42),
+        TranscriptDeltaEvent(45, 1, "assistant", "howdy", 1, 42),
+    ]
+    assert [event.seconds for event in window.of_type(UsageUpdatedEvent)] == [1, 3.5]
+    handle = PlaybackStreamHandle("live-45-1", 1, (24000, 1), OutputProfile.LIVE)
+    window.output.begin.assert_called_once_with("live-45-1", (24000, 1), profile=OutputProfile.LIVE)
+    assert [call.args for call in window.output.enqueue.call_args_list] == [
+        (handle, b"\x01\x02")
+    ] * 2
+    first, second = await asyncio.gather(session.close("idle"), session.close("user_hangup"))
+    assert first is second is await session.close("idle")
+    assert first.finalized and first.server_reason == "close_requested"
+    assert first.usage_seconds == 7.25 and not first.stored
+    assert window.types == ["session.start", "session.input_audio.append", "session.close"]
+    assert window.of_type(WindowClosedEvent) == [WindowClosedEvent(45, 1, first)]
+
+
+@pytest.mark.asyncio
+async def test_unknown_and_malformed_frames_are_not_sdk_class_matches(window):
+    server = window.server
+    server.allow_started.clear()
+    opening = asyncio.create_task(window.open())
+    await asyncio.wait_for(server.start_received.wait(), 3)
+    await server.send({"type": "future.unknown.event", "foo": 1})
+    await server.send({"type": "session.started", "session": None})
+    await server.send({"type": "session.started", "session": {"id": ""}})
+    await window.wait_for(WindowHealthEvent, 3)
+    assert not window.of_type(WindowStartedEvent) and not opening.done()
+    server.allow_started.set()
+    session = await opening
+    for event in (
+        {"type": "session.output_audio.delta", "delta": "!"},
+        {"type": "session.output_audio.delta", "delta": [1]},
+        {"type": "session.input_transcript.delta"},
+        {"type": "session.usage.updated", "usage": {"seconds": "bad"}},
+        {"type": "session.delegation.created", "delegation": None},
+        {"type": "response.event", "event": {"type": "response.output_item.done", "item": {}}},
+        {"type": "session.closed", "session": None},
+    ):
+        await server.send(event)
+    await server.send(OUTPUT)
+    await server.send({"type": "error", "error": {"code": "bad", "message": "private transcript"}})
+    await window.wait_for(WindowHealthEvent, 11)
+    assert [e.kind for e in window.of_type(WindowHealthEvent)] == ["unknown_event"] * 10 + ["error"]
+    assert "private transcript" not in repr(window.events)
+    assert len(window.of_type(WindowStartedEvent)) == window.output.enqueue.call_count == 1
+    assert (await session.close("idle")).finalized
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_upgrade", [False, True])
+async def test_cancel_before_wire(window, during_upgrade):
+    server = window.server
+    server.allow_upgrade.clear()
+    opening = asyncio.create_task(window.open())
+    if during_upgrade:
+        await asyncio.wait_for(server.upgrade_requested.wait(), 3)
+    window.signal.cancel("consent_revoked", quarantine=True)
+    with pytest.raises(LiveWindowOpenCancelledError) as caught:
+        await asyncio.wait_for(opening, 2)
+    result = caught.value.result
+    assert result.session_id is None and not result.finalized and result.quarantined
+    assert result.local_reason == "consent_revoked"
+    assert window.events == [WindowClosedEvent(45, 1, result)]
+    assert server.frames == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["signal", "ready", "task"])
+async def test_cancel_in_flight_finishes_billing_before_return(window, mode):
+    server = window.server
+    server.allow_started.clear()
+    server.allow_closed.clear()
+    opening = asyncio.create_task(window.open(ready=lambda: mode != "ready"))
+    await asyncio.wait_for(server.start_received.wait(), 3)
+    if mode == "signal":
+        window.signal.cancel("consent_revoked", quarantine=True)
+    if mode == "task":
+        opening.cancel()
+    assert not opening.done()
+    server.allow_started.set()
+    await asyncio.wait_for(server.close_received.wait(), 3)
+    assert not opening.done() and not window.of_type(WindowClosedEvent)
+    server.allow_closed.set()
+    error = asyncio.CancelledError if mode == "task" else LiveWindowOpenCancelledError
+    with pytest.raises(error) as caught:
+        await opening
+    (closed,) = window.of_type(WindowClosedEvent)
+    assert closed.result.finalized and closed.result.session_id == "sess_1"
+    assert closed.result.quarantined == (mode == "signal")
+    if mode != "task":
+        assert caught.value.result is closed.result
+    assert window.types == ["session.start", "session.close"]
+    assert not window.output.begin.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, 400, 404, "error", "timeout"])
+async def test_fork_and_single_fallback_without_reconnect(window, failure, monkeypatch):
+    server = window.server
+    server.fork_failure = failure
+    if failure == "timeout":
+        window.config["fork_timeout_ms"] = 150
+    calls = []
+
+    def record_connect(original):
+        def connect(self, **kwargs):
+            calls.append(kwargs)
+            return original(self, **kwargs)
+
+        return connect
+
+    for resource in (AsyncLive, AsyncForks):
+        monkeypatch.setattr(resource, "connect", record_connect(resource.connect))
+    session = await window.open(FORK_PLAN)
+    assert server.paths == ([FORK, FRESH] if failure else [FORK])
+    assert len(calls) == len(server.paths)
+    assert calls[0]["session_id"] == "prior"
+    assert all(call["on_reconnecting"] is None for call in calls)
+    if failure not in (400, 404):
+        assert server.frames[0] == {
+            "type": "session.start",
+            "session": {"audio": {"format": AUDIO_FORMAT}, "delegation": DELEGATION, "store": True},
+        }
+    if failure:
+        assert server.frames[-1]["session"]["input"] == [
+            {"role": role, "type": "message", "content": [{"type": kind, "text": value}]}
+            for role, kind, value in (
+                ("developer", "input_text", "be brief"),
+                ("user", "input_text", "hello"),
+                ("assistant", "output_text", "hi"),
+            )
+        ]
+    assert session.socket_epoch == (2 if failure else 1)
+    assert not window.of_type(WindowClosedEvent)
+    result = await session.close("idle")
+    assert result.stored and result.finalized
+
+
+@pytest.mark.asyncio
+async def test_cancelled_fork_cannot_fall_back(window):
+    server = window.server
+    server.fork_failure = "timeout"
+    opening = asyncio.create_task(window.open(FORK_PLAN))
+    await asyncio.wait_for(server.start_received.wait(), 3)
+    window.signal.cancel("user_hangup")
+    await server.send({"type": "error", "error": {"message": "rejected", "code": "bad"}})
+    with pytest.raises(LiveWindowOpenCancelledError) as caught:
+        await opening
+    assert not caught.value.result.finalized and server.paths == [FORK]
+
+
+@pytest.mark.asyncio
+async def test_cancel_with_missing_started_is_bounded(window):
+    server = window.server
+    window.config["start_timeout_s"] = 0.2
+    server.allow_started.clear()
+    opening = asyncio.create_task(window.open())
+    await asyncio.wait_for(server.start_received.wait(), 3)
+    window.signal.cancel(quarantine=True)
+    with pytest.raises(LiveWindowOpenCancelledError) as caught:
+        await asyncio.wait_for(opening, 2)
+    result = caught.value.result
+    assert result.session_id is None and not result.finalized and result.quarantined
+    assert window.types == ["session.start"]
+    assert window.events == [WindowClosedEvent(45, 1, result)]
+    await asyncio.wait_for(server.connections[-1].wait_closed(), 1)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_close_waiter_does_not_cancel_settlement(window):
+    session = await window.open()
+    server = window.server
+    server.allow_closed.clear()
+    first = asyncio.create_task(session.close("idle"))
+    await asyncio.wait_for(server.close_received.wait(), 3)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    server.allow_closed.set()
+    result = await session.close("disconnect", quarantine=True)
+    assert result.local_reason == "idle" and result.finalized and result.quarantined
+    assert window.of_type(WindowClosedEvent) == [WindowClosedEvent(45, 1, result)]
+    assert window.types == ["session.start", "session.close"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_suppresses_callbacks_and_releases_opening_socket(window):
+    server = window.server
+    server.allow_started.clear()
+    opening = asyncio.create_task(window.open())
+    await asyncio.wait_for(server.start_received.wait(), 3)
+    window.provider.suppress_callbacks()
+    shutdown = asyncio.create_task(window.provider.aclose())
+    server.allow_started.set()
+    with pytest.raises(LiveWindowOpenCancelledError) as caught:
+        await opening
+    await shutdown
+    assert caught.value.result.finalized and caught.value.result.local_reason == "disconnect"
+    assert not window.events
+    assert window.types == ["session.start", "session.close"]
+    assert window.provider._client.is_closed()
+
+
+@pytest.mark.asyncio
+async def test_delegation_tool_and_instructions(window):
+    server = window.server
+    session = await window.open()
+    for i, status in enumerate(("completed", "failed", "incomplete", "error"), start=1):
+        delegation, response = f"d{i}", f"r{i}"
+        await server.send(
+            {
+                "type": "session.delegation.created",
+                "offset_ms": 40,
+                "delegation": {
+                    "id": delegation,
+                    "type": "delegation",
+                    "target": "responses",
+                    "response_id": response,
+                },
+            }
+        )
+        if i == 1:
+            await server.send(
+                {
+                    "type": "response.event",
+                    "delegation_id": delegation,
+                    "event": {
+                        "type": "response.output_item.done",
+                        "item": {
+                            "type": "function_call",
+                            "name": "lookup",
+                            "call_id": "tool",
+                            "arguments": '{"city":"Tokyo"}',
+                        },
+                    },
+                }
+            )
+            tool = await window.wait_for(ToolCallRequestedEvent)
+            assert tool == ToolCallRequestedEvent(
+                45, 1, "d1", "r1", "tool", "lookup", '{"city":"Tokyo"}'
+            )
+            await session.submit_tool_output(tool.call_id, "sunny")
+        await server.send(
+            {
+                "type": "response.event",
+                "delegation_id": delegation,
+                "event": {
+                    "type": f"response.{status}" if status != "error" else "error",
+                    "response": {
+                        "id": response,
+                        "output": [
+                            {
+                                "type": "message",
+                                "content": [{"type": "output_text", "text": "done"}],
+                            }
+                        ],
+                    },
+                },
+            }
+        )
+        finished = await window.wait_for(DelegationFinishedEvent, i)
+        assert finished == DelegationFinishedEvent(45, 1, delegation, response, status, "done")
+        assert window.of_type(DelegationStartedEvent)[-1] == DelegationStartedEvent(
+            45, 1, delegation, response, "responses", 40
+        )
+    await session.inject_context("new context")
+    await server.wait_frames(4)
+    assert server.frames[1:] == [
+        {
+            "type": "response.item.create",
+            "item": {"type": "function_call_output", "call_id": "tool", "output": "sunny"},
+        },
+        {"type": "response.create"},
+        {"type": "session.instructions.append", "content": "new context", "delegation_id": None},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_client_delegation_gets_immediate_explanation(window):
+    window.config.update(enable_web_search=False, backend_model="")
+    await window.open()
+    server = window.server
+    assert server.frames[0]["session"]["delegation"] is None
+    await server.send(
+        {
+            "type": "session.delegation.created",
+            "offset_ms": 20,
+            "delegation": {"id": "d", "target": "client", "type": "delegation"},
+        }
+    )
+    await server.wait_frames(2)
+    assert server.frames[1] == {
+        "type": "session.commentary.append",
+        "delegation_id": "d",
+        "content": "Web search and external tools are unavailable in this mode.",
+    }
+    assert (await window.wait_for(DelegationFinishedEvent)).status == "unsupported_client_target"
+
+
+@pytest.mark.asyncio
+async def test_gate_flushes_and_silences_both_directions_in_same_step(window):
+    session = await window.open()
+    server = window.server
+    await server.send(OUTPUT)
+    await server.send({"type": "session.usage.updated", "usage": {"seconds": 1}})
+    await window.wait_for(UsageUpdatedEvent)
+    assert session.push(b"unsent")
+    assert not all(session.push(b"more") for _ in range(1000))
+    session.gate_close_sync(quarantine=True)
+    assert not session.push(b"late")
+    window.output.flush.assert_called_once_with(window.output.enqueue.call_args.args[0])
+    await server.send(OUTPUT)
+    await server.send({"type": "session.usage.updated", "usage": {"seconds": 2}})
+    await window.wait_for(UsageUpdatedEvent, 2)
+    assert window.output.enqueue.call_count == 1
+    assert (await session.close("consent_revoked")).quarantined
+    assert window.types == ["session.start", "session.close"]
+
+
+@pytest.mark.asyncio
+async def test_eof_settles_once_without_reconnecting(window):
+    session = await window.open()
+    server = window.server
+    await server.send(OUTPUT)
+    await server.send({"type": "session.usage.updated", "usage": {"seconds": 2}})
+    await window.wait_for(UsageUpdatedEvent)
+    server.drop()
+    closed = await window.wait_for(WindowClosedEvent)
+    assert (await session.close("idle")) is closed.result
+    assert closed.result.usage_seconds == 2
+    assert not closed.result.finalized and closed.result.server_reason is None
+    assert window.of_type(WindowHealthEvent) == [WindowHealthEvent(45, 1, "eof_without_closed")]
+    assert server.paths == [FRESH] and not session.push(b"late")
+    window.output.end_stream.assert_called_once_with(window.output.enqueue.call_args.args[0])
+
+
+@pytest.mark.asyncio
+async def test_remote_expiry_and_close_timeout(window):
+    window.config["close_timeout_s"] = 0.1
+    first = await window.open()
+    await window.server.send(
+        {
+            "type": "session.closed",
+            "session": {"id": first.session_id, "status": "active"},
+            "reason": "expired",
+            "usage": {"seconds": 2},
+        }
+    )
+    event = await window.wait_for(WindowClosedEvent)
+    assert event.result.finalized and event.result.local_reason == "expired"
+    window.server.allow_closed.clear()
+    second = await window.open()
+    assert second.socket_epoch == 2
+    result = await asyncio.wait_for(second.close("window_cap"), 2)
+    assert not result.finalized and result.error == "TimeoutError"
+    assert window.types == ["session.start", "session.start", "session.close"]
+
+
+@pytest.mark.asyncio
+async def test_settings_and_validation(window):
+    config = window.config
+    provider = OpenAILiveProvider(window.output, config)
+    provider.validate_ready()
+    fingerprint = provider.config_fingerprint()
+    assert len(fingerprint) == 64 and fingerprint == compute_config_fingerprint(dict(config))
+    assert fingerprint == compute_config_fingerprint(
+        dict(config, api_key="rotated", safety_hmac_key=b"rotated")
+    )
+    for key, value in (
+        ("model", "other"),
+        ("voice", "cedar"),
+        ("instructions", "other"),
+        ("backend_model", "other"),
+        ("backend_reasoning_effort", "high"),
+        ("enable_web_search", False),
+        ("tools", [{"type": "file_search"}]),
+        ("safety_key_version", 2),
+    ):
+        assert fingerprint != compute_config_fingerprint({**config, key: value})
+    for key, expected in (("api_key", "OPENAI_API_KEY"), ("backend_model", "LIVE_BACKEND_MODEL")):
+        invalid = OpenAILiveProvider(window.output, {**config, key: " "})
+        with pytest.raises(ConfigurationError, match=expected):
+            invalid.validate_ready()
+    disabled = dict(config, enable_web_search=False, backend_model="")
+    assert build_delegation_param(disabled) is None
+    OpenAILiveProvider(window.output, disabled).validate_ready()
+    assert compute_safety_identifier(1, 23, b"k") != compute_safety_identifier(12, 3, b"k")
+    await provider.aclose()

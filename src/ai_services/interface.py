@@ -8,7 +8,17 @@ through a common set of methods.
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Any, Dict, Optional, Tuple, Callable, Awaitable
+from typing import Any, Awaitable, Callable, Dict, Optional, Protocol, Tuple, runtime_checkable
+
+from src.ai_services.events import (
+    AttemptCancelSignal,
+    CloseReason,
+    ContinuityPlan,
+    ControlEventSink,
+    ProviderCapabilities,
+    WindowCloseResult,
+    WindowOwner,
+)
 from src.audio.contracts import OutputPort
 from src.exceptions import ValidationError
 
@@ -194,6 +204,80 @@ class IRealtimeAIServiceManager(ABC):
     async def aclose(self) -> None:
         """Releases client resources once the manager is torn down for good."""
         return None
+
+
+@runtime_checkable
+class LiveWindowSession(Protocol):
+    """Lease for one active on-demand full-duplex Live conversation window."""
+
+    window_epoch: int
+    socket_epoch: int
+    session_id: Optional[str]
+
+    def push(self, pcm: bytes) -> bool:
+        """Synchronously enqueue mono PCM if the local privacy gate is open."""
+        ...
+
+    def gate_close_sync(self, *, quarantine: bool = False) -> None:
+        """Synchronously close the audio ingress gate before any lock wait."""
+        ...
+
+    async def inject_context(self, text: str) -> None:
+        """Append trusted mid-session instructions (e.g. <= 500 tokens)."""
+        ...
+
+    async def submit_tool_output(self, call_id: str, output: str) -> None:
+        """Submit a local function tool result back to the delegated backend."""
+        ...
+
+    async def close(
+        self, reason: CloseReason, *, quarantine: bool = False
+    ) -> WindowCloseResult:
+        """Send session.close and await finalization (bounded by timeout)."""
+        ...
+
+
+@runtime_checkable
+class LiveProvider(Protocol):
+    """On-demand full-duplex Live provider (disconnected while STANDBY = $0 idle)."""
+
+    capabilities: ProviderCapabilities
+
+    @property
+    def processing_audio_format(self) -> Tuple[int, int]: ...
+
+    @property
+    def response_audio_format(self) -> Tuple[int, int]: ...
+
+    def config_fingerprint(self) -> str: ...
+
+    def validate_ready(self) -> None: ...
+
+    async def open_window(
+        self,
+        *,
+        window_epoch: int,
+        continuity: ContinuityPlan,
+        output: OutputPort,
+        events: ControlEventSink,
+        owner: WindowOwner,
+        cancel_signal: AttemptCancelSignal,
+        on_ready_check: Optional[Callable[[], bool]] = None,
+    ) -> LiveWindowSession: ...
+
+    def suppress_callbacks(self) -> None: ...
+
+    async def aclose(self) -> None: ...
+
+
+def is_live_provider(provider: Any) -> bool:
+    """True when `provider` implements the on-demand LiveProvider contract."""
+    return (
+        provider is not None
+        and callable(getattr(type(provider), "open_window", None))
+        and hasattr(provider, "capabilities")
+        and "live_window" in getattr(provider.capabilities, "modes", ())
+    )
 
     # Note on internal event handling by implementations:
     # Concrete implementations of this interface are responsible for:

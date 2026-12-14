@@ -61,6 +61,9 @@ class BotStateEnum(Enum):
     IDLE = "idle"
     STANDBY = "standby"
     RECORDING = "recording"
+    LIVE_OPENING = "live_opening"
+    LIVE_ACTIVE = "live_active"
+    LIVE_CLOSING = "live_closing"
     CONNECTION_ERROR = "connection_error"
 
 
@@ -106,6 +109,14 @@ class BotState:
     @property
     def recording_method(self) -> Optional[RecordingMethod]:
         return self._snapshot.recording_method
+
+    @property
+    def is_live_busy(self) -> bool:
+        return self._snapshot.state in (
+            BotStateEnum.LIVE_OPENING,
+            BotStateEnum.LIVE_ACTIVE,
+            BotStateEnum.LIVE_CLOSING,
+        )
 
     def is_authorized(self, user: discord.User) -> bool:
         return self.authority_user_id in ("anyone", user.id)
@@ -199,6 +210,41 @@ class BotState:
                 self.current_session_id + 1,
                 user_id,
                 name,
+                method,
+            )
+        )
+
+    async def set_live_state(
+        self,
+        new_state: BotStateEnum,
+        *,
+        user_id: Union[str, int] = "anyone",
+        user_name: str = "anyone",
+        method: Optional[RecordingMethod] = None,
+    ) -> bool:
+        """Transition into or between Live conversation window states."""
+        if new_state not in (
+            BotStateEnum.LIVE_OPENING,
+            BotStateEnum.LIVE_ACTIVE,
+            BotStateEnum.LIVE_CLOSING,
+            BotStateEnum.STANDBY,
+        ):
+            raise StateTransitionError(
+                f"set_live_state cannot transition to {new_state.value}"
+            )
+        next_sid = (
+            self.current_session_id + 1
+            if new_state == BotStateEnum.LIVE_OPENING
+            else self.current_session_id
+        )
+        if new_state == BotStateEnum.STANDBY:
+            return await self._publish(RecordingSnapshot(BotStateEnum.STANDBY, next_sid))
+        return await self._publish(
+            RecordingSnapshot(
+                new_state,
+                next_sid,
+                user_id,
+                user_name,
                 method,
             )
         )
