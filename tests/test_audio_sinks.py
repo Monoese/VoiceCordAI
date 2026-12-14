@@ -134,8 +134,9 @@ class TestManualControlSink:
             # Mock Config values
             from src.audio.sinks import Config as MockConfig
 
-            MockConfig.WAKE_WORD_CHUNK_SIZE = 1280
+            MockConfig.WAKE_WORD_CHUNK_SIZE = 2560
             MockConfig.DISCORD_CHUNK_SIZE = 3840
+            MockConfig.MAX_WAKE_WORD_DETECTORS_PER_GUILD = 10
 
             sink = ManualControlSink(
                 bot_state=mock_bot_state,
@@ -400,7 +401,7 @@ async def test_vad_single_drain_no_speech_and_trailing_frames():
     sink.write(user, SimpleNamespace(pcm=b"tail"))
     await asyncio.sleep(0)
     await asyncio.sleep(0)
-    callback.assert_awaited_once_with(1)
+    callback.assert_awaited_once_with(1, False)
     assert sink.stop_and_get_audio(1) == b"first"
     assert sink._vad_monitor_task is None
     await state.stop_recording()
@@ -468,3 +469,293 @@ async def test_free_running_writes_never_cross_speakers():
     assert writes >= 1000
     assert not sink._authority_buffer
     sink.cleanup()
+
+
+# --- speech_detected flag (G1/X23) -------------------------------------------
+
+import logging  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+from src.audio import sinks  # noqa: E402
+from src.config.config import Config  # noqa: E402
+
+
+def _vad(callback, **overrides):
+    params = dict(
+        sample_rate=16000,
+        frame_duration_ms=20,
+        min_speech_duration_ms=100,
+        silence_timeout_ms=200,
+        grace_period_ms=0,
+        no_speech_timeout_ms=1000,
+    )
+    params.update(overrides)
+    return VADAnalyzer(on_speech_end=callback, **params)
+
+
+def _feed(vad, pattern):
+    for is_speech in pattern:
+        vad._vad.is_speech = Mock(return_value=is_speech)
+        vad.process(bytes(vad._frame_bytes))
+
+
+def test_vad_no_speech_timeout_reports_speech_not_detected():
+    callback = Mock()
+    vad = _vad(callback)  # Real webrtcvad on digital silence.
+    for _ in range(1000 // 20):
+        vad.process(bytes(vad._frame_bytes))
+    callback.assert_called_once_with(False)
+    vad.process(bytes(vad._frame_bytes))
+    callback.assert_called_once()
+
+
+def test_vad_end_after_real_speech_reports_speech_detected():
+    callback = Mock()
+    vad = _vad(callback)
+    _feed(vad, [True] * 5 + [False] * 10)  # 100 ms speech, 200 ms silence.
+    callback.assert_called_once_with(True)
+
+
+def test_vad_short_blips_still_time_out_as_no_speech():
+    callback = Mock()
+    vad = _vad(callback)
+    _feed(vad, ([True] * 2 + [False] * 3) * 10)  # Never 100 ms of sustained speech.
+    callback.assert_called_once_with(False)
+
+
+def test_vad_supports_zero_argument_callbacks():
+    calls = []
+    vad = _vad(lambda: calls.append("ended"))
+    _feed(vad, [False] * 50)
+    assert calls == ["ended"]
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [([False] * 300, False), ([True] * 10 + [False] * 40, True)],
+)
+@pytest.mark.asyncio
+async def test_sink_passes_speech_detected_to_session(monkeypatch, pattern, expected):
+    monkeypatch.setattr(Config, "VAD_GRACE_PERIOD_MS", 0)
+    state = BotState()
+    await state.set_state(BotStateEnum.STANDBY)
+    user = SimpleNamespace(id=1, name="user")
+    callback = AsyncMock()
+    sink = ManualControlSink(state, set(), AsyncMock(), callback)
+    await state.start_recording(user, RecordingMethod.WakeWord)
+    sid = state.current_session_id
+    sink.enable_vad(True)
+    try:
+        with sink._vad_lock:
+            vad = sink._vad_analyzer
+            vad._no_speech_frames = 200
+            _feed(vad, pattern)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        callback.assert_awaited_once_with(sid, expected)
+    finally:
+        sink.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_sink_keeps_one_argument_session_callbacks_working():
+    state = BotState()
+    await state.set_state(BotStateEnum.STANDBY)
+    user = SimpleNamespace(id=1, name="user")
+    received = []
+
+    async def on_vad_speech_end(session_id):
+        received.append(session_id)
+
+    sink = ManualControlSink(state, set(), AsyncMock(), on_vad_speech_end)
+    await state.start_recording(user, RecordingMethod.WakeWord)
+    sid = state.current_session_id
+    with sink._vad_lock:
+        sink._is_vad_enabled = True
+        sink._vad_session_id = sid
+        sink._handle_vad_speech_end(sid, False)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert received == [sid]
+    sink.cleanup()
+
+
+# --- Detector bookkeeping ----------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_empty_initial_users_load_no_models():
+    state = BotState()
+    with patch("src.audio.sinks.Model") as model:
+        sink = ManualControlSink(state, set(), AsyncMock(), AsyncMock())
+    model.assert_not_called()
+    assert sink.detector_count() == 0
+    assert not sink.has_user(1)
+
+
+@pytest.mark.asyncio
+async def test_add_user_reports_outcome(monkeypatch):
+    state = BotState()
+    sink = ManualControlSink(state, set(), AsyncMock(), AsyncMock())
+    with patch("src.audio.sinks.Model"):
+        assert sink.add_user(1) is True
+        assert sink.add_user(1) is True  # Already present.
+    assert sink.has_user(1) and sink.detector_count() == 1
+
+    with patch("src.audio.sinks.Model", side_effect=RuntimeError("onnx")):
+        assert sink.add_user(2) is False
+    assert not sink.has_user(2)
+
+    token = await state.grant_consent(3)
+    await state.revoke_consent(3)
+    with patch("src.audio.sinks.Model"):
+        assert sink.add_user(3, token) is False
+    assert not sink.has_user(3)
+
+    monkeypatch.setattr(Config, "MAX_WAKE_WORD_DETECTORS_PER_GUILD", 1)
+    with patch("src.audio.sinks.Model") as model:
+        assert sink.add_user(4) is False
+    model.assert_not_called()
+    assert sink.detector_count() == 1
+
+    sink.cleanup()
+    with patch("src.audio.sinks.Model"):
+        assert sink.add_user(5) is False
+
+
+@pytest.mark.asyncio
+async def test_detector_cap_rechecked_after_concurrent_load(monkeypatch):
+    monkeypatch.setattr(Config, "MAX_WAKE_WORD_DETECTORS_PER_GUILD", 1)
+    sink = ManualControlSink(BotState(), set(), AsyncMock(), AsyncMock())
+
+    def load_other_user_meanwhile(**_):
+        with sink._user_data_lock:
+            sink._detectors[99] = MagicMock()
+        return MagicMock()
+
+    with patch("src.audio.sinks.Model", side_effect=load_other_user_meanwhile):
+        assert sink.add_user(1) is False
+    assert sink.detector_count() == 1 and not sink.has_user(1)
+
+
+def test_import_does_not_log_openwakeword_version():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            "import logging; logging.basicConfig(level=logging.DEBUG); "
+            "import src.audio.sinks",
+        ],
+        cwd=Config.BASE_DIR,
+        env={"PATH": "/usr/bin:/bin", "DISCORD_TOKEN": "t", "PYTHON_DOTENV_DISABLED": "1"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "OpenWakeWord version" not in result.stderr
+
+
+@pytest.mark.asyncio
+async def test_openwakeword_version_logged_once_on_first_load(monkeypatch, caplog):
+    monkeypatch.setattr(sinks, "_oww_version_logged", False)
+    sink = ManualControlSink(BotState(), set(), AsyncMock(), AsyncMock())
+    with caplog.at_level(logging.INFO, logger="src.audio.sinks"), patch(
+        "src.audio.sinks.Model"
+    ):
+        sink.add_user(1)
+        sink.add_user(2)
+    assert caplog.text.count("OpenWakeWord version") == 1
+
+
+# --- Real openWakeWord model (G7/X17) ----------------------------------------
+
+
+def _load_real_model():
+    kwargs = sinks._build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH))
+    model = sinks.Model(**kwargs)
+    sinks._snapshot_wake_word_model(model)
+    return model
+
+
+class _CountingSession:
+    def __init__(self, session):
+        self._session = session
+        self.calls = 0
+
+    def run(self, *args, **kwargs):
+        self.calls += 1
+        return self._session.run(*args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_80ms_of_discord_audio_advances_real_model_one_feature_step():
+    state = BotState()
+    await state.set_state(BotStateEnum.STANDBY)
+    await state.grant_consent(1)
+    sink = ManualControlSink(state, set(), AsyncMock(), AsyncMock())
+    assert sink.add_user(1) is True
+    model = sink._detectors[1]
+    embeddings = _CountingSession(model.preprocessor.embedding_model)
+    model.preprocessor.embedding_model = embeddings
+    user = SimpleNamespace(id=1, name="user")
+    rng = np.random.default_rng(7)
+
+    with patch.object(model, "predict", wraps=model.predict) as predict:
+        for step in range(1, 4):
+            for _ in range(4):  # Four 20 ms Discord frames = 80 ms.
+                pcm = rng.integers(-3000, 3000, size=1920, dtype=np.int16).tobytes()
+                sink.write(user, SimpleNamespace(pcm=pcm))
+            assert predict.call_count == step
+            assert len(predict.call_args.args[0]) == 1280
+            assert model.preprocessor.accumulated_samples == 0
+            assert embeddings.calls == step  # Exactly one new feature per call.
+    sink.cleanup()
+
+
+def test_full_reset_matches_freshly_loaded_model():
+    fresh = _load_real_model()
+    used = _load_real_model()
+    rng = np.random.default_rng(11)
+    for _ in range(6):
+        used.predict(rng.integers(-8000, 8000, size=1280, dtype=np.int16))
+    used.predict(rng.integers(-8000, 8000, size=640, dtype=np.int16))
+    pre = used.preprocessor
+    assert pre.accumulated_samples == 640
+    assert len(used.vad.prediction_buffer) == 7
+    assert np.any(used.vad._h != 0)
+
+    sinks._reset_wake_word_model(used)
+
+    assert pre.accumulated_samples == 0
+    assert len(pre.raw_data_buffer) == 0
+    assert not used.prediction_buffer
+    assert len(used.vad.prediction_buffer) == 0
+    assert not np.any(used.vad._h) and not np.any(used.vad._c)
+    np.testing.assert_array_equal(
+        pre.melspectrogram_buffer, fresh.preprocessor.melspectrogram_buffer
+    )
+    np.testing.assert_array_equal(pre.feature_buffer, fresh.preprocessor.feature_buffer)
+
+    # The reset model now behaves exactly like a fresh one on the same audio.
+    for _ in range(8):
+        chunk = rng.integers(-8000, 8000, size=1280, dtype=np.int16)
+        a, b = used.predict(chunk), fresh.predict(chunk)
+        assert a.keys() == b.keys()
+        for name in a:
+            assert a[name] == pytest.approx(b[name], abs=1e-6)
+
+
+def test_full_reset_without_snapshot_rebuilds_initial_state():
+    fresh = _load_real_model()
+    used = _load_real_model()
+    delattr(used, sinks._INITIAL_STATE_ATTR)
+    used.predict(np.full(1280, 4000, dtype=np.int16))
+    sinks._reset_wake_word_model(used)
+    np.testing.assert_allclose(
+        used.preprocessor.feature_buffer, fresh.preprocessor.feature_buffer, atol=1e-5
+    )
+    assert used.preprocessor.accumulated_samples == 0

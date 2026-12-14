@@ -20,16 +20,55 @@ from src.exceptions import ConfigurationError
 load_dotenv()
 
 
-def _parse_positive_float_env(name: str, default: str) -> float:
-    """Parse a finite, positive duration and identify the offending setting."""
+def parse_positive_float_env(
+    name: str, default: str, *, max_value: float | None = None
+) -> float:
+    """Parse a finite, positive number from the environment.
+
+    Raises:
+        ConfigurationError: naming `name` when the value is not numeric, not
+            finite, not greater than zero, or greater than `max_value`.
+    """
     message = f"{name} must be a finite number greater than zero."
+    if max_value is not None:
+        message = (
+            f"{name} must be a finite number greater than zero "
+            f"and at most {max_value:g}."
+        )
     try:
         value = float(os.getenv(name, default))
     except ValueError as exc:
         raise ConfigurationError(message) from exc
     if not math.isfinite(value) or value <= 0:
         raise ConfigurationError(message)
+    if max_value is not None and value > max_value:
+        raise ConfigurationError(message)
     return value
+
+
+# Backward-compatible private alias.
+_parse_positive_float_env = parse_positive_float_env
+
+
+def samples_for_ms(sample_rate: int, duration_ms: int) -> int:
+    """Samples per channel in `duration_ms` of audio at `sample_rate`."""
+    samples, remainder = divmod(sample_rate * duration_ms, 1000)
+    if remainder:
+        raise ValueError(
+            f"{duration_ms} ms is not a whole number of samples at {sample_rate} Hz."
+        )
+    return samples
+
+
+def bytes_for_ms(
+    sample_rate: int, channels: int, duration_ms: int, sample_width: int = 2
+) -> int:
+    """Bytes of interleaved PCM in `duration_ms` for the given format."""
+    return samples_for_ms(sample_rate, duration_ms) * channels * sample_width
+
+
+def _is_positive_int(value: object) -> bool:
+    return type(value) is int and value > 0
 
 
 def parse_log_level(name: str, value: int | str) -> int:
@@ -68,7 +107,7 @@ class Config:
     # --- Voice & Connection Settings ---
     AI_SERVICE_CONNECTION_TIMEOUT: float = 30.0  # Timeout for AI service connections
     # Leave the voice channel after it has had no human members for this long.
-    EMPTY_CHANNEL_TIMEOUT_SECONDS: float = _parse_positive_float_env(
+    EMPTY_CHANNEL_TIMEOUT_SECONDS: float = parse_positive_float_env(
         "EMPTY_CHANNEL_TIMEOUT_SECONDS", "300"
     )
 
@@ -90,19 +129,28 @@ class Config:
     DISCORD_AUDIO_FRAME_RATE: int = 48000  # Samples per second, per channel
     DISCORD_AUDIO_CHANNELS: int = 2  # Number of audio channels (e.g., 2 for stereo)
 
-    # Audio chunk sizes for different processing stages
-    DISCORD_CHUNK_SIZE: int = 3840  # 20ms of 48kHz stereo (48000 * 2 * 2 / 50)
-    WAKE_WORD_CHUNK_SIZE: int = 1280  # 80ms of 16kHz mono (16000 * 2 / 25)
-    VAD_PROCESSING_CHUNK: int = 7680  # Minimum chunk size for resample operations
+    # Audio chunk sizes for different processing stages, derived from formats.
+    # 20 ms of 48 kHz stereo s16 PCM (one Discord frame): 3840 bytes.
+    DISCORD_CHUNK_SIZE: int = bytes_for_ms(48000, 2, 20)
+    # 80 ms of 16 kHz mono s16 PCM: 2560 bytes = 1280 samples, the window
+    # openWakeWord advances its features by on each predict() call.
+    WAKE_WORD_CHUNK_SIZE: int = bytes_for_ms(16000, 1, 80)
+    # 40 ms of 48 kHz stereo s16 PCM fed to each streaming resample step.
+    VAD_PROCESSING_CHUNK: int = bytes_for_ms(48000, 2, 40)
 
     # Longest single recording before it is ended and sent automatically.
     # Also unsticks wake-word recordings where VAD never detects speech.
-    MAX_RECORDING_SECONDS: float = _parse_positive_float_env(
-        "MAX_RECORDING_SECONDS", "120"
+    # Capped so a stuck push-to-talk cannot grow the buffer without bound.
+    MAX_RECORDING_SECONDS_LIMIT: float = 600.0
+    MAX_RECORDING_SECONDS: float = parse_positive_float_env(
+        "MAX_RECORDING_SECONDS", "120", max_value=MAX_RECORDING_SECONDS_LIMIT
     )
 
     # Audio playback and processing constants
     AUDIO_PLAYBACK_QUEUE_SIZE: int = 1000  # Max audio chunks in playback queue
+    # Most unplayed audio buffered per playback stream. Beyond this (or the
+    # chunk limit) later chunks are dropped, keeping a contiguous prefix.
+    AUDIO_PLAYBACK_MAX_BUFFERED_SECONDS: float = 300.0
     FFMPEG_PROCESS_CLEANUP_TIMEOUT: float = 2.0  # Seconds to wait for FFmpeg cleanup
 
     # --- Wake Word & VAD Settings ---
@@ -122,12 +170,24 @@ class Config:
     )
     VAD_MIN_SPEECH_DURATION_MS: int = 250  # Min speech to trigger recording stop
     VAD_SILENCE_TIMEOUT_MS: int = 1000  # Silence after speech to stop recording
+    # End a wake-word recording that never contained speech after this long.
+    VAD_NO_SPEECH_TIMEOUT_MS: int = 8000
+
+    # Shortest captured turn worth sending to OpenAI (its input buffer rejects
+    # commits under 100 ms of audio).
+    MIN_OPENAI_TURN_DURATION_MS: int = 100
+
+    # Each openWakeWord detector holds several ONNX sessions; bound the total.
+    MAX_WAKE_WORD_DETECTORS_PER_GUILD: int = 10
+    MAX_WAKE_WORD_DETECTORS_GLOBAL: int = 25
 
     # --- Logging Configuration ---
     LOG_FILE: str = os.getenv("LOG_FILE", str(BASE_DIR / "logs" / "discord_bot.log"))
     LOG_LEVEL: int | str = os.getenv("LOG_LEVEL", "INFO")
     LOG_CONSOLE_LEVEL: int | str = os.getenv("LOG_CONSOLE_LEVEL", "INFO")
     LOG_THIRD_PARTY_DEBUG: bool = os.getenv("LOG_THIRD_PARTY_DEBUG", "") == "1"
+    # Opt-in logging of transcripts and other provider payload content.
+    LOG_PROVIDER_CONTENT: bool = os.getenv("LOG_PROVIDER_CONTENT", "") == "1"
     LOG_MAX_SIZE: int = (
         5 * 1024 * 1024
     )  # Max size of a log file before rotation (in bytes)
@@ -188,6 +248,19 @@ class Config:
         if not (0.0 <= cls.WAKE_WORD_VAD_THRESHOLD <= 1.0):
             raise ConfigurationError(
                 "WAKE_WORD_VAD_THRESHOLD must be between 0.0 and 1.0."
+            )
+        for name in (
+            "VAD_NO_SPEECH_TIMEOUT_MS",
+            "MIN_OPENAI_TURN_DURATION_MS",
+            "MAX_WAKE_WORD_DETECTORS_PER_GUILD",
+            "MAX_WAKE_WORD_DETECTORS_GLOBAL",
+        ):
+            if not _is_positive_int(getattr(cls, name)):
+                raise ConfigurationError(f"{name} must be a positive integer.")
+        if cls.MAX_WAKE_WORD_DETECTORS_PER_GUILD > cls.MAX_WAKE_WORD_DETECTORS_GLOBAL:
+            raise ConfigurationError(
+                "MAX_WAKE_WORD_DETECTORS_PER_GUILD must not exceed "
+                "MAX_WAKE_WORD_DETECTORS_GLOBAL."
             )
 
 

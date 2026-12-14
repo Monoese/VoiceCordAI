@@ -8,6 +8,7 @@ activity detection for push-to-talk and wake-word triggered interactions.
 
 import asyncio
 import importlib.metadata
+import inspect
 import threading
 from typing import Any, Awaitable, Callable, Dict, Optional, Set
 
@@ -41,9 +42,86 @@ if OWW_VERSION.startswith("0.4"):
 else:
     OWW_PARAM_NAME = "wakeword_models"
 
-logger.info(
-    f"OpenWakeWord version {OWW_VERSION} detected, using parameter '{OWW_PARAM_NAME}'"
-)
+_oww_version_logged = False
+
+
+def _log_oww_version_once() -> None:
+    """Log the detected openWakeWord API once, on first model load (not at import)."""
+    global _oww_version_logged
+    if not _oww_version_logged:
+        _oww_version_logged = True
+        logger.info(
+            "OpenWakeWord version %s detected, using parameter '%s'",
+            OWW_VERSION,
+            OWW_PARAM_NAME,
+        )
+
+
+def _accepts_extra_positional(callback: Callable[..., Any], given: int) -> bool:
+    """True if `callback` can take one more positional argument than `given`.
+
+    Lets callbacks opt in to the trailing `speech_detected` flag while older
+    one-argument callbacks keep working. Unknown signatures get the flag.
+    """
+    try:
+        parameters = inspect.signature(callback).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    positional = 0
+    for parameter in parameters:
+        if parameter.kind is inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if parameter.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+    return positional > given
+
+
+_INITIAL_STATE_ATTR = "_voicecord_initial_state"
+
+
+def _snapshot_wake_word_model(model: Model) -> None:
+    """Remember a freshly loaded model's preprocessor buffers for full resets."""
+    preprocessor = getattr(model, "preprocessor", None)
+    if preprocessor is None:
+        return
+    setattr(
+        model,
+        _INITIAL_STATE_ATTR,
+        (
+            np.array(preprocessor.melspectrogram_buffer, copy=True),
+            np.array(preprocessor.feature_buffer, copy=True),
+        ),
+    )
+
+
+def _reset_wake_word_model(model: Model) -> None:
+    """Return an openWakeWord model to its freshly loaded streaming state.
+
+    openwakeword 0.4's `Model.reset()` clears only the prediction buffer. The
+    audio preprocessor keeps raw samples, mel frames, embeddings and its
+    `accumulated_samples` counter, and Silero VAD keeps its LSTM state and score
+    history, so a detection would otherwise leak into the next utterance.
+    """
+    model.reset()
+    preprocessor = getattr(model, "preprocessor", None)
+    if preprocessor is not None:
+        preprocessor.raw_data_buffer.clear()
+        preprocessor.accumulated_samples = 0
+        initial = getattr(model, _INITIAL_STATE_ATTR, None)
+        if initial is None:
+            melspectrogram = np.ones((76, 32))
+            features = preprocessor._get_embeddings(np.zeros(160000, dtype=np.int16))
+        else:
+            melspectrogram, features = initial
+        preprocessor.melspectrogram_buffer = np.array(melspectrogram, copy=True)
+        preprocessor.feature_buffer = np.array(features, copy=True)
+    vad = getattr(model, "vad", None)
+    if vad is not None:
+        vad.prediction_buffer.clear()
+        vad.reset_states()
 
 
 def _build_wake_word_model_kwargs(model_path: str) -> Dict[str, Any]:
@@ -78,15 +156,19 @@ class VADAnalyzer:
 
     def __init__(
         self,
-        on_speech_end: Callable[[], None],
+        on_speech_end: Callable[[bool], None],
         sample_rate: int,
         frame_duration_ms: int,
         min_speech_duration_ms: int,
         silence_timeout_ms: int,
         grace_period_ms: int,
-        no_speech_timeout_ms: int = getattr(Config, "VAD_NO_SPEECH_TIMEOUT_MS", 8000),
+        no_speech_timeout_ms: int = Config.VAD_NO_SPEECH_TIMEOUT_MS,
     ):
+        # Called once with speech_detected: False after no_speech_timeout_ms
+        # without sustained speech, True after speech followed by silence.
+        # Zero-argument callbacks are still supported.
         self._on_speech_end = on_speech_end
+        self._end_takes_flag = _accepts_extra_positional(on_speech_end, 0)
         self._no_speech_frames = max(1, no_speech_timeout_ms // frame_duration_ms)
         self._sample_rate = sample_rate
         self._frame_duration_ms = frame_duration_ms
@@ -122,8 +204,7 @@ class VADAnalyzer:
             else:
                 self._speech_frame_count = 0
             if not self._is_speech and self._frames_processed >= self._no_speech_frames:
-                self._triggered = True
-                self._on_speech_end()
+                self._trigger(speech_detected=False)
         else:
             if not is_speech:
                 self._silence_frame_count += 1
@@ -132,10 +213,16 @@ class VADAnalyzer:
                         not self._triggered
                         and self._frames_processed > self._grace_period_frames
                     ):
-                        self._triggered = True
-                        self._on_speech_end()
+                        self._trigger(speech_detected=self._is_speech)
             else:
                 self._silence_frame_count = 0
+
+    def _trigger(self, *, speech_detected: bool) -> None:
+        self._triggered = True
+        if self._end_takes_flag:
+            self._on_speech_end(speech_detected)
+        else:
+            self._on_speech_end()
 
 
 class ManualControlSink(voice_recv.AudioSink):
@@ -151,12 +238,18 @@ class ManualControlSink(voice_recv.AudioSink):
         bot_state: BotState,
         initial_consented_users: Set[int],
         on_wake_word_detected: Callable[[discord.User, Optional[int]], Awaitable[None]],
-        on_vad_speech_end: Callable[[int], Awaitable[None]],
+        on_vad_speech_end: Callable[..., Awaitable[None]],
     ):
+        """
+        `on_vad_speech_end(session_id, speech_detected)` receives False when the
+        recording ended on the no-speech timeout. One-argument callbacks
+        (`on_vad_speech_end(session_id)`) are still supported.
+        """
         super().__init__()
         self._bot_state = bot_state
         self._on_wake_word_detected = on_wake_word_detected
         self._on_vad_speech_end = on_vad_speech_end
+        self._vad_end_takes_flag = _accepts_extra_positional(on_vad_speech_end, 1)
         self._loop = asyncio.get_running_loop()
 
         # Initialize unified audio processor for real-time processing
@@ -174,9 +267,9 @@ class ManualControlSink(voice_recv.AudioSink):
         self._user_data_lock = threading.Lock()
 
         self._is_vad_enabled = False
-        self._ww_chunk_size = (
-            Config.WAKE_WORD_CHUNK_SIZE
-        )  # 80ms of 16kHz, 16-bit, mono audio
+        # 2560 bytes = 1280 samples = 80 ms of 16 kHz mono: exactly one
+        # openWakeWord feature step per predict() call.
+        self._ww_chunk_size = Config.WAKE_WORD_CHUNK_SIZE
         self._vad_analyzer: Optional[VADAnalyzer] = None
 
         # VAD silence injection system - coordinates between real audio and synthetic silence
@@ -212,10 +305,42 @@ class ManualControlSink(voice_recv.AudioSink):
         if not self._loop.is_closed():
             self._loop.call_soon_threadsafe(start)
 
-    def add_user(self, user_id: int, grant_token: Optional[int] = None) -> None:
+    def has_user(self, user_id: int) -> bool:
+        """True if `user_id` currently has a wake-word detector."""
         with self._user_data_lock:
-            if self._closed or user_id in self._detectors:
-                return
+            return user_id in self._detectors
+
+    def detector_count(self) -> int:
+        """Number of loaded wake-word detectors in this sink."""
+        with self._user_data_lock:
+            return len(self._detectors)
+
+    def _at_detector_cap_locked(self) -> bool:
+        return len(self._detectors) >= Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD
+
+    def add_user(self, user_id: int, grant_token: Optional[int] = None) -> bool:
+        """Load a wake-word detector for `user_id`.
+
+        Blocking (loads ONNX models); call it off the event loop.
+
+        Returns:
+            True if the user has a detector afterwards (newly loaded or already
+            present). False if the sink is closed, the consent grant is stale,
+            the per-guild detector cap is reached, or the model failed to load.
+        """
+        with self._user_data_lock:
+            if self._closed:
+                return False
+            if user_id in self._detectors:
+                return True
+            if self._at_detector_cap_locked():
+                logger.warning(
+                    "Not adding wake word detector for user %s: per-guild limit "
+                    "of %s reached.",
+                    user_id,
+                    Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD,
+                )
+                return False
         logger.info(f"Adding user {user_id} to ManualControlSink detectors.")
         try:
             # Validate and load the ONNX model outside _user_data_lock so
@@ -224,26 +349,34 @@ class ManualControlSink(voice_recv.AudioSink):
             if not Config.WAKE_WORD_MODEL_PATH.exists():
                 raise FileNotFoundError(f"Wake word model file not found: {model_path}")
 
+            _log_oww_version_once()
             model_kwargs = _build_wake_word_model_kwargs(model_path)
             model = Model(**model_kwargs)
+            _snapshot_wake_word_model(model)
 
             with self._user_data_lock:
-                if self._closed or user_id in self._detectors:
-                    return
+                if self._closed:
+                    return False
+                if user_id in self._detectors:
+                    return True
                 if (
                     grant_token is not None
                     and not self._bot_state.is_consent_token_valid(user_id, grant_token)
                 ):
-                    return
+                    return False
+                if self._at_detector_cap_locked():
+                    return False
                 self._detector_tokens[user_id] = grant_token
                 self._detectors[user_id] = model
                 self._user_audio_buffers[user_id] = bytearray()
                 self._ww_resampled_buffers[user_id] = bytearray()
+                return True
         except Exception as e:
             logger.error(
                 f"Failed to initialize wake word model for user {user_id}: {e}",
                 exc_info=True,
             )
+            return False
 
     def remove_user(self, user_id: int) -> None:
         with self._user_data_lock:
@@ -293,7 +426,7 @@ class ManualControlSink(voice_recv.AudioSink):
         with self._user_data_lock:
             for user_id, model in self._detectors.items():
                 try:
-                    model.reset()
+                    _reset_wake_word_model(model)
                 except Exception as e:
                     logger.error(
                         f"Failed to reset wake word model for user {user_id}: {e}"
@@ -327,8 +460,8 @@ class ManualControlSink(voice_recv.AudioSink):
 
             if enabled:
                 self._vad_analyzer = VADAnalyzer(
-                    on_speech_end=lambda sid=expected_session_id: (
-                        self._handle_vad_speech_end(sid)
+                    on_speech_end=lambda speech_detected, sid=expected_session_id: (
+                        self._handle_vad_speech_end(sid, speech_detected)
                     ),
                     sample_rate=Config.VAD_SAMPLE_RATE,
                     frame_duration_ms=Config.VAD_FRAME_DURATION_MS,
@@ -417,8 +550,12 @@ class ManualControlSink(voice_recv.AudioSink):
             state_key=f"wake_word_user_{user_id}",
         )
 
-    def _handle_vad_speech_end(self, sid: int) -> None:
-        """Called synchronously under _vad_lock on either thread."""
+    def _handle_vad_speech_end(self, sid: int, speech_detected: bool = True) -> None:
+        """Called synchronously under _vad_lock on either thread.
+
+        `speech_detected` is False when VAD ended the recording on its
+        no-speech timeout, so the session can discard instead of sending.
+        """
         with self._buffer_lock:
             if (
                 self._closed
@@ -428,7 +565,10 @@ class ManualControlSink(voice_recv.AudioSink):
             ):
                 return
             self._vad_triggered_session = sid
-        self._schedule_coro(lambda: self._on_vad_speech_end(sid))
+        if self._vad_end_takes_flag:
+            self._schedule_coro(lambda: self._on_vad_speech_end(sid, speech_detected))
+        else:
+            self._schedule_coro(lambda: self._on_vad_speech_end(sid))
 
     def _process_vad_locked(self, pcm_data: bytes):
         """Core VAD processing logic. Caller must hold `_vad_lock`."""
@@ -509,7 +649,8 @@ class ManualControlSink(voice_recv.AudioSink):
             buffer = self._user_audio_buffers[user.id]
             logger.debug("User %s buffer size: %d", user.id, len(buffer))
 
-            # 7680 bytes of 48kHz stereo -> 1920 frames -> 640 frames @ 16kHz mono -> 1280 bytes
+            # 7680 bytes (40 ms) of 48kHz stereo -> 640 samples @ 16kHz mono;
+            # two steps fill one 1280-sample wake word window.
             min_raw_bytes = Config.VAD_PROCESSING_CHUNK
             processed_bytes = 0
             resampled_buffer = self._ww_resampled_buffers[user.id]
@@ -551,9 +692,10 @@ class ManualControlSink(voice_recv.AudioSink):
                         )
                     )
                     try:
-                        model.reset()
+                        _reset_wake_word_model(model)
                     except Exception:
                         logger.exception("Wake word reset failed for user %s", user.id)
                     self._user_audio_buffers[user.id].clear()
                     self._ww_resampled_buffers[user.id].clear()
+                    self._audio_processor.reset_state(f"wake_word_user_{user.id}")
                     return

@@ -12,7 +12,13 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 import main
-from src.config.config import Config
+from src.config import config as config_module
+from src.config.config import (
+    Config,
+    bytes_for_ms,
+    parse_positive_float_env,
+    samples_for_ms,
+)
 from src.exceptions import ConfigurationError
 from src.utils import logger
 
@@ -69,7 +75,12 @@ def log_file(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "LOG_LEVEL", "info")
     monkeypatch.setattr(Config, "LOG_CONSOLE_LEVEL", "info")
     monkeypatch.setattr(Config, "LOG_THIRD_PARTY_DEBUG", False)
+    third_party_levels = {
+        name: logging.getLogger(name).level for name in logger.THIRD_PARTY_LOGGERS
+    }
     yield path
+    for name, level in third_party_levels.items():
+        logging.getLogger(name).setLevel(level)
     for handler in root.handlers.copy():
         if handler not in initial_handlers:
             root.removeHandler(handler)
@@ -263,3 +274,119 @@ def test_sub_debug_third_party_records_are_filtered(log_file, monkeypatch, capsy
     assert "trace-secret" not in file_text
     assert "app-trace" in err
     assert "app-trace" in file_text
+
+
+@pytest.mark.parametrize(
+    ("value", "max_value"),
+    [("inf", None), ("nan", None), ("0", None), ("-1", None), ("abc", None),
+     ("", None), ("600.5", 600.0), ("1e9", 600.0)],
+)
+def test_parse_positive_float_env_rejects(monkeypatch, value, max_value):
+    monkeypatch.setenv("VOICECORD_TEST_FLOAT", value)
+    with pytest.raises(ConfigurationError, match="VOICECORD_TEST_FLOAT"):
+        parse_positive_float_env("VOICECORD_TEST_FLOAT", "1", max_value=max_value)
+
+
+def test_parse_positive_float_env_accepts_bounds_and_default(monkeypatch):
+    monkeypatch.delenv("VOICECORD_TEST_FLOAT", raising=False)
+    assert parse_positive_float_env("VOICECORD_TEST_FLOAT", "2.5") == 2.5
+    monkeypatch.setenv("VOICECORD_TEST_FLOAT", "600")
+    assert parse_positive_float_env("VOICECORD_TEST_FLOAT", "1", max_value=600.0) == 600
+    assert config_module._parse_positive_float_env is parse_positive_float_env
+
+
+def test_max_recording_seconds_is_capped():
+    run_python(
+        """
+        from src.exceptions import ConfigurationError
+        try:
+            from src.config.config import Config
+        except ConfigurationError as exc:
+            assert "MAX_RECORDING_SECONDS" in str(exc) and "600" in str(exc)
+        else:
+            raise AssertionError("Expected ConfigurationError")
+        """,
+        Config.BASE_DIR,
+        MAX_RECORDING_SECONDS="601",
+    )
+    assert Config.MAX_RECORDING_SECONDS <= Config.MAX_RECORDING_SECONDS_LIMIT == 600.0
+
+
+def test_chunk_sizes_are_derived_from_formats():
+    assert samples_for_ms(16000, 80) == 1280
+    assert bytes_for_ms(16000, 1, 80) == 2560
+    assert Config.DISCORD_CHUNK_SIZE == 3840
+    assert Config.WAKE_WORD_CHUNK_SIZE == 2560
+    assert Config.WAKE_WORD_CHUNK_SIZE // Config.SAMPLE_WIDTH == 1280
+    assert Config.VAD_PROCESSING_CHUNK == 7680
+    with pytest.raises(ValueError):
+        samples_for_ms(44100, 1)  # 44.1 samples is not a whole sample
+
+
+def test_explicit_session_limits_have_defaults():
+    assert Config.VAD_NO_SPEECH_TIMEOUT_MS == 8000
+    assert Config.MIN_OPENAI_TURN_DURATION_MS == 100
+    assert Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD == 10
+    assert Config.MAX_WAKE_WORD_DETECTORS_GLOBAL == 25
+    assert isinstance(Config.LOG_PROVIDER_CONTENT, bool)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "VAD_NO_SPEECH_TIMEOUT_MS",
+        "MIN_OPENAI_TURN_DURATION_MS",
+        "MAX_WAKE_WORD_DETECTORS_PER_GUILD",
+        "MAX_WAKE_WORD_DETECTORS_GLOBAL",
+    ],
+)
+@pytest.mark.parametrize("value", [0, -5, 1.5, True, "10"])
+def test_invalid_positive_int_settings(monkeypatch, name, value):
+    monkeypatch.setattr(Config, name, value)
+    with pytest.raises(ConfigurationError, match=name):
+        Config.validate()
+
+
+def test_per_guild_detector_cap_cannot_exceed_global(monkeypatch):
+    monkeypatch.setattr(Config, "MAX_WAKE_WORD_DETECTORS_PER_GUILD", 30)
+    with pytest.raises(ConfigurationError, match="MAX_WAKE_WORD_DETECTORS_PER_GUILD"):
+        Config.validate()
+
+
+@pytest.mark.parametrize(
+    ("file_level", "console_level", "expected"),
+    [("DEBUG", "DEBUG", logging.INFO), ("WARNING", "ERROR", logging.WARNING)],
+)
+def test_third_party_loggers_clamped(
+    log_file, monkeypatch, file_level, console_level, expected
+):
+    monkeypatch.setattr(Config, "LOG_LEVEL", file_level)
+    monkeypatch.setattr(Config, "LOG_CONSOLE_LEVEL", console_level)
+    logger.configure_logging()
+    for name in logger.THIRD_PARTY_LOGGERS:
+        assert logging.getLogger(name).level == expected, name
+    assert not logging.getLogger("websockets.client").isEnabledFor(logging.DEBUG)
+    # The app's own loggers are untouched.
+    assert logging.getLogger("src.test").isEnabledFor(logging.getLogger().level)
+    # Filters stay installed on both handlers as defense in depth.
+    owned = [h for h in logging.getLogger().handlers if hasattr(h, "_voicecord_handler")]
+    assert len(owned) == 2
+    assert all(
+        any(isinstance(f, logger._DebugFilter) for f in h.filters) for h in owned
+    )
+
+
+def test_third_party_loggers_unclamped_with_opt_in(log_file, monkeypatch):
+    monkeypatch.setattr(Config, "LOG_LEVEL", "DEBUG")
+    monkeypatch.setattr(Config, "LOG_THIRD_PARTY_DEBUG", True)
+    logger.configure_logging()
+    for name in logger.THIRD_PARTY_LOGGERS:
+        assert logging.getLogger(name).level == logging.NOTSET
+    assert logging.getLogger("httpx").isEnabledFor(logging.DEBUG)
+
+
+def test_third_party_loggers_clamped_even_when_file_setup_fails(log_file, monkeypatch):
+    monkeypatch.setattr(Config, "LOG_CONSOLE_LEVEL", "DEBUG")
+    with patch("pathlib.Path.mkdir", side_effect=PermissionError("denied")):
+        logger.configure_logging()
+    assert logging.getLogger("openai").level == logging.INFO

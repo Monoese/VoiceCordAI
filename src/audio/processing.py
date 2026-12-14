@@ -3,8 +3,9 @@ Unified Audio Processing Framework
 
 This module provides a comprehensive audio processing interface that consolidates
 all audio format conversion logic throughout the VoiceCordAI codebase. It supports
-both real-time stateful processing (using audioop) for streaming use cases and
-high-quality batch processing (using pydub) for one-shot conversions.
+both real-time stateful processing (a streaming polyphase FIR) for streaming use
+cases and high-quality batch processing (scipy.signal.resample_poly) for one-shot
+conversions. Both paths are band-limited, so decimation does not alias.
 
 The framework automatically selects the optimal processing strategy based on
 the use case, while also allowing manual strategy selection when needed.
@@ -12,15 +13,17 @@ the use case, while also allowing manual strategy selection when needed.
 
 import asyncio
 import base64
-import io
+import math
+import wave
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Union
 
-import audioop
-from pydub import AudioSegment
+import numpy as np
+from scipy import signal
 
 from src.config.config import Config
 from src.exceptions import AudioProcessingError
@@ -94,8 +97,8 @@ class ProcessingStrategy(Enum):
     """
     Audio processing strategy selection.
 
-    REALTIME: Fast, stateful processing for streaming audio (uses audioop)
-    QUALITY: High-quality, stateless processing for batch operations (uses pydub)
+    REALTIME: Fast, stateful processing for streaming audio (causal FIR)
+    QUALITY: High-quality, stateless processing for batch operations (zero-phase)
     AUTO: Automatically select optimal strategy based on context
     """
 
@@ -163,14 +166,108 @@ class BaseAudioProcessor(ABC):
         pass
 
 
+def _pcm_to_frames(audio_data: bytes, audio_format: AudioFormat) -> np.ndarray:
+    """Decode interleaved s16le PCM into a float64 (frames, channels) array."""
+    if audio_format.sample_width != 2:
+        raise AudioProcessingError(
+            f"Unsupported sample width: {audio_format.sample_width} bytes "
+            "(only 16-bit PCM is supported)."
+        )
+    frame_bytes = audio_format.channels * audio_format.sample_width
+    if len(audio_data) % frame_bytes:
+        raise AudioProcessingError(
+            f"PCM length {len(audio_data)} is not a whole number of "
+            f"{frame_bytes}-byte frames for {audio_format}."
+        )
+    samples = np.frombuffer(audio_data, dtype="<i2")
+    return samples.reshape(-1, audio_format.channels).astype(np.float64)
+
+
+def _mix_channels(
+    frames: np.ndarray, source_format: AudioFormat, target_format: AudioFormat
+) -> np.ndarray:
+    """Average stereo to mono (0.5 L + 0.5 R) or duplicate mono to stereo."""
+    source, target = source_format.channels, target_format.channels
+    if source == target:
+        return frames
+    if source == 2 and target == 1:
+        return 0.5 * frames[:, :1] + 0.5 * frames[:, 1:2]
+    if source == 1 and target == 2:
+        return np.repeat(frames, 2, axis=1)
+    raise AudioProcessingError(f"Unsupported channel conversion: {source} -> {target}")
+
+
+def _frames_to_pcm(frames: np.ndarray) -> bytes:
+    """Round and clip float frames back to interleaved s16le PCM."""
+    return np.clip(np.rint(frames), -32768, 32767).astype("<i2").tobytes()
+
+
+def _check_widths(source_format: AudioFormat, target_format: AudioFormat) -> None:
+    if source_format.sample_width != target_format.sample_width:
+        raise AudioProcessingError(
+            f"Unsupported sample width conversion: {source_format.sample_width} -> "
+            f"{target_format.sample_width} bytes."
+        )
+
+
+def _resample_ratio(source_rate: int, target_rate: int) -> Tuple[int, int]:
+    """Reduced (up, down) factors for rational resampling."""
+    if source_rate <= 0 or target_rate <= 0:
+        raise AudioProcessingError(
+            f"Invalid sample rates: {source_rate} -> {target_rate}"
+        )
+    divisor = math.gcd(source_rate, target_rate)
+    return target_rate // divisor, source_rate // divisor
+
+
+@lru_cache(maxsize=16)
+def _polyphase_taps(up: int, down: int) -> np.ndarray:
+    """Low-pass FIR matching scipy.signal.resample_poly's default design.
+
+    Cutoff sits at the narrower of the two Nyquist frequencies, so content above
+    the target Nyquist is removed before decimation instead of aliasing.
+    """
+    max_rate = max(up, down)
+    half_len = 10 * max_rate
+    taps = signal.firwin(2 * half_len + 1, 1.0 / max_rate, window=("kaiser", 5.0))
+    taps *= up  # Compensate for the energy lost to zero-stuffing.
+    taps.setflags(write=False)
+    return taps
+
+
+class _StreamingResampleState:
+    """Filter memory carried between chunks of one stream.
+
+    A fresh instance is stored after every chunk, so callers can tell state
+    advanced by identity.
+    """
+
+    __slots__ = ("up", "down", "channels", "zi", "phase")
+
+    def __init__(
+        self, up: int, down: int, channels: int, zi: np.ndarray, phase: int
+    ) -> None:
+        self.up = up
+        self.down = down
+        self.channels = channels
+        self.zi = zi
+        self.phase = phase
+
+    def matches(self, up: int, down: int, channels: int) -> bool:
+        return (self.up, self.down, self.channels) == (up, down, channels)
+
+
 class RealtimeAudioProcessor(BaseAudioProcessor):
     """
-    Real-time audio processor using audioop for stateful, streaming conversion.
+    Real-time audio processor for stateful, streaming conversion.
 
-    This processor is optimized for low-latency streaming scenarios where
-    small chunks of audio need to be processed continuously with minimal
-    overhead. It maintains state between chunks to ensure smooth conversion
-    without artifacts at chunk boundaries.
+    Down-mixes to the target channel count, then resamples with a causal
+    polyphase FIR whose filter memory and decimation phase are kept per
+    `state_key`. Chunked output therefore matches one-shot output sample for
+    sample, and frequencies above the target Nyquist are attenuated before
+    decimation (no aliasing of e.g. a 12 kHz tone into 4 kHz at 16 kHz).
+    The filter adds (taps - 1) / 2 input-rate samples of latency (0.625 ms for
+    48 kHz -> 16 kHz).
 
     Best for: Wake word detection, VAD processing, real-time streaming
     """
@@ -189,7 +286,7 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
         **kwargs,
     ) -> bytes:
         """
-        Asynchronously convert audio using audioop with state preservation.
+        Asynchronously convert audio with state preservation.
 
         Args:
             audio_data: Raw PCM audio data from source format
@@ -215,84 +312,81 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
         **kwargs,
     ) -> bytes:
         """
-        Synchronously convert audio using audioop with state preservation.
+        Synchronously convert audio with state preservation.
 
-        This method handles the core conversion logic including:
-        1. Channel reduction (stereo to mono if needed)
-        2. Sample rate conversion with anti-aliasing
-        3. State preservation for smooth chunk-to-chunk transitions
+        1. Channel mixing (stereo -> mono averages L and R in float, then clips)
+        2. Band-limited sample rate conversion
+        3. State preservation for seamless chunk-to-chunk transitions
         """
         if not audio_data:
             return b""
 
         try:
-            # Handle formats that are already correct
             if source_format == target_format:
                 logger.debug("No conversion needed: %s", source_format)
                 return audio_data
 
-            processed_audio = audio_data
+            _check_widths(source_format, target_format)
+            frames = _mix_channels(
+                _pcm_to_frames(audio_data, source_format), source_format, target_format
+            )
 
-            # Step 1: Convert to mono if needed
-            if source_format.channels > target_format.channels:
-                if source_format.is_stereo and target_format.is_mono:
-                    processed_audio = audioop.tomono(
-                        processed_audio,
-                        source_format.sample_width,
-                        0.5,
-                        0.5,
-                    )
-                    logger.debug(
-                        "Converted stereo to mono: %d -> %d bytes",
-                        len(audio_data),
-                        len(processed_audio),
-                    )
-                else:
-                    raise AudioProcessingError(
-                        f"Unsupported channel conversion: {source_format.channels} -> {target_format.channels}"
-                    )
-
-            # Step 2: Resample if sample rates differ
             if source_format.sample_rate != target_format.sample_rate:
-                current_state = None
-                if state_key:
-                    current_state = self._resample_states.get(state_key)
-
-                resampled_audio, new_state = audioop.ratecv(
-                    processed_audio,
-                    target_format.sample_width,
-                    target_format.channels,
-                    source_format.sample_rate,
-                    target_format.sample_rate,
-                    current_state,
+                frames = self._resample_stream(
+                    frames, source_format.sample_rate, target_format.sample_rate, state_key
                 )
-
-                # Update state for next chunk
-                if state_key:
-                    self._resample_states[state_key] = new_state
-
-                processed_audio = resampled_audio
                 logger.debug(
-                    "Resampled %dHz -> %dHz: %d -> %d bytes [state_key: %s]",
+                    "Resampled %dHz -> %dHz: %d -> %d frames [state_key: %s]",
                     source_format.sample_rate,
                     target_format.sample_rate,
-                    len(audio_data),
-                    len(processed_audio),
+                    len(audio_data) // (source_format.channels * 2),
+                    len(frames),
                     state_key,
                 )
 
-            # Update processing statistics
             self._stats["chunks_processed"] += 1
             self._stats["total_bytes"] += len(audio_data)
+            return _frames_to_pcm(frames)
 
-            return processed_audio
-
-        except audioop.error as e:
-            logger.error(f"audioop conversion failed: {e}")
-            raise AudioProcessingError(f"Real-time audio conversion failed: {e}") from e
+        except AudioProcessingError:
+            raise
         except Exception as e:
             logger.error(f"Unexpected error in real-time audio processing: {e}")
             raise AudioProcessingError(f"Real-time audio processing error: {e}") from e
+
+    def _resample_stream(
+        self,
+        frames: np.ndarray,
+        source_rate: int,
+        target_rate: int,
+        state_key: Optional[str],
+    ) -> np.ndarray:
+        up, down = _resample_ratio(source_rate, target_rate)
+        taps = _polyphase_taps(up, down)
+        channels = frames.shape[1]
+
+        state = self._resample_states.get(state_key) if state_key else None
+        if not isinstance(state, _StreamingResampleState) or not state.matches(
+            up, down, channels
+        ):
+            state = _StreamingResampleState(
+                up, down, channels, np.zeros((len(taps) - 1, channels)), 0
+            )
+
+        if up > 1:
+            upsampled = np.zeros((len(frames) * up, channels))
+            upsampled[::up] = frames
+        else:
+            upsampled = frames
+        filtered, zi = signal.lfilter(taps, 1.0, upsampled, axis=0, zi=state.zi)
+        output = filtered[state.phase :: down]
+        phase = (state.phase - len(upsampled)) % down
+
+        if state_key:
+            self._resample_states[state_key] = _StreamingResampleState(
+                up, down, channels, zi, phase
+            )
+        return output
 
     def reset_state(self, state_key: str) -> None:
         """
@@ -314,14 +408,13 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
         )
 
 
-
 class QualityAudioProcessor(BaseAudioProcessor):
     """
-    High-quality audio processor using pydub for stateless, batch conversion.
+    High-quality, stateless processor for complete audio buffers.
 
-    This processor prioritizes audio quality over speed and is designed for
-    one-shot conversions of complete audio buffers. It provides more sophisticated
-    resampling algorithms and format support than the real-time processor.
+    Uses zero-phase band-limited polyphase resampling
+    (`scipy.signal.resample_poly`) and float channel averaging, so decimating
+    48 kHz to 16 kHz or 24 kHz does not alias.
 
     Best for: AI service preparation, audio cue loading, post-processing
     """
@@ -338,7 +431,7 @@ class QualityAudioProcessor(BaseAudioProcessor):
         **kwargs,
     ) -> bytes:
         """
-        Asynchronously convert audio using pydub for high quality.
+        Asynchronously convert audio in an executor.
 
         Args:
             audio_data: Raw PCM audio data from source format
@@ -348,7 +441,6 @@ class QualityAudioProcessor(BaseAudioProcessor):
         Returns:
             bytes: High-quality converted PCM audio data
         """
-        # Run pydub operations in executor to avoid blocking event loop
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             None, self.convert_sync, audio_data, source_format, target_format
@@ -361,71 +453,38 @@ class QualityAudioProcessor(BaseAudioProcessor):
         target_format: AudioFormat,
         **kwargs,
     ) -> bytes:
-        """
-        Synchronously convert audio using pydub for high quality.
-
-        This method provides comprehensive format conversion with:
-        1. Automatic format detection and loading
-        2. High-quality resampling algorithms
-        3. Flexible channel and bit depth conversion
-        """
+        """Synchronously mix channels and resample a complete buffer."""
         if not audio_data:
             return b""
 
         try:
-            # Handle formats that are already correct
             if source_format == target_format:
                 logger.debug(f"No conversion needed: {source_format}")
                 return audio_data
 
-            # Create AudioSegment from raw PCM data
-            audio_segment = AudioSegment(
-                data=audio_data,
-                sample_width=source_format.sample_width,
-                frame_rate=source_format.sample_rate,
-                channels=source_format.channels,
+            _check_widths(source_format, target_format)
+            frames = _mix_channels(
+                _pcm_to_frames(audio_data, source_format), source_format, target_format
             )
-
-            # Apply format conversions
-            processed_segment = audio_segment
-
-            # Convert sample rate if needed
             if source_format.sample_rate != target_format.sample_rate:
-                processed_segment = processed_segment.set_frame_rate(
-                    target_format.sample_rate
+                up, down = _resample_ratio(
+                    source_format.sample_rate, target_format.sample_rate
                 )
-                logger.debug(
-                    f"Resampled {source_format.sample_rate}Hz -> {target_format.sample_rate}Hz "
-                    f"using high-quality algorithm"
-                )
+                frames = signal.resample_poly(frames, up, down, axis=0)
+            result = _frames_to_pcm(frames)
 
-            # Convert channels if needed
-            if source_format.channels != target_format.channels:
-                processed_segment = processed_segment.set_channels(
-                    target_format.channels
-                )
-                logger.debug(
-                    f"Converted {source_format.channels}ch -> {target_format.channels}ch"
-                )
-
-            # Export to raw PCM bytes
-            buffer = io.BytesIO()
-            processed_segment.export(buffer, format="raw")
-            result = buffer.getvalue()
-
-            # Update processing statistics
             self._stats["conversions_processed"] += 1
             self._stats["total_bytes"] += len(audio_data)
-
             logger.debug(
                 f"Quality audio conversion: {len(audio_data)} -> {len(result)} bytes "
                 f"({source_format} -> {target_format})"
             )
-
             return result
 
+        except AudioProcessingError:
+            raise
         except Exception as e:
-            logger.error(f"pydub conversion failed: {e}")
+            logger.error(f"Quality audio conversion failed: {e}")
             raise AudioProcessingError(f"Quality audio conversion failed: {e}") from e
 
     def reset_state(self, state_key: str) -> None:
@@ -436,7 +495,6 @@ class QualityAudioProcessor(BaseAudioProcessor):
             state_key: Ignored for stateless processor
         """
         pass  # Stateless processor - nothing to reset
-
 
 
 class UnifiedAudioProcessor:
@@ -585,11 +643,51 @@ class UnifiedAudioProcessor:
         self._realtime_processor.clear_all_states()
 
 
-
 # Utility functions for common operations
+def _read_wav(path: Path) -> Tuple[bytes, AudioFormat]:
+    """Read PCM WAV with the stdlib; closes the file before returning."""
+    with wave.open(str(path), "rb") as wav_file:
+        audio_format = AudioFormat(
+            sample_rate=wav_file.getframerate(),
+            channels=wav_file.getnchannels(),
+            sample_width=wav_file.getsampwidth(),
+        )
+        pcm_data = wav_file.readframes(wav_file.getnframes())
+    return pcm_data, audio_format
+
+
+def _read_with_pydub(path: Path) -> Tuple[bytes, AudioFormat]:
+    """Decode compressed formats (MP3 etc.) through pydub/FFmpeg."""
+    # Imported lazily: pydub warns at import time when FFmpeg is not on PATH.
+    from pydub import AudioSegment
+
+    with open(path, "rb") as audio_file:
+        segment = AudioSegment.from_file(audio_file, format=path.suffix[1:] or None)
+    audio_format = AudioFormat(
+        sample_rate=segment.frame_rate,
+        channels=segment.channels,
+        sample_width=segment.sample_width,
+    )
+    return segment.raw_data, audio_format
+
+
+def _load_audio_file_sync(file_path: Union[Path, str]) -> Tuple[bytes, AudioFormat]:
+    path = Path(file_path)
+    if path.suffix.lower() == ".wav":
+        try:
+            return _read_wav(path)
+        except wave.Error:
+            # e.g. float or WAVE_FORMAT_EXTENSIBLE files the stdlib rejects.
+            logger.debug("stdlib wave could not read %s; using pydub", path)
+    return _read_with_pydub(path)
+
+
 async def load_audio_file(file_path: Union[Path, str]) -> Tuple[bytes, AudioFormat]:
     """
     Load an audio file and return raw PCM data with format information.
+
+    WAV files are read with the stdlib `wave` module; other formats (MP3, ...)
+    are decoded through pydub/FFmpeg. File handles are always closed.
 
     Args:
         file_path: Path to the audio file (supports MP3, WAV, etc.)
@@ -601,25 +699,7 @@ async def load_audio_file(file_path: Union[Path, str]) -> Tuple[bytes, AudioForm
         AudioProcessingError: If file loading fails
     """
     try:
-        loop = asyncio.get_running_loop()
-
-        def _load_file():
-            # Preserve pydub's native WAV decoder when passing a file handle.
-            wav = Path(file_path).suffix.lower() == ".wav"
-            with open(file_path, "rb") as audio_file:
-                audio_segment = AudioSegment.from_file(
-                    audio_file, format="wav" if wav else None
-                )
-
-            format_info = AudioFormat(
-                sample_rate=audio_segment.frame_rate,
-                channels=audio_segment.channels,
-                sample_width=audio_segment.sample_width,
-            )
-
-            return audio_segment.raw_data, format_info
-
-        pcm_data, format_info = await loop.run_in_executor(None, _load_file)
+        pcm_data, format_info = await asyncio.to_thread(_load_audio_file_sync, file_path)
         logger.debug(
             f"Loaded audio file {file_path}: {format_info}, {len(pcm_data)} bytes"
         )
@@ -663,10 +743,10 @@ def decode_base64_to_pcm(base64_data: str) -> bytes:
 async def encode_pcm_to_base64_async(pcm_data: bytes) -> str:
     """
     Asynchronously encode PCM audio data to base64 string.
-    
+
     Args:
         pcm_data: Raw PCM audio data to encode
-        
+
     Returns:
         str: Base64 encoded audio data
     """
@@ -678,10 +758,10 @@ async def encode_pcm_to_base64_async(pcm_data: bytes) -> str:
 async def decode_base64_to_pcm_async(base64_data: str) -> bytes:
     """
     Asynchronously decode base64 string to PCM audio data.
-    
+
     Args:
         base64_data: Base64 encoded audio data
-        
+
     Returns:
         bytes: Raw PCM audio data
     """
