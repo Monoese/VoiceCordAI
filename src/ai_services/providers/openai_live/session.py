@@ -214,8 +214,21 @@ class OpenAILiveWindowSession:
             self._audio.clear()
             handle = self._output_handle
             self._output_handle = None
+            loop = self._loop
             self._wake_writer_locked()
         if handle is not None:
+            if loop is not None and not loop.is_closed():
+                try:
+                    if asyncio.get_running_loop() is loop:
+                        self._output.flush(handle)
+                        return
+                except RuntimeError:
+                    pass
+                try:
+                    loop.call_soon_threadsafe(self._output.flush, handle)
+                    return
+                except RuntimeError:
+                    return
             self._output.flush(handle)
 
     async def _write(self) -> None:

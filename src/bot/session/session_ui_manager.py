@@ -20,6 +20,10 @@ logger = get_logger(__name__)
 class SessionUIManager:
     """Manages the UI components of a GuildSession, primarily the standby message."""
 
+    disclosure_version: str = "turn.v1"
+    message_epoch: int = 0
+    live_status: Optional[LiveWindowStatus] = None
+
     def __init__(self, guild: discord.Guild, bot_state: BotState):
         self.guild = guild
         self.guild_id = guild.id
@@ -249,13 +253,21 @@ class SessionUIManager:
         """Drops the reference to a status message that was deleted externally."""
         self.standby_message = None
 
-    async def rebuild_for_disclosure(self, new_version: str) -> bool:
-        """Replace the status message when disclosure tier changes so prior reactions cannot carry over."""
+    def detach_for_disclosure(
+        self, new_version: str
+    ) -> tuple[Optional[discord.Message], object]:
+        """Synchronously detach the old status message under the session lock."""
         old_message = self.standby_message
         channel = getattr(old_message, "channel", None)
         self.message_epoch += 1
         self.disclosure_version = new_version
         self.standby_message = None
+        return old_message, channel
+
+    async def finish_disclosure_rebuild(
+        self, old_message: Optional[discord.Message], channel: object
+    ) -> bool:
+        """Delete the detached message and post a fresh one with the new disclosure."""
         if old_message is not None:
             try:
                 await old_message.delete()
@@ -267,7 +279,12 @@ class SessionUIManager:
                 )
         if channel is None:
             return True
-        return await self.create(channel)
+        return await self.create(channel)  # type: ignore[arg-type]
+
+    async def rebuild_for_disclosure(self, new_version: str) -> bool:
+        """Replace the status message when disclosure tier changes so prior reactions cannot carry over."""
+        old_message, channel = self.detach_for_disclosure(new_version)
+        return await self.finish_disclosure_rebuild(old_message, channel)
 
     async def fetch_status_message(self) -> Optional[discord.Message]:
         """Re-fetches the live standby message from Discord for gateway reconciliation."""

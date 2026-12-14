@@ -703,6 +703,14 @@ class LiveWindowRuntime:
         return None if ctx is None else ctx.session
 
     @property
+    def provider(self) -> LiveProvider:
+        return self._provider
+
+    @property
+    def has_capture(self) -> bool:
+        return self._capture is not None
+
+    @property
     def closed(self) -> bool:
         return self._closed
 

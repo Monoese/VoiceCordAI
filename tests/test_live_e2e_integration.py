@@ -84,12 +84,25 @@ def _make_guild_and_channel(guild_id: int = 5001, channel_id: int = 7001, user_i
         vc.is_paused.return_value = False
         vc.source = None
 
+    listening = {"on": False}
+
+    def _listen(sink, after=None):
+        if listening["on"]:
+            import discord as _discord
+
+            raise _discord.ClientException("Already receiving audio.")
+        listening["on"] = True
+
+    def _stop_listening():
+        listening["on"] = False
+
     vc.play = MagicMock(side_effect=_play)
     vc.pause = MagicMock(side_effect=_pause)
     vc.resume = MagicMock(side_effect=_resume)
     vc.stop = MagicMock(side_effect=_stop)
-    vc.stop_listening = MagicMock()
-    vc.listen = MagicMock()
+    vc.is_listening = MagicMock(side_effect=lambda: listening["on"])
+    vc.stop_listening = MagicMock(side_effect=_stop_listening)
+    vc.listen = MagicMock(side_effect=_listen)
     guild.voice_client = vc
 
     text_channel = MagicMock()
@@ -449,3 +462,342 @@ async def test_voice_cog_hangup_command_routes_to_session():
     cog._sessions[1234] = fake_session
     await cog.hangup_command.callback(cog, ctx)
     fake_session.hangup_live_window.assert_awaited_once_with(ctx)
+
+
+@pytest.mark.asyncio
+async def test_b1_turn_to_live_and_back_stops_existing_voice_reader(monkeypatch):
+    """B1 regression: Turn <-> Live switch uses real VoiceConnectionManager.stop_listening + start_listening."""
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
+    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
+
+    guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
+    bot = MagicMock()
+    bot.user = SimpleNamespace(id=9999)
+
+    class _StubTurnManager:
+        processing_audio_format = (24000, 1)
+        response_audio_format = (24000, 1)
+
+        def __init__(self, audio_playback_manager, service_config):
+            self._connected = False
+
+        async def connect(self, on_connect, on_disconnect):
+            self._connected = True
+            return True
+
+        async def disconnect(self):
+            self._connected = False
+
+        def is_connected(self):
+            return self._connected
+
+        def suppress_callbacks(self):
+            pass
+
+        async def aclose(self):
+            pass
+
+    async with FakeLiveWSServer() as server:
+        live_config = {
+            "api_key": "local-only",
+            "model": "gpt-live-1.1",
+            "voice": "marin",
+            "backend_model": "gpt-6-luna",
+            "backend_reasoning_effort": "low",
+            "enable_web_search": True,
+            "store_sessions": False,
+            "fork_timeout_ms": 1500,
+            "instructions": "",
+            "log_provider_content": False,
+            "websocket_base_url": server.base_url,
+            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
+            "safety_hmac_key": b"e2e-hmac-secret",
+        }
+        session = GuildSession(
+            guild=guild,
+            bot=bot,
+            ai_service_factories={
+                "openai": (_StubTurnManager, {}),
+                "openai-live": (OpenAILiveProvider, live_config),
+            },
+        )
+        # Use REAL VoiceConnectionManager.start_listening / stop_listening with vc enforcing Already receiving audio.
+        session.voice_connection._owned_client = vc
+        session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
+        session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
+        session.voice_connection.disconnect = AsyncMock()
+
+        ctx = MagicMock()
+        ctx.guild = guild
+        ctx.channel = text_channel
+        ctx.author = member
+        ctx.send = AsyncMock()
+
+        try:
+            assert await session.initialize_session(ctx) is True
+            assert vc.is_listening() is True
+            assert session._audio_sink is not None
+
+            # Turn -> Live: must stop old reader before attaching VoiceIngress.
+            await session.set_provider(ctx, "openai-live")
+            assert session._live_runtime is not None
+            assert session._live_ingress is not None
+            assert session.reader_ok is True
+            assert vc.is_listening() is True
+            assert session.bot_state.current_state is BotStateEnum.STANDBY
+
+            # Live -> Turn: must stop VoiceIngress reader before attaching ManualControlSink.
+            await session.set_provider(ctx, "openai")
+            assert session._live_runtime is None
+            assert session._audio_sink is not None
+            assert session.reader_ok is True
+            assert vc.is_listening() is True
+            assert session.bot_state.current_state is BotStateEnum.STANDBY
+        finally:
+            await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_b2_voice_reconnect_a_none_a_restores_live_capture_and_memory(monkeypatch):
+    """B2 regression: A -> None -> A preserves ConversationMemory and re-attaches capture."""
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
+
+    guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
+    bot = MagicMock()
+    bot.user = SimpleNamespace(id=9999)
+
+    async with FakeLiveWSServer() as server:
+        live_config = {
+            "api_key": "local-only",
+            "model": "gpt-live-1.1",
+            "voice": "marin",
+            "backend_model": "gpt-6-luna",
+            "backend_reasoning_effort": "low",
+            "enable_web_search": True,
+            "store_sessions": False,
+            "fork_timeout_ms": 1500,
+            "instructions": "",
+            "log_provider_content": False,
+            "websocket_base_url": server.base_url,
+            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
+            "safety_hmac_key": b"e2e-hmac-secret",
+        }
+        session = GuildSession(
+            guild=guild,
+            bot=bot,
+            ai_service_factories={"openai-live": (OpenAILiveProvider, live_config)},
+        )
+        session.voice_connection._owned_client = vc
+        session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
+        session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
+        session.voice_connection.disconnect = AsyncMock()
+
+        ctx = MagicMock()
+        ctx.guild = guild
+        ctx.channel = text_channel
+        ctx.author = member
+        ctx.send = AsyncMock()
+
+        try:
+            assert await session.initialize_session(ctx) is True
+            await session.handle_pushtotalk_reaction(member.id, True, member)
+            await _wait_until(
+                lambda: session._live_runtime is not None
+                and session._live_runtime.state is LiveWindowState.ACTIVE
+            )
+            await server.send(
+                {"type": "session.input_transcript.delta", "delta": "Before drop"}
+            )
+            await asyncio.sleep(0.05)
+
+            # A -> None (reader_ok stays True as in a transient voice-gateway drop)
+            ended = await session.handle_voice_connection_update(voice_channel.id, None)
+            assert ended is False
+            await session._live_runtime.wait_idle()
+            assert session._live_runtime.has_capture is False
+
+            # None -> A (back to origin channel): capture MUST be re-attached!
+            ended = await session.handle_voice_connection_update(None, voice_channel.id)
+            assert ended is False
+            assert session._live_runtime.has_capture is True
+
+            # Release stale PTT and open again: must succeed and carry "Before drop"!
+            frame_offset = len(server.frames)
+            await session.handle_pushtotalk_reaction(member.id, False, member)
+            await session.handle_pushtotalk_reaction(member.id, True, member)
+            await _wait_until(lambda: len(server.connections) >= 2)
+            await _wait_until(
+                lambda: session._live_runtime is not None
+                and session._live_runtime.state is LiveWindowState.ACTIVE
+            )
+            start_frame = next(
+                f for f in server.frames[frame_offset:] if f.get("type") == "session.start"
+            )
+            injected = start_frame["session"].get("input", [])
+            assert any(
+                m["content"][0]["text"] == "Before drop" for m in injected
+            )
+        finally:
+            await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_b3_consent_reaction_during_disclosure_switch_gap_rejected(monkeypatch):
+    """B3 regression: consent reaction during unlocked set_provider teardown cannot become a live.v1 grant."""
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
+    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
+
+    guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
+    bot = MagicMock()
+    bot.user = SimpleNamespace(id=9999)
+
+    class _StubTurnManager:
+        processing_audio_format = (24000, 1)
+        response_audio_format = (24000, 1)
+
+        def __init__(self, audio_playback_manager, service_config):
+            self._connected = False
+
+        async def connect(self, on_connect, on_disconnect):
+            self._connected = True
+            return True
+
+        async def disconnect(self):
+            self._connected = False
+
+        def is_connected(self):
+            return self._connected
+
+        def suppress_callbacks(self):
+            pass
+
+        async def aclose(self):
+            pass
+
+    async with FakeLiveWSServer() as server:
+        live_config = {
+            "api_key": "local-only",
+            "model": "gpt-live-1.1",
+            "voice": "marin",
+            "backend_model": "gpt-6-luna",
+            "backend_reasoning_effort": "low",
+            "enable_web_search": False,
+            "websocket_base_url": server.base_url,
+        }
+        session = GuildSession(
+            guild=guild,
+            bot=bot,
+            ai_service_factories={
+                "openai": (_StubTurnManager, {}),
+                "openai-live": (OpenAILiveProvider, live_config),
+            },
+        )
+        session.voice_connection._owned_client = vc
+        session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
+        session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
+        session.voice_connection.disconnect = AsyncMock()
+
+        ctx = MagicMock()
+        ctx.guild = guild
+        ctx.channel = text_channel
+        ctx.author = member
+        ctx.send = AsyncMock()
+
+        entered_gap = asyncio.Event()
+        release_gap = asyncio.Event()
+        orig_finish = session.ui_manager.finish_disclosure_rebuild
+
+        async def slow_finish(old_msg, ch):
+            entered_gap.set()
+            await release_gap.wait()
+            return await orig_finish(old_msg, ch)
+
+        session.ui_manager.finish_disclosure_rebuild = slow_finish  # type: ignore[method-assign]
+
+        try:
+            assert await session.initialize_session(ctx) is True
+            old_msg_id = session.ui_manager.get_message_id()
+            switch_task = asyncio.create_task(session.set_provider(ctx, "openai-live"))
+            await entered_gap.wait()
+            # Old message is already detached synchronously under _action_lock!
+            assert session.ui_manager.get_message_id() is None
+            assert session.ui_manager.get_message_id() != old_msg_id
+            # Even if a reaction callback arrives in the gap, it must be rejected.
+            await session.handle_consent_reaction(member.id, True)
+            assert session._consent_registry.snapshot.grants == {}
+            assert session.bot_state.get_consented_user_ids() == set()
+            release_gap.set()
+            await switch_task
+            assert session._consent_registry.snapshot.grants == {}
+        finally:
+            await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_b4_and_nb1_handoff_state_sync_and_duplicate_ptt_add(monkeypatch):
+    """B4 + NB1 regressions: LIVE_CLOSING -> LIVE_OPENING -> LIVE_ACTIVE succeeds and duplicate PTT add does not close own window."""
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
+
+    guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
+    bot = MagicMock()
+    bot.user = SimpleNamespace(id=9999)
+
+    async with FakeLiveWSServer() as server:
+        live_config = {
+            "api_key": "local-only",
+            "model": "gpt-live-1.1",
+            "voice": "marin",
+            "backend_model": "gpt-6-luna",
+            "backend_reasoning_effort": "low",
+            "enable_web_search": False,
+            "websocket_base_url": server.base_url,
+            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
+        }
+        session = GuildSession(
+            guild=guild,
+            bot=bot,
+            ai_service_factories={"openai-live": (OpenAILiveProvider, live_config)},
+        )
+        session.voice_connection._owned_client = vc
+        session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
+        session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
+        session.voice_connection.disconnect = AsyncMock()
+
+        ctx = MagicMock()
+        ctx.guild = guild
+        ctx.channel = text_channel
+        ctx.author = member
+        ctx.send = AsyncMock()
+
+        try:
+            assert await session.initialize_session(ctx) is True
+            # Open via PTT, then replay duplicate PTT add: must stay ACTIVE!
+            await session.handle_pushtotalk_reaction(member.id, True, member)
+            await _wait_until(
+                lambda: session._live_runtime is not None
+                and session._live_runtime.state is LiveWindowState.ACTIVE
+            )
+            await _wait_until(lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE)
+            await session.handle_pushtotalk_reaction(member.id, True, member)
+            await asyncio.sleep(0.05)
+            assert session._live_runtime.state is LiveWindowState.ACTIVE
+            assert session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
+
+            # Verify LIVE_CLOSING -> LIVE_OPENING -> LIVE_ACTIVE (soft handoff) updates BotState cleanly!
+            await session.bot_state.set_live_state(
+                BotStateEnum.LIVE_CLOSING, user_id=member.id, user_name="Alice"
+            )
+            await session.bot_state.set_live_state(
+                BotStateEnum.LIVE_OPENING, user_id=99, user_name="Bob"
+            )
+            assert session.bot_state.current_state is BotStateEnum.LIVE_OPENING
+            assert session.bot_state.authority_user_id == 99
+            await session.bot_state.set_live_state(
+                BotStateEnum.LIVE_ACTIVE, user_id=99, user_name="Bob"
+            )
+            assert session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
+            assert session.bot_state.get_authority_user_name() == "Bob"
+        finally:
+            await session.cleanup()

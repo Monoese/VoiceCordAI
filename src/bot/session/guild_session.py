@@ -121,6 +121,7 @@ class GuildSession:
         self._action_lock = asyncio.Lock()
         self._closed = False
         self._control_lost = False
+        self._switching_provider = False
         self._pending_grants: dict[int, object] = {}
         self._control_tasks: set[asyncio.Task] = set()
         self.provider_epoch = 0
@@ -370,8 +371,20 @@ class GuildSession:
                     restarted_reader = self._start_live_capture_locked()
                 else:
                     restarted_reader = self._restart_reader_locked()
-            elif self._live_runtime is not None and self._live_pump is None:
-                restarted_reader = self._start_live_capture_locked()
+            elif self._live_runtime is not None and (
+                self._live_pump is None or not self._live_runtime.has_capture
+            ):
+                if self._live_pump is not None and self.reader_ok:
+                    channel = self.voice_connection.current_channel()
+                    self._live_runtime.attach_capture(
+                        self._live_pump,
+                        guild_session_id=self.guild.id,
+                        voice_epoch=self.voice_epoch,
+                        reader_epoch=self._reader_epoch,
+                        channel_id=getattr(channel, "id", None),
+                    )
+                else:
+                    restarted_reader = self._start_live_capture_locked()
             await self._reconcile_locked()
         if restarted_reader and not self._closed:
             await asyncio.gather(
@@ -520,18 +533,37 @@ class GuildSession:
                 if target is BotStateEnum.STANDBY:
                     if current is not BotStateEnum.STANDBY:
                         await self.bot_state.set_state(BotStateEnum.STANDBY)
-                elif current is not target:
+                elif current is not target or (
+                    status.owner_user_id is not None
+                    and self.bot_state.authority_user_id != status.owner_user_id
+                ):
+                    if current is BotStateEnum.STANDBY and target in (
+                        BotStateEnum.LIVE_ACTIVE,
+                        BotStateEnum.LIVE_CLOSING,
+                    ):
+                        await self.bot_state.set_live_state(
+                            BotStateEnum.LIVE_OPENING,
+                            user_id=status.owner_user_id,
+                            user_name=status.owner_user_name,
+                        )
+                    elif current is BotStateEnum.LIVE_CLOSING and target is BotStateEnum.LIVE_ACTIVE:
+                        await self.bot_state.set_live_state(
+                            BotStateEnum.LIVE_OPENING,
+                            user_id=status.owner_user_id,
+                            user_name=status.owner_user_name,
+                        )
                     await self.bot_state.set_live_state(
                         target,
                         user_id=status.owner_user_id,
                         user_name=status.owner_user_name,
                     )
             except Exception:
-                logger.debug(
-                    "Skipped Live BotState sync %s -> %s in guild %s",
+                logger.warning(
+                    "Failed Live BotState sync %s -> %s in guild %s",
                     current,
                     target,
                     self.guild.id,
+                    exc_info=True,
                 )
         self.ui_manager.schedule_update()
 
@@ -596,13 +628,14 @@ class GuildSession:
         if rt is None:
             return False
         self._stop_live_capture_sync()
+        self.voice_connection.stop_listening()
         self._reader_epoch += 1
         ingress = VoiceIngress(
             self._consent_registry,
             reader_epoch=self._reader_epoch,
         )
         wake_pool = WakeWordPool(ingress, on_detected=self._on_live_wake_detected)
-        target_rate = rt._provider.processing_audio_format[0]
+        target_rate = rt.provider.processing_audio_format[0]
         pump = OwnerStreamPump(ingress, target_rate=target_rate)
         pump.start()
         try:
@@ -747,8 +780,9 @@ class GuildSession:
 
     async def handle_consent_reaction(self, user_id: int, added: bool) -> None:
         """A queued grant cannot revive consent after a later remove or clear."""
-        if self._closed or self._control_lost:
+        if self._closed or self._control_lost or (added and self._switching_provider):
             return
+        msg_epoch = getattr(self.ui_manager, "message_epoch", 0)
         ticket = object()
         if added:
             self._pending_grants[user_id] = ticket
@@ -758,7 +792,11 @@ class GuildSession:
             if self._closed or self._control_lost:
                 return
             if added:
-                if self._pending_grants.get(user_id) is not ticket:
+                if (
+                    self._switching_provider
+                    or getattr(self.ui_manager, "message_epoch", 0) != msg_epoch
+                    or self._pending_grants.get(user_id) is not ticket
+                ):
                     return
                 del self._pending_grants[user_id]
                 await self.bot_state.grant_consent(user_id)
@@ -790,13 +828,9 @@ class GuildSession:
                     target_state=BotStateEnum.STANDBY,
                 )
             if kind in (None, "ptt") and self._live_runtime is not None:
-                status = self._live_runtime.status
-                if (
-                    status.consent_source == "ptt"
-                    and status.owner_user_id is not None
-                ):
-                    self._live_runtime.on_ptt_removed(status.owner_user_id)
-                    self._consent_registry.revoke_ptt_permit_sync(status.owner_user_id)
+                for uid in tuple(self._consent_registry.snapshot.permits):
+                    self._live_runtime.on_ptt_removed(uid)
+                    self._consent_registry.revoke_ptt_permit_sync(uid)
             self.ui_manager.schedule_update()
         for user_id in users:
             await self._evict_detector(user_id)
@@ -826,7 +860,7 @@ class GuildSession:
             return False
         if self.ui_manager.standby_message is None:
             return True
-        msg_epoch = self.ui_manager.message_epoch
+        msg_epoch = getattr(self.ui_manager, "message_epoch", 0)
         try:
             message = await self.ui_manager.fetch_status_message()
         except (discord.NotFound, discord.Forbidden):
@@ -892,14 +926,10 @@ class GuildSession:
                     target_state=BotStateEnum.STANDBY,
                 )
             if self._live_runtime is not None:
-                status = self._live_runtime.status
-                if (
-                    status.consent_source == "ptt"
-                    and status.owner_user_id is not None
-                    and status.owner_user_id not in live_ptt
-                ):
-                    self._live_runtime.on_ptt_removed(status.owner_user_id)
-                    self._consent_registry.revoke_ptt_permit_sync(status.owner_user_id)
+                for uid in tuple(self._consent_registry.snapshot.permits):
+                    if uid not in live_ptt:
+                        self._live_runtime.on_ptt_removed(uid)
+                        self._consent_registry.revoke_ptt_permit_sync(uid)
             if revoked:
                 self.ui_manager.schedule_update()
 
@@ -1062,6 +1092,8 @@ class GuildSession:
         added: bool,
         member: discord.Member | None = None,
     ) -> None:
+        if self._switching_provider:
+            return
         if self._live_runtime is not None:
             if self._closed or self._control_lost:
                 return
@@ -1069,7 +1101,8 @@ class GuildSession:
             if added:
                 if not self._in_voice_channel(user_id, member):
                     return
-                self._consent_registry.issue_ptt_permit(user_id)
+                if self._consent_registry.snapshot.permits.get(user_id) is None:
+                    self._consent_registry.issue_ptt_permit(user_id)
                 name = getattr(
                     member or self.guild.get_member(user_id),
                     "display_name",
@@ -1597,6 +1630,9 @@ class GuildSession:
         disclosure_changed = False
         was_live = False
         had_capture = False
+        old_status_msg: Optional[discord.Message] = None
+        rebuild_channel: object = None
+        promoted = False
         try:
             async with self._action_lock:
                 if self._closed or self._control_lost:
@@ -1627,27 +1663,60 @@ class GuildSession:
                 if disclosure_changed:
                     self._revoke_sync(all_turns=True)
                     self._consent_registry.advance_disclosure_epoch(new_version)
+                    old_status_msg, rebuild_channel = (
+                        self.ui_manager.detach_for_disclosure(new_version)
+                    )
                 dispose = await coord.promote_candidate_provider(
                     provider_name, candidate
                 )
                 self.ai_ok = True
+                promoted = True
+                self._switching_provider = True
                 await self._reconcile_locked()
         finally:
             if dispose is not None:
                 await coord._teardown_manager(dispose)
-        if cancel_reason is not None:
-            if not self._closed:
+        if not promoted:
+            if cancel_reason is not None and not self._closed:
                 await ctx.send(f"Provider switch cancelled: {cancel_reason}.")
             return
-        if was_live:
-            await self._teardown_live_mode()
-        if is_live_provider(candidate) and had_capture:
-            await self._start_live_mode_locked(candidate)  # type: ignore[arg-type]
-        elif was_live and not is_live_provider(candidate):
-            await self._initialize_sink()
-        if disclosure_changed:
-            if self.ui_manager.standby_message is not None:
-                await self.ui_manager.rebuild_for_disclosure(new_version)
-            else:
-                self.ui_manager.disclosure_version = new_version
+        capture_ok = True
+        rebuild_ok = True
+        try:
+            if was_live:
+                await self._teardown_live_mode()
+            if is_live_provider(candidate) and had_capture:
+                capture_ok = await self._start_live_mode_locked(candidate)  # type: ignore[arg-type]
+                if capture_ok and not disclosure_changed:
+                    await asyncio.gather(
+                        *(
+                            self._ensure_detector(uid)
+                            for uid in self.bot_state.get_consented_user_ids()
+                        )
+                    )
+            elif was_live and not is_live_provider(candidate):
+                self.voice_connection.stop_listening()
+                capture_ok = await self._initialize_sink()
+            if disclosure_changed:
+                rebuild_ok = await self.ui_manager.finish_disclosure_rebuild(
+                    old_status_msg, rebuild_channel
+                )
+            async with self._action_lock:
+                if not capture_ok:
+                    self.reader_ok = False
+                await self._reconcile_locked()
+        finally:
+            self._switching_provider = False
+        if not rebuild_ok:
+            self._on_ui_control_lost()
+            await ctx.send(
+                "Failed to update the status message for the new provider. Ending session."
+            )
+            return
+        if not capture_ok:
+            await ctx.send(
+                f"Switched to '{provider_name.upper()}', but voice listening failed to restart. "
+                f"Try `{Config.COMMAND_PREFIX}disconnect` and `{Config.COMMAND_PREFIX}connect`."
+            )
+            return
         await ctx.send(f"AI provider switched to '{provider_name.upper()}'.")
