@@ -46,6 +46,23 @@ def parse_positive_float_env(
     return value
 
 
+def parse_positive_int_env(
+    name: str, default: str, *, max_value: int | None = None
+) -> int:
+    """Parse a positive integer from the environment."""
+    message = f"{name} must be an integer greater than zero."
+    if max_value is not None:
+        message = f"{name} must be an integer between 1 and {max_value}."
+    raw = os.getenv(name, default).strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigurationError(message) from exc
+    if value <= 0 or (max_value is not None and value > max_value):
+        raise ConfigurationError(message)
+    return value
+
+
 # Backward-compatible private alias.
 _parse_positive_float_env = parse_positive_float_env
 
@@ -146,6 +163,9 @@ class Config:
         "MAX_RECORDING_SECONDS", "120", max_value=MAX_RECORDING_SECONDS_LIMIT
     )
 
+    # Audio output backend: "ffmpeg" (legacy per-turn subprocess) or "pcm" (in-process ring buffer)
+    AUDIO_OUTPUT_BACKEND: str = os.getenv("AUDIO_OUTPUT_BACKEND", "ffmpeg").lower()
+
     # Audio playback and processing constants
     AUDIO_PLAYBACK_QUEUE_SIZE: int = 1000  # Max audio chunks in playback queue
     # Most unplayed audio buffered per playback stream. Beyond this (or the
@@ -165,13 +185,58 @@ class Config:
     VAD_SAMPLE_RATE: int = 16000  # Sample rate for VAD processing (Hz)
     VAD_FRAME_DURATION_MS: int = 30  # Frame duration for VAD (10, 20, or 30)
     VAD_AGGRESSIVENESS: int = 1  # VAD aggressiveness (0-3), 1 is a good balance
-    VAD_GRACE_PERIOD_MS: int = (
-        3000  # VAD will be ignored for this long after recording starts
+    VAD_GRACE_PERIOD_MS: int = parse_positive_int_env(
+        "VAD_GRACE_PERIOD_MS", "3000", max_value=30000
     )
     VAD_MIN_SPEECH_DURATION_MS: int = 250  # Min speech to trigger recording stop
-    VAD_SILENCE_TIMEOUT_MS: int = 1000  # Silence after speech to stop recording
+    VAD_SILENCE_TIMEOUT_MS: int = parse_positive_int_env(
+        "VAD_SILENCE_TIMEOUT_MS", "1000", max_value=30000
+    )
     # End a wake-word recording that never contained speech after this long.
-    VAD_NO_SPEECH_TIMEOUT_MS: int = 8000
+    VAD_NO_SPEECH_TIMEOUT_MS: int = parse_positive_int_env(
+        "VAD_NO_SPEECH_TIMEOUT_MS", "8000", max_value=60000
+    )
+
+    # --- OpenAI Live Conversation Window Settings ---
+    LIVE_MODEL: str = os.getenv("LIVE_MODEL", "gpt-live-1.1")
+    LIVE_VOICE: str = os.getenv("LIVE_VOICE", "marin")
+    LIVE_BACKEND_MODEL: str = os.getenv("LIVE_BACKEND_MODEL", "gpt-6-luna").strip()
+    LIVE_BACKEND_REASONING_EFFORT: str = os.getenv(
+        "LIVE_BACKEND_REASONING_EFFORT", "low"
+    ).strip().lower()
+    LIVE_ENABLE_WEB_SEARCH: bool = os.getenv("LIVE_ENABLE_WEB_SEARCH", "1") == "1"
+    LIVE_WINDOW_IDLE_SECONDS: float = parse_positive_float_env(
+        "LIVE_WINDOW_IDLE_SECONDS", "30", max_value=300.0
+    )
+    LIVE_WINDOW_MAX_SECONDS: float = parse_positive_float_env(
+        "LIVE_WINDOW_MAX_SECONDS", "900", max_value=3600.0
+    )
+    LIVE_DELEGATION_MAX_WAIT_S: float = parse_positive_float_env(
+        "LIVE_DELEGATION_MAX_WAIT_S", "120", max_value=600.0
+    )
+    LIVE_HANDOFF_IDLE_S: float = parse_positive_float_env(
+        "LIVE_HANDOFF_IDLE_S", "8", max_value=120.0
+    )
+    LIVE_PREROLL_MAX_MS: int = parse_positive_int_env(
+        "LIVE_PREROLL_MAX_MS", "4000", max_value=10000
+    )
+    LIVE_FORK_TIMEOUT_MS: int = parse_positive_int_env(
+        "LIVE_FORK_TIMEOUT_MS", "1500", max_value=15000
+    )
+    LIVE_STORE_SESSIONS: bool = os.getenv("LIVE_STORE_SESSIONS", "0") == "1"
+    LIVE_CONTEXT_SCOPE: str = os.getenv("LIVE_CONTEXT_SCOPE", "user").strip().lower()
+    LIVE_CONTEXT_TTL_S: float = parse_positive_float_env(
+        "LIVE_CONTEXT_TTL_S", "1800", max_value=86400.0
+    )
+    LIVE_BARGE_MIN_SPEECH_MS: int = parse_positive_int_env(
+        "LIVE_BARGE_MIN_SPEECH_MS", "120", max_value=2000
+    )
+    LIVE_BARGE_FLUSH_MS: int = parse_positive_int_env(
+        "LIVE_BARGE_FLUSH_MS", "200", max_value=5000
+    )
+    LIVE_BARGE_UNDUCK_MS: int = parse_positive_int_env(
+        "LIVE_BARGE_UNDUCK_MS", "300", max_value=5000
+    )
 
     # Shortest captured turn worth sending to OpenAI (its input buffer rejects
     # commits under 100 ms of audio).
@@ -214,6 +279,15 @@ class Config:
         if not cls.DISCORD_TOKEN:
             raise ConfigurationError(
                 "DISCORD_TOKEN environment variable not set or empty."
+            )
+
+        if cls.AUDIO_OUTPUT_BACKEND not in ("ffmpeg", "pcm"):
+            raise ConfigurationError(
+                f"AUDIO_OUTPUT_BACKEND must be 'ffmpeg' or 'pcm', got {cls.AUDIO_OUTPUT_BACKEND!r}."
+            )
+        if cls.LIVE_CONTEXT_SCOPE not in ("user", "channel"):
+            raise ConfigurationError(
+                f"LIVE_CONTEXT_SCOPE must be 'user' or 'channel', got {cls.LIVE_CONTEXT_SCOPE!r}."
             )
 
         # Validate that AI_SERVICE_PROVIDER has a recognized value

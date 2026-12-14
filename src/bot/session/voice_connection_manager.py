@@ -153,9 +153,12 @@ class VoiceConnectionManager:
             return False
 
     def stop_playback(self) -> None:
-        """Stops any ongoing audio playback immediately without affecting audio reception."""
+        """Stops any ongoing or paused audio playback without affecting audio reception."""
         voice_client = self._get_voice_client()
-        if voice_client and voice_client.is_playing():
+        if voice_client and (
+            voice_client.is_playing()
+            or getattr(voice_client, "is_paused", lambda: False)()
+        ):
             voice_client.stop_playing()
             logger.info("Stopped audio playback.")
 

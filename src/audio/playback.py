@@ -4,6 +4,7 @@ import asyncio
 import itertools
 import os
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +14,12 @@ import discord
 from discord import FFmpegPCMAudio
 from discord.ext import voice_recv
 
+from src.audio.contracts import (
+    OutputProfile,
+    OutputStateSnapshot,
+    OwnerVadChanged,
+    PlaybackStreamHandle,
+)
 from src.audio.processing import load_audio_file
 from src.config.config import Config
 from src.exceptions import AudioProcessingError
@@ -22,19 +29,6 @@ logger = get_logger(__name__)
 
 DISCORD_FRAME_DURATION_MS = 20
 _MAX_TRACKED_STREAMS = 16
-
-
-@dataclass(frozen=True)
-class PlaybackStreamHandle:
-    """Identifies one start_new_audio_stream() call.
-
-    `token` is unique per call, so a handle from a superseded stream is
-    rejected even if a later stream reuses the same `stream_id`.
-    """
-
-    stream_id: str
-    token: int
-    response_format: Tuple[int, int]
 
 
 class _StreamQueue(asyncio.Queue):
@@ -175,6 +169,8 @@ class AudioPlaybackManager:
         self._stream_tokens: dict[str, int] = {}
         self._stream_formats: dict[str, Tuple[int, int]] = {}
         self._overflowed_streams: set[str] = set()
+        self._flush_tasks: set[asyncio.Task] = set()
+        self._last_delta_at: Optional[float] = None
         logger.debug(f"AudioPlaybackManager initialized for guild {self.guild.id}.")
 
     def start(self) -> None:
@@ -196,6 +192,8 @@ class AudioPlaybackManager:
         else:
             await self._stop_monitor_task()
         await self.clear_stream_playback()
+        if self._flush_tasks:
+            await asyncio.gather(*tuple(self._flush_tasks), return_exceptions=True)
         self._playback_control_event.clear()
         logger.info(f"AudioPlaybackManager stopped for guild {self.guild.id}.")
 
@@ -215,6 +213,38 @@ class AudioPlaybackManager:
         if active is not None and active.stream_id == stream_id:
             return active.ffmpeg_audio_source.played_ms
         return self._stream_played_ms.get(stream_id)
+
+    def get_played_ms(self, stream_id: str) -> Optional[int]:
+        """OutputPort method: alias for `get_stream_played_ms`."""
+        return self.get_stream_played_ms(stream_id)
+
+    def on_owner_vad(self, event: OwnerVadChanged) -> None:
+        """OutputPort hook (no-op on the legacy FFmpeg backend)."""
+        return None
+
+    def snapshot(self) -> OutputStateSnapshot:
+        """OutputPort read-only state snapshot."""
+        active = self._active_playback_stream
+        if active is not None:
+            fmt = self._stream_formats.get(active.stream_id) or (24000, 1)
+            handle = PlaybackStreamHandle(active.stream_id, active.token or 0, fmt)
+            queued_bytes = getattr(active.queue, "queued_bytes", 0)
+            bps = fmt[0] * fmt[1] * Config.SAMPLE_WIDTH
+            queued_ms = (queued_bytes * 1000.0 / bps) if bps > 0 else 0.0
+            return OutputStateSnapshot(
+                state="playing",
+                active_handle=handle,
+                queued_ms=queued_ms,
+                last_delta_at=self._last_delta_at,
+                underrun_frames=0,
+            )
+        return OutputStateSnapshot(
+            state="priming" if self._current_stream_id else "idle",
+            active_handle=None,
+            queued_ms=0.0,
+            last_delta_at=self._last_delta_at,
+            underrun_frames=0,
+        )
 
     def stream_overflowed(self, stream_id: str) -> bool:
         """True if chunks for `stream_id` were dropped because its buffer was full.
@@ -254,7 +284,9 @@ class AudioPlaybackManager:
             self._current_stream_id = None
             self._current_response_format = None
 
-    async def _stop_monitor_task(self) -> None:
+    async def _stop_monitor_task(
+        self, expected_stream: Optional[_PlaybackStream] = None
+    ) -> None:
         """Interrupts the active playback monitor and force-terminates FFmpeg on timeout.
 
         FFmpeg is killed and the input pipe closed *before* the monitor (and with
@@ -263,6 +295,8 @@ class AudioPlaybackManager:
         """
         task = self._monitor_task
         stream = self._active_playback_stream
+        if expected_stream is not None and stream is not expected_stream:
+            return
         try:
             if not task or task.done():
                 return
@@ -329,9 +363,79 @@ class AudioPlaybackManager:
 
         active = self._active_playback_stream
         if active is not None and active.stream_id == target_id:
-            await self._stop_monitor_task()
-            played_ms = self.get_stream_played_ms(target_id)
+            if handle is None or active.token == handle.token:
+                await self._stop_monitor_task(expected_stream=active)
+                played_ms = self.get_stream_played_ms(target_id)
 
+        return played_ms
+
+    def begin(
+        self,
+        stream_id: str,
+        response_format: Tuple[int, int],
+        *,
+        profile: OutputProfile = OutputProfile.TURN,
+    ) -> PlaybackStreamHandle:
+        """OutputPort synchronous stream allocation."""
+        previous = self._current_stream_id
+        active = self._active_playback_stream
+        if previous and (active is None or previous != active.stream_id):
+            self._discard_stream(previous)
+        token = next(self._token_counter)
+        self._stream_queues[stream_id] = _new_stream_queue()
+        self._stream_tokens[stream_id] = token
+        self._stream_formats[stream_id] = response_format
+        self._eos_queued_for_streams.discard(stream_id)
+        self._overflowed_streams.discard(stream_id)
+        self._current_stream_id = stream_id
+        self._current_response_format = response_format
+        self._record_stream_played_ms(stream_id, 0)
+        self._playback_control_event.set()
+        return PlaybackStreamHandle(stream_id, token, response_format, profile)
+
+    def enqueue(self, handle: PlaybackStreamHandle, pcm: bytes) -> None:
+        """OutputPort synchronous PCM enqueue."""
+        target = self._resolve_target(None, handle)
+        if target:
+            self._last_delta_at = time.monotonic()
+            self._enqueue(target, pcm)
+
+    def end_stream(self, handle: PlaybackStreamHandle) -> None:
+        """OutputPort synchronous EOS marker."""
+        target = self._resolve_target(None, handle)
+        if target:
+            self._enqueue(target, None)
+
+    def flush(self, handle: Optional[PlaybackStreamHandle] = None) -> Optional[int]:
+        """OutputPort synchronous flush: invalidates stream immediately and schedules teardown."""
+        if handle is not None:
+            if self._handle_superseded(handle):
+                return None
+            target_id = handle.stream_id
+        else:
+            target_id = self._current_stream_id
+        if not target_id:
+            return None
+
+        played_ms = self.get_stream_played_ms(target_id)
+        self._discard_stream(target_id)
+
+        active = self._active_playback_stream
+        if active is not None and active.stream_id == target_id:
+            if handle is None or active.token == handle.token:
+                active.cleanup_source()
+                played_ms = active.ffmpeg_audio_source.played_ms
+                self._record_stream_played_ms(target_id, played_ms)
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+                if loop is not None:
+                    task = loop.create_task(
+                        self._stop_monitor_task(expected_stream=active)
+                    )
+                    self._flush_tasks.add(task)
+                    task.add_done_callback(self._flush_tasks.discard)
         return played_ms
 
     @staticmethod
@@ -440,23 +544,7 @@ class AudioPlaybackManager:
             `end_audio_stream` and `clear_stream_playback`, even if the same
             `stream_id` is reused later.
         """
-        # Requests can coalesce before the manager runs. Retain only the active
-        # stream and the latest request, even when there is no consumer.
-        previous = self._current_stream_id
-        active = self._active_playback_stream
-        if previous and (active is None or previous != active.stream_id):
-            self._discard_stream(previous)
-        token = next(self._token_counter)
-        self._stream_queues[stream_id] = _new_stream_queue()
-        self._stream_tokens[stream_id] = token
-        self._stream_formats[stream_id] = response_format
-        self._eos_queued_for_streams.discard(stream_id)
-        self._overflowed_streams.discard(stream_id)
-        self._current_stream_id = stream_id
-        self._current_response_format = response_format
-        self._record_stream_played_ms(stream_id, 0)
-        self._playback_control_event.set()
-        return PlaybackStreamHandle(stream_id, token, response_format)
+        return self.begin(stream_id, response_format)
 
     def _byte_budget(self, stream_id: str) -> int:
         rate, channels = self._stream_formats.get(stream_id) or (24000, 1)

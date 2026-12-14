@@ -9,7 +9,7 @@ through a common set of methods.
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import Any, Dict, Optional, Tuple, Callable, Awaitable
-from src.audio.playback import AudioPlaybackManager
+from src.audio.contracts import OutputPort
 from src.exceptions import ValidationError
 
 
@@ -46,16 +46,14 @@ class IRealtimeAIServiceManager(ABC):
 
     def __init__(
         self,
-        audio_playback_manager: AudioPlaybackManager,
+        audio_playback_manager: OutputPort,
         service_config: Dict[str, Any],
     ) -> None:
         """
         Initializes the AI service manager.
 
         Args:
-            audio_playback_manager: An instance of AudioPlaybackManager for handling audio playback.
-                           Concrete implementations will use this to play audio received
-                           from the AI service.
+            audio_playback_manager: An OutputPort implementation for handling audio playback.
             service_config: A dictionary containing service-specific configurations,
                             such as API keys, model names, endpoint URLs,
                             initial session parameters, or other settings required by
@@ -64,7 +62,7 @@ class IRealtimeAIServiceManager(ABC):
                             - `processing_audio_frame_rate` and `processing_audio_channels`
                             - `response_audio_frame_rate` and `response_audio_channels`
         """
-        self._audio_playback_manager: AudioPlaybackManager = audio_playback_manager
+        self._audio_playback_manager: OutputPort = audio_playback_manager
         self._service_config: Dict[str, Any] = service_config
 
         # --- Audio Format Configuration ---

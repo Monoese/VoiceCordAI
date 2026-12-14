@@ -20,7 +20,7 @@ from google.genai import types
 
 from src.ai_services.base_manager import BaseRealtimeManager
 from src.ai_services.interface import ShouldAbort, TurnSendResult
-from src.audio.playback import AudioPlaybackManager
+from src.audio.contracts import OutputPort
 from src.utils.logger import get_logger
 
 from .config import (
@@ -45,7 +45,7 @@ class GeminiRealtimeManager(BaseRealtimeManager):
 
     def __init__(
         self,
-        audio_playback_manager: AudioPlaybackManager,
+        audio_playback_manager: OutputPort,
         service_config: dict[str, Any],
     ):
         super().__init__(audio_playback_manager, service_config)
