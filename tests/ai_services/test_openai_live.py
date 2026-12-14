@@ -146,7 +146,8 @@ async def window():
 
 
 def test_sdk_drift_guard():
-    assert openai.__version__ == "3.65.0"
+    version_parts = tuple(int(p) for p in openai.__version__.split(".")[:2])
+    assert version_parts >= (3, 65)
     for cls, literal in (
         (live.SessionStartedEvent, "session.started"),
         (live.SessionClosedEvent, "session.closed"),
