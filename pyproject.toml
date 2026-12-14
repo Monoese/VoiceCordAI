@@ -24,7 +24,7 @@ dependencies = [
 
     # AI Service Providers
     "openai==3.65.0",
-    "google-genai==3.7.0",
+    "google-genai==3.9.0",
 
     # Wake Word & Voice Activity Detection
     # openwakeword 0.4.0 bundles ONNX feature extractor models and avoids tflite-runtime on Linux Python 3.13
