@@ -13,7 +13,7 @@ from abc import abstractmethod
 from typing import Any, Awaitable, Callable, Dict, Protocol
 
 from src.ai_services.interface import IRealtimeAIServiceManager
-from src.audio.playback import AudioPlaybackManager
+from src.audio.contracts import OutputPort
 from src.exceptions import AIAuthenticationError, AIModelError
 from src.utils.logger import get_logger
 
@@ -55,14 +55,14 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
 
     def __init__(
         self,
-        audio_playback_manager: AudioPlaybackManager,
+        audio_playback_manager: OutputPort,
         service_config: Dict[str, Any],
     ) -> None:
         """
         Initializes the BaseRealtimeManager.
 
         Args:
-            audio_playback_manager: An instance of AudioPlaybackManager.
+            audio_playback_manager: An OutputPort implementation.
             service_config: Configuration specific to the service instance.
 
         Raises:

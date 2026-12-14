@@ -18,7 +18,7 @@ from src.ai_services.interface import (
     ShouldAbort,
     TurnSendResult,
 )
-from src.audio.playback import AudioPlaybackManager
+from src.audio.contracts import OutputPort
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
 from src.utils.logger import get_logger
@@ -34,7 +34,7 @@ class AIServiceCoordinator:
     def __init__(
         self,
         bot_state: BotState,
-        audio_playback_manager: AudioPlaybackManager,
+        audio_playback_manager: OutputPort,
         ai_service_factories: dict[str, tuple],
         guild_id: int,
     ):
