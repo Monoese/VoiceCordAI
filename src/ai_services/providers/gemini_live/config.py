@@ -26,9 +26,9 @@ API_VERSION = "v1beta"
 def get_gemini_live_service_config() -> dict[str, Any]:
     return {
         "api_key": Config.GEMINI_API_KEY,
-        "model": getattr(Config, "GEMINI_LIVE_MODEL", "gemini-live-duplex-1"),
-        "voice": getattr(Config, "GEMINI_LIVE_VOICE", "Kore"),
-        "enable_google_search": getattr(Config, "GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", True),
+        "model": Config.GEMINI_LIVE_MODEL,
+        "voice": Config.GEMINI_LIVE_VOICE,
+        "enable_google_search": Config.GEMINI_LIVE_ENABLE_GOOGLE_SEARCH,
         "store_sessions": Config.LIVE_STORE_SESSIONS,
         "fork_timeout_ms": Config.LIVE_FORK_TIMEOUT_MS,
         "preroll_max_ms": Config.LIVE_PREROLL_MAX_MS,

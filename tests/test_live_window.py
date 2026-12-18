@@ -867,6 +867,14 @@ class _Unprintable(Exception):
     __repr__ = __str__
 
 
+class _WrappedFNF(FileNotFoundError):
+    """A local subclass of a stdlib error whose own name carries no token."""
+
+
+# A vendor-module class: name tokens still apply outside the stdlib.
+_VendorNotFound = type("NotFoundError", (Exception,), {"__module__": "openai"})
+
+
 @pytest.mark.parametrize(
     ("exc", "expected"),
     [
@@ -890,6 +898,13 @@ class _Unprintable(Exception):
         (RateLimitExceeded(), "rate_limited"),
         (RuntimeError("401 Unauthorized sk-SECRET"), "connection"),
         (_Unprintable(), "connection"),
+        # Stdlib names never map to a provider category.
+        (FileNotFoundError(), "connection"),
+        (ModuleNotFoundError("x"), "connection"),
+        (PermissionError(), "connection"),
+        (ConnectionRefusedError(), "connection"),
+        (_WrappedFNF(), "connection"),
+        (_VendorNotFound(), "not_found"),
     ],
 )
 def test_classify_open_error_matrix(exc, expected):

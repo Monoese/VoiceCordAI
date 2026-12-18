@@ -4,7 +4,7 @@ Project guide for coding and review agents working in **VoiceCordAI**.
 
 ## Project Overview
 
-VoiceCordAI is a Python 3.13 (`>=3.13,<3.14`) Discord voice bot managed by `uv` (`pyproject.toml` + `uv.lock`). It supports four AI voice modes switchable at runtime via `/set <provider>`:
+VoiceCordAI is a Python 3.13 (`>=3.13,<3.14`) Discord voice bot managed by `uv` (`pyproject.toml` + `uv.lock`). It supports four AI voice modes switchable at runtime with the prefix command `/set <provider>` (prefix `COMMAND_PREFIX`, default `/`; there are no `app_commands` slash commands):
 
 | Provider | Mode | Audio I/O | Core Files |
 | --- | --- | --- | --- |
@@ -17,22 +17,28 @@ VoiceCordAI is a Python 3.13 (`>=3.13,<3.14`) Discord voice bot managed by `uv` 
 
 - `main.py` — Entry point, voice/Opus preflight, provider registration, background model advisory check, SIGTERM teardown.
 - `src/config/config.py` — Centralized env-backed configuration (`Config`), validation, and startup warnings.
+- `src/exceptions.py` — Application exception hierarchy (e.g. `ConfigurationError`).
 - `src/bot/`
-  - `cogs/voice_cog.py` — Slash/prefix commands (`/connect`, `/disconnect`, `/set`, `/hangup`) and voice-state hooks.
-  - `state.py` — Per-guild `BotState` & `StateTransitionValidator` (single source of truth for allowed state transitions).
+  - `cogs/voice_cog.py` — Prefix commands (`commands.command`: `/connect`, `/disconnect`, `/set`, `/hangup` with the default prefix) and voice-state/gateway listeners.
+  - `state.py` — Per-guild `BotState`, recording snapshot, and consent read API.
+  - `state_validator.py` — `StateTransitionValidator`, the single source of truth for allowed state transitions.
   - `session/guild_session.py` — Session coordinator gluing Discord voice, UI card, consent, Turn sink, and Live runtime.
   - `session/live_window.py` — Pure `LiveWindowPolicy` state machine + async `LiveWindowRuntime` (single-owner calls, soft handoff, timers, sync consent fence).
   - `session/consent.py` — Thread-safe `ConsentRegistry` (wake grants + PTT permits + monotonic consent epoch).
   - `session/conversation_memory.py` — Bounded, consent-fenced continuity memory (`ConversationMemory`).
   - `session/session_ui_manager.py` — Status card rendering and Discord reaction setup.
+  - `session/interaction_handler.py` — Raw-gateway reaction routing (consent, PTT) into `GuildSession`.
+  - `session/ai_service_coordinator.py` — Active provider lifecycle, health, and `/set` candidate staging.
   - `session/voice_connection_manager.py` — Discord voice connection, `libopus` loading, DAVE patch wiring.
+- `src/ai_services/` — `interface.py` (`IRealtimeAIServiceManager` ABC), `events.py` (Live data models, capabilities, epoch-tagged events), `base_manager.py` / `base_connection.py` (Turn manager and connection bases), and `providers/<name>/` (each with its own `config.py`).
 - `src/audio/` — Decoupled audio pipelines:
+  - `contracts.py` — Zero-dependency shared audio contracts.
   - `dave_adapter.py` — Isolation seam over `discord-ext-voice-recv` + `davey` DAVE E2EE decryption.
   - `ingress.py`, `wakeword.py`, `owner_pump.py` — Non-blocking Live capture (RTP arrival guard -> 20 ms owner clock pump / per-user openWakeWord pool).
   - `output.py` — Persistent in-process `PcmOutputSource` & `OutputController` (zero-FFmpeg Live playback, exact sample-counted `played_ms`, barge-in duck/flush).
-  - `audio_sinks.py`, `audio_playback.py`, `audio_processor.py` — Legacy Turn-mode capture, FFmpeg playback, and resampling.
-- `src/utils/` — Logging setup (`logging_config.py`), wake-word model download (`model_downloader.py`), startup catalog check (`model_catalog.py`).
-- `tests/` — Deterministic offline unit, contract, fuzz, and loopback WebSocket integration tests (no live vendor calls).
+  - `sinks.py`, `playback.py`, `processing.py` — Legacy Turn-mode capture, FFmpeg playback, and resampling.
+- `src/utils/` — `logger.py` (logging setup and third-party logger levels), `model_catalog.py` (best-effort startup catalog advisory, **on by default** via `CHECK_LATEST_MODELS=1`; one outbound `/models` call per configured vendor), `telemetry.py` (unused). There is no model downloader.
+- `tests/` — Deterministic offline unit, contract, fuzz, and loopback WebSocket integration tests (no live vendor calls). Shared helpers live in `tests/support/`.
 
 ## Non-Negotiable Invariants
 
@@ -43,18 +49,35 @@ VoiceCordAI is a Python 3.13 (`>=3.13,<3.14`) Discord voice bot managed by `uv` 
 5. **Pinned Voice & Wake-Word Dependencies**: `discord.py==2.7.1`, `discord-ext-voice-recv==0.5.2a179`, `davey==0.1.7`, `PyNaCl==1.5.0`, and `openwakeword==0.4.0` are intentionally pinned for Python 3.13 + DAVE + Linux ONNX compatibility. Do not casually bump them without verifying DAVE and Linux CI.
 6. **Offline-Only Automated Tests**: Tests must never make real network calls to Discord, OpenAI, or Google. Use loopback fakes (`tests/ai_services/fake_live_server.py`, `fake_gemini_live_server.py`) and stub env vars. Note that a local `.env` may exist; tests that depend on `Config` defaults must `monkeypatch` `Config` explicitly.
 
+## Agent Drift Guards
+
+1. Don't grow `GuildSession`; put new behaviour in a cohesive collaborator under `src/bot/session/`.
+2. `*_locked` means the caller holds `GuildSession._action_lock`. Never call one without it.
+3. No `getattr(obj, "method", None)` probes on types defined in `src/`; declare the method on the Protocol/ABC.
+4. Never branch on provider-name strings outside `src/ai_services/` and `src/config/`.
+5. In `src/bot/**` and `src/ai_services/**`, log `type(exc).__name__` (+ a ref id), never exception text, `repr(exc)`, `logger.exception` or `exc_info=`.
+6. Read environment variables only in `src/config/`.
+7. Legacy Turn audio stack (`sinks.py`, `playback.py`, `processing.py`) is maintenance-only: bug fixes, no features.
+8. Tests: shared helpers live in `tests/support/`; never import from another `test_*.py`; name files by behaviour.
+
+## Protected (load-bearing) code: do not "simplify"
+
+`LiveWindowPolicy` purity · `ConsentRegistry` publication_lock + sync revoke · `TurnSubmission` freeze + epoch checks ·
+`_finish_recording_locked` as sole recording end · owned shielded cleanup · Live `_push` as sole path to `session.push` ·
+providers report `type(exc).__name__` · `dave_adapter.py` seam · loopback fake servers.
+
 ## Development & Verification Commands
 
 ```bash
 # Lint (matches GitHub Actions CI)
 uv run --no-sync ruff check --no-cache .
 
-# Full offline test suite (matches GitHub Actions CI; safe with or without local .env)
-PYTHONDONTWRITEBYTECODE=1 DISCORD_TOKEN=test OPENAI_API_KEY=test GEMINI_API_KEY=test \
+# Full offline test suite (superset of CI env; never reads .env)
+PYTHON_DOTENV_DISABLED=1 PYTHONDONTWRITEBYTECODE=1 DISCORD_TOKEN=test OPENAI_API_KEY=test GEMINI_API_KEY=test \
   uv run --no-sync pytest -p no:cacheprovider -q
 
 # Credential-free import smoke check
-PYTHONDONTWRITEBYTECODE=1 DISCORD_TOKEN=test uv run --no-sync python -c "import main"
+PYTHON_DOTENV_DISABLED=1 PYTHONDONTWRITEBYTECODE=1 DISCORD_TOKEN=test uv run --no-sync python -c "import main"
 ```
 
 ## Git & CI Workflow
