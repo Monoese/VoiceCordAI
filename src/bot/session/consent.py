@@ -139,6 +139,18 @@ class ConsentRegistry:
         with self.publication_lock:
             self._clear(self.disclosure_version, self.disclosure_epoch)
 
+    def revoke_all_grants_sync(self) -> tuple[ConsentGrant, ...]:
+        """Revoke every wake-word grant; PTT permits and the epoch are unchanged."""
+        with self.publication_lock:
+            snap = self._snapshot
+            old = tuple(snap.grants.values())
+            if not old:
+                return ()
+            self._snapshot = replace(snap, grants=MappingProxyType({}))
+            for grant in old:
+                self._notify(grant)
+            return old
+
     def advance_disclosure_epoch(self, version: str) -> int:
         if version not in _VERSIONS:
             raise ValueError("Unknown disclosure version")

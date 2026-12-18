@@ -108,3 +108,23 @@ def test_concurrent_disclosure_snapshots_are_self_consistent():
             assert grant.disclosure_version == snap.disclosure_version
     writer.join()
     assert registry.disclosure_epoch == 500
+
+
+def test_revoke_all_grants_sync_keeps_permits_and_epoch():
+    registry = ConsentRegistry(disclosure_version="live.v1")
+    g1 = registry.grant(1)
+    g2 = registry.grant(2)
+    p1 = registry.issue_ptt_permit(1)
+    epoch_before = registry.disclosure_epoch
+    revoked = []
+    registry.subscribe(revoked.append)
+
+    returned = registry.revoke_all_grants_sync()
+
+    assert set(returned) == {g1, g2}
+    assert set(revoked) == {g1, g2}
+    assert registry.snapshot.grants == {}
+    assert registry.snapshot.permits == {1: p1}
+    assert registry.disclosure_epoch == epoch_before
+    # Idempotent when empty
+    assert registry.revoke_all_grants_sync() == ()

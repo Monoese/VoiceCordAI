@@ -852,3 +852,36 @@ def test_nb2_reset_owner_vad_allows_first_barge_in_on_new_window(guild, vc, loop
     ctrl.on_owner_vad(OwnerVadChanged(ident2, True, loop.time()))
     loop.advance((Config.LIVE_BARGE_MIN_SPEECH_MS + 40) / 1000.0)
     assert ctrl._ducked is True
+
+
+def test_try_play_cue_if_idle_never_replaces_active_stream(guild, vc, loop):
+    ctrl = OutputController(guild, loop=loop)
+    ctrl.start()
+    ctrl._cue_cache["start_recording"] = (
+        np.ones(48000 * 2 * 40 // 1000, dtype=np.int16) * 1000
+    ).tobytes()
+
+    h = ctrl.begin("live-speech", (24000, 1), profile=OutputProfile.LIVE)
+    pcm_60ms = (np.ones(24000 * 60 // 1000, dtype=np.int16) * 2000).tobytes()
+    ctrl.enqueue(h, pcm_60ms)
+    assert ctrl.try_play_cue_if_idle("start_recording") is False
+    assert ctrl.snapshot().active_handle == h
+
+    ctrl.flush(h)
+    assert ctrl.snapshot().active_handle is None
+    assert ctrl.try_play_cue_if_idle("start_recording") is True
+    assert ctrl.is_playing_cue() is True
+
+    # Model audio always wins and replaces the cue.
+    h2 = ctrl.begin("live-speech-2", (24000, 1), profile=OutputProfile.LIVE)
+    assert ctrl.is_playing_cue() is False
+    assert ctrl.snapshot().active_handle == h2
+
+
+def test_try_play_cue_if_idle_requires_cached_cue(guild, vc, loop):
+    ctrl = OutputController(guild, loop=loop)
+    ctrl.start()
+    prewarm_calls: list[str] = []
+    ctrl.prewarm_cue = prewarm_calls.append  # type: ignore[method-assign]
+    assert ctrl.try_play_cue_if_idle("start_recording") is False
+    assert prewarm_calls == ["start_recording"]

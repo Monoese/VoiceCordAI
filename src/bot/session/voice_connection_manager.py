@@ -202,6 +202,15 @@ class VoiceConnectionManager:
             voice_client.stop_playing()
             logger.info("Stopped audio playback.")
 
+    def is_playing(self) -> bool:
+        """True while the owned Discord voice client is actively playing audio."""
+        voice_client = self._get_voice_client()
+        return bool(
+            voice_client is not None
+            and voice_client.is_connected()
+            and voice_client.is_playing()
+        )
+
     def is_connected(self) -> bool:
         """
         Check if the bot is connected to a voice channel.

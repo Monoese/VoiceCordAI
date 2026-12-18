@@ -88,6 +88,12 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
             )
         )
 
+    def set_turn_error_listener(
+        self, callback: Callable[[str], None] | None
+    ) -> None:
+        """Register a listener invoked with safe error codes on failed turns."""
+        self._event_handler_adapter.on_turn_error = callback
+
     @property
     def _connection_handler(self) -> OpenAIRealtimeConnection:
         return self._connection_handler_inst

@@ -1410,3 +1410,81 @@ class TestOpenAITurnAbort:
         manager, _ = build_manager(client)
         await manager.aclose()
         client.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_turn_error_listener_fires_for_failed_response_with_code_only(
+        self, caplog
+    ):
+        from src.ai_services.providers.openai.event_mapper import (
+            OpenAIEventHandlerAdapter,
+        )
+
+        adapter = OpenAIEventHandlerAdapter(MagicMock(), (24000, 1))
+        seen: list[str] = []
+        adapter.on_turn_error = seen.append
+        marker = "SECRET_PROVIDER_MESSAGE_DO_NOT_LEAK"
+
+        with caplog.at_level("DEBUG"):
+            await adapter.dispatch_event(
+                SimpleNamespace(
+                    type="response.done",
+                    response=SimpleNamespace(
+                        id="resp_fail_1",
+                        status="failed",
+                        status_details=SimpleNamespace(
+                            error=SimpleNamespace(
+                                code="insufficient_quota",
+                                message=marker,
+                            ),
+                            reason="error",
+                        ),
+                    ),
+                )
+            )
+            adapter.register_pending_turn("turn-1", "evt-1")
+            await adapter.dispatch_event(
+                make_error_event(
+                    code="rate_limit_exceeded",
+                    message=marker,
+                    event_id="evt-1",
+                )
+            )
+
+        assert seen == ["insufficient_quota", "rate_limit_exceeded"]
+        assert marker not in caplog.text
+        assert all(marker not in code for code in seen)
+
+    @pytest.mark.asyncio
+    async def test_turn_error_listener_ignores_benign_and_cancelled(self):
+        from src.ai_services.providers.openai.event_mapper import (
+            OpenAIEventHandlerAdapter,
+        )
+
+        adapter = OpenAIEventHandlerAdapter(MagicMock(), (24000, 1))
+        seen: list[str] = []
+        adapter.on_turn_error = seen.append
+
+        adapter.register_pending_turn("turn-2", "evt-2")
+        await adapter.dispatch_event(
+            make_error_event(code="response_cancel_not_active", message="benign")
+        )
+        await adapter.dispatch_event(
+            SimpleNamespace(
+                type="response.done",
+                response=SimpleNamespace(id="resp_c1", status="cancelled"),
+            )
+        )
+        adapter._suppress_response_id("resp_suppressed")
+        await adapter.dispatch_event(
+            SimpleNamespace(
+                type="response.done",
+                response=SimpleNamespace(
+                    id="resp_suppressed",
+                    status="failed",
+                    status_details=SimpleNamespace(
+                        error=SimpleNamespace(code="server_error", message="ignored")
+                    ),
+                ),
+            )
+        )
+        assert seen == []

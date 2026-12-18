@@ -1222,6 +1222,26 @@ class OutputController:
 
         task.add_done_callback(done)
 
+    def try_play_cue_if_idle(self, cue_name: str) -> bool:
+        """Play a cached cue only when no stream is active. Never replaces audio, never awaits."""
+        if self._closed or self._voice_client() is None:
+            return False
+        pcm = self._cue_cache.get(cue_name)
+        if pcm is None:
+            self.prewarm_cue(cue_name)
+            return False
+        if self._active is not None:
+            return False
+        self._cue_counter += 1
+        handle = self.begin(
+            f"cue_{cue_name}_{self._cue_counter}",
+            (OUTPUT_RATE, OUTPUT_CHANNELS),
+            profile=OutputProfile.TURN,
+        )
+        self.enqueue(handle, pcm)
+        self.end_stream(handle)
+        return True
+
     async def play_cue(self, cue_name: str) -> None:
         """Play a pre-decoded 48 kHz stereo cue as a high-priority stream."""
         if self._closed or self._voice_client() is None:

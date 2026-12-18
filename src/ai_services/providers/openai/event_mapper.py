@@ -81,6 +81,7 @@ class OpenAIEventHandlerAdapter:
 
         self.owner_key: object = None
         self.cancel_late: Callable[[str], None] | None = None
+        self.on_turn_error: Callable[[str], None] | None = None
         self._active_response_id: str | None = None
         self._active_item_id: str | None = None
         self._active_content_index: int = 0
@@ -354,16 +355,27 @@ class OpenAIEventHandlerAdapter:
     async def _handle_noop_debug(self, event: RealtimeEvent) -> None:
         logger.debug("OpenAI lifecycle event type=%s", _get_field(event, "type"))
 
+    def _emit_turn_error(self, code: str) -> None:
+        if self.on_turn_error is None:
+            return
+        try:
+            self.on_turn_error(code)
+        except Exception:
+            logger.exception("Error in OpenAI on_turn_error callback")
+
     async def _handle_error(self, event: RealtimeEvent) -> None:
         details = _get_field(event, "error")
         code = _get_field(details, "code")
         event_id = _get_field(details, "event_id")
+        had_pending = self._pending_turn_id is not None or self._response_in_flight
         if event_id and event_id == self._pending_create_event_id:
             self.clear_unstarted_response_request(self._pending_turn_id)
         log = logger.info if code in _BENIGN_ERROR_CODES else logger.error
         log("OpenAI error code=%s event_id=%s", code, event_id)
         if Config.LOG_PROVIDER_CONTENT:
             logger.debug("OpenAI error message=%s", _get_field(details, "message"))
+        if code not in _BENIGN_ERROR_CODES and had_pending:
+            self._emit_turn_error(code if isinstance(code, str) and code else "error")
 
     def _reject_late_response(self, response_id: str) -> None:
         self._suppress_response_id(response_id)
@@ -595,6 +607,19 @@ class OpenAIEventHandlerAdapter:
 
         if status == "cancelled" and response_id:
             self._suppress_response_id(response_id)
+
+        if (
+            status in ("failed", "incomplete")
+            and response_id not in self._suppressed_response_ids
+        ):
+            details = _get_field(response, "status_details")
+            err = _get_field(details, "error") if details is not None else None
+            code = (
+                (_get_field(err, "code") if err is not None else None)
+                or (_get_field(details, "reason") if details is not None else None)
+                or status
+            )
+            self._emit_turn_error(str(code))
 
         stream_to_end: str | None = None
         handle_to_end: PlaybackStreamHandle | None = None
