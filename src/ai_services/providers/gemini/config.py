@@ -7,9 +7,12 @@ from typing import Any
 
 from src.config.config import Config, parse_positive_float_env
 
-# Default Gemini Live model, overridable via environment variable.
+# Default Gemini Live GA model, overridable via environment variable.
 GEMINI_REALTIME_MODEL_NAME: str = os.getenv(
-    "GEMINI_REALTIME_MODEL_NAME", "gemini-4-live"
+    "GEMINI_REALTIME_MODEL_NAME", "gemini-live-1"
+)
+GEMINI_ENABLE_GOOGLE_SEARCH: bool = (
+    os.getenv("GEMINI_ENABLE_GOOGLE_SEARCH", "1") == "1"
 )
 
 # Gemini Live Developer API requires explicit v1beta on google-genai >= 3.0.
@@ -38,6 +41,11 @@ GEMINI_DEFAULT_LIVE_CONNECT_CONFIG: dict[str, Any] = {
     "realtime_input_config": {
         "automatic_activity_detection": {"disabled": True},
     },
+    **(
+        {"tools": [{"google_search": {}}]}
+        if GEMINI_ENABLE_GOOGLE_SEARCH
+        else {}
+    ),
 }
 
 # Complete service configuration dictionary for Gemini.

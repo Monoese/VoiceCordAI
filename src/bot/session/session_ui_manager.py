@@ -99,17 +99,22 @@ class SessionUIManager:
         model_filename = os.path.basename(Config.WAKE_WORD_MODEL_PATH)
         wake_word = model_filename.split("_")[0].capitalize()
 
+        provider_label = (
+            "Google Gemini"
+            if self.bot_state.active_ai_provider_name.startswith("gemini")
+            else "OpenAI"
+        )
         disclosure_lines = ""
         if self.disclosure_version == "live.v1":
             disclosure_lines = (
-                f"- **Live Privacy (`live.v1`)**: Full-duplex audio streams to OpenAI while a window is open "
-                f"(auto-hangup after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s idle; OpenAI session audio storage is OFF). "
+                f"- **Live Privacy (`live.v1`)**: Full-duplex audio streams to {provider_label} while a window is open "
+                f"(auto-hangup after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s idle; provider session storage is OFF). "
                 f"Use `{Config.COMMAND_PREFIX}hangup` to end early.\n"
             )
         elif self.disclosure_version == "live_stored.v1":
             disclosure_lines = (
-                f"- **Live Privacy (`live_stored.v1`)**: Full-duplex audio streams to OpenAI while a window is open, "
-                f"and **OpenAI retains session audio & transcripts (~30 days, non-deletable via API)** for fork continuity. "
+                f"- **Live Privacy (`live_stored.v1`)**: Full-duplex audio streams to {provider_label} while a window is open, "
+                f"and **{provider_label} retains session audio & transcripts** for server-side continuity. "
                 f"Use `{Config.COMMAND_PREFIX}hangup` to end early.\n"
             )
 
@@ -150,7 +155,7 @@ class SessionUIManager:
         shared_content = (
             f"---\n"
             f"### 🤖 AI Provider: `{self.bot_state.active_ai_provider_name.upper()}`\n"
-            f"Use `{Config.COMMAND_PREFIX}set <name>` (e.g., openai, openai-live, gemini) to switch."
+            f"Use `{Config.COMMAND_PREFIX}set <name>` (e.g., openai, openai-live, gemini, gemini-live) to switch."
         )
 
         budget = 2000 - len(status_content) - len(shared_content) - 1

@@ -1661,7 +1661,15 @@ class GuildSession:
                     return
                 was_live = self._live_runtime is not None
                 had_capture = was_live or self._audio_sink is not None
-                disclosure_changed = new_version != self._consent_registry.disclosure_version
+                vendor_changed = (
+                    was_live
+                    and is_live_provider(candidate)
+                    and self.bot_state.active_ai_provider_name != provider_name
+                )
+                disclosure_changed = (
+                    new_version != self._consent_registry.disclosure_version
+                    or vendor_changed
+                )
                 self.provider_epoch += 1
                 self._abort_turns_locked(lambda _: True)
                 self._last_sent_turn = None

@@ -143,15 +143,20 @@ async def wait_until(predicate, limit_s: float = 1.5, interval: float = 0.01) ->
 class TestGeminiConfigContract:
     def test_default_model_v1beta_audio_only_manual_vad(self, monkeypatch):
         monkeypatch.delenv("GEMINI_REALTIME_MODEL_NAME", raising=False)
+        monkeypatch.delenv("GEMINI_ENABLE_GOOGLE_SEARCH", raising=False)
         defaults = runpy.run_path(gemini_config_mod.__file__)
-        assert defaults["GEMINI_REALTIME_MODEL_NAME"] == "gemini-4-live"
+        assert defaults["GEMINI_REALTIME_MODEL_NAME"] == "gemini-live-1"
         assert GEMINI_LIVE_API_VERSION == "v1beta"
-        assert GEMINI_DEFAULT_LIVE_CONNECT_CONFIG == {
+        assert defaults["GEMINI_DEFAULT_LIVE_CONNECT_CONFIG"] == {
             "response_modalities": ["AUDIO"],
             "realtime_input_config": {
                 "automatic_activity_detection": {"disabled": True},
             },
+            "tools": [{"google_search": {}}],
         }
+        monkeypatch.setenv("GEMINI_ENABLE_GOOGLE_SEARCH", "0")
+        no_search = runpy.run_path(gemini_config_mod.__file__)
+        assert "tools" not in no_search["GEMINI_DEFAULT_LIVE_CONNECT_CONFIG"]
         # Unvalidated inherited options removed
         assert "media_resolution" not in GEMINI_DEFAULT_LIVE_CONNECT_CONFIG
         assert "speech_config" not in GEMINI_DEFAULT_LIVE_CONNECT_CONFIG

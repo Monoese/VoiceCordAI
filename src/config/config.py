@@ -110,7 +110,7 @@ class Config:
 
     # Supported AI service providers
     SUPPORTED_AI_PROVIDERS: frozenset[str] = frozenset(
-        {"openai", "gemini", "openai-live"}
+        {"openai", "gemini", "openai-live", "gemini-live"}
     )
 
     BASE_DIR: Path = (
@@ -240,6 +240,18 @@ class Config:
         "LIVE_BARGE_UNDUCK_MS", "300", max_value=5000
     )
 
+    # --- Gemini Live Duplex Window Settings ---
+    GEMINI_LIVE_MODEL: str = os.getenv(
+        "GEMINI_LIVE_MODEL", "gemini-live-duplex-1"
+    ).strip()
+    GEMINI_LIVE_VOICE: str = os.getenv("GEMINI_LIVE_VOICE", "Kore").strip()
+    GEMINI_LIVE_ENABLE_GOOGLE_SEARCH: bool = (
+        os.getenv("GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", "1") == "1"
+    )
+    GEMINI_ENABLE_GOOGLE_SEARCH: bool = (
+        os.getenv("GEMINI_ENABLE_GOOGLE_SEARCH", "1") == "1"
+    )
+
     # Shortest captured turn worth sending to OpenAI (its input buffer rejects
     # commits under 100 ms of audio).
     MIN_OPENAI_TURN_DURATION_MS: int = 100
@@ -300,6 +312,8 @@ class Config:
             )
         if cls.AI_SERVICE_PROVIDER == "openai-live":
             cls.validate_live_provider()
+        elif cls.AI_SERVICE_PROVIDER == "gemini-live":
+            cls.validate_gemini_live_provider()
 
         # Validate logging configuration
         if not isinstance(cls.LOG_MAX_SIZE, int):
@@ -353,6 +367,19 @@ class Config:
                 "LIVE_BACKEND_MODEL is required when LIVE_ENABLE_WEB_SEARCH=1. "
                 "Set LIVE_BACKEND_MODEL (e.g. gpt-6-luna) or set LIVE_ENABLE_WEB_SEARCH=0. "
                 "See .env.example."
+            )
+
+
+    @classmethod
+    def validate_gemini_live_provider(cls) -> None:
+        """Validate Gemini Live Duplex settings lazily when gemini-live is selected."""
+        if not cls.GEMINI_API_KEY:
+            raise ConfigurationError(
+                "GEMINI_API_KEY is required for gemini-live. See .env.example."
+            )
+        if not cls.GEMINI_LIVE_MODEL:
+            raise ConfigurationError(
+                "GEMINI_LIVE_MODEL must not be empty. See .env.example."
             )
 
 
