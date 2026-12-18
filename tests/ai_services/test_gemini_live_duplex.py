@@ -1,0 +1,564 @@
+"""Gemini duplex contract and lifecycle tests through the installed SDK."""
+
+import asyncio
+import base64
+import json
+import threading
+from dataclasses import replace
+from typing import get_args
+from unittest.mock import Mock, call
+
+import pytest
+import pytest_asyncio
+from google import genai
+from google.genai import interactions
+from packaging.version import Version
+
+from src.ai_services.events import (
+    AttemptCancelSignal,
+    ContinuityMessage,
+    ContinuityPlan,
+    DelegationFinishedEvent,
+    DelegationStartedEvent,
+    ToolCallRequestedEvent,
+    TranscriptDeltaEvent,
+    UsageUpdatedEvent,
+    WindowClosedEvent,
+    WindowHealthEvent,
+    WindowOwner,
+    WindowStartedEvent,
+)
+from src.ai_services.interface import LiveProvider, LiveWindowSession, is_live_provider
+from src.ai_services.providers.gemini_live import (
+    GeminiLiveOpenCancelledError,
+    GeminiLiveProvider,
+    get_gemini_live_service_config,
+)
+from src.ai_services.providers.gemini_live.config import (
+    build_create_params,
+    build_gemini_live_tools,
+    compute_config_fingerprint,
+)
+from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
+from src.exceptions import AIConnectionError, ConfigurationError
+from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
+
+
+pytestmark = pytest.mark.asyncio
+OWNER = WindowOwner(12, 34, "owner", "ptt", 1, 2, "v1")
+FRESH = ContinuityPlan("fresh")
+FORK = ContinuityPlan(
+    "fork",
+    fork_session_id="prior",
+    store=True,
+    initial_input=(
+        ContinuityMessage("developer", "briefly"),
+        ContinuityMessage("user", "hello"),
+        ContinuityMessage("assistant", "hi"),
+    ),
+)
+AUDIO = "input.audio.append"
+APPEND = {"event_type": "output.audio.append", "stream_id": "a", "data": "AQI="}
+
+
+class Window:
+    def __init__(self, server):
+        self.server = server
+        self.config = dict(
+            get_gemini_live_service_config(),
+            api_key="local-only",
+            base_url=server.base_url,
+            model="gemini-live-duplex-1",
+            voice="Kore",
+            instructions="Be helpful",
+            enable_google_search=True,
+            log_provider_content=False,
+            close_timeout_s=1,
+            fork_timeout_ms=1500,
+        )
+        self.output = Mock(spec=OutputPort)
+        self.output.begin.side_effect = lambda stream, fmt, profile: PlaybackStreamHandle(
+            stream, self.output.begin.call_count, fmt, profile
+        )
+        self.signal = AttemptCancelSignal()
+        self.events = []
+        self.changed = asyncio.Event()
+        self.provider = None
+
+    def emit(self, event):
+        self.events.append(event)
+        self.changed.set()
+
+    def of_type(self, cls):
+        return [event for event in self.events if isinstance(event, cls)]
+
+    async def wait_for(self, cls, count=1):
+        async with asyncio.timeout(3):
+            while len(self.of_type(cls)) < count:
+                self.changed.clear()
+                await self.changed.wait()
+        return self.of_type(cls)[count - 1]
+
+    async def open(self, plan=FRESH, ready=None):
+        if self.provider is None:
+            self.provider = GeminiLiveProvider(self.output, self.config)
+        return await self.provider.open_window(
+            window_epoch=45,
+            continuity=plan,
+            output=self.output,
+            events=self.emit,
+            owner=OWNER,
+            cancel_signal=self.signal,
+            on_ready_check=ready,
+        )
+
+
+@pytest_asyncio.fixture
+async def window():
+    async with FakeGeminiLiveServer() as server:
+        window = Window(server)
+        try:
+            yield window
+        finally:
+            server.allow_create.set()
+            if window.provider is not None:
+                await window.provider.aclose()
+
+
+async def test_sdk_contract(window):
+    assert Version(genai.__version__) >= Version("3.11")
+    for plan, previous in [(FRESH, None), (FORK, "prior"), (FORK, None)]:
+        body = build_create_params(window.config, plan, previous)
+        model = interactions.CreateModelInteraction.model_validate(body)
+        assert model.model_dump(exclude_none=True) == body
+
+    def tags(union):
+        return {get_args(variant)[1].tag for variant in get_args(get_args(union)[0])}
+
+    assert {
+        "interaction.connect",
+        AUDIO,
+        "interaction.complete",
+        "interaction.cancel",
+        "input",
+        "function_result",
+    } <= tags(interactions.ClientEvent)
+    assert {
+        "interaction.connected",
+        "interaction.created",
+        "output.audio.start",
+        "output.audio.append",
+        "output.audio.stop",
+        "output.interrupted",
+        "output.transcript.start",
+        "output.transcript.delta",
+        "output.transcript.stop",
+        "step.start",
+        "step.delta",
+        "step.stop",
+        "function_call",
+        "media.standby",
+        "media.active",
+        "interaction.status_update",
+        "interaction.requires_reconnection",
+        "interaction.completed",
+        "interaction.cancelled",
+        "error",
+    } <= tags(interactions.ServerEvent)
+    client = genai.Client(
+        api_key="local-only",
+        http_options={"base_url": window.server.base_url, "api_version": "v1beta"},
+    )
+    async with client.aio as aio:
+        assert callable(aio.interactions.connect)
+
+
+async def test_config_and_readiness(window):
+    config = window.config
+    provider = GeminiLiveProvider(window.output, config)
+    assert is_live_provider(provider) and isinstance(provider, LiveProvider)
+    assert provider.processing_audio_format == (16000, 1)
+    assert provider.response_audio_format == (24000, 1)
+    provider.validate_ready()
+    fingerprint = provider.config_fingerprint()
+    assert len(fingerprint) == 64
+    assert fingerprint == compute_config_fingerprint(dict(config, api_key="different"))
+    for key, value in [
+        ("voice", "Aoede"),
+        ("model", "another"),
+        ("instructions", ""),
+        ("enable_google_search", False),
+        ("tools", [{"type": "code_execution"}]),
+    ]:
+        assert fingerprint != compute_config_fingerprint({**config, key: value})
+    extra = [{"type": "code_execution"}]
+    assert build_gemini_live_tools(dict(config, tools=extra)) == [{"type": "google_search"}, *extra]
+    assert build_gemini_live_tools(dict(config, enable_google_search=False, tools=extra)) == extra
+    for key in ("model", "api_key"):
+        with pytest.raises(ConfigurationError):
+            GeminiLiveProvider(window.output, {**config, key: " "}).validate_ready()
+    await provider.aclose()
+
+
+async def test_duplex(window):
+    server = window.server
+    server.allow_connected.clear()
+    opening = asyncio.create_task(window.open())
+    assert await server.wait_for("interaction.connect") == {
+        "event_type": "interaction.connect",
+        "id": "int_1",
+    }
+    assert not opening.done() and not window.events and not server.of_type(AUDIO)
+    assert server.creates == [
+        {
+            "model": "gemini-live-duplex-1",
+            "store": False,
+            "tools": [{"type": "google_search"}],
+            "system_instruction": "Be helpful",
+            "generation_config": {
+                "audio_config": {"input_stream": "audio/pcm;rate=16000", "vad_mode": "auto"},
+                "speech_config": {"voice": "Kore"},
+            },
+            "response_format": {
+                "type": "audio",
+                "mime_type": "audio/l16",
+                "sample_rate": 24000,
+                "delivery": "inline",
+            },
+        }
+    ]
+    server.allow_connected.set()
+    session = await opening
+    assert isinstance(session, LiveWindowSession)
+    assert window.events == [
+        WindowStartedEvent(45, 1, "int_1", None, False, "gemini-live-duplex-1")
+    ]
+    pcm = b"\x01\x00" * 640
+    assert session.push(pcm)
+    assert base64.b64decode((await server.wait_for(AUDIO))["data"]) == pcm
+    for event in [
+        {"event_type": "output.audio.start", "stream_id": "a"},
+        APPEND,
+        {"event_type": "output.audio.stop", "stream_id": "a"},
+        {"event_type": "output.transcript.start", "transcript_id": "t", "source": "user"},
+        {
+            "event_type": "output.transcript.delta",
+            "transcript_id": "t",
+            "text": "h",
+            "transcription_type": "interim",
+        },
+        {
+            "event_type": "output.transcript.delta",
+            "transcript_id": "t",
+            "text": "hi",
+            "transcription_type": "final",
+        },
+        {"event_type": "output.transcript.stop", "transcript_id": "t"},
+        {"event_type": "output.transcript.delta", "transcript_id": "t", "text": "hello"},
+        {
+            "event_type": "step.start",
+            "index": 2,
+            "step": {
+                "id": "s",
+                "type": "google_search_call",
+                "arguments": {"queries": ["weather"]},
+            },
+        },
+        {"event_type": "step.stop", "index": 2, "step_usage": {"total_audio_seconds": 3}},
+    ]:
+        await server.send(event)
+    assert await window.wait_for(UsageUpdatedEvent) == UsageUpdatedEvent(45, 1, 3)
+    assert window.of_type(TranscriptDeltaEvent) == [
+        TranscriptDeltaEvent(45, 1, "user", "hi", None, None),
+        TranscriptDeltaEvent(45, 1, "assistant", "hello", None, None),
+    ]
+    assert window.of_type(DelegationStartedEvent) == [
+        DelegationStartedEvent(45, 1, "s", None, "google_search_call", None)
+    ]
+    assert window.of_type(DelegationFinishedEvent) == [
+        DelegationFinishedEvent(45, 1, "s", None, "completed")
+    ]
+    handle = PlaybackStreamHandle("a", 1, (24000, 1), OutputProfile.LIVE)
+    assert window.output.method_calls == [
+        call.begin("a", (24000, 1), profile=OutputProfile.LIVE),
+        call.enqueue(handle, b"\x01\x02"),
+        call.end_stream(handle),
+    ]
+    a, b = await asyncio.gather(session.close("idle"), session.close("idle"))
+    assert a is b and a.finalized and not a.stored and not a.quarantined
+    assert a.local_reason == "idle" and a.server_reason == "close_requested"
+    assert a.usage_seconds == 7 and a.error is None
+    assert window.of_type(WindowClosedEvent) == [WindowClosedEvent(45, 1, a)]
+    assert not window.of_type(WindowHealthEvent)
+    assert len(server.of_type("interaction.complete")) == 1
+    assert not server.of_type("interaction.cancel")
+    assert server.connections[0].closed
+
+
+async def test_interrupted_and_inline_audio(window):
+    session = await window.open()
+    for event in [
+        {"event_type": "output.audio.start", "stream_id": "a"},
+        APPEND,
+        {"event_type": "output.interrupted"},
+        APPEND,  # A delayed frame from the interrupted stream.
+        {"event_type": "output.audio.start", "stream_id": "b"},
+        {"event_type": "step.delta", "index": 1, "delta": {"type": "text", "text": "ignored"}},
+        {"event_type": "step.delta", "index": 2, "delta": {"type": "audio", "data": "AwQ="}},
+        {"event_type": "output.audio.stop", "stream_id": "b"},
+        {"event_type": "output.transcript.delta", "text": "done"},
+    ]:
+        await window.server.send(event)
+    await window.wait_for(TranscriptDeltaEvent)
+    first = PlaybackStreamHandle("a", 1, (24000, 1), OutputProfile.LIVE)
+    second = replace(first, stream_id="b", token=2)
+    assert window.output.method_calls == [
+        call.begin("a", (24000, 1), profile=OutputProfile.LIVE),
+        call.enqueue(first, b"\x01\x02"),
+        call.flush(first),
+        call.begin("b", (24000, 1), profile=OutputProfile.LIVE),
+        call.enqueue(second, b"\x03\x04"),
+        call.end_stream(second),
+    ]
+    await session.close("idle")
+
+
+@pytest.mark.parametrize("stage", ["before", "creating", "connecting", "ready", "task_cancel"])
+async def test_open_cancellation(window, stage):
+    server = window.server
+    if stage == "before":
+        window.signal.cancel(quarantine=True)
+    if stage in ("creating", "task_cancel"):
+        server.allow_create.clear()
+    if stage == "connecting":
+        server.allow_connected.clear()
+    opening = asyncio.create_task(window.open(ready=lambda: stage != "ready"))
+    if stage in ("creating", "task_cancel"):
+        await asyncio.wait_for(server.create_received.wait(), 3)
+        if stage == "task_cancel":
+            opening.cancel()
+            await asyncio.sleep(0)
+        else:
+            window.signal.cancel("consent_revoked", quarantine=True)
+        server.allow_create.set()
+    if stage == "connecting":
+        await server.wait_for("interaction.connect")
+        window.signal.cancel(quarantine=True)
+    expected = asyncio.CancelledError if stage == "task_cancel" else GeminiLiveOpenCancelledError
+    with pytest.raises(expected) as exc:
+        await asyncio.wait_for(opening, 3)
+    (closed,) = window.of_type(WindowClosedEvent)
+    if stage != "task_cancel":
+        assert exc.value.result is closed.result
+    assert not closed.result.finalized
+    assert closed.result.quarantined == (stage not in ("ready", "task_cancel"))
+    assert not server.of_type(AUDIO) and not server.of_type("interaction.disconnect")
+    if stage == "before":
+        assert not server.creates and not server.connections
+    elif stage in ("creating", "task_cancel"):
+        assert server.cancels == ["int_1"] and not server.connections
+    else:
+        assert len(server.of_type("interaction.cancel")) == 1
+        assert server.connections[0].closed
+
+
+@pytest.mark.parametrize("failure", [None, 400, 404, 500, "ws", "no_store"])
+async def test_continuity(window, failure):
+    server = window.server
+    server.connected_event = "interaction.created"
+    if failure != "no_store":
+        server.reject_resumption = failure
+    session = await window.open(replace(FORK, store=failure != "no_store"))
+    if failure != "no_store":
+        assert server.creates[0]["previous_interaction_id"] == "prior"
+        assert "input" not in server.creates[0]
+    if failure:
+        assert len(server.creates) == (1 if failure == "no_store" else 2)
+        assert "previous_interaction_id" not in server.creates[-1]
+        assert server.creates[-1]["input"] == [
+            {"type": "system_input", "content": [{"type": "text", "text": "briefly"}]},
+            {"type": "user_input", "content": [{"type": "text", "text": "hello"}]},
+            {"type": "model_output", "content": [{"type": "text", "text": "hi"}]},
+        ]
+    else:
+        assert len(server.creates) == 1
+    if failure == "ws":
+        assert [f["event_type"] for f in server.frames] == [
+            "interaction.connect",
+            "interaction.cancel",
+            "interaction.connect",
+        ]
+    assert len(window.of_type(WindowStartedEvent)) == 1 and not window.of_type(WindowClosedEvent)
+    result = await session.close("idle")
+    assert result.stored == (failure != "no_store") and result.finalized
+
+
+async def test_preroll_then_steady_state(window):
+    session = await window.open()
+    chunks = [i.to_bytes(2, "little") * 640 for i in range(251)]
+    for chunk in chunks:
+        assert session.push(chunk)
+    await window.server.wait_for(AUDIO, len(chunks))
+    assert [base64.b64decode(frame["data"]) for frame in window.server.of_type(AUDIO)] == chunks
+    assert all(session.push(b"ab") for _ in range(64))
+    assert not session.push(b"cd")
+    await session.close("idle")
+
+
+async def test_thread_safe_gate(window):
+    session = await window.open()
+    server = window.server
+    loop_thread = threading.get_ident()
+    threads = []
+    window.output.flush.side_effect = lambda handle: threads.append(threading.get_ident())
+    await server.send(APPEND)
+    await server.send({"event_type": "output.transcript.delta", "text": "first"})
+    await window.wait_for(TranscriptDeltaEvent)
+
+    # Join before yielding so the writer cannot drain the queued chunk.
+    assert session.push(b"ab")
+    thread = threading.Thread(target=session.gate_close_sync, kwargs={"quarantine": True})
+    thread.start()
+    thread.join(timeout=1)
+    assert not thread.is_alive() and not session.push(b"cd")
+    session.gate_close_sync()
+    await session.inject_context("blocked")
+    await server.send(APPEND)
+    await server.send({"event_type": "output.transcript.delta", "text": "second"})
+    await window.wait_for(TranscriptDeltaEvent, 2)
+    assert threads == [loop_thread]
+    window.output.enqueue.assert_called_once()
+    window.output.flush.assert_called_once_with(window.output.enqueue.call_args.args[0])
+    result = await session.close("consent_revoked")
+    assert result.quarantined and not result.finalized
+    assert [f["event_type"] for f in server.frames] == ["interaction.connect", "interaction.cancel"]
+
+
+async def test_function_context_health_and_expiry(window):
+    server = window.server
+    session = await window.open()
+    for event in [
+        {"event_type": "media.standby", "reason": "idle_timeout"},
+        {"event_type": "media.active", "reason": "client_input"},
+        {
+            "event_type": "interaction.status_update",
+            "interaction_id": session.session_id,
+            "status": "in_progress",
+        },
+        {
+            "event_type": "function_call",
+            "call_id": "c",
+            "name": "weather",
+            "arguments": {"city": "Tokyo"},
+        },
+    ]:
+        await server.send(event)
+    tool = await window.wait_for(ToolCallRequestedEvent)
+    assert tool.call_id == "c" and tool.name == "weather"
+    assert json.loads(tool.arguments_json) == {"city": "Tokyo"}
+    await session.submit_tool_output("c", "sunny")
+    await session.inject_context("context")
+    assert await server.wait_for("function_result") == {
+        "event_type": "function_result",
+        "call_id": "c",
+        "name": "weather",
+        "result": "sunny",
+    }
+    assert await server.wait_for("input") == {
+        "event_type": "input",
+        "content": [{"type": "text", "text": "context"}],
+    }
+    await server.send({"event_type": "error", "error": {"code": "bad", "message": "sensitive"}})
+    await server.send({"event_type": "future.event"})
+    await server.send({"event_type": "interaction.requires_reconnection"})
+    result = (await window.wait_for(WindowClosedEvent)).result
+    assert result.local_reason == "expired" and result.finalized and not result.quarantined
+    assert window.of_type(WindowHealthEvent) == [
+        WindowHealthEvent(45, 1, "error", "bad"),
+        WindowHealthEvent(45, 1, "unknown_event", "future.event"),
+        WindowHealthEvent(45, 1, "error", "requires_reconnection"),
+    ]
+
+
+async def test_completion_timeout_aborts(window):
+    window.config["close_timeout_s"] = 0.1
+    window.server.allow_completed.clear()
+    session = await window.open()
+    result = await session.close("idle")
+    assert not result.finalized and result.error == "TimeoutError"
+    assert [f["event_type"] for f in window.server.frames] == [
+        "interaction.connect",
+        "interaction.complete",
+        "interaction.cancel",
+    ]
+    assert window.server.connections[0].closed
+    assert not window.of_type(WindowHealthEvent)
+
+
+async def test_cancelled_close_waiter_and_late_quarantine(window):
+    window.server.allow_completed.clear()
+    session = await window.open()
+    waiter = asyncio.create_task(session.close("idle"))
+    await window.server.wait_for("interaction.complete")
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    result = await session.close("consent_revoked", quarantine=True)
+    assert result.quarantined and not result.finalized and result.error is None
+    assert result.local_reason == "idle"
+    assert len(window.server.of_type("interaction.cancel")) == 1
+    assert window.of_type(WindowClosedEvent) == [WindowClosedEvent(45, 1, result)]
+
+
+async def test_cancelled_resumption_never_opens_fresh(window):
+    window.server.allow_connected.clear()
+    opening = asyncio.create_task(window.open(FORK))
+    await window.server.wait_for("interaction.connect")
+    window.signal.cancel("user_hangup")
+    with pytest.raises(GeminiLiveOpenCancelledError) as error:
+        await opening
+    assert error.value.result.local_reason == "user_hangup"
+    assert not error.value.result.quarantined
+    assert len(window.server.creates) == 1
+    assert len(window.server.of_type("interaction.cancel")) == 1
+
+
+async def test_missing_acknowledgement_aborts_billed_interaction(window):
+    window.config["start_timeout_s"] = 0.25
+    window.server.allow_connected.clear()
+    with pytest.raises(TimeoutError):
+        await window.open()
+    assert [frame["event_type"] for frame in window.server.frames] == [
+        "interaction.connect",
+        "interaction.cancel",
+    ]
+    assert window.server.connections[0].closed
+
+
+@pytest.mark.parametrize("kind", ["interaction.cancelled", "interaction.canceled", "eof"])
+async def test_remote_abort(window, kind):
+    session = await window.open()
+    if kind == "eof":
+        await window.server.drop()
+    else:
+        await window.server.send({"event_type": kind, "usage": {"total_audio_seconds": 4}})
+    result = (await window.wait_for(WindowClosedEvent)).result
+    assert not result.finalized and result is await session.close("idle")
+    assert len(window.of_type(WindowClosedEvent)) == 1
+    if kind == "eof":
+        assert window.of_type(WindowHealthEvent) == [WindowHealthEvent(45, 1, "eof_without_closed")]
+        assert result.server_reason is None and window.server.cancels == ["int_1"]
+    else:
+        assert result.server_reason == "cancelled" and result.usage_seconds == 4
+        assert not window.of_type(WindowHealthEvent)
+
+
+async def test_shutdown_suppresses_callbacks_and_fences_audio(window):
+    session = await window.open()
+    window.provider.suppress_callbacks()
+    assert not session.push(b"ab")
+    await window.provider.aclose()
+    assert window.server.connections[0].closed
+    assert not window.of_type(WindowClosedEvent)
+    with pytest.raises(AIConnectionError):
+        await window.open()
