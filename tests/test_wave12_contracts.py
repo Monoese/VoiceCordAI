@@ -641,10 +641,15 @@ async def test_wake_word_without_speech_is_discarded():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "provider_name,size,sent",
-    [("openai", 1920, False), ("openai", 9600, True), ("gemini", 1920, True)],
+    [
+        ("openai", 1920, False),
+        ("openai", 9600, True),
+        ("gemini", 1920, False),
+        ("gemini", 9600, True),
+    ],
 )
-async def test_openai_short_turn_dropped_locally(provider_name, size, sent, caplog):
-    """X12: 40 ms never reaches an OpenAI commit; 200 ms does."""
+async def test_turn_short_turn_dropped_locally(provider_name, size, sent, caplog):
+    """X12 + UX polish: sub-100 ms turns never reach OpenAI or Gemini commits; 200 ms turns do."""
     manager = provider()
     session = await live(manager)
     await session.bot_state.set_active_ai_provider_name(provider_name)

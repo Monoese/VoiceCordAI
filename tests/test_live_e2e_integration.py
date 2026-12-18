@@ -222,7 +222,11 @@ async def test_live_e2e_ptt_audio_output_hangup_and_local_continuity(monkeypatch
                     "delta": base64.b64encode(_make_live_24k_pcm(1920, 5000)).decode(),
                 }
             )
-            await _wait_until(lambda: vc.source is not None)
+            await _wait_until(
+                lambda: vc.source is not None
+                and (h := session.audio_playback_manager.snapshot().active_handle) is not None
+                and not h.stream_id.startswith("cue_")
+            )
             # Read 48 kHz stereo frames directly from PcmOutputSource and confirm non-silent audio!
             rendered = b"".join(vc.source.read() for _ in range(4))
             assert len(rendered) == 3840 * 4
@@ -1118,7 +1122,11 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
                     "data": base64.b64encode(_make_live_24k_pcm(1920, 5000)).decode(),
                 }
             )
-            await _wait_until(lambda: vc.source is not None)
+            await _wait_until(
+                lambda: vc.source is not None
+                and (h := session.audio_playback_manager.snapshot().active_handle) is not None
+                and not h.stream_id.startswith("cue_")
+            )
             rendered = b"".join(vc.source.read() for _ in range(2))
             assert len(rendered) == 3840 * 2
             assert any(b != 0 for b in rendered)
