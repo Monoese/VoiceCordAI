@@ -17,6 +17,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from src.ai_services.providers.gemini_live import (
+    GeminiLiveProvider,
+    get_gemini_live_service_config,
+)
 from src.ai_services.providers.openai_live import OpenAILiveProvider
 from src.audio.output import OutputController
 from src.bot.cogs.voice_cog import VoiceCog
@@ -24,6 +28,7 @@ from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_window import LiveWindowState
 from src.bot.state import BotStateEnum
 from src.config.config import Config
+from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
 from tests.ai_services.fake_live_server import FakeLiveWSServer
 
 
@@ -987,3 +992,325 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
             server.allow_closed.set()
             await h.rt.shutdown()
             await h.rt.provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
+    monkeypatch,
+):
+    """Full Gemini Live Duplex pipeline: GuildSession + 16 kHz OwnerStreamPump + GeminiLiveProvider (real google-genai SDK) + OutputController."""
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "gemini-live")
+    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
+
+    guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
+    bot = MagicMock()
+    bot.user = SimpleNamespace(id=9999)
+
+    async with FakeGeminiLiveServer() as server:
+        gemini_live_config = {
+            "api_key": "local-only",
+            "model": "gemini-live-duplex-1",
+            "voice": "Kore",
+            "enable_google_search": True,
+            "store_sessions": False,
+            "fork_timeout_ms": 1500,
+            "preroll_max_ms": 4000,
+            "instructions": "Be concise.",
+            "log_provider_content": False,
+            "base_url": server.base_url,
+        }
+        factories = {"gemini-live": (GeminiLiveProvider, gemini_live_config)}
+        session = GuildSession(guild=guild, bot=bot, ai_service_factories=factories)
+        session.voice_connection._owned_client = vc
+        session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
+        session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
+        session.voice_connection.disconnect = AsyncMock()
+
+        ctx = MagicMock()
+        ctx.guild = guild
+        ctx.channel = text_channel
+        ctx.author = member
+        ctx.send = AsyncMock()
+
+        try:
+            assert await session.initialize_session(ctx) is True
+            assert session.ai_coordinator.is_live_mode is True
+            assert isinstance(session.audio_playback_manager, OutputController)
+            assert session._live_runtime is not None
+            assert session._live_ingress is not None
+            assert session._live_pump is not None
+            assert session._live_pump._target.sample_rate == 16000
+            assert session.ui_manager.disclosure_version == "live.v1"
+            msg_text = session.ui_manager.get_message_content()
+            assert "live.v1" in msg_text
+            assert "Google Gemini" in msg_text
+
+            # 1. Start PTT Live window -> HTTP POST /v1beta/interactions + WS connect.
+            await session.handle_pushtotalk_reaction(member.id, True, member)
+            await _wait_until(
+                lambda: session._live_runtime is not None
+                and session._live_runtime.state is LiveWindowState.ACTIVE
+            )
+            await _wait_until(
+                lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
+            )
+            assert len(server.creates) == 1
+            assert server.creates[0]["model"] == "gemini-live-duplex-1"
+            assert server.creates[0]["store"] is False
+            assert server.creates[0]["tools"] == [{"type": "google_search"}]
+
+            # 2. Feed 48 kHz Discord voice packets -> OwnerStreamPump resamples to 16 kHz mono PCM -> input.audio.append.
+            for idx in range(6):
+                pkt = _make_fake_packet(idx + 1, (idx + 1) * 960)
+                session._live_ingress.arrivals.record(
+                    pkt.packet, member.id, time.monotonic()
+                )
+                session._live_ingress.write(member, pkt)
+            audio_frame = await server.wait_for("input.audio.append")
+            sent_pcm = base64.b64decode(audio_frame["data"])
+            # 40 ms @ 16 kHz mono s16le = 1280 bytes (or multiples of 20 ms = 640 bytes)
+            assert len(sent_pcm) > 0 and len(sent_pcm) % 640 == 0
+
+            # 3. Server streams back transcripts + 24 kHz PCM output -> PcmOutputSource renders 48 kHz stereo PCM.
+            await server.send(
+                {
+                    "event_type": "output.transcript.start",
+                    "transcript_id": "t_u1",
+                    "source": "user",
+                }
+            )
+            await server.send(
+                {
+                    "event_type": "output.transcript.delta",
+                    "transcript_id": "t_u1",
+                    "transcription_type": "final",
+                    "text": "What is the weather in Tokyo?",
+                }
+            )
+            await server.send(
+                {"event_type": "output.transcript.stop", "transcript_id": "t_u1"}
+            )
+            await server.send(
+                {
+                    "event_type": "output.transcript.start",
+                    "transcript_id": "t_m1",
+                    "source": "model",
+                }
+            )
+            await server.send(
+                {
+                    "event_type": "output.transcript.delta",
+                    "transcript_id": "t_m1",
+                    "transcription_type": "final",
+                    "text": "It is sunny in Tokyo.",
+                }
+            )
+            await server.send(
+                {"event_type": "output.transcript.stop", "transcript_id": "t_m1"}
+            )
+            await server.send(
+                {"event_type": "output.audio.start", "stream_id": "s1"}
+            )
+            await server.send(
+                {
+                    "event_type": "output.audio.append",
+                    "stream_id": "s1",
+                    "data": base64.b64encode(_make_live_24k_pcm(1920, 5000)).decode(),
+                }
+            )
+            await _wait_until(lambda: vc.source is not None)
+            rendered = b"".join(vc.source.read() for _ in range(2))
+            assert len(rendered) == 3840 * 2
+            assert any(b != 0 for b in rendered)
+
+            # 4. Owner VAD updates policy activity but must NOT arm local ducking (Gemini uses server_event interruption).
+            from src.audio.contracts import CaptureIdentity, OwnerVadChanged
+
+            ctx_live = session._live_runtime._ctx
+            assert ctx_live is not None
+            vad_identity = CaptureIdentity(
+                guild_session_id=ctx_live.capture.guild_session_id,
+                voice_epoch=ctx_live.capture.voice_epoch,
+                reader_epoch=ctx_live.capture.reader_epoch,
+                user_id=ctx_live.owner.user_id,
+                consent_source=ctx_live.owner.consent_source,
+                grant_token=ctx_live.owner.grant_token,
+                disclosure_epoch=ctx_live.owner.disclosure_epoch,
+                captured_at=time.monotonic(),
+                seq=1,
+            )
+            session._live_runtime._on_owner_vad(
+                ctx_live.capture,
+                OwnerVadChanged(vad_identity, True, time.monotonic()),
+            )
+            assert session._live_runtime.policy.owner_speaking is True
+            assert session.audio_playback_manager._ducked is False
+            assert session.audio_playback_manager._owner_speaking is False
+
+            # 5. Server sends output.interrupted -> OutputController flushes active stream!
+            await server.send({"event_type": "output.interrupted"})
+            await _wait_until(
+                lambda: session.audio_playback_manager.snapshot().active_handle is None
+            )
+
+            # 6. /hangup sends interaction.complete -> settles to STANDBY, keeps local memory.
+            hangup_ctx = MagicMock()
+            hangup_ctx.send = AsyncMock()
+            await session.hangup_live_window(hangup_ctx)
+            assert session._live_runtime.state is LiveWindowState.STANDBY
+            await _wait_until(
+                lambda: session.bot_state.current_state is BotStateEnum.STANDBY
+            )
+            assert server.of_type("interaction.complete")
+
+            # 7. Release stale PTT and re-open -> create #2 injects local transcript continuity!
+            await session.handle_pushtotalk_reaction(member.id, False, member)
+            await session.handle_pushtotalk_reaction(member.id, True, member)
+            await _wait_until(lambda: len(server.creates) >= 2)
+            await _wait_until(
+                lambda: session._live_runtime is not None
+                and session._live_runtime.state is LiveWindowState.ACTIVE
+            )
+            injected_input = server.creates[1].get("input", [])
+            assert len(injected_input) == 2
+            assert injected_input[0]["type"] == "user_input"
+            assert injected_input[0]["content"][0]["text"] == "What is the weather in Tokyo?"
+            assert injected_input[1]["type"] == "model_output"
+            assert injected_input[1]["content"][0]["text"] == "It is sunny in Tokyo."
+        finally:
+            await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retargets_pump(
+    monkeypatch,
+):
+    """Switching openai-live <-> gemini-live wipes memory (even with 0 active grants), revokes consent, rebuilds UI, and retargets OwnerStreamPump."""
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
+
+    guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
+    bot = MagicMock()
+    bot.user = SimpleNamespace(id=9999)
+
+    async with FakeLiveWSServer() as openai_server, FakeGeminiLiveServer() as gemini_server:
+        openai_cfg = {
+            "api_key": "local-only",
+            "model": "gpt-live-1.1",
+            "voice": "marin",
+            "backend_model": "gpt-6-luna",
+            "backend_reasoning_effort": "low",
+            "enable_web_search": False,
+            "store_sessions": False,
+            "fork_timeout_ms": 1500,
+            "instructions": "",
+            "log_provider_content": False,
+            "websocket_base_url": openai_server.base_url,
+            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
+        }
+        gemini_cfg = {
+            "api_key": "local-only",
+            "model": "gemini-live-duplex-1",
+            "voice": "Kore",
+            "enable_google_search": True,
+            "store_sessions": False,
+            "fork_timeout_ms": 1500,
+            "instructions": "",
+            "log_provider_content": False,
+            "base_url": gemini_server.base_url,
+        }
+        session = GuildSession(
+            guild=guild,
+            bot=bot,
+            ai_service_factories={
+                "openai-live": (OpenAILiveProvider, openai_cfg),
+                "gemini-live": (GeminiLiveProvider, gemini_cfg),
+            },
+        )
+        session.voice_connection._owned_client = vc
+        session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
+        session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
+        session.voice_connection.disconnect = AsyncMock()
+
+        ctx = MagicMock()
+        ctx.guild = guild
+        ctx.channel = text_channel
+        ctx.author = member
+        ctx.send = AsyncMock()
+
+        try:
+            assert await session.initialize_session(ctx) is True
+            assert session._live_pump is not None
+            assert session._live_pump._target.sample_rate == 24000
+            assert "OpenAI" in session.ui_manager.get_message_content()
+            msg1 = session.ui_manager.standby_message
+            assert msg1 is not None
+            epoch1 = session._consent_registry.disclosure_epoch
+
+            # Seed local memory via PTT on openai-live, then hangup and release PTT (zero active grants/permits!).
+            await session.handle_pushtotalk_reaction(member.id, True, member)
+            await _wait_until(
+                lambda: session._live_runtime is not None
+                and session._live_runtime.state is LiveWindowState.ACTIVE
+            )
+            await openai_server.send(
+                {"type": "session.input_transcript.delta", "delta": "OpenAI private note"}
+            )
+            key = session._conversation_memory.key_for(
+                guild.id, user_id=member.id, channel_id=voice_channel.id
+            )
+            await _wait_until(lambda: key in session._conversation_memory)
+            await session.hangup_live_window(ctx)
+            await session.handle_pushtotalk_reaction(member.id, False, member)
+            assert session._consent_registry.snapshot.grants == {}
+            assert session._consent_registry.snapshot.permits == {}
+
+            # Switch openai-live -> gemini-live!
+            await session.set_provider(ctx, "gemini-live")
+            assert session._consent_registry.disclosure_epoch == epoch1 + 1
+            assert key not in session._conversation_memory
+            assert session._live_pump is not None
+            assert session._live_pump._target.sample_rate == 16000
+            msg1.delete.assert_awaited_once()
+            msg2 = session.ui_manager.standby_message
+            assert msg2 is not None and msg2.id != msg1.id
+            assert "Google Gemini" in session.ui_manager.get_message_content()
+
+            # Opening PTT on gemini-live must NOT leak OpenAI's private note.
+            await session.handle_pushtotalk_reaction(member.id, True, member)
+            await _wait_until(
+                lambda: session._live_runtime is not None
+                and session._live_runtime.state is LiveWindowState.ACTIVE
+            )
+            assert "input" not in gemini_server.creates[0]
+            await session.hangup_live_window(ctx)
+            await session.handle_pushtotalk_reaction(member.id, False, member)
+
+            # Grant wake consent under gemini-live, then switch back to openai-live -> consent revoked & pump back to 24 kHz.
+            await session.handle_consent_reaction(member.id, True)
+            assert member.id in session._consent_registry.snapshot.grants
+            await session.set_provider(ctx, "openai-live")
+            assert session._consent_registry.snapshot.grants == {}
+            assert session.bot_state.get_consented_user_ids() == set()
+            assert session._live_pump is not None
+            assert session._live_pump._target.sample_rate == 24000
+            assert "OpenAI" in session.ui_manager.get_message_content()
+        finally:
+            await session.cleanup()
+
+
+def test_main_registers_gemini_live_and_validates_lazily(monkeypatch):
+    """main.ai_service_factories includes gemini-live; OpenAI-only startup does not fail when GEMINI_API_KEY is unset."""
+    import main as main_module
+    from src.exceptions import ConfigurationError
+
+    assert "gemini-live" in main_module.ai_service_factories
+    factory_cls, factory_cfg = main_module.ai_service_factories["gemini-live"]
+    assert factory_cls is GeminiLiveProvider
+    assert factory_cfg["model"] == Config.GEMINI_LIVE_MODEL
+
+    monkeypatch.setattr(Config, "GEMINI_API_KEY", None)
+    cfg = get_gemini_live_service_config()
+    provider = GeminiLiveProvider(MagicMock(), cfg)
+    with pytest.raises(ConfigurationError, match="GEMINI_API_KEY"):
+        provider.validate_ready()

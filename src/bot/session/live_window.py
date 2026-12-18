@@ -856,7 +856,7 @@ class LiveWindowRuntime:
             accepted = ctx.epoch == self._policy.window_epoch and self._policy.on_owner_vad(
                 event.identity, event.speaking, self._clock()
             )
-        if accepted:
+        if accepted and self._provider.capabilities.interruption_signal == "none":
             self._output.on_owner_vad(event)
 
     # ============================================================ consent

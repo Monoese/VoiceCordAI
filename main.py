@@ -17,6 +17,10 @@ from discord.ext import commands
 
 from src.ai_services.providers.gemini.config import GEMINI_SERVICE_CONFIG
 from src.ai_services.providers.gemini.manager import GeminiRealtimeManager
+from src.ai_services.providers.gemini_live import (
+    GeminiLiveProvider,
+    get_gemini_live_service_config,
+)
 from src.ai_services.providers.openai.config import OPENAI_SERVICE_CONFIG
 from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
 from src.ai_services.providers.openai_live import (
@@ -37,6 +41,7 @@ ai_service_factories: dict[str, tuple] = {
     "openai": (OpenAIRealtimeManager, OPENAI_SERVICE_CONFIG),
     "openai-live": (OpenAILiveProvider, get_openai_live_service_config()),
     "gemini": (GeminiRealtimeManager, GEMINI_SERVICE_CONFIG),
+    "gemini-live": (GeminiLiveProvider, get_gemini_live_service_config()),
 }
 
 

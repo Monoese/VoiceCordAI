@@ -80,9 +80,9 @@ You will also need a Discord bot and at least one AI API key.
       OPENAI_API_KEY=your_openai_api_key
       GEMINI_API_KEY=your_gemini_api_key
       ```
-    *You only need one of `OPENAI_API_KEY` or `GEMINI_API_KEY`. The bot starts with OpenAI by default. If you only have a Gemini key, also add `AI_SERVICE_PROVIDER=gemini`.*
+    *You only need one of `OPENAI_API_KEY` or `GEMINI_API_KEY`. The bot starts with OpenAI by default. If you only have a Gemini key, also add `AI_SERVICE_PROVIDER=gemini` (or `gemini-live`).*
 
-    *Optional model overrides (defaults shown): `OPENAI_REALTIME_MODEL_NAME=gpt-realtime-2.1-mini` and `GEMINI_REALTIME_MODEL_NAME=gemini-4-live`.*
+    *Optional model overrides (defaults shown): `OPENAI_REALTIME_MODEL_NAME=gpt-realtime-2.1-mini`, `GEMINI_REALTIME_MODEL_NAME=gemini-live-1`, `LIVE_MODEL=gpt-live-1.1`, and `GEMINI_LIVE_MODEL=gemini-live-duplex-1`.*
 
 ### 3. Running the Bot
 
@@ -107,8 +107,8 @@ Commands are typed as normal chat messages. The prefix is `/` by default and can
 |---|---|---|
 | `/connect` | Joins your voice channel and enters standby mode. | `/connect` |
 | `/disconnect` | Leaves the voice channel and resets the bot. | `/disconnect` |
-| `/set` | Switches the AI provider (`openai`, `openai-live`, or `gemini`) while idle and connected to voice. Calling `/set <current>` while unhealthy reconnects the current provider. | `/set openai-live` |
-| `/hangup` | Ends the current OpenAI Live conversation window early while staying connected in voice standby. | `/hangup` |
+| `/set` | Switches the AI provider (`openai`, `openai-live`, `gemini`, or `gemini-live`) while idle and connected to voice. Calling `/set <current>` while unhealthy reconnects the current provider. | `/set gemini-live` |
+| `/hangup` | Ends the current Live conversation window (`openai-live` or `gemini-live`) early while staying connected in voice standby. | `/hangup` |
 
 ### Voice Controls
 
@@ -129,7 +129,10 @@ After using `/connect`, the bot posts a status message. Use reactions on that me
   - *Consent boundary:* audio that already reached the AI provider before you revoked cannot be recalled from the provider; revocation guarantees that nothing more is sent and that no reply to that turn is played. Push-to-talk is an explicit action and is not affected by the 👂 reaction.
 - **Clearing / deleting controls:** Clearing the reactions on the status message revokes everyone's consent and stops a push-to-talk recording; the bot then re-adds its reactions. Deleting the status message (or its channel/thread) ends the session immediately.
 - **Moving voice channels:** Moving the bot to a different voice channel ends the session immediately so pending audio and conversation context are never carried into another room. Temporary Discord voice reconnects back to the same channel recover automatically.
-- **OpenAI Live Window Mode (`openai-live`):** Opens an on-demand full-duplex conversation window when triggered by wake word or 🎙️ push-to-talk (with background `responses` delegation + `web_search` using `LIVE_BACKEND_MODEL`, defaulting to `gpt-6-luna`), and auto-hangs up after `LIVE_WINDOW_IDLE_SECONDS` (default 30 s) so idle standby costs $0. By default (`LIVE_STORE_SESSIONS=0`), continuity is kept only in local memory (no OpenAI server-side audio storage); setting `LIVE_STORE_SESSIONS=1` opts into OpenAI's session storage (~30 days, non-deletable via API) for server-side `fork` continuity and updates the channel disclosure notice. Switching between turn mode and Live mode revokes prior consent and posts a fresh status message.
+- **Live Full-Duplex Window Modes (`openai-live` & `gemini-live`):** Opens an on-demand full-duplex conversation window when triggered by wake word or 🎙️ push-to-talk, and auto-hangs up after `LIVE_WINDOW_IDLE_SECONDS` (default 30 s) so idle standby costs $0.
+  - **`openai-live`** uses `gpt-live-1.1` with background `responses` delegation + `web_search` (`LIVE_BACKEND_MODEL`, defaulting to `gpt-6-luna`).
+  - **`gemini-live`** uses Google's `gemini-live-duplex-1` via the Gemini Live Interactions API with built-in `google_search` grounding (`GEMINI_LIVE_VOICE`, defaulting to `Kore`, and server-driven `output.interrupted` barge-in).
+  - By default (`LIVE_STORE_SESSIONS=0`), continuity is kept only in local memory (no server-side audio storage); setting `LIVE_STORE_SESSIONS=1` opts into provider session storage for server-side continuity and updates the channel disclosure notice. Switching between turn mode and Live mode — or between `openai-live` and `gemini-live` — revokes prior consent, clears local memory, and posts a fresh status message.
 
 ## Development
 

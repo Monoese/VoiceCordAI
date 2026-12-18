@@ -1675,6 +1675,7 @@ class GuildSession:
                 self._last_sent_turn = None
                 if disclosure_changed:
                     self._revoke_sync(all_turns=True)
+                    self._conversation_memory.clear_guild(self.guild.id)
                     self._consent_registry.advance_disclosure_epoch(new_version)
                     old_status_msg, rebuild_channel = (
                         self.ui_manager.detach_for_disclosure(new_version)
