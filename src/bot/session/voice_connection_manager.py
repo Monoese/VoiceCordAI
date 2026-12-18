@@ -9,6 +9,7 @@ This module provides the VoiceConnectionManager class which handles:
 """
 
 import asyncio
+import os
 from collections.abc import Callable
 from typing import Optional
 
@@ -22,9 +23,38 @@ from src.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+_OPUS_FALLBACK_PATHS: tuple[str, ...] = (
+    "/opt/homebrew/opt/opus/lib/libopus.dylib",
+    "/opt/homebrew/lib/libopus.dylib",
+    "/usr/local/opt/opus/lib/libopus.dylib",
+    "/usr/local/lib/libopus.dylib",
+    "/opt/local/lib/libopus.dylib",
+)
+
+
+def _try_load_opus_fallback() -> None:
+    if discord.opus.is_loaded():
+        return
+    for candidate in _OPUS_FALLBACK_PATHS:
+        if os.path.exists(candidate):
+            try:
+                discord.opus.load_opus(candidate)
+                if discord.opus.is_loaded():
+                    logger.info("Loaded libopus from fallback path: %s", candidate)
+                    return
+            except OSError:
+                continue
+
+
 def verify_opus_available() -> None:
     """Exercise both codec paths before accepting a Discord connection."""
     try:
+        try:
+            discord.opus.Encoder()
+            discord.opus.Decoder()
+            return
+        except discord.opus.OpusNotLoaded:
+            _try_load_opus_fallback()
         discord.opus.Encoder()
         discord.opus.Decoder()
     except Exception as exc:
