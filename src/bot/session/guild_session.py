@@ -132,6 +132,9 @@ class GuildSession:
         self._closed = False
         self._control_lost = False
         self._switching_provider = False
+        # Reserved for the whole of one `/set` (staging through Phase 2), so a
+        # concurrent `/set` is refused instead of racing the first one.
+        self._switch_ticket: object | None = None
         self._pending_grants: dict[int, object] = {}
         self._control_tasks: set[asyncio.Task] = set()
         self.provider_epoch = 0
@@ -810,6 +813,8 @@ class GuildSession:
 
     async def _start_live_mode_locked(self, provider: LiveProvider) -> bool:
         """Activate LiveWindowRuntime and decoupled Live audio capture."""
+        if self._closed:
+            return False
         if self._audio_sink is not None:
             try:
                 self._audio_sink.cleanup()
@@ -817,6 +822,8 @@ class GuildSession:
                 logger.exception("Error cleaning up Turn sink in guild %s", self.guild.id)
             self._audio_sink = None
         await self._ensure_pcm_output_for_live()
+        if self._closed:
+            return False
         rt = LiveWindowRuntime(
             guild_id=self.guild.id,
             provider=provider,
@@ -1012,22 +1019,49 @@ class GuildSession:
         return True
 
     async def _fail_closed_after_uncertain_reset(self) -> bool:
+        """Reactions could not be re-verified: drop every consent-bearing capture.
+
+        Wake grants, Live PTT permits and an in-flight Turn PTT recording are
+        all discarded (never sent), because none can be re-verified.
+        """
+        # Read before the fence: `_revoke_sync()` empties the snapshot.
+        permit_uids = tuple(self._consent_registry.snapshot.permits)
         revoked = self._revoke_sync()
+        ptt_cancelled = False
         async with self._action_lock:
             if self._closed or self._control_lost:
                 return False
             for uid in revoked:
                 await self._abort_wake_recording_locked(uid)
-            if revoked:
+            if (
+                self.bot_state.current_state == BotStateEnum.RECORDING
+                and self.bot_state.recording_method == RecordingMethod.PushToTalk
+            ):
+                await self._finish_recording_locked(
+                    self.bot_state.current_session_id,
+                    send_audio=False,
+                    target_state=BotStateEnum.STANDBY,
+                )
+                ptt_cancelled = True
+            if self._live_runtime is not None:
+                for uid in permit_uids:
+                    self._live_runtime.on_ptt_removed(uid)
+            if revoked or ptt_cancelled or permit_uids:
                 self.ui_manager.schedule_update()
         for uid in revoked:
             await self._evict_detector(uid)
-        if revoked:
-            await self.send_notice(
-                "Connection to Discord was briefly interrupted. "
-                f"Re-add {Config.REACTION_GRANT_CONSENT} if you want wake-word listening, "
-                f"and if {Config.REACTION_TRIGGER_PTT} is still highlighted, remove and re-add it."
+        if revoked or ptt_cancelled or permit_uids:
+            parts = ["Connection to Discord was briefly interrupted."]
+            if revoked:
+                parts.append(
+                    f"Re-add {Config.REACTION_GRANT_CONSENT} if you want wake-word listening."
+                )
+            if ptt_cancelled:
+                parts.append("Your push-to-talk recording was discarded, not sent.")
+            parts.append(
+                f"If {Config.REACTION_TRIGGER_PTT} is still highlighted, remove and re-add it."
             )
+            await self.send_notice(" ".join(parts))
         return True
 
     async def reconcile_after_gateway_reset(self) -> bool:
@@ -1674,67 +1708,76 @@ class GuildSession:
         """Convert and send off-lock, then validate the frozen owner on every outcome."""
         sub = submission or self._freeze_submission()
         result = TurnSendResult.FAILED
+        # True only once the "thinking" watcher owns the phase; every other exit
+        # (abort, cancel, failure) clears it in `finally`. The clear is
+        # sid-guarded, so it never clobbers a newer turn's phase.
+        phase_handed_off = False
         try:
-            if self._turn_aborted(sub):
-                return
-            if sub.processing_format is None:
-                raise ValueError("Missing audio format")
-            sample_rate, channels = sub.processing_format
-            processed_audio = await self._audio_processor.convert(
-                source_format=DISCORD_FORMAT,
-                target_format=AudioFormat(
-                    sample_rate=sample_rate,
-                    channels=channels,
-                    sample_width=Config.SAMPLE_WIDTH,
-                ),
-                audio_data=audio_data,
-                strategy=ProcessingStrategy.QUALITY,
-            )
-            if (
-                self._turn_aborted(sub)
-                or self.ai_coordinator.get_processing_audio_format()
-                != sub.processing_format
-            ):
-                return
-            if self._too_short_for_provider(sub, processed_audio):
-                logger.info("Turn %s too short; dropped locally.", sub.session_id)
-                self._clear_turn_phase(sub.session_id)
-                await self.send_notice("That was too short to send. Please try again.")
-                return
-            self._uploading_sessions.add(sub.session_id)
-            result = await self.ai_coordinator.send_audio_turn(
-                processed_audio,
-                expected_format=sub.processing_format,
-                should_abort=lambda: self._turn_aborted(sub),
-                manager=sub.manager,
-                owner_key=sub.owner_key,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("Turn %s failed (%s)", sub.session_id, type(exc).__name__)
-
-        async with self._action_lock:
-            if self._turn_aborted(sub):
-                self._clear_turn_phase(sub.session_id)
-                if result is TurnSendResult.SENT:
-                    self._suppress_submission(sub)
-                return
-            if result is TurnSendResult.SENT:
-                self._last_sent_turn = sub
-                self._set_turn_phase(sub.session_id, "thinking")
-                if self._turn_phase_task is not None and not self._turn_phase_task.done():
-                    self._turn_phase_task.cancel()
-                self._turn_phase_task = asyncio.create_task(
-                    self._watch_first_audio(sub.session_id)
+            try:
+                if self._turn_aborted(sub):
+                    return
+                if sub.processing_format is None:
+                    raise ValueError("Missing audio format")
+                sample_rate, channels = sub.processing_format
+                processed_audio = await self._audio_processor.convert(
+                    source_format=DISCORD_FORMAT,
+                    target_format=AudioFormat(
+                        sample_rate=sample_rate,
+                        channels=channels,
+                        sample_width=Config.SAMPLE_WIDTH,
+                    ),
+                    audio_data=audio_data,
+                    strategy=ProcessingStrategy.QUALITY,
                 )
-            else:
+                if (
+                    self._turn_aborted(sub)
+                    or self.ai_coordinator.get_processing_audio_format()
+                    != sub.processing_format
+                ):
+                    return
+                if self._too_short_for_provider(sub, processed_audio):
+                    logger.info("Turn %s too short; dropped locally.", sub.session_id)
+                    self._clear_turn_phase(sub.session_id)
+                    await self.send_notice("That was too short to send. Please try again.")
+                    return
+                self._uploading_sessions.add(sub.session_id)
+                result = await self.ai_coordinator.send_audio_turn(
+                    processed_audio,
+                    expected_format=sub.processing_format,
+                    should_abort=lambda: self._turn_aborted(sub),
+                    manager=sub.manager,
+                    owner_key=sub.owner_key,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Turn %s failed (%s)", sub.session_id, type(exc).__name__)
+
+            async with self._action_lock:
+                if self._turn_aborted(sub):
+                    self._clear_turn_phase(sub.session_id)
+                    if result is TurnSendResult.SENT:
+                        self._suppress_submission(sub)
+                    return
+                if result is TurnSendResult.SENT:
+                    self._last_sent_turn = sub
+                    self._set_turn_phase(sub.session_id, "thinking")
+                    if self._turn_phase_task is not None and not self._turn_phase_task.done():
+                        self._turn_phase_task.cancel()
+                    self._turn_phase_task = asyncio.create_task(
+                        self._watch_first_audio(sub.session_id)
+                    )
+                    phase_handed_off = True
+                else:
+                    self._clear_turn_phase(sub.session_id)
+                await self._reconcile_locked()
+            if result is TurnSendResult.FAILED:
+                await self.send_notice(
+                    "I couldn't process that recording. Please try again."
+                )
+        finally:
+            if not phase_handed_off:
                 self._clear_turn_phase(sub.session_id)
-            await self._reconcile_locked()
-        if result is TurnSendResult.FAILED:
-            await self.send_notice(
-                "I couldn't process that recording. Please try again."
-            )
 
     @staticmethod
     def _too_short_for_provider(sub: TurnSubmission, audio: bytes) -> bool:
@@ -1752,16 +1795,31 @@ class GuildSession:
         """Creates and starts the audio sink for voice processing."""
         # Detectors are never loaded in the constructor (that would block the
         # event loop); residency is granted per in-channel consented user.
-        self._audio_sink = ManualControlSink(
+        if self._closed:
+            return False
+        sink = ManualControlSink(
             bot_state=self.bot_state,
             initial_consented_users=set(),
             on_wake_word_detected=self.on_wake_word_detected,
             on_vad_speech_end=self.on_vad_speech_end,
         )
-        if not self.voice_connection.start_listening(
-            self._audio_sink, self._on_reader_stopped
-        ):
+        self._audio_sink = sink
+        try:
+            listening = self.voice_connection.start_listening(
+                sink, self._on_reader_stopped
+            )
+        except Exception as exc:
+            logger.error(
+                "Voice reader raised on start in guild %s (%s).",
+                self.guild.id,
+                type(exc).__name__,
+            )
+            listening = False
+        if not listening:
             logger.error(f"Failed to start listening in guild {self.guild.id}.")
+            if self._audio_sink is sink:
+                self._audio_sink = None
+            sink.cleanup()
             return False
         self.reader_ok = True
         logger.info("Initialized ManualControlSink for voice processing")
@@ -1916,143 +1974,172 @@ class GuildSession:
             )
             return
 
+        ticket = object()
         async with self._action_lock:
             if self._closed or self._control_lost:
                 return
-            busy = self.bot_state.current_state in (
-                BotStateEnum.RECORDING,
-                BotStateEnum.LIVE_OPENING,
-                BotStateEnum.LIVE_ACTIVE,
-                BotStateEnum.LIVE_CLOSING,
-            )
+            in_progress = self._switch_ticket is not None or self._switching_provider
+            busy = False
+            if not in_progress:
+                busy = self.bot_state.current_state in (
+                    BotStateEnum.RECORDING,
+                    BotStateEnum.LIVE_OPENING,
+                    BotStateEnum.LIVE_ACTIVE,
+                    BotStateEnum.LIVE_CLOSING,
+                )
+                if not busy:
+                    self._switch_ticket = ticket
             epochs = self.provider_epoch, self.voice_epoch
             voice_connected = self.voice_ok and self.voice_connection.is_connected()
+        if in_progress:
+            await ctx.send("A provider switch is already in progress. Try again in a moment.")
+            return
         if busy:
             await ctx.send(
                 "Finish the current recording or Live window before switching providers."
             )
             return
-        candidate = await coord.prepare_candidate_provider(
-            provider_name,
-            ctx,
-            voice_connected,
-            self._on_ai_connect,
-            self._on_ai_disconnect,
-        )
-        if candidate is None:
-            return
-        dispose = candidate
-        cancel_reason: str | None = None
-        new_version = self._target_disclosure_version(candidate)
-        disclosure_changed = False
-        was_live = False
-        had_capture = False
-        old_status_msg: Optional[discord.Message] = None
-        rebuild_channel: object = None
-        promoted = False
         try:
-            async with self._action_lock:
-                if self._closed or self._control_lost:
+            candidate = await coord.prepare_candidate_provider(
+                provider_name,
+                ctx,
+                voice_connected,
+                self._on_ai_connect,
+                self._on_ai_disconnect,
+            )
+            if candidate is None:
+                return
+            dispose = candidate
+            cancel_reason: str | None = None
+            new_version = self._target_disclosure_version(candidate)
+            disclosure_changed = False
+            was_live = False
+            had_capture = False
+            old_status_msg: Optional[discord.Message] = None
+            rebuild_channel: object = None
+            promoted = False
+            try:
+                async with self._action_lock:
+                    if self._closed or self._control_lost:
+                        return
+                    if self.bot_state.current_state in (
+                        BotStateEnum.RECORDING,
+                        BotStateEnum.LIVE_OPENING,
+                        BotStateEnum.LIVE_ACTIVE,
+                        BotStateEnum.LIVE_CLOSING,
+                    ):
+                        cancel_reason = "a recording or Live window started while connecting"
+                    elif not self.voice_ok or not self.voice_connection.is_connected():
+                        cancel_reason = "the voice connection dropped"
+                    elif not is_live_provider(candidate) and not candidate.is_connected():
+                        cancel_reason = "the new provider connection closed before activation"
+                    elif epochs != (self.provider_epoch, self.voice_epoch):
+                        cancel_reason = "the session changed while connecting"
+                    else:
+                        was_live = self._live_runtime is not None
+                        had_capture = was_live or self._audio_sink is not None
+                        vendor_changed = (
+                            is_live_provider(coord.active_ai_service_manager)
+                            and is_live_provider(candidate)
+                            and self.bot_state.active_ai_provider_name != provider_name
+                        )
+                        disclosure_changed = (
+                            new_version != self._consent_registry.disclosure_version
+                            or vendor_changed
+                        )
+                        self.provider_epoch += 1
+                        self._abort_turns_locked(lambda _: True)
+                        self._clear_turn_phase()
+                        self._last_sent_turn = None
+                        if disclosure_changed:
+                            self._revoke_sync(all_turns=True)
+                            self._conversation_memory.clear_guild(self.guild.id)
+                            self._consent_registry.advance_disclosure_epoch(new_version)
+                            old_status_msg, rebuild_channel = (
+                                self.ui_manager.detach_for_disclosure(new_version)
+                            )
+                        dispose = await coord.promote_candidate_provider(
+                            provider_name, candidate
+                        )
+                        self.ai_ok = True
+                        promoted = True
+                        self._switching_provider = True
+                        await self._reconcile_locked()
+            finally:
+                if dispose is not None:
+                    await coord._teardown_manager(dispose)
+            if not promoted:
+                if cancel_reason is not None and not self._closed:
+                    await ctx.send(
+                        f"Provider switch cancelled: {cancel_reason}. "
+                        f"Try `{Config.COMMAND_PREFIX}set {provider_name}` again."
+                    )
+                return
+            capture_ok = True
+            rebuild_ok = True
+            try:
+                # Teardown may start during any await below: `start_cleanup()`
+                # sets `_closed` synchronously, so every object is built only
+                # right after a `_closed` checkpoint and cleanup tears it down.
+                if was_live:
+                    await self._teardown_live_mode()
+                if self._closed:
                     return
-                if self.bot_state.current_state in (
-                    BotStateEnum.RECORDING,
-                    BotStateEnum.LIVE_OPENING,
-                    BotStateEnum.LIVE_ACTIVE,
-                    BotStateEnum.LIVE_CLOSING,
-                ):
-                    cancel_reason = "a recording or Live window started while connecting"
-                elif not self.voice_ok or not self.voice_connection.is_connected():
-                    cancel_reason = "the voice connection dropped"
-                elif not is_live_provider(candidate) and not candidate.is_connected():
-                    cancel_reason = "the new provider connection closed before activation"
-                elif epochs != (self.provider_epoch, self.voice_epoch):
-                    cancel_reason = "the session changed while connecting"
-                else:
-                    was_live = self._live_runtime is not None
-                    had_capture = was_live or self._audio_sink is not None
-                    vendor_changed = (
-                        is_live_provider(coord.active_ai_service_manager)
-                        and is_live_provider(candidate)
-                        and self.bot_state.active_ai_provider_name != provider_name
-                    )
-                    disclosure_changed = (
-                        new_version != self._consent_registry.disclosure_version
-                        or vendor_changed
-                    )
-                    self.provider_epoch += 1
-                    self._abort_turns_locked(lambda _: True)
-                    self._clear_turn_phase()
-                    self._last_sent_turn = None
-                    if disclosure_changed:
-                        self._revoke_sync(all_turns=True)
-                        self._conversation_memory.clear_guild(self.guild.id)
-                        self._consent_registry.advance_disclosure_epoch(new_version)
-                        old_status_msg, rebuild_channel = (
-                            self.ui_manager.detach_for_disclosure(new_version)
+                if is_live_provider(candidate) and had_capture:
+                    capture_ok = await self._start_live_mode_locked(candidate)  # type: ignore[arg-type]
+                    if self._closed:
+                        # Idempotent; cleanup may already have passed its teardown.
+                        await self._teardown_live_mode()
+                        return
+                    if capture_ok and not disclosure_changed:
+                        await asyncio.gather(
+                            *(
+                                self._ensure_detector(uid)
+                                for uid in self.bot_state.get_consented_user_ids()
+                            )
                         )
-                    dispose = await coord.promote_candidate_provider(
-                        provider_name, candidate
+                elif was_live and not is_live_provider(candidate):
+                    self.voice_connection.stop_listening()
+                    capture_ok = await self._initialize_sink()
+                    if self._closed:
+                        sink, self._audio_sink = self._audio_sink, None
+                        if sink is not None:
+                            sink.cleanup()
+                        return
+                if disclosure_changed:
+                    rebuild_ok = await self.ui_manager.finish_disclosure_rebuild(
+                        old_status_msg, rebuild_channel
                     )
-                    self.ai_ok = True
-                    promoted = True
-                    self._switching_provider = True
+                if self._closed:
+                    return
+                async with self._action_lock:
+                    if not capture_ok:
+                        self.reader_ok = False
                     await self._reconcile_locked()
-        finally:
-            if dispose is not None:
-                await coord._teardown_manager(dispose)
-        if not promoted:
-            if cancel_reason is not None and not self._closed:
+            finally:
+                self._switching_provider = False
+            if not rebuild_ok:
+                self._on_ui_control_lost()
                 await ctx.send(
-                    f"Provider switch cancelled: {cancel_reason}. "
-                    f"Try `{Config.COMMAND_PREFIX}set {provider_name}` again."
+                    "Failed to update the status message for the new provider. Ending session."
                 )
-            return
-        capture_ok = True
-        rebuild_ok = True
-        try:
-            if was_live:
-                await self._teardown_live_mode()
-            if is_live_provider(candidate) and had_capture:
-                capture_ok = await self._start_live_mode_locked(candidate)  # type: ignore[arg-type]
-                if capture_ok and not disclosure_changed:
-                    await asyncio.gather(
-                        *(
-                            self._ensure_detector(uid)
-                            for uid in self.bot_state.get_consented_user_ids()
-                        )
-                    )
-            elif was_live and not is_live_provider(candidate):
-                self.voice_connection.stop_listening()
-                capture_ok = await self._initialize_sink()
+                return
+            if not capture_ok:
+                await ctx.send(
+                    f"Switched to '{provider_name.upper()}', but voice listening failed to restart. "
+                    f"Try `{Config.COMMAND_PREFIX}disconnect` and `{Config.COMMAND_PREFIX}connect`."
+                )
+                return
             if disclosure_changed:
-                rebuild_ok = await self.ui_manager.finish_disclosure_rebuild(
-                    old_status_msg, rebuild_channel
+                url = self.ui_manager.status_jump_url()
+                where = f": {url}" if url else "."
+                await ctx.send(
+                    f"Switched to '{provider_name.upper()}'. Privacy terms changed, so wake-word "
+                    f"consent and conversation history were reset; re-add {Config.REACTION_GRANT_CONSENT} "
+                    f"on the new status message{where}"
                 )
-            async with self._action_lock:
-                if not capture_ok:
-                    self.reader_ok = False
-                await self._reconcile_locked()
+            else:
+                await ctx.send(f"AI provider switched to '{provider_name.upper()}'.")
         finally:
-            self._switching_provider = False
-        if not rebuild_ok:
-            self._on_ui_control_lost()
-            await ctx.send(
-                "Failed to update the status message for the new provider. Ending session."
-            )
-            return
-        if not capture_ok:
-            await ctx.send(
-                f"Switched to '{provider_name.upper()}', but voice listening failed to restart. "
-                f"Try `{Config.COMMAND_PREFIX}disconnect` and `{Config.COMMAND_PREFIX}connect`."
-            )
-            return
-        if disclosure_changed:
-            url = self.ui_manager.status_jump_url()
-            where = f": {url}" if url else "."
-            await ctx.send(
-                f"Switched to '{provider_name.upper()}'. Privacy terms changed, so wake-word "
-                f"consent and conversation history were reset; re-add {Config.REACTION_GRANT_CONSENT} "
-                f"on the new status message{where}"
-            )
-        else:
-            await ctx.send(f"AI provider switched to '{provider_name.upper()}'.")
+            if self._switch_ticket is ticket:
+                self._switch_ticket = None

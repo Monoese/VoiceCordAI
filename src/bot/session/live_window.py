@@ -368,12 +368,15 @@ class LiveWindowPolicy:
         """A quarantine close cancels the owner's own queued reopen.
 
         Another user's soft handoff keeps its semantics: `_start_open`
-        re-validates its grant.
+        re-validates its grant. A dropped PTT reopen leaves a lit reaction
+        that now does nothing, so it is marked stale for the re-add hint.
         """
         pending = self.pending_handoff
         owner = self.owner
         if pending is not None and owner is not None and pending[0].user_id == owner.user_id:
             self.pending_handoff = None
+            if pending[0].consent_source == "ptt":
+                self.stale_ptt_user_id = pending[0].user_id
 
     def consent_revoked(
         self,
@@ -463,6 +466,7 @@ class LiveWindowPolicy:
             self.close_reason = result.local_reason
         if result.quarantined:
             self.close_quarantine = True
+            self._drop_same_owner_reopen()
         self.last_close = result
         return True, self._settle(now)
 

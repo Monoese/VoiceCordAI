@@ -773,6 +773,28 @@ def test_policy_same_owner_does_not_override_other_users_handoff():
     assert accepted and actions == (OpenWindowAction(2, bob, None),)
 
 
+def test_policy_quarantined_settlement_drops_same_owner_reopen():
+    p = active_policy(o=owner(source="ptt", token=21))
+    p.ptt_released(ALICE, 1.0)
+    assert p.request_open(owner(source="ptt", token=22), 1.5).admission == "handoff"
+    accepted, actions = p.on_window_closed(
+        1, closed_result("ptt_released", quarantined=True), 2.0
+    )
+    assert accepted and actions == ()
+    assert p.state is S.STANDBY and p.pending_handoff is None and p.window_epoch == 1
+    assert p.stale_ptt_user_id == ALICE
+
+
+def test_policy_quarantined_settlement_keeps_other_users_handoff():
+    p = active_policy()
+    bob = owner(BOB, token=12)
+    assert p.request_open(bob, 8.0).admission == "handoff"
+    accepted, actions = p.on_window_closed(
+        1, closed_result("handoff", quarantined=True), 9.0
+    )
+    assert accepted and actions == (OpenWindowAction(2, bob, None),)
+
+
 def test_policy_settle_records_last_close_reason_and_opened():
     p = active_policy()
     assert (p.last_close_reason, p.last_close_opened) == (None, False)
@@ -1503,6 +1525,36 @@ async def test_same_owner_ptt_readd_during_close_reopens_at_runtime():
     assert h.rt.status.last_close_reason == "ptt_released"
     assert h.rt.status.stale_ptt_user_id is None
     assert h.busy == []
+    assert h.provider.violations == []
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_quarantined_server_close_drops_same_owner_ptt_reopen_at_runtime():
+    h = await make_harness()
+    first = await h.open_active(ALICE, via="ptt")
+    assert h.rt.on_ptt_removed(ALICE) is True
+    h.consent.revoke_ptt_permit_sync(ALICE)
+    assert h.rt.state is S.CLOSING
+    h.consent.issue_ptt_permit(ALICE)
+    assert h.rt.on_ptt_added(ALICE, user_name="u1") == "handoff"
+    h.emit(
+        WindowClosedEvent(
+            h.rt.window_epoch,
+            1,
+            closed_result(
+                "ptt_released",
+                session_id=first.session_id,
+                server_reason="content",
+                quarantined=True,
+            ),
+        )
+    )
+    await h.settle()
+    assert len(h.provider.calls) == 1  # The queued reopen was dropped.
+    assert h.rt.state is S.STANDBY and h.rt.window_epoch == 1
+    assert h.rt.status.stale_ptt_hint is True
+    assert h.rt.status.stale_ptt_user_id == ALICE
     assert h.provider.violations == []
     await h.rt.shutdown()
 
