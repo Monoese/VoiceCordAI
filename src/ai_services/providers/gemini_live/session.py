@@ -1,0 +1,473 @@
+"""One Gemini Live interaction, from HTTP creation to server settlement."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import math
+import threading
+from collections import deque
+from collections.abc import Callable
+from contextlib import AsyncExitStack
+from typing import Any, Literal
+
+from google import genai
+from google.genai.interactions import APIWebSocketError, InteractionWebSocketConnection
+
+from src.ai_services.events import (
+    AttemptCancelSignal,
+    CloseReason,
+    ControlEventSink,
+    DelegationFinishedEvent,
+    DelegationStartedEvent,
+    ToolCallRequestedEvent,
+    TranscriptDeltaEvent,
+    UsageUpdatedEvent,
+    WindowClosedEvent,
+    WindowCloseResult,
+    WindowHealthEvent,
+    WindowStartedEvent,
+)
+from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
+from src.exceptions import AIConnectionError
+
+from .config import API_VERSION, GEMINI_LIVE_CAPABILITIES
+
+
+def _field(obj: Any, name: str) -> Any:
+    # The SDK preserves nested dictionaries for unknown union variants.
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+class GeminiLiveWindowSession:
+    response_audio_format = GEMINI_LIVE_CAPABILITIES.output_format
+
+    def __init__(
+        self,
+        *,
+        client: genai.Client,
+        window_epoch: int,
+        socket_epoch: int,
+        output: OutputPort,
+        events: ControlEventSink,
+        on_settled: Callable[[GeminiLiveWindowSession], None],
+        config: dict[str, Any],
+        stored: bool,
+    ) -> None:
+        self.window_epoch = window_epoch
+        self.socket_epoch = socket_epoch
+        self.session_id: str | None = None
+        self.started = False
+        self._epochs = window_epoch, socket_epoch
+        self._events = events
+        self._on_settled = on_settled
+        self._output = output
+        self._close_timeout = config.get("close_timeout_s", 3)
+        self._model = config["model"]
+        self._log_content = config.get("log_provider_content", False)
+        self._stored = stored
+        self._interactions = client.aio.interactions
+        self._transport = AsyncExitStack()
+        self._conn: InteractionWebSocketConnection | None = None
+        self._reader: asyncio.Task[None] | None = None
+        self._writer: asyncio.Task[None] | None = None
+        self._settlement: asyncio.Task[WindowCloseResult] | None = None
+        self._loop = asyncio.get_running_loop()
+        self._gate_lock = threading.Lock()
+        self._gate_open = False
+        self._quarantined = False
+        self._abort_requested = asyncio.Event()
+        self._output_handle: PlaybackStreamHandle | None = None
+        self._stream_id: str | None = None
+        self._interrupted_stream: str | None = None
+        self._audio: deque[bytes] = deque()
+        self._steady_audio_max = 64
+        preroll_ms = int(config.get("preroll_max_ms", 10000))
+        self._burst_allowance = max(math.ceil(max(0, preroll_ms) / 40), 250)
+        self._audio_ready = asyncio.Event()
+        self._roles: dict[str, Literal["user", "assistant"]] = {}
+        self._steps: dict[int, str] = {}
+        self._calls: dict[str, str] = {}
+        self._server_reason: str | None = None
+        self._eof = False
+        self._seconds: float | None = None
+        self._error: str | None = None
+
+    async def start(
+        self, params: dict[str, Any], connect_timeout: float, signal: AttemptCancelSignal
+    ) -> None:
+        if signal.cancelled:
+            return
+        try:
+            interaction = await self._interactions.create(**params, api_version=API_VERSION)
+        except Exception as exc:
+            # The runtime logs opening exceptions. SDK errors may echo input.
+            if self._log_content:
+                raise
+            raise AIConnectionError(f"Gemini Live create failed ({type(exc).__name__})") from None
+        self.session_id = interaction.id
+        if not self.session_id:
+            raise AIConnectionError("Gemini Live create returned no interaction ID")
+        if signal.cancelled:
+            return
+
+        # Once the ID is known we can interrupt both upgrade and acknowledgement.
+        connect = asyncio.create_task(self._connect(connect_timeout))
+        cancelled = asyncio.create_task(signal.wait())
+        try:
+            await asyncio.wait((connect, cancelled), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            connect.cancel()
+            cancelled.cancel()
+            await asyncio.gather(connect, cancelled, return_exceptions=True)
+        if not signal.cancelled:
+            connect.result()
+
+    async def _connect(self, connect_timeout: float) -> None:
+        assert self.session_id is not None
+        context = self._interactions.connect(
+            self.session_id, api_version=API_VERSION, timeout=connect_timeout
+        )
+        self._conn = await self._transport.enter_async_context(context)
+        async for event in self._conn.receive():
+            if event.event_type in ("interaction.connected", "interaction.created"):
+                self.started = True
+                self._events(
+                    WindowStartedEvent(
+                        *self._epochs, self.session_id, None, self._stored, self._model
+                    )
+                )
+                return
+            if event.event_type in ("error", "interaction.cancelled", "interaction.canceled"):
+                raise AIConnectionError("Gemini Live connection rejected")
+            if event.event_type in ("interaction.completed", "interaction.requires_reconnection"):
+                raise AIConnectionError("Gemini Live interaction ended during startup")
+        raise AIConnectionError("Gemini Live connection ended before acknowledgement")
+
+    def activate(self) -> None:
+        if self._settlement is not None:
+            return
+        with self._gate_lock:
+            self._gate_open = True
+        self._reader = asyncio.create_task(self._read())
+        self._writer = asyncio.create_task(self._write())
+
+    def _on_loop(self, callback: Callable, *args: Any) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is self._loop:
+            callback(*args)
+        else:
+            try:
+                self._loop.call_soon_threadsafe(callback, *args)
+            except RuntimeError:
+                pass  # Loop closed during shutdown.
+
+    def push(self, pcm: bytes) -> bool:
+        with self._gate_lock:
+            if (
+                not self._gate_open
+                or len(self._audio) >= self._steady_audio_max + self._burst_allowance
+            ):
+                return False
+            self._audio.append(pcm)
+            self._on_loop(self._audio_ready.set)
+            return True
+
+    def gate_close_sync(self, *, quarantine: bool = False) -> None:
+        with self._gate_lock:
+            self._gate_open = False
+            self._quarantined |= quarantine
+            self._audio.clear()
+            handle, self._output_handle = self._output_handle, None
+            self._on_loop(self._audio_ready.set)
+            if quarantine:
+                self._on_loop(self._abort_requested.set)
+        if handle is not None:
+            self._on_loop(self._output.flush, handle)
+
+    async def _write(self) -> None:
+        assert self._conn is not None
+        try:
+            while True:
+                with self._gate_lock:
+                    if not self._gate_open:
+                        return
+                    pcm = self._audio.popleft() if self._audio else None
+                    if len(self._audio) <= self._steady_audio_max:
+                        self._burst_allowance = 0
+                    if pcm is None:
+                        self._audio_ready.clear()
+                if pcm is None:
+                    await self._audio_ready.wait()
+                    continue
+                data = base64.b64encode(pcm).decode("ascii")
+                await self._send_if_open({"event_type": "input.audio.append", "data": data})
+        except Exception as exc:
+            self._error = type(exc).__name__
+            self._events(WindowHealthEvent(*self._epochs, "error", self._error))
+            self._request_close("error")
+
+    async def _send_if_open(self, event: dict[str, Any]) -> None:
+        with self._gate_lock:
+            if not self._gate_open or self._conn is None:
+                return
+            conn = self._conn
+        await conn.send(event)
+
+    async def inject_context(self, text: str) -> None:
+        await self._send_if_open(
+            {"event_type": "input", "content": [{"type": "text", "text": text}]}
+        )
+
+    async def submit_tool_output(self, call_id: str, output: str) -> None:
+        name = self._calls.pop(call_id, None)
+        if name:
+            await self._send_if_open(
+                {
+                    "event_type": "function_result",
+                    "call_id": call_id,
+                    "name": name,
+                    "result": output,
+                }
+            )
+
+    async def _read(self) -> None:
+        assert self._conn is not None
+        try:
+            async for event in self._conn.receive():
+                self._dispatch(event)
+                if self._server_reason is not None:
+                    return
+        except APIWebSocketError:
+            pass
+        except Exception as exc:
+            self._error = type(exc).__name__
+            self._events(WindowHealthEvent(*self._epochs, "error", self._error))
+            return
+        finally:
+            if self._settlement is None:
+                self._request_close("disconnect")
+        # The SDK treats a normal reconnect EOF as terminal, so cancel() on
+        # that socket would silently do nothing. Use the HTTP endpoint.
+        self._eof = True
+        self._events(WindowHealthEvent(*self._epochs, "eof_without_closed"))
+
+    def _usage(self, event: Any) -> None:
+        for key in ("usage", "step_usage"):
+            seconds = _field(getattr(event, key, None), "total_audio_seconds")
+            if type(seconds) in (float, int) and 0 <= seconds < math.inf:
+                self._seconds = seconds
+                self._events(UsageUpdatedEvent(*self._epochs, seconds))
+                return
+
+    def _audio_event(self, kind: str, event: Any) -> None:
+        stream = _field(event, "stream_id")
+        pcm = None
+        if kind == "output.audio.append":
+            try:
+                pcm = base64.b64decode(_field(event, "data"), validate=True)
+            except (TypeError, ValueError):
+                self._events(WindowHealthEvent(*self._epochs, "unknown_event", kind))
+                return
+            if not pcm:
+                return
+        with self._gate_lock:
+            if not self._gate_open:
+                return
+            handle = self._output_handle
+            if kind == "output.interrupted":
+                if handle is not None:
+                    self._interrupted_stream = self._stream_id
+                    self._output.flush(handle)
+                self._output_handle = None
+                self._stream_id = None
+                return
+            if kind == "output.audio.start":
+                if stream == self._interrupted_stream:
+                    self._interrupted_stream = None
+                if handle is not None and self._stream_id != stream:
+                    self._output.end_stream(handle)
+                    self._output_handle = None
+                self._stream_id = stream
+            elif stream and (
+                stream == self._interrupted_stream
+                or (self._stream_id and stream != self._stream_id)
+            ):
+                return  # A late frame from a superseded stream.
+            if kind == "output.audio.stop":
+                if handle is not None:
+                    self._output.end_stream(handle)
+                self._output_handle = None
+                self._stream_id = None
+                return
+            if self._output_handle is None:
+                self._stream_id = stream
+                self._output_handle = self._output.begin(
+                    stream or f"gemini-{self.window_epoch}-{self.socket_epoch}",
+                    self.response_audio_format,
+                    profile=OutputProfile.LIVE,
+                )
+            if pcm is not None:
+                self._output.enqueue(self._output_handle, pcm)
+
+    def _dispatch(self, event: Any) -> None:
+        kind = event.event_type
+        match kind:
+            case (
+                "output.audio.start"
+                | "output.audio.append"
+                | "output.audio.stop"
+                | "output.interrupted"
+            ):
+                self._audio_event(kind, event)
+            case "output.transcript.start":
+                self._roles[event.transcript_id] = "user" if event.source == "user" else "assistant"
+            case "output.transcript.delta":
+                if event.transcription_type in (None, "final") and isinstance(event.text, str):
+                    role = self._roles.get(event.transcript_id, "assistant")
+                    self._events(TranscriptDeltaEvent(*self._epochs, role, event.text, None, None))
+            case "output.transcript.stop":
+                self._roles.pop(event.transcript_id, None)
+            case "step.start":
+                target = _field(event.step, "type")
+                if isinstance(target, str) and target.endswith("_call"):
+                    identifier = _field(event.step, "id") or f"step-{event.index}"
+                    self._steps[event.index] = identifier
+                    self._events(
+                        DelegationStartedEvent(*self._epochs, identifier, None, target, None)
+                    )
+            case "step.stop":
+                if identifier := self._steps.pop(event.index, None):
+                    self._events(
+                        DelegationFinishedEvent(*self._epochs, identifier, None, "completed")
+                    )
+                self._usage(event)
+            case "step.delta":
+                if _field(event.delta, "type") == "audio" and _field(event.delta, "data"):
+                    self._audio_event("output.audio.append", event.delta)
+            case "function_call":
+                if event.call_id and event.name:
+                    self._calls[event.call_id] = event.name
+                    self._events(
+                        ToolCallRequestedEvent(
+                            *self._epochs,
+                            None,
+                            None,
+                            event.call_id,
+                            event.name,
+                            json.dumps(event.arguments or {}),
+                        )
+                    )
+            case "media.standby" | "media.active" | "interaction.status_update":
+                pass
+            case "interaction.connected" | "interaction.created":
+                pass  # The first acknowledgement already started the window.
+            case "interaction.requires_reconnection":
+                self._events(WindowHealthEvent(*self._epochs, "error", "requires_reconnection"))
+                self._request_close("expired")
+            case "interaction.completed":
+                self._server_reason = "close_requested"
+                self._usage(event)
+            case "interaction.cancelled" | "interaction.canceled":
+                self._server_reason = "cancelled"
+                self._usage(event)
+            case "error":
+                error = getattr(event, "error", None)
+                detail = _field(error, "message") if self._log_content else _field(error, "code")
+                self._events(WindowHealthEvent(*self._epochs, "error", detail or "error"))
+            case _:
+                self._events(WindowHealthEvent(*self._epochs, "unknown_event", kind))
+
+    def _request_close(
+        self, reason: CloseReason, *, quarantine: bool = False
+    ) -> asyncio.Task[WindowCloseResult]:
+        self.gate_close_sync(quarantine=quarantine)
+        if self._settlement is None:
+            self._settlement = asyncio.create_task(self._settle(reason))
+        return self._settlement
+
+    async def cancel_open(self, signal: AttemptCancelSignal) -> WindowCloseResult:
+        # Revocation before activation always aborts billing, but only the
+        # caller knows whether the attempt also requires quarantine.
+        return await asyncio.shield(
+            self._request_close(signal.reason or "open_cancelled", quarantine=signal.quarantine)
+        )
+
+    async def close(self, reason: CloseReason, *, quarantine: bool = False) -> WindowCloseResult:
+        return await asyncio.shield(
+            self._request_close(reason, quarantine=quarantine or reason == "open_cancelled")
+        )
+
+    async def _abort(self) -> None:
+        if not self.session_id:
+            return
+        if self._conn is not None and not self._eof:
+            try:
+                async with asyncio.timeout(self._close_timeout):
+                    await self._conn.cancel()
+                return
+            except Exception as exc:
+                self._error = self._error or type(exc).__name__
+        # No upgrade, or the peer dropped the connection before cancellation.
+        try:
+            async with asyncio.timeout(self._close_timeout):
+                await self._interactions.cancel(self.session_id, api_version=API_VERSION)
+        except Exception as exc:
+            self._error = self._error or type(exc).__name__
+
+    async def _exit_transport(self) -> None:
+        try:
+            await self._transport.aclose()
+        except Exception as exc:
+            self._error = self._error or type(exc).__name__
+        self._conn = None
+
+    async def discard_attempt(self) -> None:
+        await self._abort()
+        await self._exit_transport()
+
+    async def _settle(self, reason: CloseReason) -> WindowCloseResult:
+        if self._writer is not None:
+            self._writer.cancel()
+            await asyncio.gather(self._writer, return_exceptions=True)
+        reader = self._reader
+        with self._gate_lock:
+            quarantined = self._quarantined
+        if reader is not None and not reader.done() and not quarantined:
+            assert self._conn is not None
+            # Consent can be revoked even while waiting for completion.
+            abort = asyncio.create_task(self._abort_requested.wait())
+            try:
+                async with asyncio.timeout(self._close_timeout):
+                    await self._conn.complete()
+                    await asyncio.wait((reader, abort), return_when=asyncio.FIRST_COMPLETED)
+            except Exception as exc:
+                self._error = type(exc).__name__
+            finally:
+                abort.cancel()
+                await asyncio.gather(abort, return_exceptions=True)
+        if reader is not None:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+        if self._server_reason is None:
+            await self._abort()
+        await self._exit_transport()
+        with self._gate_lock:
+            quarantined = self._quarantined
+        result = WindowCloseResult(
+            session_id=self.session_id,
+            local_reason=reason,
+            server_reason=self._server_reason,
+            finalized=self._server_reason == "close_requested",
+            stored=self.started and self._stored,
+            quarantined=quarantined,
+            usage_seconds=self._seconds,
+            error=self._error,
+        )
+        self._on_settled(self)
+        self._events(WindowClosedEvent(*self._epochs, result))
+        return result
