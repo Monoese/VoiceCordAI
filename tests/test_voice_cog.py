@@ -16,6 +16,35 @@ from src.config.config import Config
 from src.exceptions import SessionError, StateTransitionError
 
 
+@pytest.mark.asyncio
+async def test_connect_refuses_fast_when_voice_preflight_failed():
+    cog = VoiceCog(MagicMock(), {}, voice_preflight_error="libopus")
+    ctx = AsyncMock()
+    await cog._handle_connect_command(ctx)
+    reply = ctx.send.await_args.args[0]
+    assert "libopus" in reply and "brew install opus" in reply
+    assert not cog._sessions and not cog._session_locks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notice_error", [None, RuntimeError("send failed")])
+async def test_disconnect_grace_expiry_posts_notice(monkeypatch, notice_error):
+    monkeypatch.setattr(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0.01)
+    cog = VoiceCog(MagicMock(), {})
+    guild = MagicMock(id=123)
+    session = AsyncMock()
+    session.send_notice.side_effect = notice_error
+    cog._sessions[guild.id] = session
+    cog._start_disconnect_timer(guild, session)
+    await asyncio.wait_for(cog._disconnect_timers[guild.id], 1)
+    session.send_notice.assert_awaited_once()
+    notice = session.send_notice.await_args.args[0]
+    assert "0.01 s" in notice and f"{Config.COMMAND_PREFIX}connect" in notice
+    session.cleanup.assert_awaited_once()
+    assert [call[0] for call in session.mock_calls] == ["send_notice", "cleanup"]
+    assert guild.id not in cog._sessions
+
+
 class TestVoiceCogInitialization:
     """Test VoiceCog initialization and basic functionality."""
 

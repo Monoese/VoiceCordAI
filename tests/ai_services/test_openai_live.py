@@ -81,6 +81,7 @@ class Window:
             websocket_connection_options={"proxy": None, "close_timeout": 1},
             safety_hmac_key=b"test-secret",
             model="gpt-live-1.1",
+            speech_eagerness="",
             voice="marin",
             backend_model="gpt-6-luna",
             backend_reasoning_effort="low",
@@ -597,6 +598,20 @@ async def test_remote_expiry_and_close_timeout(window):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("plan", [FRESH_PLAN, FORK_PLAN])
+async def test_speech_eagerness_only_sent_for_fresh_sessions(window, plan):
+    window.config.update(model="gpt-live-1.2", speech_eagerness="low")
+    session = await window.open(plan)
+    params = window.server.frames[0]["session"]
+    if plan.mode == "fresh":
+        assert params["model"] == "gpt-live-1.2"
+        assert params["speech_eagerness"] == "low"
+    else:
+        assert "speech_eagerness" not in params
+    await session.close("idle")
+
+
+@pytest.mark.asyncio
 async def test_settings_and_validation(window):
     config = window.config
     provider = OpenAILiveProvider(window.output, config)
@@ -610,6 +625,7 @@ async def test_settings_and_validation(window):
         ("model", "other"),
         ("voice", "cedar"),
         ("instructions", "other"),
+        ("speech_eagerness", "high"),
         ("backend_model", "other"),
         ("backend_reasoning_effort", "high"),
         ("enable_web_search", False),

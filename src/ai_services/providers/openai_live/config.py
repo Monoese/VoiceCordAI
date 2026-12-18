@@ -30,6 +30,7 @@ def get_openai_live_service_config() -> dict[str, Any]:
     return {
         "api_key": Config.OPENAI_API_KEY,
         "model": Config.LIVE_MODEL,
+        "speech_eagerness": Config.LIVE_SPEECH_EAGERNESS,
         "voice": Config.LIVE_VOICE,
         "backend_model": Config.LIVE_BACKEND_MODEL,
         "backend_reasoning_effort": Config.LIVE_BACKEND_REASONING_EFFORT,
@@ -37,7 +38,8 @@ def get_openai_live_service_config() -> dict[str, Any]:
         "store_sessions": Config.LIVE_STORE_SESSIONS,
         "fork_timeout_ms": Config.LIVE_FORK_TIMEOUT_MS,
         "preroll_max_ms": Config.LIVE_PREROLL_MAX_MS,
-        "instructions": getattr(Config, "SYSTEM_INSTRUCTION", ""),
+        "start_timeout_s": Config.LIVE_START_TIMEOUT_S,
+        "instructions": Config.SYSTEM_INSTRUCTION,
         "log_provider_content": Config.LOG_PROVIDER_CONTENT,
         "websocket_base_url": getattr(Config, "LIVE_WEBSOCKET_BASE_URL", None),
         "websocket_connection_options": getattr(Config, "LIVE_WEBSOCKET_CONNECTION_OPTIONS", {}),
@@ -67,6 +69,7 @@ def build_delegation_param(service_config: dict[str, Any]) -> dict[str, Any] | N
 def compute_config_fingerprint(service_config: dict[str, Any]) -> str:
     locked = {
         "model": service_config["model"],
+        "speech_eagerness": service_config.get("speech_eagerness", ""),
         "instructions": service_config.get("instructions", ""),
         "voice": service_config["voice"],
         "delegation": build_delegation_param(service_config),
