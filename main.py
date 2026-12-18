@@ -32,6 +32,7 @@ from src.bot.session.voice_connection_manager import verify_opus_available
 from src.audio.dave_adapter import verify_dave_receive_environment
 from src.config.config import Config
 from src.utils.logger import configure_logging, get_logger
+from src.utils.model_catalog import check_configured_models
 
 logger = get_logger(__name__)
 
@@ -55,6 +56,17 @@ bot: commands.Bot = commands.Bot(
 )
 
 
+@bot.event
+async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
+    if isinstance(error, commands.CommandNotFound):
+        logger.debug("Ignoring unknown command: %s", getattr(ctx, "invoked_with", "?"))
+        return
+    cmd, cog = ctx.command, ctx.cog
+    if (cmd and cmd.has_error_handler()) or (cog and cog.has_error_handler()):
+        return
+    logger.error("Unhandled command error in %s", cmd, exc_info=error)
+
+
 async def main() -> None:
     """
     Main asynchronous function that starts the Discord bot.
@@ -66,17 +78,20 @@ async def main() -> None:
     The function uses an async context manager to ensure proper cleanup when the bot stops.
     """
     configure_logging()
+    for warning in Config.startup_warnings():
+        logger.warning(warning)
     logger.info("AI service factories registered for: %s", list(ai_service_factories))
+    voice_preflight_error = None
     try:
         verify_dave_receive_environment()
+    except Exception as exc:
+        voice_preflight_error = "DAVE"
+        logger.error("DAVE preflight failed (%s): %s", type(exc).__name__, exc)
+    try:
         verify_opus_available()
     except Exception as exc:
-        # Text commands still work; voice connects will fail until fixed.
-        logger.error(
-            "Voice preflight failed (%s): install libopus and the pinned "
-            "discord.py / discord-ext-voice-recv / davey packages.",
-            exc,
-        )
+        voice_preflight_error = voice_preflight_error or "libopus"
+        logger.error("libopus preflight failed (%s): %s", type(exc).__name__, exc)
 
     loop = asyncio.get_running_loop()
     main_task = asyncio.current_task()
@@ -97,8 +112,22 @@ async def main() -> None:
                 continue
             handlers.append(sig)
         async with bot:
-            await bot.add_cog(VoiceCog(bot=bot, ai_service_factories=ai_service_factories))
-            await bot.start(Config.DISCORD_TOKEN)
+            await bot.add_cog(
+                VoiceCog(
+                    bot=bot,
+                    ai_service_factories=ai_service_factories,
+                    voice_preflight_error=voice_preflight_error,
+                )
+            )
+            catalog_task = None
+            if Config.CHECK_LATEST_MODELS:
+                catalog_task = asyncio.create_task(check_configured_models())
+            try:
+                await bot.start(Config.DISCORD_TOKEN)
+            finally:
+                if catalog_task is not None:
+                    catalog_task.cancel()
+                    await asyncio.gather(catalog_task, return_exceptions=True)
     except asyncio.CancelledError:
         if not stopping:
             raise

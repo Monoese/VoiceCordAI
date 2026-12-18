@@ -230,7 +230,7 @@ def test_turn_latency_tracker_and_capture_identity():
 def test_phase0_config_defaults_and_int_env_validation(monkeypatch):
     assert Config.VAD_GRACE_PERIOD_MS == 3000
     assert Config.VAD_SILENCE_TIMEOUT_MS == 1000
-    assert Config.LIVE_MODEL == "gpt-live-1.1"
+    assert Config.LIVE_MODEL == "gpt-live-1.2"
     assert Config.LIVE_BACKEND_MODEL == "gpt-6-luna"
     assert Config.LIVE_STORE_SESSIONS is False
     assert Config.LIVE_WINDOW_IDLE_SECONDS == 30.0

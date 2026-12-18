@@ -63,6 +63,7 @@ from src.audio.contracts import CaptureIdentity, OutputPort, OwnerVadChanged
 from src.bot.session.consent import ConsentGrant, ConsentRegistry, ConsentSnapshot
 from src.bot.session.conversation_memory import ConversationMemory, ScopeKey
 from src.config.config import Config
+from src.exceptions import ConfigurationError
 from src.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -199,11 +200,17 @@ class LiveWindowPolicy:
         self.pending_handoff: Optional[tuple[WindowOwner, Optional[int]]] = None
         self.stale_ptt_user_id: Optional[int] = None
         self.last_close: Optional[WindowCloseResult] = None
+        # Outcome of the most recently settled window. Kept across `_begin_open`
+        # (the UI shows it only in STANDBY; the next settlement overwrites it).
+        self.last_close_reason: Optional[CloseReason] = None
+        self.last_close_opened = False
+        self.last_close_owner_user_id: Optional[int] = None
         self._reset_window(0.0)
 
     def _reset_window(self, now: float) -> None:
         self.attempt_started_at = now
         self.active_since: Optional[float] = None
+        self.activated = False  # True once this attempt reached ACTIVE.
         self.session_id: Optional[str] = None
         self.stored = False
         self.expires_at_mono: Optional[float] = None
@@ -266,6 +273,22 @@ class LiveWindowPolicy:
             if self.state in _OPEN_STATES:
                 self.last_activity_at = max(self.last_activity_at, now)
                 return AdmissionDecision("already_owner")
+            pending = self.pending_handoff
+            if pending is not None and pending[0].user_id == owner.user_id:
+                return AdmissionDecision("handoff")
+            if (
+                self.state is LiveWindowState.CLOSING
+                and not self.close_quarantine
+                and pending is None
+            ):
+                # Same owner re-pressed while their own window drains: reopen
+                # after settlement (never two sockets at once).
+                self.pending_handoff = (owner, after_seq)
+                return AdmissionDecision("handoff")
+            if owner.consent_source == "ptt":
+                # Quarantine close, or another user's handoff is queued: the
+                # lit reaction does nothing, so tell them to re-add it.
+                self.stale_ptt_user_id = owner.user_id
             return AdmissionDecision(
                 "busy", (RejectAction(owner.user_id, current.user_id),)
             )
@@ -326,17 +349,31 @@ class LiveWindowPolicy:
             )
             self.close_reason = reason
             self.close_quarantine = quarantine
+            if quarantine:
+                self._drop_same_owner_reopen()
             return (CloseWindowAction(self.window_epoch, reason, quarantine, during_opening),)
         if quarantine and not self.close_quarantine:
             self.state = LiveWindowState.QUARANTINE_CLOSE
             self.close_reason = reason
             self.close_quarantine = True
+            self._drop_same_owner_reopen()
             return (
                 CloseWindowAction(
                     self.window_epoch, reason, True, self.active_since is None
                 ),
             )
         return ()
+
+    def _drop_same_owner_reopen(self) -> None:
+        """A quarantine close cancels the owner's own queued reopen.
+
+        Another user's soft handoff keeps its semantics: `_start_open`
+        re-validates its grant.
+        """
+        pending = self.pending_handoff
+        owner = self.owner
+        if pending is not None and owner is not None and pending[0].user_id == owner.user_id:
+            self.pending_handoff = None
 
     def consent_revoked(
         self,
@@ -368,6 +405,7 @@ class LiveWindowPolicy:
         if self.state is LiveWindowState.OPENING:
             self.state = LiveWindowState.ACTIVE
             self.active_since = now
+            self.activated = True
             self.last_activity_at = now
             if session_id and not self.session_id:
                 self.session_id = session_id
@@ -393,6 +431,9 @@ class LiveWindowPolicy:
             and reason not in ("ptt_released", "consent_revoked", None)
         ):
             self.stale_ptt_user_id = owner.user_id
+        self.last_close_reason = reason
+        self.last_close_opened = self.activated
+        self.last_close_owner_user_id = owner.user_id if owner is not None else None
         self.state = LiveWindowState.STANDBY
         self.owner = None
         self.after_seq = None
@@ -541,6 +582,10 @@ class LiveWindowStatus:
     stale_ptt_hint: bool
     window_epoch: int = 0
     close_reason: Optional[CloseReason] = None
+    last_close_reason: Optional[CloseReason] = None
+    last_close_opened: bool = False
+    # Set only when `stale_ptt_hint` is True: whose 🎙️ is lit but inert.
+    stale_ptt_user_id: Optional[int] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -557,6 +602,51 @@ class LiveHealthNotice:
     window_epoch: int
     kind: str
     detail: str = ""
+    user_id: Optional[int] = None
+
+
+type OpenErrorCategory = Literal[
+    "config", "timeout", "auth", "not_found", "rate_limited", "connection"
+]
+
+_AUTH_NAMES = ("Authentication", "PermissionDenied", "Unauthorized", "Forbidden")
+_NOT_FOUND_NAMES = ("NotFound",)
+_RATE_LIMIT_NAMES = ("RateLimit",)
+
+
+def _status_codes(exc: BaseException) -> set[int]:
+    codes: set[int] = set()
+    candidates = (
+        getattr(exc, "status_code", None),
+        getattr(exc, "code", None),
+        getattr(getattr(exc, "response", None), "status_code", None),
+    )
+    for value in candidates:
+        if isinstance(value, int) and not isinstance(value, bool):
+            codes.add(value)
+    return codes
+
+
+def classify_open_error(exc: BaseException) -> OpenErrorCategory:
+    """Map an `open_window` failure to a coarse, user-safe category.
+
+    Pure. Looks only at the exception type, its class names and integer
+    status attributes. It never reads ``str(exc)``: provider auth errors can
+    echo part of the API key.
+    """
+    if isinstance(exc, ConfigurationError):
+        return "config"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    codes = _status_codes(exc)
+    names = " ".join(cls.__name__ for cls in type(exc).__mro__)
+    if codes & {401, 403} or any(n in names for n in _AUTH_NAMES):
+        return "auth"
+    if 404 in codes or any(n in names for n in _NOT_FOUND_NAMES):
+        return "not_found"
+    if 429 in codes or any(n in names for n in _RATE_LIMIT_NAMES):
+        return "rate_limited"
+    return "connection"
 
 
 class _ChunkSource(Protocol):
@@ -731,6 +821,7 @@ class LiveWindowRuntime:
             ctx = self._ctx
             stored = p.stored if p.session_id else bool(ctx and ctx.plan.store)
             stale = p.stale_ptt_user_id
+            stale_hint = stale is not None and stale in snap.permits
             return LiveWindowStatus(
                 state=p.state,
                 owner_user_id=owner.user_id if owner else None,
@@ -741,9 +832,12 @@ class LiveWindowRuntime:
                 pending_delegations=len(p.pending_delegations),
                 stored=stored,
                 disclosure_version=snap.disclosure_version,
-                stale_ptt_hint=stale is not None and stale in snap.permits,
+                stale_ptt_hint=stale_hint,
                 window_epoch=p.window_epoch,
                 close_reason=p.close_reason,
+                last_close_reason=p.last_close_reason,
+                last_close_opened=p.last_close_opened,
+                stale_ptt_user_id=stale if stale_hint else None,
             )
 
     # ================================================================ capture
@@ -1151,11 +1245,17 @@ class LiveWindowRuntime:
                         action.delegation_id,
                         action.waited_s,
                     )
+                    ctx = self._ctx
                     self._notify_health(
                         LiveHealthNotice(
                             action.window_epoch,
                             "delegation_timeout",
                             f"{action.delegation_id} waited {action.waited_s:.1f}s",
+                            user_id=(
+                                ctx.owner.user_id
+                                if ctx is not None and ctx.epoch == action.window_epoch
+                                else None
+                            ),
                         )
                     )
         self._emit_status()
@@ -1301,11 +1401,19 @@ class LiveWindowRuntime:
             raise
         except Exception as exc:
             if not ctx.signal.cancelled:
+                # Never log or surface the exception text: it may echo secrets.
+                category = classify_open_error(exc)
                 logger.warning(
-                    "Guild %s: Live window %s failed to open: %r",
+                    "Guild %s: Live window %s failed to open: %s category=%s",
                     self.guild_id,
                     ctx.epoch,
-                    exc,
+                    type(exc).__name__,
+                    category,
+                )
+                self._notify_health(
+                    LiveHealthNotice(
+                        ctx.epoch, "open_failed", category, user_id=ctx.owner.user_id
+                    )
                 )
             self._on_open_failed(ctx)
             return
@@ -1369,7 +1477,10 @@ class LiveWindowRuntime:
             )
             self._notify_health(
                 LiveHealthNotice(
-                    ctx.epoch, "preroll_dropped", f"dropped={dropped}"
+                    ctx.epoch,
+                    "preroll_dropped",
+                    f"dropped={dropped}",
+                    user_id=ctx.owner.user_id,
                 )
             )
         self._emit_status()
@@ -1566,7 +1677,12 @@ class LiveWindowRuntime:
                     "Guild %s: Live health %s: %s", self.guild_id, event.kind, event.detail
                 )
                 self._notify_health(
-                    LiveHealthNotice(event.window_epoch, event.kind, event.detail)
+                    LiveHealthNotice(
+                        event.window_epoch,
+                        event.kind,
+                        event.detail,
+                        user_id=ctx.owner.user_id,
+                    )
                 )
             case WindowClosedEvent():
                 # Server-initiated close: fence locally, then settle. Remaining

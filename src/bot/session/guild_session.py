@@ -9,6 +9,9 @@ state conflicts.
 
 import asyncio
 import inspect
+import re
+import secrets
+from collections import deque
 from dataclasses import dataclass
 from typing import Callable, ClassVar, Dict, Optional, Set
 
@@ -39,17 +42,24 @@ from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.interaction_handler import InteractionHandler
 from src.bot.session.live_window import (
     BusyNotice,
+    LiveHealthNotice,
     LiveWindowRuntime,
     LiveWindowState,
     LiveWindowStatus,
 )
-from src.bot.session.session_ui_manager import SessionUIManager
+from src.bot.session.session_ui_manager import SessionUIManager, wake_word_name
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState, BotStateEnum, RecordingMethod
 from src.config.config import Config
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+_SAFE_CODE = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
+_EMPTY_PTT_TEXT = (
+    "I didn't receive any audio from you. Check that you're unmuted "
+    "(and holding your Discord push-to-talk key, if you use one)."
+)
 
 
 @dataclass(frozen=True)
@@ -153,6 +163,11 @@ class GuildSession:
         self._uploading_sessions: Set[int] = set()
         self._aborted_sessions: Set[int] = set()
         self._last_sent_turn: Optional[TurnSubmission] = None
+        self._notice_at: dict[tuple, float] = {}
+        self._health_noticed_epochs: deque[int] = deque(maxlen=32)
+        self._live_cued_epoch: int = 0
+        self._turn_phase_sid: int | None = None
+        self._turn_phase_task: asyncio.Task | None = None
 
         # Cached audio processor instance for efficient reuse
         self._audio_processor = UnifiedAudioProcessor()
@@ -182,6 +197,7 @@ class GuildSession:
             ai_service_factories=ai_service_factories,
             guild_id=self.guild.id,
         )
+        self.ai_coordinator.on_turn_error = self._on_turn_error
         # InteractionHandler must be created last, as it requires a reference to the fully initialized GuildSession
         self.interaction_handler = InteractionHandler(
             guild_id=self.guild.id,
@@ -252,6 +268,10 @@ class GuildSession:
                     self._audio_sink = None
         finally:
             # Always release external resources, even if the locked part failed.
+            phase_task, self._turn_phase_task = self._turn_phase_task, None
+            if phase_task is not None and not phase_task.done():
+                phase_task.cancel()
+                await asyncio.gather(phase_task, return_exceptions=True)
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             for teardown in (
@@ -273,6 +293,39 @@ class GuildSession:
     async def send_notice(self, text: str) -> None:
         """Posts a message next to the session's status message."""
         await self.ui_manager.send_notice(text)
+
+    def _member_name(self, user_id: int | None) -> str:
+        if user_id is None:
+            return "another user"
+        get_member = getattr(self.guild, "get_member", None)
+        member = get_member(user_id) if callable(get_member) else None
+        raw = getattr(member, "display_name", None) or getattr(member, "name", None)
+        if not raw:
+            return f"User {user_id}"
+        return SessionUIManager._escape(str(raw))
+
+    def _spawn_notice(self, text: str) -> None:
+        """Schedule a channel notice without awaiting Discord I/O under locks."""
+        if self._closed or self._control_lost:
+            return
+        task = asyncio.create_task(self.send_notice(text))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    def _throttled_notice(self, key: tuple, text: str, interval_s: float) -> bool:
+        now = asyncio.get_running_loop().time()
+        last = self._notice_at.get(key)
+        if last is not None and now - last < interval_s:
+            return False
+        self._notice_at[key] = now
+        self._spawn_notice(text)
+        return True
+
+    async def _safe_ctx_send(self, ctx: commands.Context, text: str) -> None:
+        try:
+            await ctx.send(text)
+        except Exception:
+            logger.warning("Failed to send reply in guild %s", self.guild.id)
 
     # --- AI / voice connection lifecycle ---
 
@@ -572,17 +625,100 @@ class GuildSession:
                     self.guild.id,
                     exc_info=True,
                 )
+        if (
+            Config.LIVE_READY_CUE
+            and status.state is LiveWindowState.ACTIVE
+            and status.window_epoch != self._live_cued_epoch
+            and not self._closed
+            and not self._control_lost
+        ):
+            self._live_cued_epoch = status.window_epoch
+            play = getattr(self.audio_playback_manager, "try_play_cue_if_idle", None)
+            if callable(play):
+                try:
+                    play("start_recording")
+                except Exception:
+                    logger.warning("Live ready cue failed in guild %s", self.guild.id)
         self.ui_manager.schedule_update()
 
+    async def _on_live_health(self, notice: LiveHealthNotice) -> None:
+        if self._closed or self._control_lost:
+            return
+        if notice.kind in ("output_overrun", "unknown_event", "preroll_dropped"):
+            return
+        if notice.window_epoch in self._health_noticed_epochs:
+            return
+        now = asyncio.get_running_loop().time()
+        last = self._notice_at.get(("live_health",))
+        if last is not None and now - last < 10.0:
+            return
+
+        provider = self.bot_state.active_ai_provider_name
+        is_gemini = provider.startswith("gemini")
+        vendor = "Google Gemini" if is_gemini else "OpenAI"
+        key_env = "GEMINI_API_KEY" if is_gemini else "OPENAI_API_KEY"
+        model_env = "GEMINI_LIVE_MODEL" if is_gemini else "LIVE_MODEL"
+
+        text: str | None = None
+        if notice.kind == "open_failed":
+            ref = secrets.token_hex(4)
+            logger.warning(
+                "Guild %s: Live open failed epoch=%s category=%s ref=%s",
+                self.guild.id,
+                notice.window_epoch,
+                notice.detail,
+                ref,
+            )
+            reasons = {
+                "auth": f"the {vendor} API key was rejected; check `{key_env}`",
+                "not_found": f"the Live model wasn't found; check `{model_env}`",
+                "rate_limited": f"{vendor} is rate-limiting or the account is out of quota",
+                "timeout": f"connecting to {vendor} timed out",
+                "config": "Live settings are incomplete; check the bot log",
+                "connection": f"couldn't reach {vendor}",
+            }
+            reason = reasons.get(notice.detail, f"couldn't reach {vendor}")
+            who = self._member_name(notice.user_id)
+            text = f"Couldn't start the Live call for {who}: {reason}. (ref `{ref}`)"
+        elif notice.kind == "error":
+            if notice.detail == "requires_reconnection":
+                return
+            code = (
+                notice.detail
+                if not Config.LOG_PROVIDER_CONTENT
+                and isinstance(notice.detail, str)
+                and _SAFE_CODE.fullmatch(notice.detail)
+                else None
+            )
+            suffix = f" (`{code}`)" if code else ""
+            text = f"The Live call hit a provider error{suffix}."
+        elif notice.kind == "eof_without_closed":
+            text = "The Live connection dropped unexpectedly."
+        elif notice.kind == "delegation_timeout":
+            text = "A web search took too long and was dropped."
+
+        if text is None:
+            return
+        self._health_noticed_epochs.append(notice.window_epoch)
+        self._notice_at[("live_health",)] = now
+        self._spawn_notice(text)
+
     async def _on_live_busy(self, notice: BusyNotice) -> None:
-        owner_name = None
-        if notice.active_owner_user_id is not None:
-            member = self.guild.get_member(notice.active_owner_user_id)
-            owner_name = getattr(member, "display_name", None)
-        who = owner_name or "another user"
-        await self.send_notice(
-            f"A Live conversation window is currently active with {who}. "
-            f"Please wait or use `{Config.COMMAND_PREFIX}hangup`."
+        if (
+            notice.active_owner_user_id is not None
+            and notice.user_id == notice.active_owner_user_id
+        ):
+            return
+        requester = self._member_name(notice.user_id)
+        owner = self._member_name(notice.active_owner_user_id)
+        idle_s = int(Config.LIVE_HANDOFF_IDLE_S)
+        wake = wake_word_name()
+        self._throttled_notice(
+            ("busy", notice.user_id, notice.active_owner_user_id),
+            f"{requester}: {owner} is in a Live call. It frees up after ~{idle_s}s of quiet; "
+            f"then say '{wake}' again or remove and re-add {Config.REACTION_TRIGGER_PTT}. "
+            f"({owner} can end it with `{Config.COMMAND_PREFIX}hangup`.)",
+            20.0,
         )
 
     def _on_live_wake_detected(
@@ -689,6 +825,7 @@ class GuildSession:
             memory=self._conversation_memory,
             on_status_change=self._on_live_status_change,
             on_busy=self._on_live_busy,
+            on_health=self._on_live_health,
         )
         self._live_runtime = rt
         if not self._start_live_capture_locked():
@@ -715,7 +852,10 @@ class GuildSession:
         rt.hangup("user_hangup")
         await rt.wait_idle()
         if rt.state is LiveWindowState.STANDBY:
-            await ctx.send("Live conversation window ended. Still listening in standby.")
+            await ctx.send(
+                f"Live call ended. Still listening; say '{wake_word_name()}' or add "
+                f"{Config.REACTION_TRIGGER_PTT} to start another."
+            )
         else:
             await ctx.send("Closing the Live conversation window...")
 
@@ -742,14 +882,21 @@ class GuildSession:
             self._stop_response_playback()
 
     def _revoke_sync(
-        self, user_id: int | None = None, *, all_turns: bool = False
+        self,
+        user_id: int | None = None,
+        *,
+        all_turns: bool = False,
+        wake_only: bool = False,
     ) -> set[int]:
         """Fence grants and responses before waiting behind any session action."""
         if user_id is None:
             users = self.bot_state.get_consented_user_ids()
             self._pending_grants.clear()
             self.bot_state.revoke_all_consent_sync()
-            self._consent_registry.revoke_all_sync()
+            if wake_only:
+                self._consent_registry.revoke_all_grants_sync()
+            else:
+                self._consent_registry.revoke_all_sync()
         else:
             users = {user_id}
             self._pending_grants.pop(user_id, None)
@@ -822,7 +969,11 @@ class GuildSession:
     async def handle_reactions_cleared(self, kind: str | None) -> None:
         if self._closed or self._control_lost:
             return
-        users = self._revoke_sync() if kind in (None, "consent") else set()
+        users = (
+            self._revoke_sync(wake_only=(kind == "consent"))
+            if kind in (None, "consent")
+            else set()
+        )
         async with self._action_lock:
             if self._closed or self._control_lost:
                 return
@@ -860,6 +1011,25 @@ class GuildSession:
             )
         return True
 
+    async def _fail_closed_after_uncertain_reset(self) -> bool:
+        revoked = self._revoke_sync()
+        async with self._action_lock:
+            if self._closed or self._control_lost:
+                return False
+            for uid in revoked:
+                await self._abort_wake_recording_locked(uid)
+            if revoked:
+                self.ui_manager.schedule_update()
+        for uid in revoked:
+            await self._evict_detector(uid)
+        if revoked:
+            await self.send_notice(
+                "Connection to Discord was briefly interrupted. "
+                f"Re-add {Config.REACTION_GRANT_CONSENT} if you want wake-word listening, "
+                f"and if {Config.REACTION_TRIGGER_PTT} is still highlighted, remove and re-add it."
+            )
+        return True
+
     async def reconcile_after_gateway_reset(self) -> bool:
         """Re-fetch status message and reconcile consent/PTT after Gateway READY/RESUME.
 
@@ -884,22 +1054,7 @@ class GuildSession:
                 "failing closed on wake-word consent.",
                 self.guild.id,
             )
-            revoked = self._revoke_sync()
-            async with self._action_lock:
-                if self._closed or self._control_lost:
-                    return False
-                for uid in revoked:
-                    await self._abort_wake_recording_locked(uid)
-                if revoked:
-                    self.ui_manager.schedule_update()
-            for uid in revoked:
-                await self._evict_detector(uid)
-            if revoked:
-                await self.send_notice(
-                    "Connection to Discord was briefly interrupted. "
-                    f"Please re-add {Config.REACTION_GRANT_CONSENT} if you want wake-word listening."
-                )
-            return True
+            return await self._fail_closed_after_uncertain_reset()
 
         if message is None:
             return True
@@ -907,14 +1062,22 @@ class GuildSession:
         bot_user_id = getattr(getattr(self.bot, "user", None), "id", None)
         live_consent: set[int] = set()
         live_ptt: set[int] = set()
-        for reaction in getattr(message, "reactions", ()):
-            emoji = str(reaction.emoji)
-            if emoji not in (Config.REACTION_GRANT_CONSENT, Config.REACTION_TRIGGER_PTT):
-                continue
-            target = live_consent if emoji == Config.REACTION_GRANT_CONSENT else live_ptt
-            async for user in reaction.users():
-                if bot_user_id is None or user.id != bot_user_id:
-                    target.add(user.id)
+        try:
+            for reaction in getattr(message, "reactions", ()):
+                kind = InteractionHandler._kind(reaction.emoji)
+                if kind is None:
+                    continue
+                target = live_consent if kind == "consent" else live_ptt
+                async for user in reaction.users():
+                    if bot_user_id is None or user.id != bot_user_id:
+                        target.add(user.id)
+        except Exception:
+            logger.warning(
+                "Could not enumerate status reactions during gateway reconcile in guild %s; "
+                "failing closed.",
+                self.guild.id,
+            )
+            return await self._fail_closed_after_uncertain_reset()
 
         revoked = self.bot_state.get_consented_user_ids() - live_consent
         for uid in revoked:
@@ -1118,7 +1281,18 @@ class GuildSession:
                     "display_name",
                     f"User {user_id}",
                 )
-                rt.on_ptt_added(user_id, user_name=name)
+                admission = rt.on_ptt_added(user_id, user_name=name)
+                if (
+                    admission == "already_owner"
+                    and rt.status.consent_source == "wake_word"
+                ):
+                    self._throttled_notice(
+                        ("wake_ptt", user_id),
+                        f"{SessionUIManager._escape(str(name))}: this call was started with the wake word, "
+                        f"so {Config.REACTION_TRIGGER_PTT} won't end it. "
+                        f"Use `{Config.COMMAND_PREFIX}hangup` when you're done.",
+                        60.0,
+                    )
             else:
                 rt.on_ptt_removed(user_id)
                 self._consent_registry.revoke_ptt_permit_sync(user_id)
@@ -1184,6 +1358,7 @@ class GuildSession:
             return
         # Latest turn wins: anything still converting/uploading is superseded.
         self._abort_turns_locked(lambda _sub: True)
+        self._clear_turn_phase()
         self._last_sent_turn = None
         self._active_grant_token = grant_token
         await self.bot_state.start_recording(
@@ -1265,9 +1440,13 @@ class GuildSession:
         submission = self._freeze_submission() if send_audio else None
         if self._audio_sink:
             if send_audio:
+                method = state.recording_method
+                uid = state.authority_user_id
                 audio = self._audio_sink.stop_and_get_audio(expected_session_id)
                 if audio:
                     self._handle_finished_recording(audio, submission)
+                elif method == RecordingMethod.PushToTalk:
+                    self._throttled_notice(("empty_ptt", uid), _EMPTY_PTT_TEXT, 30.0)
             else:
                 self._audio_sink.abort_recording(expected_session_id)
         self._active_grant_token = None
@@ -1300,6 +1479,7 @@ class GuildSession:
                 or self.bot_state.current_session_id != session_id
             ):
                 return
+            method = self.bot_state.recording_method
             logger.warning(
                 f"Recording in guild {self.guild.id} reached the "
                 f"{Config.MAX_RECORDING_SECONDS:g}s limit; sending what was captured."
@@ -1307,6 +1487,14 @@ class GuildSession:
             await self._finish_recording_locked(
                 session_id, send_audio=True, target_state=BotStateEnum.STANDBY
             )
+            limit_s = int(Config.MAX_RECORDING_SECONDS)
+            if method == RecordingMethod.PushToTalk:
+                self._spawn_notice(
+                    f"Recording hit the {limit_s}s limit and was sent. "
+                    f"Remove and re-add {Config.REACTION_TRIGGER_PTT} to record again."
+                )
+            else:
+                self._spawn_notice(f"Recording hit the {limit_s}s limit and was sent.")
 
     async def handle_member_voice_update(
         self,
@@ -1396,6 +1584,58 @@ class GuildSession:
             if cancel_uploads or session_id not in self._uploading_sessions:
                 task.cancel()
 
+    def _set_turn_phase(self, sid: int, phase: str) -> None:
+        self._turn_phase_sid = sid
+        self.ui_manager.turn_phase = phase
+        self.ui_manager.schedule_update()
+
+    def _clear_turn_phase(self, sid: int | None = None) -> None:
+        if sid is not None and sid != self._turn_phase_sid:
+            return
+        self._turn_phase_sid = None
+        if self.ui_manager.turn_phase is not None:
+            self.ui_manager.turn_phase = None
+            self.ui_manager.schedule_update()
+        task = self._turn_phase_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+            self._turn_phase_task = None
+
+    async def _watch_first_audio(self, sid: int) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + Config.TURN_REPLY_WAIT_S
+        try:
+            while self._turn_phase_sid == sid and not self._closed:
+                try:
+                    playing = bool(self.voice_connection.is_playing())
+                except Exception:
+                    playing = False
+                if playing or loop.time() >= deadline:
+                    break
+                await asyncio.sleep(0.25)
+        finally:
+            if self._turn_phase_sid == sid:
+                self._clear_turn_phase(sid)
+            if self._turn_phase_task is asyncio.current_task():
+                self._turn_phase_task = None
+
+    def _on_turn_error(self, code: str) -> None:
+        if self._closed or self._control_lost or self.ai_coordinator.is_live_mode:
+            return
+        safe_code = code if isinstance(code, str) and _SAFE_CODE.fullmatch(code) else "error"
+        self._clear_turn_phase()
+        if safe_code == "insufficient_quota":
+            detail = "the OpenAI account is out of quota"
+        elif safe_code == "rate_limit_exceeded":
+            detail = "the provider is rate-limiting requests; wait a moment"
+        else:
+            detail = f"the AI returned an error (`{safe_code}`)"
+        self._throttled_notice(
+            ("turn_error", safe_code),
+            f"I couldn't get a reply: {detail}. Please try again.",
+            15.0,
+        )
+
     def _handle_finished_recording(
         self, audio_data: bytes, submission: TurnSubmission | None = None
     ) -> None:
@@ -1409,6 +1649,7 @@ class GuildSession:
             return
         if submission is None:
             submission = self._freeze_submission()
+        self._set_turn_phase(submission.session_id, "sending")
         logger.info(f"Creating audio processing task for {len(audio_data)} bytes.")
         task = asyncio.create_task(
             self._process_manual_audio_task(audio_data, submission)
@@ -1457,6 +1698,7 @@ class GuildSession:
                 return
             if self._too_short_for_provider(sub, processed_audio):
                 logger.info("Turn %s too short; dropped locally.", sub.session_id)
+                self._clear_turn_phase(sub.session_id)
                 await self.send_notice("That was too short to send. Please try again.")
                 return
             self._uploading_sessions.add(sub.session_id)
@@ -1474,11 +1716,20 @@ class GuildSession:
 
         async with self._action_lock:
             if self._turn_aborted(sub):
+                self._clear_turn_phase(sub.session_id)
                 if result is TurnSendResult.SENT:
                     self._suppress_submission(sub)
                 return
             if result is TurnSendResult.SENT:
                 self._last_sent_turn = sub
+                self._set_turn_phase(sub.session_id, "thinking")
+                if self._turn_phase_task is not None and not self._turn_phase_task.done():
+                    self._turn_phase_task.cancel()
+                self._turn_phase_task = asyncio.create_task(
+                    self._watch_first_audio(sub.session_id)
+                )
+            else:
+                self._clear_turn_phase(sub.session_id)
             await self._reconcile_locked()
         if result is TurnSendResult.FAILED:
             await self.send_notice(
@@ -1487,8 +1738,8 @@ class GuildSession:
 
     @staticmethod
     def _too_short_for_provider(sub: TurnSubmission, audio: bytes) -> bool:
-        """OpenAI rejects commits under ~100 ms; drop those before any write."""
-        if sub.provider_name != "openai" or sub.processing_format is None:
+        """Turn providers reject or mis-handle sub-100 ms activities; drop locally."""
+        if sub.provider_name not in ("openai", "gemini") or sub.processing_format is None:
             return False
         sample_rate, channels = sub.processing_format
         min_ms = Config.MIN_OPENAI_TURN_DURATION_MS
@@ -1543,6 +1794,37 @@ class GuildSession:
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
 
+    @staticmethod
+    def _missing_permissions(
+        ctx: commands.Context, voice_channel: object
+    ) -> tuple[list[str], list[str]]:
+        """Check text & voice permissions; only flags explicit False booleans."""
+        me = getattr(getattr(ctx, "guild", None), "me", None)
+        if me is None:
+            return [], []
+        missing_text: list[str] = []
+        missing_voice: list[str] = []
+        try:
+            text_perms_fn = getattr(ctx.channel, "permissions_for", None)
+            if callable(text_perms_fn):
+                perms = text_perms_fn(me)
+                for attr, label in (
+                    ("send_messages", "Send Messages"),
+                    ("add_reactions", "Add Reactions"),
+                    ("read_message_history", "Read Message History"),
+                ):
+                    if getattr(perms, attr, True) is False:
+                        missing_text.append(label)
+            voice_perms_fn = getattr(voice_channel, "permissions_for", None)
+            if callable(voice_perms_fn):
+                vperms = voice_perms_fn(me)
+                for attr, label in (("connect", "Connect"), ("speak", "Speak")):
+                    if getattr(vperms, attr, True) is False:
+                        missing_voice.append(label)
+        except Exception:
+            return [], []
+        return missing_text, missing_voice
+
     async def initialize_session(self, ctx: commands.Context) -> bool:
         """
         Handles the full connection logic when a user issues a connect command.
@@ -1554,6 +1836,18 @@ class GuildSession:
         voice_channel = getattr(ctx.author.voice, "channel", None)
         if voice_channel is None:
             await ctx.send("You are not connected to a voice channel.")
+            return False
+
+        missing_text, missing_voice = self._missing_permissions(ctx, voice_channel)
+        if missing_text or missing_voice:
+            parts = []
+            if missing_text:
+                parts.append(f"{', '.join(missing_text)} (in this text channel)")
+            if missing_voice:
+                parts.append(f"{', '.join(missing_voice)} (in the voice channel)")
+            await self._safe_ctx_send(
+                ctx, f"I'm missing required permissions: {'; '.join(parts)}."
+            )
             return False
 
         if not await self.ai_coordinator.ensure_connected(
@@ -1581,18 +1875,29 @@ class GuildSession:
             self._consent_registry.advance_disclosure_epoch(version)
 
         self._prewarm_cue()
-        if not await self.ui_manager.create(ctx.channel):
-            return False
-
         if self.ai_coordinator.is_live_mode:
             provider = self.ai_coordinator.active_ai_service_manager
             if self._closed or not await self._start_live_mode_locked(provider):  # type: ignore[arg-type]
                 await ctx.send("Failed to start Live listening in the voice channel.")
                 return False
+            await asyncio.gather(
+                *(
+                    self._ensure_detector(uid)
+                    for uid in self.bot_state.get_consented_user_ids()
+                )
+            )
         elif self._closed or not await self._initialize_sink():
             await ctx.send("Failed to start listening in the voice channel.")
             return False
         await self.bot_state.set_state(BotStateEnum.STANDBY)
+
+        if not await self.ui_manager.create(ctx.channel):
+            await self._safe_ctx_send(
+                ctx,
+                "I couldn't set up the control message here. "
+                "I need Send Messages, Add Reactions and Read Message History in this channel.",
+            )
+            return False
 
         await self.start_background_tasks()
         logger.info(
@@ -1656,50 +1961,51 @@ class GuildSession:
                     BotStateEnum.LIVE_CLOSING,
                 ):
                     cancel_reason = "a recording or Live window started while connecting"
-                    return
-                if not self.voice_ok or not self.voice_connection.is_connected():
+                elif not self.voice_ok or not self.voice_connection.is_connected():
                     cancel_reason = "the voice connection dropped"
-                    return
-                if not is_live_provider(candidate) and not candidate.is_connected():
+                elif not is_live_provider(candidate) and not candidate.is_connected():
                     cancel_reason = "the new provider connection closed before activation"
-                    return
-                if epochs != (self.provider_epoch, self.voice_epoch):
+                elif epochs != (self.provider_epoch, self.voice_epoch):
                     cancel_reason = "the session changed while connecting"
-                    return
-                was_live = self._live_runtime is not None
-                had_capture = was_live or self._audio_sink is not None
-                vendor_changed = (
-                    is_live_provider(coord.active_ai_service_manager)
-                    and is_live_provider(candidate)
-                    and self.bot_state.active_ai_provider_name != provider_name
-                )
-                disclosure_changed = (
-                    new_version != self._consent_registry.disclosure_version
-                    or vendor_changed
-                )
-                self.provider_epoch += 1
-                self._abort_turns_locked(lambda _: True)
-                self._last_sent_turn = None
-                if disclosure_changed:
-                    self._revoke_sync(all_turns=True)
-                    self._conversation_memory.clear_guild(self.guild.id)
-                    self._consent_registry.advance_disclosure_epoch(new_version)
-                    old_status_msg, rebuild_channel = (
-                        self.ui_manager.detach_for_disclosure(new_version)
+                else:
+                    was_live = self._live_runtime is not None
+                    had_capture = was_live or self._audio_sink is not None
+                    vendor_changed = (
+                        is_live_provider(coord.active_ai_service_manager)
+                        and is_live_provider(candidate)
+                        and self.bot_state.active_ai_provider_name != provider_name
                     )
-                dispose = await coord.promote_candidate_provider(
-                    provider_name, candidate
-                )
-                self.ai_ok = True
-                promoted = True
-                self._switching_provider = True
-                await self._reconcile_locked()
+                    disclosure_changed = (
+                        new_version != self._consent_registry.disclosure_version
+                        or vendor_changed
+                    )
+                    self.provider_epoch += 1
+                    self._abort_turns_locked(lambda _: True)
+                    self._clear_turn_phase()
+                    self._last_sent_turn = None
+                    if disclosure_changed:
+                        self._revoke_sync(all_turns=True)
+                        self._conversation_memory.clear_guild(self.guild.id)
+                        self._consent_registry.advance_disclosure_epoch(new_version)
+                        old_status_msg, rebuild_channel = (
+                            self.ui_manager.detach_for_disclosure(new_version)
+                        )
+                    dispose = await coord.promote_candidate_provider(
+                        provider_name, candidate
+                    )
+                    self.ai_ok = True
+                    promoted = True
+                    self._switching_provider = True
+                    await self._reconcile_locked()
         finally:
             if dispose is not None:
                 await coord._teardown_manager(dispose)
         if not promoted:
             if cancel_reason is not None and not self._closed:
-                await ctx.send(f"Provider switch cancelled: {cancel_reason}.")
+                await ctx.send(
+                    f"Provider switch cancelled: {cancel_reason}. "
+                    f"Try `{Config.COMMAND_PREFIX}set {provider_name}` again."
+                )
             return
         capture_ok = True
         rebuild_ok = True
@@ -1740,4 +2046,13 @@ class GuildSession:
                 f"Try `{Config.COMMAND_PREFIX}disconnect` and `{Config.COMMAND_PREFIX}connect`."
             )
             return
-        await ctx.send(f"AI provider switched to '{provider_name.upper()}'.")
+        if disclosure_changed:
+            url = self.ui_manager.status_jump_url()
+            where = f": {url}" if url else "."
+            await ctx.send(
+                f"Switched to '{provider_name.upper()}'. Privacy terms changed, so wake-word "
+                f"consent and conversation history were reset; re-add {Config.REACTION_GRANT_CONSENT} "
+                f"on the new status message{where}"
+            )
+        else:
+            await ctx.send(f"AI provider switched to '{provider_name.upper()}'.")

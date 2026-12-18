@@ -9,12 +9,18 @@ from typing import Optional
 
 import discord
 
-from src.bot.session.live_window import LiveWindowStatus
+from src.bot.session.live_window import LiveWindowState, LiveWindowStatus
 from src.config.config import Config
 from src.bot.state import BotState, BotStateEnum, StateEvent
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+def wake_word_name() -> str:
+    """Derive display name of the configured wake word from its model filename."""
+    model_filename = os.path.basename(Config.WAKE_WORD_MODEL_PATH)
+    return model_filename.split("_")[0].capitalize()
 
 
 class SessionUIManager:
@@ -23,6 +29,7 @@ class SessionUIManager:
     disclosure_version: str = "turn.v1"
     message_epoch: int = 0
     live_status: Optional[LiveWindowStatus] = None
+    turn_phase: Optional[str] = None
 
     def __init__(self, guild: discord.Guild, bot_state: BotState):
         self.guild = guild
@@ -32,6 +39,7 @@ class SessionUIManager:
         self.disclosure_version: str = "turn.v1"
         self.message_epoch: int = 0
         self.live_status: Optional[LiveWindowStatus] = None
+        self.turn_phase: Optional[str] = None
         self._dirty = asyncio.Event()
         self.on_control_lost: Callable[[], None] | None = None
         self.channel_id: int | None = None
@@ -63,13 +71,42 @@ class SessionUIManager:
             names.append(name)
         return ", ".join(names)
 
+    @staticmethod
+    def _close_phrase(reason: Optional[str], opened: bool) -> str:
+        if reason == "idle":
+            return f"ended after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s of silence"
+        if reason == "user_hangup":
+            return f"was ended with {Config.COMMAND_PREFIX}hangup"
+        if reason == "handoff":
+            return "was handed to another user"
+        if reason in ("expired", "window_cap"):
+            return "hit the session time limit"
+        if reason == "voice_lost":
+            return "ended when the voice connection dropped"
+        if reason == "error":
+            return "ended on a connection error" if opened else "couldn't connect"
+        if reason == "open_cancelled":
+            return "couldn't connect (timed out)"
+        if reason == "content":
+            return "was ended by the provider"
+        if reason == "consent_revoked":
+            return "ended because consent was withdrawn"
+        return "ended"
+
     def _get_status_content(self) -> str:
         """Generates the UI content for the current session status."""
         state = self.bot_state.current_state
         state_info = "Initializing..."
+        wake_word = wake_word_name()
+        ls = self.live_status
 
         if state == BotStateEnum.STANDBY:
-            state_info = "Listening for wake word or Push-to-Talk..."
+            if self.turn_phase == "sending":
+                state_info = "⏳ Sending your question..."
+            elif self.turn_phase == "thinking":
+                state_info = f"⏳ Thinking... ({Config.REACTION_TRIGGER_PTT} interrupts)"
+            else:
+                state_info = "Listening for wake word or Push-to-Talk..."
         elif state == BotStateEnum.RECORDING:
             auth_user = self.bot_state.get_authority_user_name()
             # Inside a code span: markdown cannot render, only a backtick escapes it.
@@ -77,27 +114,32 @@ class SessionUIManager:
             state_info = f"🔴 Recording {name}..."[:100]
         elif state == BotStateEnum.LIVE_OPENING:
             auth_user = self.bot_state.get_authority_user_name()
-            name = str(auth_user or self.bot_state.authority_user_id).replace("`", "ʼ")
-            state_info = f"🟡 Opening Live window for {name}..."[:100]
+            name = str(auth_user or self.bot_state.authority_user_id).replace("`", "ʼ")[:32]
+            src = ls.consent_source if ls is not None else None
+            trigger = wake_word if src == "wake_word" else Config.REACTION_TRIGGER_PTT
+            state_info = f"🟡 Opening Live call ({trigger}) for {name}..."[:100]
         elif state == BotStateEnum.LIVE_ACTIVE:
             auth_user = self.bot_state.get_authority_user_name()
-            name = str(auth_user or self.bot_state.authority_user_id).replace("`", "ʼ")
+            name = str(auth_user or self.bot_state.authority_user_id).replace("`", "ʼ")[:32]
+            src = ls.consent_source if ls is not None else None
+            trigger = wake_word if src == "wake_word" else Config.REACTION_TRIGGER_PTT
+            end_hint = (
+                f"{Config.COMMAND_PREFIX}hangup to end"
+                if src == "wake_word"
+                else f"remove {Config.REACTION_TRIGGER_PTT} or {Config.COMMAND_PREFIX}hangup"
+            )
             extra = ""
-            if self.live_status is not None:
+            if ls is not None:
                 parts = []
-                if self.live_status.usage_seconds is not None:
-                    parts.append(f"{int(self.live_status.usage_seconds)}s")
-                if self.live_status.pending_delegations:
+                if ls.usage_seconds is not None:
+                    parts.append(f"{int(ls.usage_seconds)}s")
+                if ls.pending_delegations:
                     parts.append("searching...")
                 if parts:
                     extra = f" ({', '.join(parts)})"
-            state_info = f"🟢 Live with {name}{extra}"[:100]
+            state_info = f"🟢 Live ({trigger}) with {name}{extra} · {end_hint}"[:100]
         elif state == BotStateEnum.LIVE_CLOSING:
             state_info = "🟠 Closing Live window..."
-
-        # Dynamically get the wake word from the model filename
-        model_filename = os.path.basename(Config.WAKE_WORD_MODEL_PATH)
-        wake_word = model_filename.split("_")[0].capitalize()
 
         provider_label = (
             "Google Gemini"
@@ -129,10 +171,32 @@ class SessionUIManager:
             )
 
         stale_ptt_line = ""
-        if self.live_status is not None and self.live_status.stale_ptt_hint:
-            stale_ptt_line = (
-                f"- **Tip**: Window closed after idle; remove and re-add {Config.REACTION_TRIGGER_PTT} to start a new one.\n"
-            )
+        last_call_line = ""
+        if (
+            state == BotStateEnum.STANDBY
+            and ls is not None
+            and ls.state is LiveWindowState.STANDBY
+        ):
+            phrase = self._close_phrase(ls.last_close_reason, ls.last_close_opened)
+            if ls.stale_ptt_hint:
+                who = "Your"
+                if ls.stale_ptt_user_id is not None:
+                    member = self.guild.get_member(ls.stale_ptt_user_id)
+                    if member is not None:
+                        who = f"{self._escape(member.display_name)}'s"
+                stale_ptt_line = (
+                    f"- **Tip**: {who} last call {phrase}; "
+                    f"remove and re-add {Config.REACTION_TRIGGER_PTT} to start a new one.\n"
+                )
+            elif ls.last_close_reason in {
+                "error",
+                "open_cancelled",
+                "expired",
+                "window_cap",
+                "voice_lost",
+                "content",
+            }:
+                last_call_line = f"- **Last call**: {phrase}.\n"
 
         is_live_disclosure = self.disclosure_version in ("live.v1", "live_stored.v1")
         if is_live_disclosure:
@@ -159,6 +223,7 @@ class SessionUIManager:
             f"- **Give Consent**: React with {Config.REACTION_GRANT_CONSENT} to grant/revoke consent.\n"
             f"{disclosure_lines}"
             f"{stale_ptt_line}"
+            f"{last_call_line}"
             f"---\n"
             f"### Status\n"
             f"- **State**: `{state_info}`\n"
@@ -168,12 +233,16 @@ class SessionUIManager:
     def get_message_content(self) -> str:
         """Generate the standby message content based on the current state."""
         if self.bot_state.current_state == BotStateEnum.CONNECTION_ERROR:
+            current = self.bot_state.active_ai_provider_name
             return (
-                f"**⚠️ Voice Chat Session - CONNECTION ERROR **\n\n"
+                f"**⚠️ Voice Chat Session: connection problem**\n\n"
                 f"---\n"
                 f"- **State**: `{self.bot_state.current_state.value}`\n"
-                f"- **Details**: The bot has encountered a connection issue.\n"
-                f"- **Action**: Try `{Config.COMMAND_PREFIX}disconnect` and then `{Config.COMMAND_PREFIX}connect` again."
+                f"- **Details**: Lost the connection to the AI provider or to voice. Reconnecting automatically...\n"
+                f"- **If it doesn't recover**: Use `{Config.COMMAND_PREFIX}set {current}` to reconnect the AI, "
+                f"or `{Config.COMMAND_PREFIX}disconnect` then `{Config.COMMAND_PREFIX}connect`.\n"
+                f"---\n"
+                f"### 🤖 AI Provider: `{current.upper()}`"
             )
 
         status_content = self._get_status_content()
@@ -279,6 +348,11 @@ class SessionUIManager:
     def get_message_id(self) -> Optional[int]:
         """Returns the ID of the standby message, if it exists."""
         return self.standby_message.id if self.standby_message else None
+
+    def status_jump_url(self) -> Optional[str]:
+        """Returns the Discord jump_url for the standby message when available."""
+        url = getattr(self.standby_message, "jump_url", None)
+        return url if isinstance(url, str) and url else None
 
     def forget_message(self) -> None:
         """Drops the reference to a status message that was deleted externally."""

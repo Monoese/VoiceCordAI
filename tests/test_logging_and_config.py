@@ -1,5 +1,6 @@
 """Offline checks for explicit logging setup and environment validation."""
 
+import asyncio
 import logging
 import os
 import shutil
@@ -10,8 +11,11 @@ from textwrap import dedent
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from discord.ext import commands
 
 import main
+from src.bot.session.ai_service_coordinator import AIServiceCoordinator
+from src.bot.state import BotState
 from src.config import config as config_module
 from src.config.config import (
     Config,
@@ -19,7 +23,7 @@ from src.config.config import (
     parse_positive_float_env,
     samples_for_ms,
 )
-from src.exceptions import ConfigurationError
+from src.exceptions import AIAuthenticationError, ConfigurationError
 from src.utils import logger
 
 
@@ -254,12 +258,192 @@ async def test_main_configures_logging_before_startup(monkeypatch, caplog):
     bot.__aenter__.side_effect = configure.assert_called_once_with
     monkeypatch.setattr(main, "configure_logging", configure)
     monkeypatch.setattr(main, "bot", bot)
+    monkeypatch.setattr(main, "check_configured_models", AsyncMock())
     with caplog.at_level(logging.INFO):
         await main.main()
     configure.assert_called_once_with()
     bot.add_cog.assert_awaited_once()
     bot.start.assert_awaited_once_with(Config.DISCORD_TOKEN)
     assert "AI service factories registered" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_main_catalog_lifetime_and_voice_preflight(monkeypatch, enabled):
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def catalog():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async def start(_token):
+        if enabled:
+            await asyncio.wait_for(started.wait(), 1)
+
+    bot = AsyncMock()
+    bot.start.side_effect = start
+    monkeypatch.setattr(main, "bot", bot)
+    monkeypatch.setattr(main, "configure_logging", Mock())
+    monkeypatch.setattr(main, "verify_dave_receive_environment", Mock(side_effect=RuntimeError()))
+    monkeypatch.setattr(main, "verify_opus_available", Mock(side_effect=RuntimeError()))
+    monkeypatch.setattr(Config, "CHECK_LATEST_MODELS", enabled)
+    check = AsyncMock(side_effect=catalog)
+    monkeypatch.setattr(main, "check_configured_models", check)
+    await asyncio.wait_for(main.main(), 2)
+    assert check.call_count == int(enabled)
+    assert stopped.is_set() is enabled
+    main.verify_opus_available.assert_called_once()
+    assert bot.add_cog.await_args.args[0].voice_preflight_error == "DAVE"
+
+
+def test_wake_caps_and_model_path_read_from_env():
+    run_python(
+        """
+        from src.config.config import Config
+        assert Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD == 3
+        assert Config.MAX_WAKE_WORD_DETECTORS_GLOBAL == 4
+        assert Config.WAKE_WORD_MODEL_PATH.is_absolute()
+        assert Config.WAKE_WORD_MODEL_PATH == Config.BASE_DIR / "assets/wakeword_models/alexa_v0.1.onnx"
+        """,
+        Config.BASE_DIR,
+        MAX_WAKE_WORD_DETECTORS_PER_GUILD="3",
+        MAX_WAKE_WORD_DETECTORS_GLOBAL="4",
+        WAKE_WORD_MODEL_PATH="assets/wakeword_models/alexa_v0.1.onnx",
+    )
+    run_python(
+        """
+        from src.config.config import Config
+        assert Config.WAKE_WORD_MODEL_PATH == Config.BASE_DIR / "custom.onnx"
+        """,
+        Config.BASE_DIR,
+        WAKE_WORD_MODEL_PATH="custom.onnx",
+    )
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("MAX_WAKE_WORD_DETECTORS_PER_GUILD", "0"),
+        ("MAX_WAKE_WORD_DETECTORS_GLOBAL", "1001"),
+        ("LIVE_SPEECH_EAGERNESS", "fast"),
+        ("LIVE_START_TIMEOUT_S", "15.1"),
+    ],
+)
+def test_invalid_live_and_wake_settings(name, value):
+    run_python(
+        f"""
+        from src.exceptions import ConfigurationError
+        try:
+            from src.config.config import Config
+        except ConfigurationError as exc:
+            assert "{name}" in str(exc)
+        else:
+            raise AssertionError("Expected ConfigurationError")
+        """,
+        Config.BASE_DIR,
+        **{name: value},
+    )
+
+
+def test_system_instruction_default_and_override():
+    check_services = """
+        from src.config.config import Config
+        from src.ai_services.providers.openai_live.config import get_openai_live_service_config
+        from src.ai_services.providers.gemini_live.config import get_gemini_live_service_config
+        for config in (get_openai_live_service_config(), get_gemini_live_service_config()):
+            assert config["instructions"] == Config.SYSTEM_INSTRUCTION
+            assert config["start_timeout_s"] == Config.LIVE_START_TIMEOUT_S
+        assert get_openai_live_service_config()["speech_eagerness"] == Config.LIVE_SPEECH_EAGERNESS
+    """
+    run_python(
+        check_services + """
+        assert "Discord voice" in Config.SYSTEM_INSTRUCTION
+        assert Config.LIVE_READY_CUE and Config.CHECK_LATEST_MODELS
+        assert Config.LIVE_START_TIMEOUT_S == 5
+        assert Config.LIVE_SPEECH_EAGERNESS == ""
+        """,
+        Config.BASE_DIR,
+    )
+    run_python(
+        check_services + """
+        assert Config.SYSTEM_INSTRUCTION == ""
+        assert not Config.LIVE_READY_CUE and not Config.CHECK_LATEST_MODELS
+        assert Config.LIVE_START_TIMEOUT_S == 7.5
+        assert Config.LIVE_SPEECH_EAGERNESS == "high"
+        """,
+        Config.BASE_DIR,
+        SYSTEM_INSTRUCTION="",
+        LIVE_START_TIMEOUT_S="7.5",
+        LIVE_SPEECH_EAGERNESS=" HIGH ",
+        CHECK_LATEST_MODELS="0",
+        LIVE_READY_CUE="0",
+    )
+
+
+def test_startup_warnings_for_missing_default_key(monkeypatch):
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
+    monkeypatch.setattr(Config, "OPENAI_API_KEY", None)
+    monkeypatch.setattr(Config, "GEMINI_API_KEY", "x")
+    monkeypatch.setattr(Config, "LIVE_START_TIMEOUT_S", 5)
+    monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 5000)
+    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
+    warning, = Config.startup_warnings()
+    assert "OPENAI_API_KEY" in warning and "gemini, gemini-live" in warning
+    assert "x" not in warning
+    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", True)
+    assert "LIVE_PREROLL_MAX_MS" in Config.startup_warnings()[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [True, False])
+async def test_coordinator_config_error_names_env_var_without_secret(monkeypatch, caplog, initial):
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
+    monkeypatch.setattr(Config, "OPENAI_API_KEY", None)
+    monkeypatch.setattr(Config, "GEMINI_API_KEY", "secret-gem")
+    factory = Mock(side_effect=AIAuthenticationError("API key is missing."))
+    coordinator = AIServiceCoordinator(BotState(), Mock(), {"openai": (factory, {})}, 1)
+    ctx = AsyncMock()
+    if initial:
+        assert not await coordinator.ensure_connected(ctx, AsyncMock(), AsyncMock())
+    else:
+        assert not await coordinator.switch_provider("openai", ctx, True, AsyncMock(), AsyncMock())
+    text = ctx.send.await_args.args[0]
+    assert "OPENAI_API_KEY" in text and "ref" in text
+    assert ("AI_SERVICE_PROVIDER=gemini" if initial else "set gemini") in text
+    assert "secret-gem" not in text + caplog.text
+    assert "AIAuthenticationError" in caplog.text
+
+
+def test_turn_error_listener_only_forwards_active_manager():
+    coordinator = AIServiceCoordinator(BotState(), Mock(), {}, 1)
+    manager = Mock()
+    coordinator._guard_callbacks(manager, AsyncMock(), AsyncMock())
+    listener = manager.set_turn_error_listener.call_args.args[0]
+    coordinator.on_turn_error = Mock()
+    listener("candidate")
+    coordinator.active_ai_service_manager = manager
+    listener("active")
+    coordinator.active_ai_service_manager = Mock()
+    listener("stale")
+    coordinator.on_turn_error.assert_called_once_with("active")
+
+
+@pytest.mark.asyncio
+async def test_main_on_command_error_ignores_command_not_found(caplog):
+    ctx = Mock(command=None)
+    ctx.cog.has_error_handler.return_value = True
+    with caplog.at_level(logging.DEBUG, logger=main.__name__):
+        await main.on_command_error(ctx, commands.CommandNotFound("x"))
+        assert all(record.levelno < logging.ERROR for record in caplog.records)
+        caplog.clear()
+        await main.on_command_error(ctx, commands.CommandError("handled"))
+        assert not caplog.records
+        ctx.cog = None
+        await main.on_command_error(ctx, commands.CommandError("unhandled"))
+        assert [record.levelno for record in caplog.records] == [logging.ERROR]
 
 
 def test_sub_debug_third_party_records_are_filtered(log_file, monkeypatch, capsys):

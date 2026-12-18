@@ -42,6 +42,7 @@ class VoiceCog(commands.Cog):
         self,
         bot: commands.Bot,
         ai_service_factories: Dict[str, tuple],
+        voice_preflight_error: str | None = None,
     ):
         """
         Initializes the VoiceCog.
@@ -49,9 +50,11 @@ class VoiceCog(commands.Cog):
         Args:
             bot: The Discord bot instance.
             ai_service_factories: A dictionary of factories for creating AI service managers.
+            voice_preflight_error: The voice component that failed its startup check.
         """
         self.bot = bot
         self.ai_service_factories = ai_service_factories
+        self.voice_preflight_error = voice_preflight_error
         self._sessions: Dict[int, GuildSession] = {}
         self._session_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._empty_channel_timers: Dict[int, asyncio.Task] = {}
@@ -199,6 +202,13 @@ class VoiceCog(commands.Cog):
         Args:
             ctx: The command context.
         """
+        if self.voice_preflight_error:
+            await ctx.send(
+                f"Voice is unavailable: the {self.voice_preflight_error} startup check failed "
+                "(see the bot log). Install libopus (macOS: `brew install opus ffmpeg`), "
+                "run `uv sync --frozen`, then restart the bot."
+            )
+            return
         prefix = Config.COMMAND_PREFIX
         async with self._session_locks[ctx.guild.id]:
             if ctx.guild.id in self._sessions:
@@ -315,6 +325,17 @@ class VoiceCog(commands.Cog):
             del self._disconnect_timers[guild.id]
             if self._sessions.get(guild.id) is not session:
                 return
+            try:
+                await session.send_notice(
+                    "I lost my voice connection and couldn't rejoin within "
+                    f"{Config.EMPTY_CHANNEL_TIMEOUT_SECONDS:g} s, so the session ended. "
+                    f"Use `{Config.COMMAND_PREFIX}connect` to start again."
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Could not post voice disconnect notice for guild %s (%s).",
+                    guild.id, type(exc).__name__,
+                )
             await self._end_session(guild.id, session, "voice connection not restored")
 
     @commands.Cog.listener()

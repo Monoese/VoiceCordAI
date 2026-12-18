@@ -23,9 +23,11 @@ from src.ai_services.interface import (
 from src.audio.contracts import OutputPort
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
+from src.exceptions import AIAuthenticationError, AIModelError, ConfigurationError
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+_SAFE_CONFIG_ERRORS = (ConfigurationError, AIAuthenticationError, AIModelError)
 
 
 class AIServiceCoordinator:
@@ -44,6 +46,7 @@ class AIServiceCoordinator:
         self.audio_playback_manager = audio_playback_manager
         self.ai_service_factories = ai_service_factories
         self.guild_id = guild_id
+        self.on_turn_error: Callable[[str], None] | None = None
         self.active_ai_service_manager: (
             IRealtimeAIServiceManager | LiveProvider | None
         ) = None
@@ -63,6 +66,18 @@ class AIServiceCoordinator:
         async def guarded_on_disconnect() -> None:
             if self.active_ai_service_manager is manager:
                 await on_disconnect(manager)
+
+        setter = getattr(manager, "set_turn_error_listener", None)
+        if callable(setter):
+
+            def forward(code: str) -> None:
+                if (
+                    self.active_ai_service_manager is manager
+                    and self.on_turn_error is not None
+                ):
+                    self.on_turn_error(code)
+
+            setter(forward)
 
         return guarded_on_connect, guarded_on_disconnect
 
@@ -249,12 +264,15 @@ class AIServiceCoordinator:
 
             manager = self.active_ai_service_manager
             assert manager is not None
+            provider_name = self.bot_state.active_ai_provider_name
             if is_live_provider(manager):
                 try:
                     manager.validate_ready()
                     return True
-                except Exception:
-                    await self._report_failure(ctx, "configuration")
+                except Exception as exc:
+                    await self._report_failure(
+                        ctx, "configuration", provider_name=provider_name, exc=exc, initial=True
+                    )
                     await self._teardown_manager(
                         manager, provider_label=self.bot_state.active_ai_provider_name
                     )
@@ -263,15 +281,20 @@ class AIServiceCoordinator:
             guarded_connect, guarded_disconnect = self._guard_callbacks(
                 manager, on_connect, on_disconnect
             )
-            if not await manager.connect(
-                on_connect=guarded_connect, on_disconnect=guarded_disconnect
-            ):
-                await self._report_failure(ctx, "connection")
-                await self._teardown_manager(
-                    manager, provider_label=self.bot_state.active_ai_provider_name
-                )
-                self.active_ai_service_manager = None
-                return False
+            failure = None
+            try:
+                if await manager.connect(
+                    on_connect=guarded_connect, on_disconnect=guarded_disconnect
+                ):
+                    return True
+            except Exception as exc:
+                failure = exc
+            await self._report_failure(
+                ctx, "connection", provider_name=provider_name, exc=failure, initial=True
+            )
+            await self._teardown_manager(manager, provider_label=provider_name)
+            self.active_ai_service_manager = None
+            return False
         return True
 
     async def switch_provider(
@@ -307,19 +330,68 @@ class AIServiceCoordinator:
         await self.bot_state.set_active_ai_provider_name(provider_name)
         return old
 
-    async def _report_failure(self, ctx: commands.Context, category: str) -> None:
+    def _config_error_text(
+        self,
+        provider_name: str,
+        exc: ConfigurationError | AIAuthenticationError | AIModelError,
+        initial: bool,
+    ) -> str:
+        key_env = Config.provider_key_env(provider_name)
+        _, service_config = self.ai_service_factories[provider_name]
+        if isinstance(exc, AIAuthenticationError) or (
+            isinstance(exc, ConfigurationError) and not (service_config.get("api_key") or "").strip()
+        ):
+            problem = f"Check `{key_env}` in `.env` for `{provider_name}`."
+        elif isinstance(exc, AIModelError):
+            model_env = f"{provider_name.upper()}_REALTIME_MODEL_NAME"
+            problem = f"Check `{model_env}` in `.env` for `{provider_name}`."
+        else:
+            problem = exc.message
+
+        alternative = next((p for p in Config.usable_providers() if p != provider_name), None)
+        if alternative:
+            if initial:
+                problem += f" Or set `AI_SERVICE_PROVIDER={alternative}` in `.env` and restart."
+            else:
+                problem += f" Or use `{Config.COMMAND_PREFIX}set {alternative}`."
+        return problem
+
+    async def _report_failure(
+        self,
+        ctx: commands.Context,
+        category: str,
+        *,
+        provider_name: str,
+        exc: Exception | None = None,
+        initial: bool = False,
+    ) -> None:
         reference = secrets.token_hex(4)
-        logger.error("AI %s failed guild=%s ref=%s", category, self.guild_id, reference)
-        await ctx.send(
-            f"AI {category} failed. Please try again. Reference {reference}."
+        if isinstance(exc, _SAFE_CONFIG_ERRORS):
+            logger.error(
+                "AI %s failed guild=%s provider=%s ref=%s: %s: %s",
+                category, self.guild_id, provider_name, reference, type(exc).__name__, exc,
+            )
+            problem = self._config_error_text(provider_name, exc, initial)
+            await ctx.send(f"{problem} (ref `{reference}`)")
+            return
+        # Provider exceptions may contain credentials or user content.
+        logger.error(
+            "AI %s failed guild=%s provider=%s ref=%s error_type=%s",
+            category, self.guild_id, provider_name, reference,
+            type(exc).__name__ if exc is not None else "none",
         )
+        if category == "connection":
+            problem = f"Couldn't connect to `{provider_name}`. Check the network and API key."
+        else:
+            problem = f"AI {category} failed for `{provider_name}`."
+        await ctx.send(f"{problem} Reference {reference}.")
 
     async def _create_and_set_manager(
         self, provider_name: str, ctx: commands.Context
     ) -> bool:
         """Creates and sets the AI service manager instance."""
-        manager_class, service_config = self.ai_service_factories[provider_name]
         try:
+            manager_class, service_config = self.ai_service_factories[provider_name]
             manager_instance = manager_class(
                 audio_playback_manager=self.audio_playback_manager,
                 service_config=service_config,
@@ -330,8 +402,10 @@ class AIServiceCoordinator:
                 f"Successfully created AI manager for '{provider_name}' in guild {self.guild_id}."
             )
             return True
-        except Exception:
-            await self._report_failure(ctx, "configuration")
+        except Exception as exc:
+            await self._report_failure(
+                ctx, "configuration", provider_name=provider_name, exc=exc, initial=True
+            )
             self.active_ai_service_manager = None
             return False
 
@@ -361,22 +435,23 @@ class AIServiceCoordinator:
                 audio_playback_manager=self.audio_playback_manager,
                 service_config=config,
             )
-        except Exception:
-            await self._report_failure(ctx, "configuration")
+        except Exception as exc:
+            await self._report_failure(ctx, "configuration", provider_name=provider_name, exc=exc)
             return None
 
         if is_live_provider(candidate):
             try:
                 candidate.validate_ready()
                 return candidate
-            except Exception:
+            except Exception as exc:
                 await self._teardown_manager(candidate, provider_name)
-                await self._report_failure(ctx, "configuration")
+                await self._report_failure(ctx, "configuration", provider_name=provider_name, exc=exc)
                 return None
 
         guarded_connect, guarded_disconnect = self._guard_callbacks(
             candidate, on_connect, on_disconnect
         )
+        failure = None
         try:
             if await candidate.connect(
                 on_connect=guarded_connect, on_disconnect=guarded_disconnect
@@ -385,8 +460,8 @@ class AIServiceCoordinator:
         except asyncio.CancelledError:
             await self._teardown_manager(candidate, provider_name)
             raise
-        except Exception:
-            pass
+        except Exception as exc:
+            failure = exc
         await self._teardown_manager(candidate, provider_name)
-        await self._report_failure(ctx, "connection")
+        await self._report_failure(ctx, "connection", provider_name=provider_name, exc=failure)
         return None
