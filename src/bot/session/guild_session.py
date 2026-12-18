@@ -1662,7 +1662,7 @@ class GuildSession:
                 was_live = self._live_runtime is not None
                 had_capture = was_live or self._audio_sink is not None
                 vendor_changed = (
-                    was_live
+                    is_live_provider(coord.active_ai_service_manager)
                     and is_live_provider(candidate)
                     and self.bot_state.active_ai_provider_name != provider_name
                 )

@@ -52,6 +52,7 @@ class GeminiLiveWindowSession:
         output: OutputPort,
         events: ControlEventSink,
         on_settled: Callable[[GeminiLiveWindowSession], None],
+        on_orphaned_create: Callable[[asyncio.Task[Any], float], None] | None = None,
         config: dict[str, Any],
         stored: bool,
     ) -> None:
@@ -62,6 +63,7 @@ class GeminiLiveWindowSession:
         self._epochs = window_epoch, socket_epoch
         self._events = events
         self._on_settled = on_settled
+        self._on_orphaned_create = on_orphaned_create
         self._output = output
         self._close_timeout = config.get("close_timeout_s", 3)
         self._model = config["model"]
@@ -99,8 +101,15 @@ class GeminiLiveWindowSession:
     ) -> None:
         if signal.cancelled:
             return
+        create_task = asyncio.create_task(
+            self._interactions.create(**params, api_version=API_VERSION)
+        )
         try:
-            interaction = await self._interactions.create(**params, api_version=API_VERSION)
+            interaction = await asyncio.shield(create_task)
+        except asyncio.CancelledError:
+            if self._on_orphaned_create is not None:
+                self._on_orphaned_create(create_task, self._close_timeout)
+            raise
         except Exception as exc:
             # The runtime logs opening exceptions. SDK errors may echo input.
             if self._log_content:
@@ -149,6 +158,8 @@ class GeminiLiveWindowSession:
         if self._settlement is not None:
             return
         with self._gate_lock:
+            if self._quarantined:
+                return
             self._gate_open = True
         self._reader = asyncio.create_task(self._read())
         self._writer = asyncio.create_task(self._write())
@@ -275,6 +286,10 @@ class GeminiLiveWindowSession:
                 return
             if not pcm:
                 return
+        flush_handle: PlaybackStreamHandle | None = None
+        end_handle: PlaybackStreamHandle | None = None
+        need_begin_name: str | None = None
+        enqueue_handle: PlaybackStreamHandle | None = None
         with self._gate_lock:
             if not self._gate_open:
                 return
@@ -282,37 +297,64 @@ class GeminiLiveWindowSession:
             if kind == "output.interrupted":
                 if handle is not None:
                     self._interrupted_stream = self._stream_id
-                    self._output.flush(handle)
+                    flush_handle = handle
                 self._output_handle = None
                 self._stream_id = None
-                return
-            if kind == "output.audio.start":
-                if stream == self._interrupted_stream:
-                    self._interrupted_stream = None
-                if handle is not None and self._stream_id != stream:
-                    self._output.end_stream(handle)
-                    self._output_handle = None
-                self._stream_id = stream
-            elif stream and (
-                stream == self._interrupted_stream
-                or (self._stream_id and stream != self._stream_id)
-            ):
-                return  # A late frame from a superseded stream.
-            if kind == "output.audio.stop":
+            elif kind == "output.audio.stop":
+                if stream and (
+                    stream == self._interrupted_stream
+                    or (self._stream_id and stream != self._stream_id)
+                ):
+                    return
                 if handle is not None:
-                    self._output.end_stream(handle)
+                    end_handle = handle
                 self._output_handle = None
                 self._stream_id = None
+            else:
+                if kind == "output.audio.start":
+                    if stream == self._interrupted_stream:
+                        self._interrupted_stream = None
+                    if handle is not None and self._stream_id != stream:
+                        end_handle = handle
+                        self._output_handle = None
+                        handle = None
+                    self._stream_id = stream
+                elif stream and (
+                    stream == self._interrupted_stream
+                    or (self._stream_id and stream != self._stream_id)
+                ):
+                    return  # A late frame from a superseded stream.
+                if handle is None:
+                    self._stream_id = stream
+                    need_begin_name = stream or f"gemini-{self.window_epoch}-{self.socket_epoch}"
+                else:
+                    enqueue_handle = handle
+
+        if flush_handle is not None:
+            self._output.flush(flush_handle)
+            return
+        if end_handle is not None:
+            self._output.end_stream(end_handle)
+            if kind == "output.audio.stop":
                 return
-            if self._output_handle is None:
-                self._stream_id = stream
-                self._output_handle = self._output.begin(
-                    stream or f"gemini-{self.window_epoch}-{self.socket_epoch}",
-                    self.response_audio_format,
-                    profile=OutputProfile.LIVE,
-                )
-            if pcm is not None:
-                self._output.enqueue(self._output_handle, pcm)
+        if need_begin_name is not None:
+            new_handle = self._output.begin(
+                need_begin_name,
+                self.response_audio_format,
+                profile=OutputProfile.LIVE,
+            )
+            orphan_flush = False
+            with self._gate_lock:
+                if not self._gate_open:
+                    orphan_flush = True
+                else:
+                    self._output_handle = new_handle
+                    enqueue_handle = new_handle
+            if orphan_flush:
+                self._output.flush(new_handle)
+                return
+        if pcm is not None and enqueue_handle is not None:
+            self._output.enqueue(enqueue_handle, pcm)
 
     def _dispatch(self, event: Any) -> None:
         kind = event.event_type

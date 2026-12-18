@@ -45,6 +45,7 @@ class GeminiLiveProvider:
         self._socket_epoch = count(1)
         self._sessions: set[GeminiLiveWindowSession] = set()
         self._opening: dict[asyncio.Task[GeminiLiveWindowSession], AttemptCancelSignal] = {}
+        self._reapers: set[asyncio.Task[None]] = set()
         self._suppressed = False
 
     def validate_ready(self) -> None:
@@ -124,6 +125,7 @@ class GeminiLiveProvider:
                 output=output,
                 events=events,
                 on_settled=self._sessions.discard,
+                on_orphaned_create=self._reap_create,
                 config=self._config,
                 stored=plan.store,
             )
@@ -157,6 +159,32 @@ class GeminiLiveProvider:
             self._sessions.add(session)
             return session
 
+    def _reap_create(self, create_task: asyncio.Task[Any], cancel_timeout: float) -> None:
+        """Cancel any server-side interaction whose create() completes after timeout/abort."""
+        client = self._client
+        if client is None:
+            return
+
+        async def _reap() -> None:
+            try:
+                interaction = await create_task
+            except BaseException:
+                return
+            interaction_id = getattr(interaction, "id", None)
+            if not interaction_id:
+                return
+            try:
+                async with asyncio.timeout(cancel_timeout):
+                    await client.aio.interactions.cancel(
+                        interaction_id, api_version=API_VERSION
+                    )
+            except Exception:
+                pass
+
+        task = asyncio.create_task(_reap())
+        self._reapers.add(task)
+        task.add_done_callback(self._reapers.discard)
+
     def suppress_callbacks(self) -> None:
         self._suppressed = True
         for signal in self._opening.values():
@@ -166,9 +194,21 @@ class GeminiLiveProvider:
 
     async def aclose(self) -> None:
         self.suppress_callbacks()
-        await asyncio.gather(*self._opening, return_exceptions=True)
+        await asyncio.gather(*list(self._opening), return_exceptions=True)
         try:
-            await asyncio.gather(*(session.close("disconnect") for session in self._sessions))
+            await asyncio.gather(
+                *(session.close("disconnect") for session in list(self._sessions)),
+                return_exceptions=True,
+            )
+            if self._reapers:
+                close_timeout = self._config.get("close_timeout_s", 3)
+                try:
+                    async with asyncio.timeout(close_timeout):
+                        await asyncio.gather(*list(self._reapers), return_exceptions=True)
+                except TimeoutError:
+                    for reaper in list(self._reapers):
+                        reaper.cancel()
+                    await asyncio.gather(*list(self._reapers), return_exceptions=True)
         finally:
             if self._client is not None:
                 await self._client.aio.aclose()

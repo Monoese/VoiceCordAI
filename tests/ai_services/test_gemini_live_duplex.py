@@ -41,7 +41,10 @@ from src.ai_services.providers.gemini_live.config import (
 )
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError, ConfigurationError
-from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
+from tests.ai_services.fake_gemini_live_server import (
+    FakeGeminiLiveServer,
+    find_pydantic_extras,
+)
 
 
 pytestmark = pytest.mark.asyncio
@@ -130,6 +133,7 @@ async def test_sdk_contract(window):
     for plan, previous in [(FRESH, None), (FORK, "prior"), (FORK, None)]:
         body = build_create_params(window.config, plan, previous)
         model = interactions.CreateModelInteraction.model_validate(body)
+        assert find_pydantic_extras(model) == []
         assert model.model_dump(exclude_none=True) == body
 
     def tags(union):
@@ -217,7 +221,7 @@ async def test_duplex(window):
             "system_instruction": "Be helpful",
             "generation_config": {
                 "audio_config": {"input_stream": "audio/pcm;rate=16000", "vad_mode": "auto"},
-                "speech_config": {"voice": "Kore"},
+                "speech_config": [{"voice": "Kore"}],
             },
             "response_format": {
                 "type": "audio",
@@ -562,3 +566,47 @@ async def test_shutdown_suppresses_callbacks_and_fences_audio(window):
     assert not window.of_type(WindowClosedEvent)
     with pytest.raises(AIConnectionError):
         await window.open()
+
+
+async def test_fresh_create_timeout_reaps_late_interaction(window):
+    """B1 regression (R1): a fresh create() that completes after start_timeout_s is reaped via HTTP cancel."""
+    window.config["start_timeout_s"] = 0.15
+    window.server.allow_create.clear()
+    with pytest.raises(TimeoutError):
+        await window.open()
+    assert len(window.server.creates) == 1
+    assert window.server.cancels == []
+    # Now the slow POST finally returns int_1: the reaper must cancel it!
+    window.server.allow_create.set()
+    assert await window.server.wait_for_cancel(1) == "int_1"
+    assert window.server.cancels == ["int_1"]
+
+
+async def test_slow_resumption_create_reaps_orphan_before_fresh_fallback(window):
+    """B1 regression (R2): slow resumption create() exceeding fork_timeout_ms is reaped while fallback opens int_2."""
+    window.config["fork_timeout_ms"] = 150
+    window.server.allow_create.clear()
+
+    async def _release_after_fallback():
+        await window.server.wait_for_create(2)
+        window.server.allow_create.set()
+
+    releaser = asyncio.create_task(_release_after_fallback())
+    try:
+        session = await window.open(FORK)
+    finally:
+        await releaser
+    assert session.session_id == "int_2"
+    assert [c.get("previous_interaction_id") for c in window.server.creates] == ["prior", None]
+    assert await window.server.wait_for_cancel(1) == "int_1"
+    assert window.server.cancels == ["int_1"]
+    await session.close("user_hangup")
+
+
+async def test_activate_is_monotonic_after_quarantine(window):
+    """N5 regression: activate() cannot reopen a quarantined session gate."""
+    session = await window.open()
+    session.gate_close_sync(quarantine=True)
+    session.activate()
+    assert not session.push(b"ab")
+    await session.close("consent_revoked", quarantine=True)

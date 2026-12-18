@@ -5,7 +5,25 @@ from typing import Any, Literal
 
 from aiohttp import WSMsgType, web
 from google.genai.interactions import CreateModelInteraction
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
+
+
+def find_pydantic_extras(obj: Any, path: str = "$") -> list[str]:
+    """Recursively report any field that only passed via pydantic extra='allow'."""
+    found: list[str] = []
+    if isinstance(obj, BaseModel):
+        extra = getattr(obj, "__pydantic_extra__", None) or {}
+        for key in extra:
+            found.append(f"{path}.{key} (on {type(obj).__name__})")
+        for name in obj.model_fields_set:
+            found.extend(find_pydantic_extras(obj.__dict__.get(name), f"{path}.{name}"))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            found.extend(find_pydantic_extras(item, f"{path}[{idx}]"))
+    elif isinstance(obj, dict):
+        for key, value in obj.items():
+            found.extend(find_pydantic_extras(value, f"{path}.{key}"))
+    return found
 
 
 class FakeGeminiLiveServer:
@@ -18,6 +36,7 @@ class FakeGeminiLiveServer:
         self.connected_event = "interaction.connected"
         self.final_seconds = 7
         self.create_received = asyncio.Event()
+        self.cancel_received = asyncio.Event()
         self.allow_create = asyncio.Event()
         self.allow_connected = asyncio.Event()
         self.allow_completed = asyncio.Event()
@@ -51,9 +70,12 @@ class FakeGeminiLiveServer:
         self.create_received.set()
         identifier = f"int_{len(self.creates)}"
         try:
-            CreateModelInteraction.model_validate(body)
+            validated = CreateModelInteraction.model_validate(body)
         except ValidationError as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
+        extras = find_pydantic_extras(validated)
+        if extras:
+            raise web.HTTPBadRequest(text=f"Unexpected extra fields: {extras}")
         await self.allow_create.wait()
         if body.get("previous_interaction_id"):
             if isinstance(self.reject_resumption, int):
@@ -68,6 +90,7 @@ class FakeGeminiLiveServer:
     async def _cancel(self, request):
         identifier = request.match_info["id"]
         self.cancels.append(identifier)
+        self.cancel_received.set()
         return web.json_response({"id": identifier, "status": "cancelled"})
 
     async def _live(self, request):
@@ -131,3 +154,17 @@ class FakeGeminiLiveServer:
                 self._frame_received.clear()
                 await self._frame_received.wait()
         return self.of_type(kind)[count - 1]
+
+    async def wait_for_create(self, count: int = 1) -> dict[str, Any]:
+        async with asyncio.timeout(3):
+            while len(self.creates) < count:
+                self.create_received.clear()
+                await self.create_received.wait()
+        return self.creates[count - 1]
+
+    async def wait_for_cancel(self, count: int = 1) -> str:
+        async with asyncio.timeout(3):
+            while len(self.cancels) < count:
+                self.cancel_received.clear()
+                await self.cancel_received.wait()
+        return self.cancels[count - 1]

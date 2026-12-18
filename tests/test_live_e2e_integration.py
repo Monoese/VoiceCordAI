@@ -1314,3 +1314,72 @@ def test_main_registers_gemini_live_and_validates_lazily(monkeypatch):
     provider = GeminiLiveProvider(MagicMock(), cfg)
     with pytest.raises(ConfigurationError, match="GEMINI_API_KEY"):
         provider.validate_ready()
+
+
+@pytest.mark.asyncio
+async def test_degraded_live_vendor_switch_still_revokes_consent_and_advances_epoch(
+    monkeypatch,
+):
+    """N1 regression: switching openai-live -> gemini-live when _live_runtime is None still revokes prior consent."""
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
+
+    guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
+    bot = MagicMock()
+    bot.user = SimpleNamespace(id=9999)
+
+    async with FakeLiveWSServer() as openai_server, FakeGeminiLiveServer() as gemini_server:
+        openai_cfg = {
+            "api_key": "local-only",
+            "model": "gpt-live-1.1",
+            "voice": "marin",
+            "backend_model": "gpt-6-luna",
+            "backend_reasoning_effort": "low",
+            "enable_web_search": False,
+            "websocket_base_url": openai_server.base_url,
+            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
+        }
+        gemini_cfg = {
+            "api_key": "local-only",
+            "model": "gemini-live-duplex-1",
+            "voice": "Kore",
+            "enable_google_search": True,
+            "base_url": gemini_server.base_url,
+        }
+        session = GuildSession(
+            guild=guild,
+            bot=bot,
+            ai_service_factories={
+                "openai-live": (OpenAILiveProvider, openai_cfg),
+                "gemini-live": (GeminiLiveProvider, gemini_cfg),
+            },
+        )
+        session.voice_connection._owned_client = vc
+        session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
+        session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
+        session.voice_connection.disconnect = AsyncMock()
+
+        ctx = MagicMock()
+        ctx.guild = guild
+        ctx.channel = text_channel
+        ctx.author = member
+        ctx.send = AsyncMock()
+
+        try:
+            assert await session.initialize_session(ctx) is True
+            await session.handle_consent_reaction(member.id, True)
+            assert member.id in session._consent_registry.snapshot.grants
+            epoch_before = session._consent_registry.disclosure_epoch
+
+            # Simulate degraded Live state where capture failed and _live_runtime was torn down.
+            await session._teardown_live_mode()
+            assert session._live_runtime is None
+            assert session.ai_coordinator.is_live_mode is True
+
+            await session.set_provider(ctx, "gemini-live")
+            assert session._consent_registry.disclosure_epoch == epoch_before + 1
+            assert session._consent_registry.snapshot.grants == {}
+            assert session.bot_state.get_consented_user_ids() == set()
+            assert "Google Gemini" in session.ui_manager.get_message_content()
+        finally:
+            await session.cleanup()

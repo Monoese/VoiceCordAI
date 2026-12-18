@@ -65,7 +65,7 @@ def build_create_params(
         "store": plan.store,
         "generation_config": {
             "audio_config": {"input_stream": "audio/pcm;rate=16000", "vad_mode": "auto"},
-            "speech_config": {"voice": config.get("voice", "Kore")},
+            "speech_config": [{"voice": config.get("voice", "Kore")}],
         },
         "response_format": {
             "type": "audio",
