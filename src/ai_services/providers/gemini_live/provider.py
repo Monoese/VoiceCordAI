@@ -18,6 +18,7 @@ from src.ai_services.events import (
 )
 from src.audio.contracts import OutputPort
 from src.exceptions import AIConnectionError, ConfigurationError
+from src.utils.logger import get_logger
 
 from .config import (
     API_VERSION,
@@ -26,6 +27,8 @@ from .config import (
     compute_config_fingerprint,
 )
 from .session import GeminiLiveWindowSession
+
+logger = get_logger(__name__)
 
 
 class GeminiLiveOpenCancelledError(AIConnectionError):
@@ -178,8 +181,12 @@ class GeminiLiveProvider:
                     await client.aio.interactions.cancel(
                         interaction_id, api_version=API_VERSION
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "Gemini Live reaper cancel failed for interaction=%s (%s).",
+                    interaction_id,
+                    type(exc).__name__,
+                )
 
         task = asyncio.create_task(_reap())
         self._reapers.add(task)

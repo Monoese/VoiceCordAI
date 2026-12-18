@@ -1021,6 +1021,14 @@ class LiveWindowRuntime:
         with self._lock:
             self._policy.observe_output(output_snap.state, cue_playing, now)
             decision = self._policy.request_open(owner, now, after_seq=after_seq)
+        if decision.admission in ("handoff", "busy"):
+            logger.info(
+                "Guild %s: Live window admission=%s trigger=%s user=%s.",
+                self.guild_id,
+                decision.admission,
+                source,
+                grant.user_id,
+            )
         self._dispatch(decision.actions)
         return decision.admission
 
@@ -1257,6 +1265,14 @@ class LiveWindowRuntime:
         if ctx is None:
             self._fail_open_sync(action.window_epoch)
             return
+        logger.info(
+            "Guild %s: Live window %s opening trigger=%s continuity=%s store=%s.",
+            self.guild_id,
+            action.window_epoch,
+            owner.consent_source,
+            ctx.plan.mode,
+            ctx.plan.store,
+        )
         self._spawn(self._open_window(ctx), "live-open", opening=True)
         self._ensure_ticker()
 
@@ -1325,6 +1341,7 @@ class LiveWindowRuntime:
             return
         # Flush pre-roll in capture order inside this synchronous step, so no
         # live chunk can interleave ahead of it.
+        preroll_count = len(ctx.preroll)
         dropped = 0
         while ctx.preroll:
             if not self._push(ctx, ctx.preroll.popleft()):
@@ -1333,6 +1350,16 @@ class LiveWindowRuntime:
                 ctx.preroll.clear()
                 break
         ctx.preroll_ms = 0.0
+        open_ms = max(0, int((self._clock() - self._policy.attempt_started_at) * 1000))
+        logger.info(
+            "Guild %s: Live window %s active session=%s open_ms=%d preroll_chunks=%d dropped_preroll=%d.",
+            self.guild_id,
+            ctx.epoch,
+            session.session_id,
+            open_ms,
+            preroll_count - dropped,
+            dropped,
+        )
         if dropped and not ctx.fenced and not ctx.closing:
             logger.warning(
                 "Guild %s: Live window %s dropped %d pre-roll chunks on push backpressure.",
@@ -1491,12 +1518,17 @@ class LiveWindowRuntime:
             self._teardown_locked(ctx)
         self._reset_output_owner_vad()
         logger.info(
-            "Guild %s: Live window %s settled (%s, server=%s, usage=%s).",
+            "Guild %s: Live window %s settled reason=%s server=%s usage=%s "
+            "pushed_chunks=%d pushed_bytes=%d dropped_preroll=%d error=%s.",
             self.guild_id,
             ctx.epoch,
             result.local_reason,
             result.server_reason,
             result.usage_seconds,
+            ctx.pushed_chunks,
+            ctx.pushed_bytes,
+            ctx.dropped_preroll,
+            result.error,
         )
         self._dispatch(actions)
 

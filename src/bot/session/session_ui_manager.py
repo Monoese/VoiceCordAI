@@ -134,12 +134,28 @@ class SessionUIManager:
                 f"- **Tip**: Window closed after idle; remove and re-add {Config.REACTION_TRIGGER_PTT} to start a new one.\n"
             )
 
+        is_live_disclosure = self.disclosure_version in ("live.v1", "live_stored.v1")
+        if is_live_disclosure:
+            ptt_line = (
+                f"- **Push-to-Talk**: React with {Config.REACTION_TRIGGER_PTT} to open a Live call "
+                f"(keep it on while talking; remove it or use `{Config.COMMAND_PREFIX}hangup` to end).\n"
+            )
+            wake_line = (
+                f"- **Wake Word**: Say '{wake_word}' to open a Live call "
+                f"(auto-hangs up after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s idle).\n"
+            )
+        else:
+            ptt_line = (
+                f"- **Push-to-Talk**: React with {Config.REACTION_TRIGGER_PTT} to start/stop recording.\n"
+            )
+            wake_line = f"- **Wake Word**: Say '{wake_word}' to start recording.\n"
+
         return (
             f"**🎙️ Voice Chat Session**\n\n"
             f"---\n"
             f"### Instructions\n"
-            f"- **Push-to-Talk**: React with {Config.REACTION_TRIGGER_PTT} to start/stop recording.\n"
-            f"- **Wake Word**: Say '{wake_word}' to start recording.\n"
+            f"{ptt_line}"
+            f"{wake_line}"
             f"- **Give Consent**: React with {Config.REACTION_GRANT_CONSENT} to grant/revoke consent.\n"
             f"{disclosure_lines}"
             f"{stale_ptt_line}"

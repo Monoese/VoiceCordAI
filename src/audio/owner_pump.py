@@ -27,6 +27,9 @@ from src.audio.processing import (
 )
 from src.bot.session.consent import ConsentGrant
 from src.config.config import Config, bytes_for_ms
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 
 class CoalescedAsyncQueue[T]:
@@ -221,12 +224,24 @@ class OwnerStreamPump(threading.Thread):
 
     def gate_close_sync(self) -> None:
         """Permanently detach this capture, including all in-flight DSP."""
+        stats: tuple[int, int, int, int] | None = None
         with self._lock:
             if self._stream is not None:
+                stats = (
+                    self._stream.identity.user_id,
+                    self._stream.jitter.late,
+                    self.skipped_slots,
+                    self.chunks.dropped,
+                )
                 self.ingress.close_owner(self._stream.queue)
                 self._stream = None
             self.chunks.clear()
             self.vad_events.clear()
+        if stats is not None:
+            logger.debug(
+                "OwnerStreamPump gate closed user=%s late=%d skipped_slots=%d dropped_chunks=%d.",
+                *stats,
+            )
 
     def set_muted_sync(self, muted: bool) -> None:
         with self._lock:

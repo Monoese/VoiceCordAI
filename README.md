@@ -9,13 +9,12 @@ Voice chat with ChatGPT or Gemini normally happens inside their own apps, one pe
 ## How It Works
 
 1. You type `/connect`. The bot joins your voice channel and posts a status message.
-2. You start a turn in one of two ways:
-   - **Push-to-talk:** add the 🎙️ reaction to the status message, speak, then remove the reaction.
-   - **Wake word:** say "Alexa". The bot records until you stop talking. It only listens for the wake word from people who opted in with the 👂 reaction.
-3. When the recording ends, the bot sends it to OpenAI's or Google's real-time voice model and plays the spoken reply back into the channel.
-4. Starting a new turn while the bot is still talking cuts off the current reply.
-
-You can switch between OpenAI and Gemini while idle in standby with `/set`.
+2. You talk to the AI in one of two ways:
+   - **Push-to-talk (🎙️):**
+     - *Turn mode (`openai`, `gemini`):* add 🎙️ to record, speak, then **remove 🎙️** to send your turn and hear the reply.
+     - *Live full-duplex mode (`openai-live`, `gemini-live`):* add 🎙️ to open a Live call and **keep 🎙️ on** while talking back and forth (you can interrupt mid-reply); remove 🎙️ or send `/hangup` to end the call.
+   - **Wake word ("Alexa"):** opt in once with 👂, then say "Alexa". In turn mode the bot records until you pause; in Live mode it opens a full-duplex call that auto-hangs up after 30 s idle.
+3. `AI_SERVICE_PROVIDER` in `.env` sets the startup default. While idle in standby, you can switch dynamically at runtime between `openai`, `openai-live`, `gemini`, and `gemini-live` with `/set <provider>`.
 
 ## Getting Started
 
@@ -26,7 +25,7 @@ You can run the bot on your own computer or on a server/VM.
 - **[uv](https://docs.astral.sh/uv/)** (manages Python 3.13, virtual environment, and locked dependencies automatically via `pyproject.toml` + `uv.lock` + `.python-version`)
 - **FFmpeg** (and `libopus` for Discord voice):
   - **Windows**: `winget install -e --id Gyan.FFmpeg`
-  - **macOS**: `brew install ffmpeg opus`
+  - **macOS**: `brew install ffmpeg opus` (Homebrew `libopus.dylib` paths are auto-discovered at startup—no `DYLD_FALLBACK_LIBRARY_PATH` needed)
   - **Debian/Ubuntu**: `sudo apt-get install ffmpeg` (pulls `libopus0`)
 
 You will also need a Discord bot and at least one AI API key.
@@ -114,13 +113,13 @@ Commands are typed as normal chat messages. The prefix is `/` by default and can
 
 After using `/connect`, the bot posts a status message. Use reactions on that message to control it. There are two ways to start a recording:
 
-1.  **Push-to-Talk:**
-    - **Add 🎙️ Reaction:** Start recording your voice.
-    - **Remove 🎙️ Reaction:** Stop recording and send your audio to the AI.
+1.  **Push-to-Talk (🎙️):**
+    - **Turn mode (`openai`, `gemini`):** Add 🎙️ to start recording; **remove 🎙️** to stop and send your audio to the AI.
+    - **Live mode (`openai-live`, `gemini-live`):** Add 🎙️ to open a full-duplex Live call and **keep 🎙️ on** while talking and listening; remove 🎙️ (or send `/hangup`) when you want to hang up.
 
 2.  **Wake Word:**
-    - Say the wake word ("Alexa") to start recording.
-    - The bot will automatically detect when you stop speaking and send your audio to the AI (wake-word recordings where no speech is detected are discarded without uploading).
+    - Opt in with 👂, then say the wake word ("Alexa").
+    - In turn mode, the bot detects when you stop speaking and sends your turn (recordings with no speech are discarded without uploading). In Live mode, it opens an on-demand full-duplex call that automatically hangs up after `LIVE_WINDOW_IDLE_SECONDS` (default 30 s) of silence.
     - *Note on custom wake words:* VoiceCordAI loads the single ONNX model path configured in `Config.WAKE_WORD_MODEL_PATH` (`assets/wakeword_models/alexa_v0.1.onnx` by default) via ONNX Runtime. To use a custom wake word, replace it with an [openWakeWord](https://github.com/dscripka/openWakeWord)-compatible `.onnx` model (`.tflite` models are not used) and update `WAKE_WORD_MODEL_PATH` if you rename the file.
 
 **Other Controls & Safety Boundaries:**

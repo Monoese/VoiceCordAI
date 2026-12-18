@@ -14,6 +14,13 @@ THIRD_PARTY_LOGGERS: tuple[str, ...] = (
     "openai",
     "google_genai",
     "discord.gateway",
+    "discord.ext.voice_recv",
+)
+
+# discord-ext-voice-recv emits harmless per-second RTCP and gateway seq INFO spam.
+NOISY_VOICE_RECV_LOGGERS: tuple[str, ...] = (
+    "discord.ext.voice_recv.reader",
+    "discord.ext.voice_recv.gateway",
 )
 
 
@@ -34,6 +41,17 @@ class _DebugFilter(logging.Filter):
         )
 
 
+class _VoiceRecvNoiseFilter(logging.Filter):
+    """Suppress repetitive UDP/DTX opus flush warnings unless third-party debug is opted in."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if Config.LOG_THIRD_PARTY_DEBUG:
+            return True
+        if record.name == "discord.ext.voice_recv.opus" and record.levelno == logging.WARNING:
+            return "packets were lost being flushed" not in record.getMessage()
+        return True
+
+
 def _clamp_third_party_loggers(root_level: int) -> None:
     """Keep library loggers at INFO or above unless third-party DEBUG is opted in.
 
@@ -47,6 +65,13 @@ def _clamp_third_party_loggers(root_level: int) -> None:
     )
     for name in THIRD_PARTY_LOGGERS:
         logging.getLogger(name).setLevel(level)
+    noisy_level = (
+        logging.NOTSET
+        if Config.LOG_THIRD_PARTY_DEBUG
+        else max(logging.WARNING, root_level)
+    )
+    for name in NOISY_VOICE_RECV_LOGGERS:
+        logging.getLogger(name).setLevel(noisy_level)
 
 
 def configure_logging() -> None:
@@ -76,6 +101,7 @@ def _configure_handlers(root: logging.Logger) -> None:
         console._voicecord_handler = "console"
         console.setFormatter(formatter)
         console.addFilter(_DebugFilter())
+        console.addFilter(_VoiceRecvNoiseFilter())
         root.addHandler(console)
     console.setLevel(console_level)
     root.setLevel(console_level)
@@ -115,6 +141,7 @@ def _configure_handlers(root: logging.Logger) -> None:
         file_handler._voicecord_handler = "file"
         file_handler.setFormatter(formatter)
         file_handler.addFilter(_DebugFilter())
+        file_handler.addFilter(_VoiceRecvNoiseFilter())
         root.addHandler(file_handler)
     file_handler.setLevel(file_level)
     root.setLevel(min(file_level, console_level))

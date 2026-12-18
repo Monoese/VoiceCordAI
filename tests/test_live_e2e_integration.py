@@ -1383,3 +1383,30 @@ async def test_degraded_live_vendor_switch_still_revokes_consent_and_advances_ep
             assert "Google Gemini" in session.ui_manager.get_message_content()
         finally:
             await session.cleanup()
+
+
+def test_live_default_provider_initializes_pcm_output_directly_and_shows_live_ptt_copy(
+    monkeypatch,
+):
+    """Starting with a Live default provider constructs OutputController directly (no throwaway FFmpeg manager) and renders Live PTT wording."""
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Config, "AUDIO_OUTPUT_BACKEND", "ffmpeg")
+
+    guild, _voice_channel, _text_channel, _member, _vc = _make_guild_and_channel()
+    bot = MagicMock()
+    bot.user = SimpleNamespace(id=9999)
+
+    session = GuildSession(
+        guild=guild,
+        bot=bot,
+        ai_service_factories={"openai-live": (OpenAILiveProvider, {"api_key": "x"})},
+    )
+    assert isinstance(session.audio_playback_manager, OutputController)
+
+    # Turn disclosure shows Turn PTT copy; Live disclosure shows Live call copy.
+    session.ui_manager.disclosure_version = "turn.v1"
+    assert "start/stop recording" in session.ui_manager.get_message_content()
+    session.ui_manager.disclosure_version = "live.v1"
+    live_copy = session.ui_manager.get_message_content()
+    assert "open a Live call" in live_copy
+    assert "keep it on while talking" in live_copy
