@@ -76,6 +76,8 @@ class OpenAILiveProvider:
         if fork:
             return params
 
+        if eagerness := config.get("speech_eagerness"):
+            params["speech_eagerness"] = eagerness
         secret = config.get("safety_hmac_key") or _EPHEMERAL_SAFETY_HMAC_KEY
         if isinstance(secret, str):
             secret = secret.encode()

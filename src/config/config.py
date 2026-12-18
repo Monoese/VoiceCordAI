@@ -19,6 +19,21 @@ from src.exceptions import ConfigurationError
 
 load_dotenv()
 
+_BASE_DIR = Path(__file__).resolve().parents[2]
+_DEFAULT_SYSTEM_INSTRUCTION = (
+    "You are a friendly voice assistant in a Discord voice channel. "
+    "Keep spoken answers short and conversational, one to three sentences unless asked for more. "
+    "Before you search the web or use a tool, briefly say you're checking. "
+    "Never use markdown, lists or emoji: everything you say is spoken aloud."
+)
+
+
+def _resolve_path(value: str | None, default: Path) -> Path:
+    if not value or not value.strip():
+        return default
+    path = Path(value.strip())
+    return _BASE_DIR / path
+
 
 def parse_positive_float_env(
     name: str, default: str, *, max_value: float | None = None
@@ -109,19 +124,21 @@ class Config:
     """
 
     # Supported AI service providers
-    SUPPORTED_AI_PROVIDERS: frozenset[str] = frozenset(
-        {"openai", "gemini", "openai-live", "gemini-live"}
-    )
+    PROVIDER_KEY_ENV = {
+        "openai": "OPENAI_API_KEY",
+        "openai-live": "OPENAI_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "gemini-live": "GEMINI_API_KEY",
+    }
+    SUPPORTED_AI_PROVIDERS: frozenset[str] = frozenset(PROVIDER_KEY_ENV)
 
-    BASE_DIR: Path = (
-        Path(__file__).resolve().parent.parent.parent
-    )  # Base directory of the project
+    BASE_DIR: Path = _BASE_DIR
 
     # --- Core Bot Settings ---
     DISCORD_TOKEN: str | None = os.getenv("DISCORD_TOKEN")
     COMMAND_PREFIX: str = os.getenv("COMMAND_PREFIX", "/")  # Prefix for bot commands
-    # Determines which AI service manager to use ("openai" or "gemini")
     AI_SERVICE_PROVIDER: str = os.getenv("AI_SERVICE_PROVIDER", "openai").lower()
+    CHECK_LATEST_MODELS: bool = os.getenv("CHECK_LATEST_MODELS", "1") == "1"
 
     # --- Voice & Connection Settings ---
     AI_SERVICE_CONNECTION_TIMEOUT: float = 30.0  # Timeout for AI service connections
@@ -177,7 +194,9 @@ class Config:
 
     # --- Wake Word & VAD Settings ---
     # openWakeWord settings
-    WAKE_WORD_MODEL_PATH: Path = BASE_DIR / "assets/wakeword_models/alexa_v0.1.onnx"
+    WAKE_WORD_MODEL_PATH: Path = _resolve_path(
+        os.getenv("WAKE_WORD_MODEL_PATH"), BASE_DIR / "assets/wakeword_models/alexa_v0.1.onnx"
+    )
     WAKE_WORD_THRESHOLD: float = 0.5  # Confidence threshold for detection
     # VAD inside openWakeWord to improve ww accuracy.
     WAKE_WORD_VAD_THRESHOLD: float = 0.5
@@ -199,8 +218,14 @@ class Config:
         "VAD_NO_SPEECH_TIMEOUT_MS", "8000", max_value=60000
     )
 
-    # --- OpenAI Live Conversation Window Settings ---
-    LIVE_MODEL: str = os.getenv("LIVE_MODEL", "gpt-live-1.1")
+    # --- Live Conversation Window Settings ---
+    SYSTEM_INSTRUCTION: str = os.getenv("SYSTEM_INSTRUCTION", _DEFAULT_SYSTEM_INSTRUCTION).strip()
+    LIVE_READY_CUE: bool = os.getenv("LIVE_READY_CUE", "1") == "1"
+    LIVE_START_TIMEOUT_S: float = parse_positive_float_env(
+        "LIVE_START_TIMEOUT_S", "5", max_value=15.0
+    )
+    LIVE_MODEL: str = os.getenv("LIVE_MODEL", "gpt-live-1.2")
+    LIVE_SPEECH_EAGERNESS: str = os.getenv("LIVE_SPEECH_EAGERNESS", "").strip().lower()
     LIVE_VOICE: str = os.getenv("LIVE_VOICE", "marin")
     LIVE_BACKEND_MODEL: str = os.getenv("LIVE_BACKEND_MODEL", "gpt-6-luna").strip()
     LIVE_BACKEND_REASONING_EFFORT: str = os.getenv(
@@ -249,13 +274,17 @@ class Config:
         os.getenv("GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", "1") == "1"
     )
 
-    # Shortest captured turn worth sending to OpenAI (its input buffer rejects
-    # commits under 100 ms of audio).
+    # Minimum turn duration for all turn providers.
     MIN_OPENAI_TURN_DURATION_MS: int = 100
+    TURN_REPLY_WAIT_S: float = 30.0
 
     # Each openWakeWord detector holds several ONNX sessions; bound the total.
-    MAX_WAKE_WORD_DETECTORS_PER_GUILD: int = 10
-    MAX_WAKE_WORD_DETECTORS_GLOBAL: int = 25
+    MAX_WAKE_WORD_DETECTORS_PER_GUILD: int = parse_positive_int_env(
+        "MAX_WAKE_WORD_DETECTORS_PER_GUILD", "10", max_value=1000
+    )
+    MAX_WAKE_WORD_DETECTORS_GLOBAL: int = parse_positive_int_env(
+        "MAX_WAKE_WORD_DETECTORS_GLOBAL", "25", max_value=1000
+    )
 
     # --- Logging Configuration ---
     LOG_FILE: str = os.getenv("LOG_FILE", str(BASE_DIR / "logs" / "discord_bot.log"))
@@ -272,6 +301,41 @@ class Config:
     # --- API Keys ---
     OPENAI_API_KEY: str | None = os.getenv("OPENAI_API_KEY")
     GEMINI_API_KEY: str | None = os.getenv("GEMINI_API_KEY")
+
+    @classmethod
+    def provider_key_env(cls, name: str) -> str | None:
+        return cls.PROVIDER_KEY_ENV.get(name)
+
+    @classmethod
+    def usable_providers(cls) -> list[str]:
+        return [
+            name for name, key in cls.PROVIDER_KEY_ENV.items()
+            if (getattr(cls, key) or "").strip()
+        ]
+
+    @classmethod
+    def startup_warnings(cls) -> list[str]:
+        warnings = []
+        provider = cls.AI_SERVICE_PROVIDER
+        usable = cls.usable_providers()
+        if provider not in usable:
+            warnings.append(
+                f"AI_SERVICE_PROVIDER={provider} needs {cls.provider_key_env(provider)}, "
+                f"which is not set. {cls.COMMAND_PREFIX}connect will fail. "
+                f"Usable providers: {', '.join(usable) or 'none'}."
+            )
+        budget_ms = cls.LIVE_START_TIMEOUT_S * 1000
+        timeout_settings = "LIVE_START_TIMEOUT_S"
+        if cls.LIVE_STORE_SESSIONS:
+            budget_ms += cls.LIVE_FORK_TIMEOUT_MS
+            timeout_settings += " plus LIVE_FORK_TIMEOUT_MS"
+        if cls.LIVE_PREROLL_MAX_MS < budget_ms:
+            warnings.append(
+                f"LIVE_PREROLL_MAX_MS={cls.LIVE_PREROLL_MAX_MS} is shorter than the "
+                f"Live startup budget ({budget_ms:g} ms from {timeout_settings}). "
+                "Slow starts may drop initial speech."
+            )
+        return warnings
 
     @classmethod
     def validate(cls) -> None:
@@ -296,6 +360,8 @@ class Config:
             raise ConfigurationError(
                 f"AUDIO_OUTPUT_BACKEND must be 'ffmpeg' or 'pcm', got {cls.AUDIO_OUTPUT_BACKEND!r}."
             )
+        if cls.LIVE_SPEECH_EAGERNESS not in {"", "low", "medium", "high"}:
+            raise ConfigurationError("LIVE_SPEECH_EAGERNESS must be empty, low, medium or high.")
         if cls.LIVE_CONTEXT_SCOPE not in ("user", "channel"):
             raise ConfigurationError(
                 f"LIVE_CONTEXT_SCOPE must be 'user' or 'channel', got {cls.LIVE_CONTEXT_SCOPE!r}."

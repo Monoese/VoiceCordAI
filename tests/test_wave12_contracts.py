@@ -919,6 +919,7 @@ async def test_sigterm_runs_full_teardown(monkeypatch):
 
     bot.start = start
     monkeypatch.setattr(main_module, "bot", bot)
+    monkeypatch.setattr(main_module, "check_configured_models", AsyncMock())
     monkeypatch.setattr(main_module, "configure_logging", MagicMock())
     monkeypatch.setattr(main_module, "verify_opus_available", MagicMock())
     monkeypatch.setattr(main_module, "verify_dave_receive_environment", MagicMock())
