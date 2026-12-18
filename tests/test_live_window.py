@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 import random
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -50,7 +51,9 @@ from src.bot.session.live_window import (
     LiveWindowStatus,
     OpenWindowAction,
     RejectAction,
+    classify_open_error,
 )
+from src.exceptions import ConfigurationError
 
 GUILD = 42
 CHANNEL = 4200
@@ -325,10 +328,10 @@ class FakeProvider:
                 count += 1
         return count
 
-    def fail_all(self) -> None:
+    def fail_all(self, exc: Optional[Exception] = None) -> None:
         for pending in list(self.pending):
             if not pending.future.done():
-                pending.future.set_exception(RuntimeError("socket refused"))
+                pending.future.set_exception(exc or RuntimeError("socket refused"))
 
     def sink(self, index: int = -1):
         return self.calls[index]["events"]
@@ -545,7 +548,13 @@ def test_policy_rejects_second_user_in_every_busy_state():
     p.request_close("user_hangup", 0.4)
     assert p.request_open(bob, 100.0).admission == "busy"  # CLOSING.
     assert p.owner is not None and p.owner.user_id == ALICE
-    assert p.request_open(owner(), 100.0).admission == "busy"  # Own window still closing.
+    # Own window still closing: the reopen is queued until it settles.
+    d = p.request_open(owner(), 100.0)
+    assert d.admission == "handoff" and d.actions == ()
+    assert p.pending_handoff == (owner(), None)
+    accepted, actions = p.on_window_closed(1, closed_result("user_hangup"), 101.0)
+    assert accepted
+    assert actions == (OpenWindowAction(2, owner(), None),)
 
 
 def test_policy_same_owner_ptt_does_not_open_second_window():
@@ -695,6 +704,174 @@ def test_policy_open_success_after_cancel_returns_close():
     assert not activated
     assert actions == (CloseWindowAction(1, "consent_revoked", True, False),)
     assert p.state is S.QUARANTINE_CLOSE
+
+
+def test_policy_same_owner_reopen_during_closing_queues_and_reopens():
+    p = active_policy(o=owner(source="ptt", token=21))
+    assert p.ptt_released(ALICE, 1.0) == (
+        CloseWindowAction(1, "ptt_released", False, False),
+    )
+    assert p.state is S.CLOSING
+    again = owner(source="ptt", token=22)
+    d = p.request_open(again, 1.5)
+    assert d.admission == "handoff" and d.actions == ()
+    assert p.pending_handoff == (again, None)
+    # A repeat while still queued is an idempotent no-op.
+    assert p.request_open(again, 1.6) == d
+    accepted, actions = p.on_window_closed(1, closed_result("ptt_released"), 2.0)
+    assert accepted
+    assert actions == (OpenWindowAction(2, again, None),)
+    assert p.state is S.OPENING and p.owner == again
+    assert p.stale_ptt_user_id is None
+
+
+def test_policy_same_owner_reopen_dropped_on_release_and_quarantine():
+    # (a) Releasing the re-added reaction while the old window drains drops it.
+    p = active_policy(o=owner(source="ptt", token=21))
+    p.ptt_released(ALICE, 1.0)
+    assert p.request_open(owner(source="ptt", token=22), 1.5).admission == "handoff"
+    assert p.ptt_released(ALICE, 1.6) == ()
+    assert p.pending_handoff is None
+    assert p.on_window_closed(1, closed_result("ptt_released"), 2.0) == (True, ())
+    assert p.state is S.STANDBY and p.window_epoch == 1
+
+    # (b) A quarantine upgrade of the draining close drops the queued reopen.
+    p = active_policy()
+    p.request_close("user_hangup", 1.0)
+    assert p.request_open(owner(), 1.5).admission == "handoff"
+    assert p.request_close("consent_revoked", 1.6, quarantine=True) == (
+        CloseWindowAction(1, "consent_revoked", True, False),
+    )
+    assert p.pending_handoff is None and p.state is S.QUARANTINE_CLOSE
+    assert p.on_window_closed(1, closed_result("consent_revoked"), 2.0) == (True, ())
+    assert p.state is S.STANDBY
+
+
+def test_policy_same_owner_during_quarantine_is_busy_and_marks_stale_ptt():
+    for source, stale in (("ptt", ALICE), ("wake_word", None)):
+        p = active_policy()
+        p.consent_revoked(ALICE, 11, 1.0)
+        assert p.state is S.QUARANTINE_CLOSE
+        d = p.request_open(owner(source=source, token=31), 1.5)
+        assert d.admission == "busy"
+        assert d.actions == (RejectAction(ALICE, ALICE),)
+        assert p.pending_handoff is None
+        assert p.stale_ptt_user_id == stale
+        p.on_window_closed(1, closed_result("consent_revoked"), 2.0)
+        assert p.state is S.STANDBY and p.stale_ptt_user_id == stale
+
+
+def test_policy_same_owner_does_not_override_other_users_handoff():
+    p = active_policy()
+    bob = owner(BOB, token=12)
+    d = p.request_open(bob, 8.0)
+    assert d.admission == "handoff" and p.state is S.CLOSING
+    d = p.request_open(owner(), 8.5)
+    assert d.admission == "busy" and d.actions == (RejectAction(ALICE, ALICE),)
+    assert p.pending_handoff == (bob, None)
+    accepted, actions = p.on_window_closed(1, closed_result("handoff"), 9.0)
+    assert accepted and actions == (OpenWindowAction(2, bob, None),)
+
+
+def test_policy_settle_records_last_close_reason_and_opened():
+    p = active_policy()
+    assert (p.last_close_reason, p.last_close_opened) == (None, False)
+    assert p.tick(30.0) == (CloseWindowAction(1, "idle", False, False),)
+    p.on_window_closed(1, closed_result("idle"), 31.0)
+    assert (p.last_close_reason, p.last_close_opened, p.last_close_owner_user_id) == (
+        "idle",
+        True,
+        ALICE,
+    )
+    # Preserved across the next `_begin_open`, overwritten by its settlement.
+    p.request_open(owner(BOB, token=12), 40.0)
+    assert (p.last_close_reason, p.last_close_opened) == ("idle", True)
+    assert p.on_open_failed(2, 41.0) == (True, ())
+    assert (p.last_close_reason, p.last_close_opened, p.last_close_owner_user_id) == (
+        "error",
+        False,
+        BOB,
+    )
+    p.request_open(owner(), 50.0)
+    p.on_open_succeeded(3, 51.0)
+    p.request_close("user_hangup", 52.0)
+    p.on_window_closed(3, closed_result("user_hangup"), 53.0)
+    assert (p.last_close_reason, p.last_close_opened) == ("user_hangup", True)
+    # Cancelled while opening, provider returned a session anyway: never ACTIVE.
+    p.request_open(owner(), 60.0)
+    p.consent_revoked(ALICE, 11, 60.5)
+    p.on_open_succeeded(4, 61.0, session_id="late")
+    p.on_window_closed(4, closed_result("consent_revoked"), 62.0)
+    assert (p.last_close_reason, p.last_close_opened) == ("consent_revoked", False)
+
+
+class _StatusErr(Exception):
+    def __init__(self, status_code: Any = None, code: Any = None, response: Any = None):
+        super().__init__("401 404 429 sk-SECRET RateLimit NotFound Authentication")
+        self.status_code = status_code
+        self.code = code
+        self.response = response
+
+
+class FakeAuthenticationError(Exception):
+    pass
+
+
+class PermissionDeniedError(Exception):
+    pass
+
+
+class Boom(FakeAuthenticationError):
+    pass
+
+
+class ModelNotFoundError(Exception):
+    pass
+
+
+class RateLimitExceeded(Exception):
+    pass
+
+
+class _Response:
+    def __init__(self, status_code: Any) -> None:
+        self.status_code = status_code
+
+
+class _Unprintable(Exception):
+    def __str__(self) -> str:  # pragma: no cover - must never be called
+        raise AssertionError("classify_open_error read str(exc)")
+
+    __repr__ = __str__
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (ConfigurationError("OPENAI_API_KEY missing"), "config"),
+        (TimeoutError(), "timeout"),
+        (asyncio.TimeoutError(), "timeout"),
+        (_StatusErr(401), "auth"),
+        (_StatusErr(403), "auth"),
+        (_StatusErr(404), "not_found"),
+        (_StatusErr(429), "rate_limited"),
+        (_StatusErr(500), "connection"),
+        (_StatusErr(code=429), "rate_limited"),
+        (_StatusErr(code="429"), "connection"),  # Ints only.
+        (_StatusErr(code=True), "connection"),  # bool is not a status.
+        (_StatusErr(response=_Response(401)), "auth"),
+        (_StatusErr(response=_Response(404)), "not_found"),
+        (FakeAuthenticationError(), "auth"),
+        (PermissionDeniedError(), "auth"),
+        (Boom(), "auth"),  # Matched through the MRO.
+        (ModelNotFoundError(), "not_found"),
+        (RateLimitExceeded(), "rate_limited"),
+        (RuntimeError("401 Unauthorized sk-SECRET"), "connection"),
+        (_Unprintable(), "connection"),
+    ],
+)
+def test_classify_open_error_matrix(exc, expected):
+    assert classify_open_error(exc) == expected
 
 
 # ============================================================================
@@ -1233,6 +1410,116 @@ async def test_open_failure_invalidates_fork_and_returns_to_standby():
     assert h.pump.identity is None
     entry = h.memory.entry(h.memory.key_for(GUILD, user_id=ALICE))
     assert entry is not None and entry.last_session_id is None
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_status_exposes_last_close_and_stale_user():
+    h = await make_harness()
+    status = h.rt.status
+    assert (status.last_close_reason, status.last_close_opened) == (None, False)
+    assert status.stale_ptt_user_id is None
+    await h.open_active(ALICE, via="ptt")
+    h.clock.advance(31.0)
+    h.rt.tick()
+    await h.settle()
+    status = h.rt.status
+    assert status.state is S.STANDBY
+    assert status.last_close_reason == "idle" and status.last_close_opened is True
+    assert status.stale_ptt_hint is True and status.stale_ptt_user_id == ALICE
+    assert h.statuses[-1] == status
+    h.consent.revoke_ptt_permit_sync(ALICE)  # The 🎙️ is gone: no hint, no user.
+    status = h.rt.status
+    assert status.stale_ptt_hint is False and status.stale_ptt_user_id is None
+    assert status.last_close_reason == "idle"
+    await h.rt.shutdown()
+
+
+class LeakyAuthError(Exception):
+    status_code = 401
+
+
+@pytest.mark.asyncio
+async def test_open_failure_emits_sanitized_open_failed_health(caplog):
+    h = await make_harness()
+    grant = h.consent.grant(ALICE)
+    with caplog.at_level(logging.DEBUG, logger="src.bot.session.live_window"):
+        assert h.rt.on_wake_word_detected(ALICE, grant.token) == "opened"
+        await h.settle()
+        h.provider.fail_all(LeakyAuthError("Incorrect API key provided: sk-SECRET"))
+        await h.settle()
+    assert h.health == [LiveHealthNotice(1, "open_failed", "auth", user_id=ALICE)]
+    assert "sk-SECRET" not in caplog.text
+    assert "LeakyAuthError" in caplog.text and "category=auth" in caplog.text
+    status = h.rt.status
+    assert status.state is S.STANDBY
+    assert (status.last_close_reason, status.last_close_opened) == ("error", False)
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_open_emits_no_health(caplog):
+    h = await make_harness()
+    with caplog.at_level(logging.DEBUG, logger="src.bot.session.live_window"):
+        h.consent.issue_ptt_permit(ALICE)
+        assert h.rt.on_ptt_added(ALICE) == "opened"
+        await h.settle()
+        assert h.rt.state is S.OPENING
+        assert h.rt.on_ptt_removed(ALICE) is True
+        await h.settle()
+        assert h.rt.state is S.STANDBY
+        grant = h.consent.grant(BOB)
+        assert h.rt.on_wake_word_detected(BOB, grant.token) == "opened"
+        await h.settle()
+        assert h.rt.hangup() is True
+        await h.settle()
+    assert h.rt.state is S.STANDBY
+    assert [n for n in h.health if n.kind == "open_failed"] == []
+    assert "failed to open" not in caplog.text
+    assert h.rt.status.last_close_reason == "user_hangup"
+    assert h.rt.status.last_close_opened is False
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_same_owner_ptt_readd_during_close_reopens_at_runtime():
+    h = await make_harness()
+    first = await h.open_active(ALICE, via="ptt")
+    assert h.rt.on_ptt_removed(ALICE) is True
+    h.consent.revoke_ptt_permit_sync(ALICE)
+    assert h.rt.state is S.CLOSING
+    permit = h.consent.issue_ptt_permit(ALICE)
+    assert h.rt.on_ptt_added(ALICE, user_name="u1") == "handoff"
+    assert len(h.provider.calls) == 1  # Never two sockets at once.
+    await h.settle()
+    assert first.close_calls == [("ptt_released", False)]
+    assert len(h.provider.calls) == 2
+    assert h.rt.state is S.OPENING and h.rt.window_epoch == 2
+    assert h.provider.calls[-1]["owner"].grant_token == permit.token
+    h.provider.resolve_all()
+    await h.settle()
+    assert h.rt.state is S.ACTIVE
+    assert h.rt.status.owner_user_id == ALICE
+    assert h.rt.status.last_close_reason == "ptt_released"
+    assert h.rt.status.stale_ptt_user_id is None
+    assert h.busy == []
+    assert h.provider.violations == []
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_health_notices_carry_owner_user_id():
+    h = await make_harness()
+    await h.open_active(BOB)
+    h.emit(WindowHealthEvent(h.rt.window_epoch, 1, "output_overrun", "x"))
+    h.emit(DelegationStartedEvent(h.rt.window_epoch, 1, "d1", None, "search", None))
+    h.clock.advance(SETTINGS.delegation_max_wait_s)
+    h.rt.tick()
+    await h.settle()
+    assert [(n.kind, n.user_id) for n in h.health] == [
+        ("output_overrun", BOB),
+        ("delegation_timeout", BOB),
+    ]
     await h.rt.shutdown()
 
 
