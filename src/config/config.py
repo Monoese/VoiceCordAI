@@ -248,9 +248,6 @@ class Config:
     GEMINI_LIVE_ENABLE_GOOGLE_SEARCH: bool = (
         os.getenv("GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", "1") == "1"
     )
-    GEMINI_ENABLE_GOOGLE_SEARCH: bool = (
-        os.getenv("GEMINI_ENABLE_GOOGLE_SEARCH", "1") == "1"
-    )
 
     # Shortest captured turn worth sending to OpenAI (its input buffer rejects
     # commits under 100 ms of audio).

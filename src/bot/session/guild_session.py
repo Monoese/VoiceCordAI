@@ -1662,7 +1662,7 @@ class GuildSession:
                 was_live = self._live_runtime is not None
                 had_capture = was_live or self._audio_sink is not None
                 vendor_changed = (
-                    was_live
+                    is_live_provider(coord.active_ai_service_manager)
                     and is_live_provider(candidate)
                     and self.bot_state.active_ai_provider_name != provider_name
                 )
@@ -1675,6 +1675,7 @@ class GuildSession:
                 self._last_sent_turn = None
                 if disclosure_changed:
                     self._revoke_sync(all_turns=True)
+                    self._conversation_memory.clear_guild(self.guild.id)
                     self._consent_registry.advance_disclosure_epoch(new_version)
                     old_status_msg, rebuild_channel = (
                         self.ui_manager.detach_for_disclosure(new_version)

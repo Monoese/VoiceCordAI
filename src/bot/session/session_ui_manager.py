@@ -112,9 +112,19 @@ class SessionUIManager:
                 f"Use `{Config.COMMAND_PREFIX}hangup` to end early.\n"
             )
         elif self.disclosure_version == "live_stored.v1":
+            if provider_label == "OpenAI":
+                retention = (
+                    "**OpenAI retains session audio & transcripts (~30 days, non-deletable via API)** "
+                    "for server-side fork continuity"
+                )
+            else:
+                retention = (
+                    "**Google Gemini retains session audio & transcripts** "
+                    "for server-side resumption continuity"
+                )
             disclosure_lines = (
                 f"- **Live Privacy (`live_stored.v1`)**: Full-duplex audio streams to {provider_label} while a window is open, "
-                f"and **{provider_label} retains session audio & transcripts** for server-side continuity. "
+                f"and {retention}. "
                 f"Use `{Config.COMMAND_PREFIX}hangup` to end early.\n"
             )
 
