@@ -784,6 +784,15 @@ class OutputController:
         self._priming_timer.cancel()
         self._hangover_timer.cancel()
         self._state = "playing"
+        active = self._active
+        if active is not None:
+            logger.debug(
+                "Guild %s: PCM output playing stream=%s profile=%s queued_ms=%.0f.",
+                self.guild.id,
+                active.stream_id,
+                active.profile.value,
+                self._source.queued_ms(),
+            )
         return True
 
     @staticmethod
@@ -1000,6 +1009,14 @@ class OutputController:
         else:
             self._hangover_timer.cancel()
             self._state = "idle"
+        logger.debug(
+            "Guild %s: PCM output flushed stream=%s played_ms=%s underruns=%d overruns=%d.",
+            self.guild.id,
+            target.stream_id,
+            played,
+            self._source.underrun_frames,
+            self._source.overrun_drops,
+        )
         return played
 
     def get_played_ms(self, stream_id: str) -> Optional[int]:

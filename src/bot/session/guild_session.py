@@ -160,7 +160,14 @@ class GuildSession:
         self.bot_state = BotState()
         self.ui_manager = SessionUIManager(self.guild, self.bot_state)
         self.ui_manager.on_control_lost = self._on_ui_control_lost
-        if Config.AUDIO_OUTPUT_BACKEND == "pcm":
+        default_factory = ai_service_factories.get(Config.AI_SERVICE_PROVIDER)
+        default_caps = (
+            getattr(default_factory[0], "capabilities", None)
+            if default_factory is not None
+            else None
+        )
+        default_is_live = "live_window" in getattr(default_caps, "modes", ())
+        if Config.AUDIO_OUTPUT_BACKEND == "pcm" or default_is_live:
             self.audio_playback_manager = create_output_port(
                 self.guild, backend="pcm"
             )

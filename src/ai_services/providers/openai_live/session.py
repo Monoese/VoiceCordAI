@@ -31,8 +31,11 @@ from src.ai_services.events import (
 )
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError
+from src.utils.logger import get_logger
 
 from .config import OPENAI_LIVE_CAPABILITIES
+
+logger = get_logger(__name__)
 
 
 def _identifier(value: Any) -> bool:
@@ -116,6 +119,9 @@ class OpenAILiveWindowSession:
         self._server_reason: str | None = None
         self._seconds: float | None = None
         self._error: str | None = None
+        self._started_at: float | None = None
+        self._first_audio_sent = False
+        self._first_audio_recv = False
 
     async def start(
         self,
@@ -156,8 +162,17 @@ class OpenAILiveWindowSession:
                 ):
                     self.session_id = session_id
                     self._started = True
+                    self._started_at = time.monotonic()
                     if isinstance(getattr(session, "store", None), bool):
                         self._stored = session.store
+                    logger.info(
+                        "OpenAI Live window=%s.%s started session=%s model=%s store=%s.",
+                        self.window_epoch,
+                        self.socket_epoch,
+                        self.session_id,
+                        model or self._model,
+                        self._stored,
+                    )
                     expires_mono = (
                         time.monotonic() + (expires - time.time()) if expires is not None else None
                     )
@@ -260,6 +275,14 @@ class OpenAILiveWindowSession:
                     await self._conn.session.input_audio.append(
                         audio=base64.b64encode(pcm).decode()
                     )
+                    if not self._first_audio_sent:
+                        self._first_audio_sent = True
+                        logger.debug(
+                            "OpenAI Live window=%s.%s first outbound audio chunk sent bytes=%d.",
+                            self.window_epoch,
+                            self.socket_epoch,
+                            len(pcm),
+                        )
         except Exception as exc:
             self._error = type(exc).__name__
             self._events(WindowHealthEvent(*self._epochs, "error", self._error))
@@ -287,6 +310,12 @@ class OpenAILiveWindowSession:
 
     def _unknown(self, kind: Any) -> None:
         detail = kind if isinstance(kind, str) else "malformed event"
+        logger.debug(
+            "OpenAI Live window=%s.%s unknown event type=%s.",
+            self.window_epoch,
+            self.socket_epoch,
+            detail,
+        )
         self._events(WindowHealthEvent(*self._epochs, "unknown_event", detail))
 
     def _report_error(self, event: Any) -> bool:
@@ -296,9 +325,14 @@ class OpenAILiveWindowSession:
         if not _identifier(code) and not _identifier(message):
             return False
         detail = message if self._log_content and _identifier(message) else code
-        self._events(
-            WindowHealthEvent(*self._epochs, "error", detail if _identifier(detail) else "error")
+        safe_detail = detail if _identifier(detail) else "error"
+        logger.warning(
+            "OpenAI Live window=%s.%s server error detail=%s.",
+            self.window_epoch,
+            self.socket_epoch,
+            safe_detail,
         )
+        self._events(WindowHealthEvent(*self._epochs, "error", safe_detail))
         return True
 
     async def _read(self) -> None:
@@ -360,6 +394,20 @@ class OpenAILiveWindowSession:
                                 profile=OutputProfile.LIVE,
                             )
                         handle = self._output_handle
+                    if not self._first_audio_recv:
+                        self._first_audio_recv = True
+                        ttfa_ms = (
+                            int((time.monotonic() - self._started_at) * 1000)
+                            if self._started_at is not None
+                            else -1
+                        )
+                        logger.info(
+                            "OpenAI Live window=%s.%s first audio output received ttfa_ms=%d bytes=%d.",
+                            self.window_epoch,
+                            self.socket_epoch,
+                            ttfa_ms,
+                            len(pcm),
+                        )
                     self._output.enqueue(handle, pcm)
                     return
             case "session.input_transcript.delta" | "session.output_transcript.delta":
@@ -399,6 +447,13 @@ class OpenAILiveWindowSession:
         ):
             return False
         self._pending[identifier] = response
+        logger.info(
+            "OpenAI Live window=%s.%s delegation started id=%s target=%s.",
+            self.window_epoch,
+            self.socket_epoch,
+            identifier,
+            target,
+        )
         self._events(DelegationStartedEvent(*self._epochs, identifier, response, target, offset))
         if target == "client" and not self._delegated and self._gate_open:
             assert self._conn is not None
@@ -436,12 +491,20 @@ class OpenAILiveWindowSession:
             )
         if kind in ("response.completed", "response.failed", "response.incomplete", "error"):
             self._pending.pop(delegation, None)
+            status = kind.removeprefix("response.")
+            logger.info(
+                "OpenAI Live window=%s.%s delegation finished id=%s status=%s.",
+                self.window_epoch,
+                self.socket_epoch,
+                delegation,
+                status,
+            )
             self._events(
                 DelegationFinishedEvent(
                     *self._epochs,
                     delegation,
                     response_id,
-                    kind.removeprefix("response."),
+                    status,
                     _summary(response) or _summary(payload),
                 )
             )

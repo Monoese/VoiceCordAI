@@ -237,6 +237,7 @@ class WakeWordPool:
             if serial <= detector.queue.invalid_through:
                 return
             grant = detector.grant
+        logger.info("Wake word detected for user=%s serial=%d.", grant.user_id, serial)
         self._on_detected(
             grant.user_id, grant.token, grant.disclosure_epoch, detected_at, serial
         )

@@ -613,7 +613,9 @@ class TestQuarantineReconnectIntegration:
     @pytest.mark.asyncio
     async def test_real_openai_quarantine_preserves_superseding_ptt_and_delivers_it(
         self,
+        monkeypatch,
     ):
+        monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
         from src.ai_services.providers.openai.config import OPENAI_MAX_AUDIO_CHUNK_BYTES
         from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
         from src.audio.sinks import ManualControlSink
@@ -730,7 +732,9 @@ class TestQuarantineReconnectIntegration:
     @pytest.mark.asyncio
     async def test_real_openai_consent_revoke_mid_upload_never_enters_connection_error(
         self,
+        monkeypatch,
     ):
+        monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
         from src.ai_services.providers.openai.config import OPENAI_MAX_AUDIO_CHUNK_BYTES
         from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
         from src.audio.sinks import ManualControlSink

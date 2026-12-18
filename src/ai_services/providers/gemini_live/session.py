@@ -7,6 +7,7 @@ import base64
 import json
 import math
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
 from contextlib import AsyncExitStack
@@ -31,8 +32,11 @@ from src.ai_services.events import (
 )
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError
+from src.utils.logger import get_logger
 
 from .config import API_VERSION, GEMINI_LIVE_CAPABILITIES
+
+logger = get_logger(__name__)
 
 
 def _field(obj: Any, name: str) -> Any:
@@ -95,6 +99,9 @@ class GeminiLiveWindowSession:
         self._eof = False
         self._seconds: float | None = None
         self._error: str | None = None
+        self._started_at: float | None = None
+        self._first_audio_sent = False
+        self._first_audio_recv = False
 
     async def start(
         self, params: dict[str, Any], connect_timeout: float, signal: AttemptCancelSignal
@@ -142,6 +149,15 @@ class GeminiLiveWindowSession:
         async for event in self._conn.receive():
             if event.event_type in ("interaction.connected", "interaction.created"):
                 self.started = True
+                self._started_at = time.monotonic()
+                logger.info(
+                    "Gemini Live window=%s.%s connected interaction=%s model=%s store=%s.",
+                    self.window_epoch,
+                    self.socket_epoch,
+                    self.session_id,
+                    self._model,
+                    self._stored,
+                )
                 self._events(
                     WindowStartedEvent(
                         *self._epochs, self.session_id, None, self._stored, self._model
@@ -217,6 +233,14 @@ class GeminiLiveWindowSession:
                     continue
                 data = base64.b64encode(pcm).decode("ascii")
                 await self._send_if_open({"event_type": "input.audio.append", "data": data})
+                if not self._first_audio_sent:
+                    self._first_audio_sent = True
+                    logger.debug(
+                        "Gemini Live window=%s.%s first outbound audio chunk sent bytes=%d.",
+                        self.window_epoch,
+                        self.socket_epoch,
+                        len(pcm),
+                    )
         except Exception as exc:
             self._error = type(exc).__name__
             self._events(WindowHealthEvent(*self._epochs, "error", self._error))
@@ -331,6 +355,11 @@ class GeminiLiveWindowSession:
                     enqueue_handle = handle
 
         if flush_handle is not None:
+            logger.info(
+                "Gemini Live window=%s.%s server interrupted active audio stream.",
+                self.window_epoch,
+                self.socket_epoch,
+            )
             self._output.flush(flush_handle)
             return
         if end_handle is not None:
@@ -354,6 +383,20 @@ class GeminiLiveWindowSession:
                 self._output.flush(new_handle)
                 return
         if pcm is not None and enqueue_handle is not None:
+            if not self._first_audio_recv:
+                self._first_audio_recv = True
+                ttfa_ms = (
+                    int((time.monotonic() - self._started_at) * 1000)
+                    if self._started_at is not None
+                    else -1
+                )
+                logger.info(
+                    "Gemini Live window=%s.%s first audio output received ttfa_ms=%d bytes=%d.",
+                    self.window_epoch,
+                    self.socket_epoch,
+                    ttfa_ms,
+                    len(pcm),
+                )
             self._output.enqueue(enqueue_handle, pcm)
 
     def _dispatch(self, event: Any) -> None:
@@ -379,11 +422,24 @@ class GeminiLiveWindowSession:
                 if isinstance(target, str) and target.endswith("_call"):
                     identifier = _field(event.step, "id") or f"step-{event.index}"
                     self._steps[event.index] = identifier
+                    logger.info(
+                        "Gemini Live window=%s.%s tool step started id=%s type=%s.",
+                        self.window_epoch,
+                        self.socket_epoch,
+                        identifier,
+                        target,
+                    )
                     self._events(
                         DelegationStartedEvent(*self._epochs, identifier, None, target, None)
                     )
             case "step.stop":
                 if identifier := self._steps.pop(event.index, None):
+                    logger.info(
+                        "Gemini Live window=%s.%s tool step finished id=%s.",
+                        self.window_epoch,
+                        self.socket_epoch,
+                        identifier,
+                    )
                     self._events(
                         DelegationFinishedEvent(*self._epochs, identifier, None, "completed")
                     )
@@ -420,8 +476,21 @@ class GeminiLiveWindowSession:
             case "error":
                 error = getattr(event, "error", None)
                 detail = _field(error, "message") if self._log_content else _field(error, "code")
-                self._events(WindowHealthEvent(*self._epochs, "error", detail or "error"))
+                safe_detail = detail or "error"
+                logger.warning(
+                    "Gemini Live window=%s.%s server error detail=%s.",
+                    self.window_epoch,
+                    self.socket_epoch,
+                    safe_detail,
+                )
+                self._events(WindowHealthEvent(*self._epochs, "error", safe_detail))
             case _:
+                logger.debug(
+                    "Gemini Live window=%s.%s unknown event type=%s.",
+                    self.window_epoch,
+                    self.socket_epoch,
+                    kind,
+                )
                 self._events(WindowHealthEvent(*self._epochs, "unknown_event", kind))
 
     def _request_close(
