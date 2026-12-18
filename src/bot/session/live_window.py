@@ -616,6 +616,19 @@ type OpenErrorCategory = Literal[
 _AUTH_NAMES = ("Authentication", "PermissionDenied", "Unauthorized", "Forbidden")
 _NOT_FOUND_NAMES = ("NotFound",)
 _RATE_LIMIT_NAMES = ("RateLimit",)
+# Name tokens are matched only on vendor classes: stdlib types such as
+# `FileNotFoundError` or `PermissionError` say nothing about the provider.
+_STDLIB_ROOTS = frozenset(
+    {"builtins", "asyncio", "concurrent", "socket", "ssl", "http", "urllib", "json", "os"}
+)
+
+
+def _vendor_class_names(exc: BaseException) -> tuple[str, ...]:
+    return tuple(
+        cls.__name__
+        for cls in type(exc).__mro__
+        if cls.__module__.partition(".")[0] not in _STDLIB_ROOTS
+    )
 
 
 def _status_codes(exc: BaseException) -> set[int]:
@@ -634,21 +647,25 @@ def _status_codes(exc: BaseException) -> set[int]:
 def classify_open_error(exc: BaseException) -> OpenErrorCategory:
     """Map an `open_window` failure to a coarse, user-safe category.
 
-    Pure. Looks only at the exception type, its class names and integer
-    status attributes. It never reads ``str(exc)``: provider auth errors can
-    echo part of the API key.
+    Pure. Looks only at the exception type, its non-stdlib class names and
+    integer status attributes. It never reads ``str(exc)``: provider auth
+    errors can echo part of the API key.
     """
     if isinstance(exc, ConfigurationError):
         return "config"
     if isinstance(exc, TimeoutError):
         return "timeout"
     codes = _status_codes(exc)
-    names = " ".join(cls.__name__ for cls in type(exc).__mro__)
-    if codes & {401, 403} or any(n in names for n in _AUTH_NAMES):
+    names = _vendor_class_names(exc)
+
+    def has(tokens: tuple[str, ...]) -> bool:
+        return any(token in name for name in names for token in tokens)
+
+    if codes & {401, 403} or has(_AUTH_NAMES):
         return "auth"
-    if 404 in codes or any(n in names for n in _NOT_FOUND_NAMES):
+    if 404 in codes or has(_NOT_FOUND_NAMES):
         return "not_found"
-    if 429 in codes or any(n in names for n in _RATE_LIMIT_NAMES):
+    if 429 in codes or has(_RATE_LIMIT_NAMES):
         return "rate_limited"
     return "connection"
 

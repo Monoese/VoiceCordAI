@@ -23,7 +23,7 @@ logger = get_logger(__name__)
 
 def _normalize_emoji(emoji: object) -> str:
     """Compares emoji ignoring the variation selector Discord may drop or add."""
-    return str(emoji).replace("️", "")
+    return str(emoji).replace("\ufe0f", "")
 
 
 class InteractionHandler:

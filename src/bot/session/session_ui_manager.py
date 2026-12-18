@@ -5,7 +5,7 @@ UI Manager module for handling GuildSession UI components.
 import asyncio
 import os
 from collections.abc import Callable
-from typing import Optional
+from typing import Literal, Optional
 
 import discord
 
@@ -15,6 +15,8 @@ from src.bot.state import BotState, BotStateEnum, StateEvent
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+type ConnectionIssue = Literal["voice", "ai", "voice_and_ai"]
 
 
 def wake_word_name() -> str:
@@ -30,6 +32,8 @@ class SessionUIManager:
     message_epoch: int = 0
     live_status: Optional[LiveWindowStatus] = None
     turn_phase: Optional[str] = None
+    # Which transport put the card in CONNECTION_ERROR; None means unknown.
+    connection_issue: ConnectionIssue | None = None
 
     def __init__(self, guild: discord.Guild, bot_state: BotState):
         self.guild = guild
@@ -40,6 +44,7 @@ class SessionUIManager:
         self.message_epoch: int = 0
         self.live_status: Optional[LiveWindowStatus] = None
         self.turn_phase: Optional[str] = None
+        self.connection_issue: ConnectionIssue | None = None
         self._dirty = asyncio.Event()
         self.on_control_lost: Callable[[], None] | None = None
         self.channel_id: int | None = None
@@ -234,13 +239,35 @@ class SessionUIManager:
         """Generate the standby message content based on the current state."""
         if self.bot_state.current_state == BotStateEnum.CONNECTION_ERROR:
             current = self.bot_state.active_ai_provider_name
+            prefix = Config.COMMAND_PREFIX
+            reconnect_voice = f"`{prefix}disconnect` then `{prefix}connect`"
+            issue = self.connection_issue
+            if issue == "voice":
+                details = (
+                    "Lost the voice connection (or stopped receiving audio). "
+                    "Reconnecting automatically..."
+                )
+                advice = f"Use {reconnect_voice}."
+            elif issue == "voice_and_ai":
+                details = (
+                    "Lost the connection to voice and to the AI provider. "
+                    "Reconnecting automatically..."
+                )
+                advice = f"Use {reconnect_voice}."
+            else:  # "ai" or unknown cause
+                details = (
+                    "Lost the connection to the AI provider or to voice. "
+                    "Reconnecting automatically..."
+                )
+                advice = (
+                    f"Use `{prefix}set {current}` to reconnect the AI, or {reconnect_voice}."
+                )
             return (
                 f"**⚠️ Voice Chat Session: connection problem**\n\n"
                 f"---\n"
                 f"- **State**: `{self.bot_state.current_state.value}`\n"
-                f"- **Details**: Lost the connection to the AI provider or to voice. Reconnecting automatically...\n"
-                f"- **If it doesn't recover**: Use `{Config.COMMAND_PREFIX}set {current}` to reconnect the AI, "
-                f"or `{Config.COMMAND_PREFIX}disconnect` then `{Config.COMMAND_PREFIX}connect`.\n"
+                f"- **Details**: {details}\n"
+                f"- **If it doesn't recover**: {advice}\n"
                 f"---\n"
                 f"### 🤖 AI Provider: `{current.upper()}`"
             )

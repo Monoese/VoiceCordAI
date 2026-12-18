@@ -336,15 +336,19 @@ class GuildSession:
         """Preserve recordings while all three transports remain healthy."""
         if self._closed or self._control_lost:
             return
-        if (
-            self.voice_ok
-            and self.reader_ok
-            and self.ai_ok
-            and self.voice_connection.is_connected()
-            and self.ai_coordinator.is_healthy()
-        ):
+        voice_up = (
+            self.voice_ok and self.reader_ok and self.voice_connection.is_connected()
+        )
+        ai_up = self.ai_ok and self.ai_coordinator.is_healthy()
+        if voice_up and ai_up:
+            self.ui_manager.connection_issue = None
             await self.bot_state.recover_to_standby()
         else:
+            self.ui_manager.connection_issue = (
+                "voice_and_ai"
+                if not (voice_up or ai_up)
+                else ("voice" if not voice_up else "ai")
+            )
             await self._connection_lost_locked()
 
     def _is_current_manager(self, manager: IRealtimeAIServiceManager | None) -> bool:
@@ -620,13 +624,13 @@ class GuildSession:
                         user_id=status.owner_user_id,
                         user_name=status.owner_user_name,
                     )
-            except Exception:
+            except Exception as exc:
                 logger.warning(
-                    "Failed Live BotState sync %s -> %s in guild %s",
+                    "Failed Live BotState sync %s -> %s in guild %s (%s)",
                     current,
                     target,
                     self.guild.id,
-                    exc_info=True,
+                    type(exc).__name__,
                 )
         if (
             Config.LIVE_READY_CUE
