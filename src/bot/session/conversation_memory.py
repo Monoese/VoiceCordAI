@@ -175,7 +175,7 @@ class ConversationMemory:
         resolved = (scope or Config.LIVE_CONTEXT_SCOPE or "user").strip().lower()
         if resolved not in ("user", "channel"):
             raise ValueError(f"Unknown continuity scope {resolved!r}")
-        self.scope: ContextScope = resolved  # type: ignore[assignment]
+        self.scope: ContextScope = resolved
         self._entries: dict[ScopeKey, LiveContinuityEntry] = {}
         self._lock = threading.RLock()
 

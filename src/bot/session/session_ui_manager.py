@@ -2,6 +2,8 @@
 UI Manager module for handling GuildSession UI components.
 """
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import os
@@ -12,6 +14,7 @@ import discord
 
 from src.ai_services.registry import ProviderSpec
 from src.bot.session.live_window import LiveWindowState, LiveWindowStatus
+from src.bot.session.notices import code_span_safe, escape_inline
 from src.config.config import Config
 from src.bot.state import BotState, BotStateEnum, StateEvent
 from src.utils.logger import get_logger
@@ -26,11 +29,6 @@ def wake_word_name() -> str:
     """Derive display name of the configured wake word from its model filename."""
     model_filename = os.path.basename(Config.WAKE_WORD_MODEL_PATH)
     return model_filename.split("_")[0].capitalize()
-
-
-def escape_user_text(name: str) -> str:
-    """Render a user-controlled name safely: single line, no markdown, no mentions."""
-    return discord.utils.escape_mentions(discord.utils.escape_markdown(name.replace("\n", " ")))
 
 
 class SessionUIManager:
@@ -80,7 +78,7 @@ class SessionUIManager:
         names = []
         for index, user_id in enumerate(users):
             member = self.guild.get_member(user_id)
-            name = escape_user_text(member.display_name) if member else f"Unknown User (ID: {user_id})"
+            name = escape_inline(member.display_name) if member else f"Unknown User (ID: {user_id})"
             remaining = len(users) - index - 1
             suffix = f", +{remaining} more" if remaining else ""
             if len(", ".join([*names, name]) + suffix) > budget:
@@ -128,17 +126,17 @@ class SessionUIManager:
         elif state == BotStateEnum.RECORDING:
             auth_user = self.bot_state.get_authority_user_name()
             # Inside a code span: markdown cannot render, only a backtick escapes it.
-            name = str(auth_user or self.bot_state.authority_user_id).replace("`", "ʼ")
+            name = code_span_safe(str(auth_user or self.bot_state.authority_user_id))
             state_info = f"🔴 Recording {name}..."[:100]
         elif state == BotStateEnum.LIVE_OPENING:
             auth_user = self.bot_state.get_authority_user_name()
-            name = str(auth_user or self.bot_state.authority_user_id).replace("`", "ʼ")[:32]
+            name = code_span_safe(str(auth_user or self.bot_state.authority_user_id), limit=32)
             src = ls.consent_source if ls is not None else None
             trigger = wake_word if src == "wake_word" else Config.REACTION_TRIGGER_PTT
             state_info = f"🟡 Opening Live call ({trigger}) for {name}..."[:100]
         elif state == BotStateEnum.LIVE_ACTIVE:
             auth_user = self.bot_state.get_authority_user_name()
-            name = str(auth_user or self.bot_state.authority_user_id).replace("`", "ʼ")[:32]
+            name = code_span_safe(str(auth_user or self.bot_state.authority_user_id), limit=32)
             src = ls.consent_source if ls is not None else None
             trigger = wake_word if src == "wake_word" else Config.REACTION_TRIGGER_PTT
             end_hint = (
@@ -192,7 +190,7 @@ class SessionUIManager:
                 if ls.stale_ptt_user_id is not None:
                     member = self.guild.get_member(ls.stale_ptt_user_id)
                     if member is not None:
-                        who = f"{escape_user_text(member.display_name)}'s"
+                        who = f"{escape_inline(member.display_name)}'s"
                 stale_ptt_line = (
                     f"- **Tip**: {who} last call {phrase}; "
                     f"remove and re-add {Config.REACTION_TRIGGER_PTT} to start a new one.\n"
@@ -337,7 +335,7 @@ class SessionUIManager:
                 self._updater_task = None
                 logger.info("UI updater task stopped for guild %s.", self.guild_id)
 
-    async def create(self, channel: discord.TextChannel) -> bool:
+    async def create(self, channel: discord.abc.MessageableChannel) -> bool:
         """Creates and sends the initial standby message."""
         self.channel_id = channel.id
         self.parent_channel_id = getattr(channel, "parent_id", None)
@@ -398,7 +396,7 @@ class SessionUIManager:
 
     def detach_for_disclosure(
         self, new_version: str
-    ) -> tuple[discord.Message | None, object]:
+    ) -> tuple[discord.Message | None, discord.abc.MessageableChannel | None]:
         """Synchronously detach the old status message under the session lock."""
         old_message = self.standby_message
         channel = getattr(old_message, "channel", None)
@@ -408,7 +406,7 @@ class SessionUIManager:
         return old_message, channel
 
     async def finish_disclosure_rebuild(
-        self, old_message: discord.Message | None, channel: object
+        self, old_message: discord.Message | None, channel: discord.abc.MessageableChannel | None
     ) -> bool:
         """Delete the detached message and post a fresh one with the new disclosure."""
         if old_message is not None:
@@ -425,7 +423,7 @@ class SessionUIManager:
                 )
         if channel is None:
             return True
-        return await self.create(channel)  # type: ignore[arg-type]
+        return await self.create(channel)
 
     async def rebuild_for_disclosure(self, new_version: str) -> bool:
         """Replace the status message when disclosure tier changes so prior reactions cannot carry over."""

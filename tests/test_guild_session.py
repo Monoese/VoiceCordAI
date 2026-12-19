@@ -46,6 +46,7 @@ class TestGuildSessionRecordingLimits:
             session = GuildSession(guild, bot, specs(spec("openai", factory=MagicMock())))
         session.voice_connection = AsyncMock(spec=VoiceConnectionManager)
         session.ai_coordinator = AsyncMock(spec=AIServiceCoordinator)
+        session.ai_coordinator.active_ai_service_manager = None
         session._audio_sink = MagicMock()
         session._audio_sink.stop_and_get_audio.return_value = b"captured"
         session._handle_finished_recording = MagicMock()
@@ -123,6 +124,7 @@ async def live_session(monkeypatch):
     session.voice_connection = MagicMock(spec=VoiceConnectionManager)
     session.voice_connection.current_channel.return_value = SimpleNamespace(id=7, voice_states={1: None, 2: None})
     session.audio_playback_manager = MagicMock(spec=AudioPlaybackManager)
+    session.audio_playback_manager.is_playing_cue.return_value = False
     session.ai_coordinator = MagicMock(spec=AIServiceCoordinator)
     # No active spec, so no minimum turn length: these tests use tiny marker
     # payloads; the 100 ms guard has its own tests.
@@ -163,7 +165,7 @@ async def test_interrupted_recording_isolated(live_session, reason):
     await session.on_vad_speech_end(1)
     sink.write(b, SimpleNamespace(pcm=b"B"))
     await session.on_vad_speech_end(2)
-    await asyncio.gather(*tuple(session._background_tasks), return_exceptions=True)
+    await session.wait_quiescent()
     assert session.ai_coordinator.send_audio_turn.await_args.args[0] == b"B"
 
 
@@ -218,7 +220,9 @@ async def test_failed_initialization_rolls_back(failure):
     session.ui_manager = MagicMock(spec=SessionUIManager)
     session.voice_connection = MagicMock(spec=VoiceConnectionManager)
     session.ai_coordinator = MagicMock(spec=AIServiceCoordinator)
+    session.ai_coordinator.active_ai_service_manager = None
     session.audio_playback_manager = MagicMock(spec=AudioPlaybackManager)
+    session.audio_playback_manager.is_playing_cue.return_value = False
     async def connect(*args, **kwargs):
         if failure == "left":
             ctx.author.voice = None

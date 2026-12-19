@@ -27,6 +27,7 @@ from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotState, BotStateEnum, RecordingMethod
 from src.config.config import Config
 from src.exceptions import AIConnectionError
+from tests.support.fakes import FakeTurnManager
 from tests.support.providers import spec
 
 
@@ -45,7 +46,7 @@ class ScriptedConnection(BaseConnectionHandler):
         await fn(self)
 
 
-class FakeProviderManager:
+class FakeProviderManager(FakeTurnManager):
     """Controllable provider manager for coordinator switching tests."""
 
     def __init__(
@@ -55,8 +56,8 @@ class FakeProviderManager:
         connect_result: bool = True,
         initially_connected: bool = False,
     ) -> None:
-        self.processing_audio_format = processing_format
-        self.response_audio_format = (24000, 1)
+        self._processing_audio_format = processing_format
+        self._response_audio_format = (24000, 1)
         self._connect_result = connect_result
         self._connected = initially_connected
         self.callbacks_suppressed = False

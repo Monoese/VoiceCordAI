@@ -17,7 +17,7 @@ import discord
 from discord.ext import voice_recv
 
 from src.audio.dave_adapter import install_dave_receive_adapter
-from src.audio.playback import AudioPlaybackManager
+from src.audio.contracts import OutputPort
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -68,7 +68,7 @@ class VoiceConnectionManager:
     def __init__(
         self,
         guild: discord.Guild,
-        audio_playback_manager: AudioPlaybackManager,
+        audio_playback_manager: OutputPort,
     ) -> None:
         """
         Initialize the VoiceConnectionManager with required dependencies.
@@ -85,7 +85,7 @@ class VoiceConnectionManager:
 
     def _get_voice_client(self) -> voice_recv.VoiceRecvClient | None:
         vc = self.guild.voice_client
-        return vc if vc is self._owned_client else None
+        return self._owned_client if vc is self._owned_client else None
 
     async def connect_to_channel(self, voice_channel: discord.VoiceChannel) -> bool:
         """

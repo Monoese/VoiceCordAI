@@ -14,9 +14,10 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
 GS = ROOT / "src/bot/session/guild_session.py"
 
-GS_MAX_LOC = 2166
+GS_MAX_LOC = 2129
 GS_MAX_METHODS = 80
-TESTS_PRIVATE_MAX = 814
+TESTS_PRIVATE_MAX = 811
+SESSION_GETATTR_MAX = 35
 
 TEST_MODULE_IMPORT = re.compile(r"^tests(\.\w+)*\.test_\w+$")
 PHASE_NAMED = re.compile(r"^test_(wave|phase)\d*")
@@ -29,6 +30,21 @@ def _test_sources() -> list[Path]:
 
 def _rel(path: Path) -> str:
     return path.relative_to(ROOT).as_posix()
+
+
+def test_bot_session_getattr_ratchet():
+    count = sum(
+        1
+        for path in GS.parent.rglob("*.py")
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+    )
+    assert count <= SESSION_GETATTR_MAX, (
+        f"session getattr calls rose to {count} (max {SESSION_GETATTR_MAX}). "
+        "Declare internal capabilities on the protocol or ABC."
+    )
 
 
 def test_guild_session_size_ratchet():

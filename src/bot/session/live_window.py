@@ -677,8 +677,11 @@ class _ChunkSource(Protocol):
 class OwnerPumpPort(Protocol):
     """Subset of `OwnerStreamPump` the runtime drives."""
 
-    chunks: _ChunkSource
-    vad_events: _ChunkSource
+    @property
+    def chunks(self) -> _ChunkSource: ...
+
+    @property
+    def vad_events(self) -> _ChunkSource: ...
 
     def activate(
         self, identity: CaptureIdentity, *, after_seq: int | None = None
@@ -688,8 +691,8 @@ class OwnerPumpPort(Protocol):
 
 
 type StatusCallback = Callable[[LiveWindowStatus], Awaitable[None]]
-type BusyCallback = Callable[[BusyNotice], Awaitable[None]]
-type HealthCallback = Callable[[LiveHealthNotice], Awaitable[None]]
+type BusyCallback = Callable[[BusyNotice], Coroutine[Any, Any, None]]
+type HealthCallback = Callable[[LiveHealthNotice], Coroutine[Any, Any, None]]
 
 
 @dataclass(slots=True)
@@ -1521,9 +1524,7 @@ class LiveWindowRuntime:
             self._loop.call_soon_threadsafe(self._output.flush)
 
     def _reset_output_owner_vad(self) -> None:
-        reset = getattr(self._output, "reset_owner_vad", None)
-        if not callable(reset):
-            return
+        reset = self._output.reset_owner_vad
         if self._on_loop_thread():
             reset()
         else:
@@ -1683,7 +1684,8 @@ class LiveWindowRuntime:
                             ctx.key, event.role, event.delta, now=now
                         )
             case WindowHealthEvent():
-                logger.warning(
+                logger.log(
+                    logging.DEBUG if event.kind == "unknown_event" else logging.WARNING,
                     "Guild %s: Live health %s: %s", self.guild_id, event.kind, event.detail
                 )
                 self._notify_health(

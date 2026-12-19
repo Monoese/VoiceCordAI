@@ -16,6 +16,7 @@ from src.ai_services.events import (
 )
 from src.ai_services.interface import (
     LiveProvider,
+    LiveProviderBase,
     LiveWindowSession,
     TurnSendResult,
     is_live_provider,
@@ -44,7 +45,7 @@ LIVE_CAPABILITIES = ProviderCapabilities(
 )
 
 
-class FakeLiveProvider:
+class FakeLiveProvider(LiveProviderBase):
     capabilities = LIVE_CAPABILITIES
 
     def __init__(

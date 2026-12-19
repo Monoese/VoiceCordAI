@@ -124,6 +124,9 @@ def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
             self._detectors.add(user_id)
             return True
 
+        def has_user(self, user_id):
+            return user_id in self._detectors
+
         def remove_user(self, user_id: int) -> None:
             self._detectors.discard(user_id)
 

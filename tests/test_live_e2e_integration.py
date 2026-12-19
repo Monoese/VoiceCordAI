@@ -18,6 +18,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.support.fakes import turn_manager_factory
+
 from src.ai_services.providers.gemini_live import GeminiLiveProvider, GeminiLiveSettings
 from src.ai_services.providers.openai_live import OpenAILiveProvider, OpenAILiveSettings
 from src.audio.output import OutputController
@@ -286,29 +288,6 @@ async def test_turn_to_live_switch_rebuilds_status_message_and_revokes_prior_con
     bot = MagicMock()
     bot.user = SimpleNamespace(id=9999)
 
-    class _StubTurnManager:
-        processing_audio_format = (24000, 1)
-        response_audio_format = (24000, 1)
-
-        def __init__(self, audio_playback_manager, service_config):
-            self._connected = False
-
-        async def connect(self, on_connect, on_disconnect):
-            self._connected = True
-            return True
-
-        async def disconnect(self):
-            self._connected = False
-
-        def is_connected(self):
-            return self._connected
-
-        def suppress_callbacks(self):
-            pass
-
-        async def aclose(self):
-            pass
-
     async with FakeLiveWSServer() as server:
         live_config = OpenAILiveSettings(
             api_key="local-only",
@@ -326,7 +305,7 @@ async def test_turn_to_live_switch_rebuilds_status_message_and_revokes_prior_con
             safety_hmac_key=b"e2e-hmac-secret",
         )
         factories = {
-            "openai": spec("openai", factory=_StubTurnManager),
+            "openai": spec("openai", factory=turn_manager_factory),
             "openai-live": spec("openai-live", OpenAILiveProvider, live_config),
         }
         session = GuildSession(guild=guild, bot=bot, provider_specs=factories)
@@ -397,29 +376,6 @@ async def test_b1_turn_to_live_and_back_stops_existing_voice_reader(monkeypatch)
     bot = MagicMock()
     bot.user = SimpleNamespace(id=9999)
 
-    class _StubTurnManager:
-        processing_audio_format = (24000, 1)
-        response_audio_format = (24000, 1)
-
-        def __init__(self, audio_playback_manager, service_config):
-            self._connected = False
-
-        async def connect(self, on_connect, on_disconnect):
-            self._connected = True
-            return True
-
-        async def disconnect(self):
-            self._connected = False
-
-        def is_connected(self):
-            return self._connected
-
-        def suppress_callbacks(self):
-            pass
-
-        async def aclose(self):
-            pass
-
     async with FakeLiveWSServer() as server:
         live_config = OpenAILiveSettings(
             api_key="local-only",
@@ -440,7 +396,7 @@ async def test_b1_turn_to_live_and_back_stops_existing_voice_reader(monkeypatch)
             guild=guild,
             bot=bot,
             provider_specs={
-                "openai": spec("openai", factory=_StubTurnManager),
+                "openai": spec("openai", factory=turn_manager_factory),
                 "openai-live": spec("openai-live", OpenAILiveProvider, live_config),
             },
         )
@@ -575,29 +531,6 @@ async def test_b3_consent_reaction_during_disclosure_switch_gap_rejected(monkeyp
     bot = MagicMock()
     bot.user = SimpleNamespace(id=9999)
 
-    class _StubTurnManager:
-        processing_audio_format = (24000, 1)
-        response_audio_format = (24000, 1)
-
-        def __init__(self, audio_playback_manager, service_config):
-            self._connected = False
-
-        async def connect(self, on_connect, on_disconnect):
-            self._connected = True
-            return True
-
-        async def disconnect(self):
-            self._connected = False
-
-        def is_connected(self):
-            return self._connected
-
-        def suppress_callbacks(self):
-            pass
-
-        async def aclose(self):
-            pass
-
     async with FakeLiveWSServer() as server:
         live_config = OpenAILiveSettings(
             api_key="local-only",
@@ -612,7 +545,7 @@ async def test_b3_consent_reaction_during_disclosure_switch_gap_rejected(monkeyp
             guild=guild,
             bot=bot,
             provider_specs={
-                "openai": spec("openai", factory=_StubTurnManager),
+                "openai": spec("openai", factory=turn_manager_factory),
                 "openai-live": spec("openai-live", OpenAILiveProvider, live_config),
             },
         )

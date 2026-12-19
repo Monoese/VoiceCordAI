@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from src.ai_services.interface import LiveProviderBase
 from src.ai_services.events import (
     AttemptCancelSignal,
     ContinuityPlan,
@@ -83,6 +84,9 @@ class FakeOutput:
     def end_stream(self, handle) -> None:  # pragma: no cover
         pass
 
+    def reset_owner_vad(self) -> None:
+        pass
+
     def flush(self, handle=None) -> int | None:
         self.flushes += 1
         return None
@@ -91,6 +95,9 @@ class FakeOutput:
         return None
 
     def stream_overflowed(self, stream_id) -> bool:  # pragma: no cover
+        return False
+
+    def try_play_cue_if_idle(self, cue_name: str) -> bool:
         return False
 
     def is_playing_cue(self) -> bool:
@@ -238,7 +245,7 @@ LIVE_CAPS = ProviderCapabilities(
 )
 
 
-class FakeProvider:
+class FakeProvider(LiveProviderBase):
     capabilities = LIVE_CAPS
 
     def __init__(self, consent: ConsentRegistry) -> None:

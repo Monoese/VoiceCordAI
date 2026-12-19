@@ -13,6 +13,7 @@ prevents conflicting operations from occurring simultaneously.
 
 import asyncio
 import itertools
+from typing import Literal
 import logging
 from src.exceptions import StateTransitionError, ValidationError
 from dataclasses import dataclass
@@ -73,7 +74,7 @@ class BotStateEnum(Enum):
 class RecordingSnapshot:
     state: BotStateEnum
     session_id: int
-    authority_user_id: str | int = "anyone"
+    authority_user_id: int | Literal["anyone"] = "anyone"
     authority_user_name: str = "anyone"
     recording_method: RecordingMethod | None = None
 
@@ -102,7 +103,7 @@ class BotState:
         return self._snapshot.session_id
 
     @property
-    def authority_user_id(self) -> str | int:
+    def authority_user_id(self) -> int | Literal["anyone"]:
         return self._snapshot.authority_user_id
 
     def get_authority_user_name(self) -> str:
@@ -133,7 +134,7 @@ class BotState:
     def get_consent_token(self, user_id: int) -> int | None:
         return self._consent_tokens.get(user_id)
 
-    def is_consent_token_valid(self, user_id: int, token: int) -> bool:
+    def is_consent_token_valid(self, user_id: int, token: int | None) -> bool:
         return token is not None and self.get_consent_token(user_id) == token
 
     def subscribe_to_state_changes(
@@ -213,7 +214,7 @@ class BotState:
         self,
         new_state: BotStateEnum,
         *,
-        user_id: str | int = "anyone",
+        user_id: int | Literal["anyone"] = "anyone",
         user_name: str = "anyone",
         method: RecordingMethod | None = None,
     ) -> bool:

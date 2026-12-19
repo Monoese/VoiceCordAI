@@ -425,7 +425,8 @@ import discord  # noqa: E402
 
 import main as main_module  # noqa: E402
 from src.bot.cogs.voice_cog import VoiceCog  # noqa: E402
-from src.bot.session.session_ui_manager import SessionUIManager, escape_user_text  # noqa: E402
+from src.bot.session.session_ui_manager import SessionUIManager  # noqa: E402
+from src.bot.session.notices import escape_inline  # noqa: E402
 from src.bot.session.voice_connection_manager import (  # noqa: E402
     VoiceConnectionManager,
 )
@@ -641,6 +642,9 @@ class FakeSink:
         if user_id not in self.fail:
             self._detectors[user_id] = object()
 
+    def has_user(self, user_id):
+        return user_id in self._detectors
+
     def remove_user(self, user_id):
         self._detectors.pop(user_id, None)
 
@@ -742,7 +746,7 @@ async def test_failing_reader_after_hook_aborts_and_recovers():
     await session.handle_pushtotalk_reaction(1, True)
     sid = session.bot_state.current_session_id
     session._on_reader_stopped()
-    await asyncio.gather(*session._background_tasks, return_exceptions=True)
+    await session.wait_quiescent()
     assert not session.reader_ok
     assert session.bot_state.current_state == BotStateEnum.CONNECTION_ERROR
     session._audio_sink.abort_recording.assert_called_once_with(sid)
@@ -832,7 +836,7 @@ async def test_status_message_bounded_and_escaped():
     content = ui.get_message_content()
     assert len(content) <= 2000
     assert "more" in content and "Use `" in content
-    escaped = escape_user_text("**@everyone** _x_")
+    escaped = escape_inline("**@everyone** _x_")
     assert "@everyone" not in escaped and "\\*\\*" in escaped
     assert escaped in content
 
@@ -897,10 +901,10 @@ def test_bot_never_pings_by_default():
 async def test_cue_is_prewarmed_on_connect():
     session = await live()
     session.audio_playback_manager = MagicMock()
-    session.audio_playback_manager.prewarm_cue = AsyncMock()
+    session.audio_playback_manager.prewarm_cue = MagicMock()
     session._prewarm_cue()
-    await asyncio.gather(*session._background_tasks)
-    session.audio_playback_manager.prewarm_cue.assert_awaited_once_with("start_recording")
+    await session.wait_quiescent()
+    session.audio_playback_manager.prewarm_cue.assert_called_once_with("start_recording")
     await session.cleanup()
 
 
@@ -936,7 +940,7 @@ async def test_merged_real_sink_no_speech_vad_discards_audio(monkeypatch):
     # Trigger the real sink's VAD callback signature (sid, speech_detected=False).
     assert sink._vad_end_takes_flag is True
     await session.on_vad_speech_end(sid, False)
-    await asyncio.gather(*list(session._background_tasks), return_exceptions=True)
+    await session.wait_quiescent()
 
     assert session.bot_state.current_state == BotStateEnum.STANDBY
     send.assert_not_awaited()
@@ -1104,7 +1108,7 @@ async def test_reader_restart_replaces_closed_sink_and_reloads_detectors(monkeyp
     # Simulate voice_recv AudioReader._stop(): after() then sink.cleanup().
     session._on_reader_stopped()
     old_sink.cleanup()
-    await asyncio.gather(*list(session._background_tasks), return_exceptions=True)
+    await session.wait_quiescent()
     assert old_sink._closed is True
     assert session.reader_ok is False
     assert session.bot_state.current_state == BotStateEnum.CONNECTION_ERROR

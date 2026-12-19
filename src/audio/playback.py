@@ -275,6 +275,13 @@ class AudioPlaybackManager:
         """
         return stream_id in self._overflowed_streams
 
+    def try_play_cue_if_idle(self, cue_name: str) -> bool:
+        """Live cues require the PCM backend."""
+        return False
+
+    def reset_owner_vad(self) -> None:
+        """Only the PCM backend tracks Live owner activity."""
+
     def is_playing_cue(self) -> bool:
         """True while an audio cue (stream ID starting with "cue_") is playing or pending."""
         active = self._active_playback_stream

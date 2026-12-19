@@ -1369,3 +1369,19 @@ async def test_seeded_state_machine_invariants(seed, stored):
     assert sum(len(x.pushes) for x in h.provider.sessions) > 0
     # A stored disclosure reaches fork. An unstored one never forks.
     assert ("fork" in modes) is stored
+
+
+@pytest.mark.asyncio
+async def test_unknown_health_events_only_log_at_debug(caplog):
+    h = await make_harness()
+    try:
+        await h.open_active(ALICE)
+        with caplog.at_level(logging.DEBUG, logger="src.bot.session.live_window"):
+            for _ in range(10):
+                h.emit(WindowHealthEvent(h.rt.window_epoch, 1, "unknown_event", "new_kind"))
+            await h.settle()
+        records = [r for r in caplog.records if "unknown_event" in r.getMessage()]
+        assert [r.levelno for r in records] == [logging.DEBUG] * 10
+        assert len(h.health) == 10
+    finally:
+        await h.rt.shutdown()
