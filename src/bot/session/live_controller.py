@@ -1,0 +1,466 @@
+"""Live capture, window lifecycle and Discord status callbacks."""
+
+import asyncio
+import logging
+import secrets
+from collections import deque
+
+import discord
+from discord.ext import commands
+
+from src.ai_services.interface import (
+    LiveProvider,
+)
+from src.audio.ingress import VoiceIngress
+from src.audio.output import OutputController, create_output_port
+from src.audio.owner_pump import OwnerStreamPump
+from src.audio.wakeword import WakeWordPool
+from src.bot.session.context import DetectorBudget, SessionDeps, SessionFlags, in_voice_channel
+from src.bot.session.live_window import (
+    BusyNotice,
+    LiveHealthNotice,
+    LiveWindowRuntime,
+    LiveWindowState,
+    LiveWindowStatus,
+)
+from src.bot.session.notices import SAFE_CODE, escape_inline, member_display_name
+from src.bot.session.session_ui_manager import (
+    wake_word_name,
+)
+from src.bot.session.turn_controller import TurnController
+from src.bot.state import BotStateEnum
+from src.config.config import Config
+from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
+
+logger = get_logger(__name__)
+
+
+class LiveModeController:
+    """Own Live capture and mirror the window runtime into session state."""
+
+    def __init__(
+        self, deps: SessionDeps, flags: SessionFlags, budget: DetectorBudget, turns: TurnController
+    ) -> None:
+        self._deps = deps
+        self._flags = flags
+        self.budget = budget
+        self._turns = turns
+        self.ingress: VoiceIngress | None = None
+        self.pump: OwnerStreamPump | None = None
+        self.wake_pool: WakeWordPool | None = None
+        self.runtime: LiveWindowRuntime | None = None
+        self._health_noticed_epochs: deque[int] = deque(maxlen=32)
+        self.cued_epoch: int = 0
+
+    async def ensure_pcm_output_for_live(self) -> None:
+        """Live capture requires the in-process PCM OutputController."""
+        if isinstance(self._deps.voice.audio_playback_manager, OutputController):
+            self._deps.voice.audio_playback_manager.start()
+            return
+        old = self._deps.voice.audio_playback_manager
+        new_output = create_output_port(self._deps.guild, backend="pcm")
+        self._deps.voice.audio_playback_manager = new_output
+        self._deps.coordinator.audio_playback_manager = new_output
+        new_output.start()
+        try:
+            await old.stop()
+        except Exception:
+            logger.warning(
+                "Error stopping legacy playback manager during Live switch in guild %s",
+                self._deps.guild.id,
+            )
+
+    async def on_status_change(self, status: LiveWindowStatus) -> None:
+        """Mirror LiveWindowRuntime state onto BotState and UI."""
+        self._deps.ui.live_status = status
+        async with self._deps.lock:
+            if self._flags.closed or self._flags.control_lost:
+                return
+            current = self._deps.bot_state.current_state
+            if current in (BotStateEnum.IDLE, BotStateEnum.CONNECTION_ERROR):
+                self._deps.ui.schedule_update()
+                return
+            target_map = {
+                LiveWindowState.STANDBY: BotStateEnum.STANDBY,
+                LiveWindowState.OPENING: BotStateEnum.LIVE_OPENING,
+                LiveWindowState.ACTIVE: BotStateEnum.LIVE_ACTIVE,
+                LiveWindowState.CLOSING: BotStateEnum.LIVE_CLOSING,
+                LiveWindowState.QUARANTINE_CLOSE: BotStateEnum.LIVE_CLOSING,
+            }
+            target = target_map[status.state]
+            try:
+                if target is BotStateEnum.STANDBY:
+                    if current is not BotStateEnum.STANDBY:
+                        await self._deps.bot_state.set_state(BotStateEnum.STANDBY)
+                elif current is not target or (
+                    status.owner_user_id is not None
+                    and self._deps.bot_state.authority_user_id != status.owner_user_id
+                ):
+                    owner_id = status.owner_user_id if status.owner_user_id is not None else "anyone"
+                    owner_name = status.owner_user_name or "anyone"
+                    if current is BotStateEnum.STANDBY and target in (
+                        BotStateEnum.LIVE_ACTIVE,
+                        BotStateEnum.LIVE_CLOSING,
+                    ):
+                        await self._deps.bot_state.set_live_state(
+                            BotStateEnum.LIVE_OPENING,
+                            user_id=owner_id,
+                            user_name=owner_name,
+                        )
+                    elif current is BotStateEnum.LIVE_CLOSING and target is BotStateEnum.LIVE_ACTIVE:
+                        await self._deps.bot_state.set_live_state(
+                            BotStateEnum.LIVE_OPENING,
+                            user_id=owner_id,
+                            user_name=owner_name,
+                        )
+                    await self._deps.bot_state.set_live_state(
+                        target,
+                        user_id=owner_id,
+                        user_name=owner_name,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Failed Live BotState sync %s -> %s in guild %s (%s)",
+                    current,
+                    target,
+                    self._deps.guild.id,
+                    type(exc).__name__,
+                )
+        if (
+            Config.LIVE_READY_CUE
+            and status.state is LiveWindowState.ACTIVE
+            and status.window_epoch != self.cued_epoch
+            and not self._flags.closed
+            and not self._flags.control_lost
+        ):
+            self.cued_epoch = status.window_epoch
+            try:
+                self._deps.voice.audio_playback_manager.try_play_cue_if_idle("start_recording")
+            except Exception as exc:
+                log_unexpected(logger, "Live ready cue failed in guild %s", self._deps.guild.id, exc=exc)
+        self._deps.ui.schedule_update()
+
+    async def on_health(self, notice: LiveHealthNotice) -> None:
+        if self._flags.closed or self._flags.control_lost:
+            return
+        if notice.kind in ("output_overrun", "unknown_event", "preroll_dropped"):
+            return
+        if notice.window_epoch in self._health_noticed_epochs:
+            return
+        now = asyncio.get_running_loop().time()
+        last = self._deps.notices.notice_at.get(("live_health",))
+        if last is not None and now - last < 10.0:
+            return
+
+        spec = self._deps.coordinator.active_spec
+        vendor = spec.vendor_label if spec else "the AI provider"
+        key_env = f"`{spec.key_env}`" if spec else "the provider API key"
+        model_env = f"`{spec.model_env}`" if spec else "the model setting"
+
+        text: str | None = None
+        if notice.kind == "open_failed":
+            ref = secrets.token_hex(4)
+            logger.warning(
+                "Guild %s: Live open failed epoch=%s category=%s ref=%s",
+                self._deps.guild.id,
+                notice.window_epoch,
+                notice.detail,
+                ref,
+            )
+            reasons = {
+                "auth": f"{vendor} rejected the API key; check {key_env}",
+                "not_found": f"the Live model wasn't found; check {model_env}",
+                "rate_limited": f"{vendor} is rate-limiting or the account is out of quota",
+                "timeout": f"connecting to {vendor} timed out",
+                "config": "Live settings are incomplete; check the bot log",
+                "connection": f"couldn't reach {vendor}",
+            }
+            reason = reasons.get(notice.detail, f"couldn't reach {vendor}")
+            who = self._deps.notices.member_name(notice.user_id)
+            text = f"Couldn't start the Live call for {who}: {reason}. (ref `{ref}`)"
+        elif notice.kind == "error":
+            if notice.detail == "requires_reconnection":
+                return
+            code = (
+                notice.detail
+                if not Config.LOG_PROVIDER_CONTENT
+                and isinstance(notice.detail, str)
+                and SAFE_CODE.fullmatch(notice.detail)
+                else None
+            )
+            suffix = f" (`{code}`)" if code else ""
+            text = f"The Live call hit a provider error{suffix}."
+        elif notice.kind == "eof_without_closed":
+            text = "The Live connection dropped unexpectedly."
+        elif notice.kind == "delegation_timeout":
+            text = "A web search took too long and was dropped."
+
+        if text is None:
+            return
+        self._health_noticed_epochs.append(notice.window_epoch)
+        self._deps.notices.notice_at[("live_health",)] = now
+        self._deps.notices.spawn_notice(text)
+
+    async def on_busy(self, notice: BusyNotice) -> None:
+        if notice.active_owner_user_id is not None and notice.user_id == notice.active_owner_user_id:
+            return
+        requester = self._deps.notices.member_name(notice.user_id)
+        owner = self._deps.notices.member_name(notice.active_owner_user_id)
+        idle_s = int(Config.LIVE_HANDOFF_IDLE_S)
+        wake = wake_word_name()
+        self._deps.notices.throttled_notice(
+            ("busy", notice.user_id, notice.active_owner_user_id),
+            f"{requester}: {owner} is in a Live call. It frees up after ~{idle_s}s of quiet; "
+            f"then say '{wake}' again or remove and re-add {Config.REACTION_TRIGGER_PTT}. "
+            f"({owner} can end it with `{Config.COMMAND_PREFIX}hangup`.)",
+            20.0,
+        )
+
+    def on_wake_detected(
+        self,
+        user_id: int,
+        grant_token: int,
+        disclosure_epoch: int,
+        detected_at: float,
+        serial: int,
+    ) -> None:
+        """Loop-thread callback from WakeWordPool for Live mode."""
+        if (
+            self._flags.closed
+            or self._flags.control_lost
+            or self.runtime is None
+            or disclosure_epoch != self._deps.consent.disclosure_epoch
+            or not in_voice_channel(self._deps.voice, user_id, None)
+        ):
+            return
+        name = member_display_name(self._deps.guild, user_id)
+        self.runtime.on_wake_word_detected(user_id, grant_token, user_name=name, after_seq=serial)
+
+    def _stop_live_capture_sync(self) -> None:
+        pump, self.pump = self.pump, None
+        pool, self.wake_pool = self.wake_pool, None
+        ingress, self.ingress = self.ingress, None
+        if pump is not None:
+            try:
+                pump.close()
+            except Exception as exc:
+                log_unexpected(
+                    logger,
+                    "Error closing OwnerStreamPump in guild %s",
+                    self._deps.guild.id,
+                    exc=exc,
+                    level=logging.ERROR,
+                )
+        if pool is not None:
+            try:
+                pool.close()
+            except Exception as exc:
+                log_unexpected(
+                    logger,
+                    "Error closing WakeWordPool in guild %s",
+                    self._deps.guild.id,
+                    exc=exc,
+                    level=logging.ERROR,
+                )
+        if ingress is not None:
+            try:
+                ingress.cleanup()
+            except Exception as exc:
+                log_unexpected(
+                    logger,
+                    "Error cleaning up VoiceIngress in guild %s",
+                    self._deps.guild.id,
+                    exc=exc,
+                    level=logging.ERROR,
+                )
+        self.budget.release_all(self._deps.guild.id)
+
+    def _start_live_capture(self) -> bool:
+        """Attach VoiceIngress + WakeWordPool + OwnerStreamPump; sync (no `await`), so
+        atomic on the loop and safe with or without `_action_lock`."""
+        rt = self.runtime
+        if rt is None:
+            return False
+        self._stop_live_capture_sync()
+        self._deps.voice.stop_listening()
+        self._flags.reader_epoch += 1
+        ingress = VoiceIngress(
+            self._deps.consent,
+            reader_epoch=self._flags.reader_epoch,
+        )
+        wake_pool = WakeWordPool(ingress, on_detected=self.on_wake_detected)
+        target_rate = rt.provider.processing_audio_format[0]
+        pump = OwnerStreamPump(ingress, target_rate=target_rate)
+        pump.start()
+        try:
+            started = bool(self._deps.voice.start_listening(ingress, self._deps.on_reader_stopped))
+        except Exception as exc:
+            log_unexpected(
+                logger,
+                "Failed to start Live voice ingress in guild %s",
+                self._deps.guild.id,
+                exc=exc,
+                level=logging.ERROR,
+            )
+            started = False
+        if not started:
+            pump.close()
+            wake_pool.close()
+            ingress.cleanup()
+            self._flags.reader_ok = False
+            return False
+        self.ingress = ingress
+        self.wake_pool = wake_pool
+        self.pump = pump
+        self._flags.reader_ok = True
+        channel = self._deps.voice.current_channel()
+        rt.attach_capture(
+            pump,
+            guild_session_id=self._deps.guild.id,
+            voice_epoch=self._flags.voice_epoch,
+            reader_epoch=self._flags.reader_epoch,
+            channel_id=getattr(channel, "id", None),
+        )
+        return True
+
+    async def start_live_mode(self, provider: LiveProvider) -> bool:
+        """Activate Live capture without `_action_lock`: only from connect (no status card
+        yet) or switch phase 2 (`flags.switching_provider` blocks grants and PTT)."""
+        if self._flags.closed:
+            return False
+        if self._turns.audio_sink is not None:
+            try:
+                self._turns.audio_sink.cleanup()
+            except Exception as exc:
+                log_unexpected(
+                    logger,
+                    "Error cleaning up Turn sink in guild %s",
+                    self._deps.guild.id,
+                    exc=exc,
+                    level=logging.ERROR,
+                )
+            self._turns.audio_sink = None
+        await self.ensure_pcm_output_for_live()
+        if self._flags.closed:
+            return False
+        rt = LiveWindowRuntime(
+            guild_id=self._deps.guild.id,
+            provider=provider,
+            output=self._deps.voice.audio_playback_manager,
+            consent=self._deps.consent,
+            memory=self._deps.memory,
+            on_status_change=self.on_status_change,
+            on_busy=self.on_busy,
+            on_health=self.on_health,
+        )
+        self.runtime = rt
+        if not self._start_live_capture():
+            await self.teardown_live_mode()
+            return False
+        return True
+
+    async def teardown_live_mode(self) -> None:
+        rt, self.runtime = self.runtime, None
+        self._stop_live_capture_sync()
+        self._deps.ui.live_status = None
+        if rt is not None:
+            await rt.shutdown()
+
+    async def hangup_live_window(self, ctx: commands.Context) -> None:
+        """End an active/opening Live conversation window while remaining in STANDBY."""
+        rt = self.runtime
+        if rt is None:
+            await ctx.send("Live mode is not active in this session.")
+            return
+        if rt.state is LiveWindowState.STANDBY:
+            await ctx.send("No active Live conversation window to hang up.")
+            return
+        rt.hangup("user_hangup")
+        await rt.wait_idle()
+        if rt.state is LiveWindowState.STANDBY:
+            await ctx.send(
+                f"Live call ended. Still listening; say '{wake_word_name()}' or add "
+                f"{Config.REACTION_TRIGGER_PTT} to start another."
+            )
+        else:
+            await ctx.send("Closing the Live conversation window...")
+
+    def ensure_detector(self, user_id: int) -> None:
+        if self.wake_pool is None:
+            return
+
+        pool = self.wake_pool
+        grant = self._deps.consent.snapshot.grants.get(user_id)
+        if (
+            self._flags.closed
+            or self._flags.control_lost
+            or grant is None
+            or user_id in self.budget.resident
+            or not in_voice_channel(self._deps.voice, user_id, None)
+        ):
+            return
+        if not self.budget.reserve(self._deps.guild.id, user_id):
+            logger.warning(
+                "Wake-word detector budget reached in guild %s; user %s can still use push-to-talk.",
+                self._deps.guild.id,
+                user_id,
+            )
+            return
+        if not pool.add_user(user_id, grant.token):
+            self.budget.release(self._deps.guild.id, user_id)
+
+    def evict_detector(self, user_id: int) -> None:
+        if self.wake_pool is not None:
+            try:
+                self.wake_pool.remove_user(user_id)
+            finally:
+                self.budget.release(self._deps.guild.id, user_id)
+
+    def handle_pushtotalk_reaction(
+        self,
+        user_id: int,
+        added: bool,
+        member: discord.Member | discord.User | None = None,
+    ) -> None:
+        if self.runtime is not None:
+            if self._flags.closed or self._flags.control_lost:
+                return
+            rt = self.runtime
+            if added:
+                if not in_voice_channel(self._deps.voice, user_id, member):
+                    return
+                if self._deps.consent.snapshot.permits.get(user_id) is None:
+                    self._deps.consent.issue_ptt_permit(user_id)
+                name = member_display_name(self._deps.guild, user_id, member)
+                admission = rt.on_ptt_added(user_id, user_name=name)
+                if admission == "already_owner" and rt.status.consent_source == "wake_word":
+                    self._deps.notices.throttled_notice(
+                        ("wake_ptt", user_id),
+                        f"{escape_inline(name)}: this call was started with the wake word, "
+                        f"so {Config.REACTION_TRIGGER_PTT} won't end it. "
+                        f"Use `{Config.COMMAND_PREFIX}hangup` when you're done.",
+                        60.0,
+                    )
+            else:
+                rt.on_ptt_removed(user_id)
+                self._deps.consent.revoke_ptt_permit_sync(user_id)
+
+    def restore_capture_locked(self) -> bool:
+        """Reattach a surviving pump or restart the reader after reconnect."""
+        assert self._deps.lock.locked(), "restore_capture_locked requires _action_lock"
+        rt = self.runtime
+        if rt is None:
+            return False
+        if not self._flags.reader_ok or self.pump is None:
+            return self._start_live_capture()
+        if not rt.has_capture:
+            channel = self._deps.voice.current_channel()
+            rt.attach_capture(
+                self.pump,
+                guild_session_id=self._deps.guild.id,
+                voice_epoch=self._flags.voice_epoch,
+                reader_epoch=self._flags.reader_epoch,
+                channel_id=getattr(channel, "id", None),
+            )
+        return False

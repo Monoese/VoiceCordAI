@@ -10,14 +10,14 @@ async def _lose(session, cause: str) -> None:
     if cause in ("voice", "voice_and_ai"):
         assert await session.handle_voice_connection_update(7, None) is False
     if cause in ("ai", "voice_and_ai"):
-        await session._on_ai_disconnect()
+        await session.deps.on_ai_disconnect(None)
 
 
 async def _restore(session, cause: str) -> None:
     if cause in ("voice", "voice_and_ai"):
         assert await session.handle_voice_connection_update(None, 7) is False
     if cause in ("ai", "voice_and_ai"):
-        await session._on_ai_connect()
+        await session.deps.on_ai_connect(None)
 
 
 @pytest.mark.asyncio
@@ -55,7 +55,7 @@ async def test_partial_recovery_narrows_the_hint():
         await _lose(session, "voice_and_ai")
         assert session.ui_manager.connection_issue == "voice_and_ai"
 
-        await session._on_ai_connect()  # AI is back; voice is still down.
+        await session.deps.on_ai_connect(None)  # AI is back; voice is still down.
 
         assert session.bot_state.current_state is BotStateEnum.CONNECTION_ERROR
         assert session.ui_manager.connection_issue == "voice"

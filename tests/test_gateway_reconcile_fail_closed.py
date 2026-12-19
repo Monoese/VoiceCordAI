@@ -44,14 +44,14 @@ async def test_uncertain_reset_aborts_turn_ptt_without_sending(failure, monkeypa
     assert await session.reconcile_after_gateway_reset() is True
 
     assert session.bot_state.current_state is BotStateEnum.STANDBY
-    session._audio_sink.abort_recording.assert_called_once_with(sid)
-    session._audio_sink.stop_and_get_audio.assert_not_called()
+    session.turns.audio_sink.abort_recording.assert_called_once_with(sid)
+    session.turns.audio_sink.stop_and_get_audio.assert_not_called()
     await asyncio.sleep(0.1)  # past MAX_RECORDING_SECONDS: the timer must be dead
     await drain_turns(session)
     mgr.send_audio_turn.assert_not_awaited()
-    session._audio_sink.stop_and_get_audio.assert_not_called()
-    session.send_notice.assert_awaited_once()  # notice even though nothing was revoked
-    text = session.send_notice.await_args.args[0]
+    session.turns.audio_sink.stop_and_get_audio.assert_not_called()
+    session.notices.send_notice.assert_awaited_once()  # notice even though nothing was revoked
+    text = session.notices.send_notice.await_args.args[0]
     assert "discarded, not sent" in text
     assert Config.REACTION_TRIGGER_PTT in text
     await session.cleanup()
@@ -67,8 +67,8 @@ async def test_uncertain_reset_with_nothing_to_revoke_stays_quiet(failure):
     assert await session.reconcile_after_gateway_reset() is True
 
     assert session.bot_state.current_state is BotStateEnum.STANDBY
-    session._audio_sink.abort_recording.assert_not_called()
-    session.send_notice.assert_not_awaited()
+    session.turns.audio_sink.abort_recording.assert_not_called()
+    session.notices.send_notice.assert_not_awaited()
     await session.cleanup()
 
 
@@ -86,13 +86,13 @@ async def test_uncertain_reset_keeps_wake_only_behaviour():
 
     assert session.bot_state.current_state is BotStateEnum.STANDBY
     assert session.bot_state.get_consented_user_ids() == set()
-    assert session._consent_registry.snapshot.grants == {}
-    session._audio_sink.abort_recording.assert_called_once_with(sid)
-    session._audio_sink.remove_user.assert_called_once_with(1)
+    assert session.consent_registry.snapshot.grants == {}
+    session.turns.audio_sink.abort_recording.assert_called_once_with(sid)
+    session.turns.audio_sink.remove_user.assert_called_once_with(1)
     await drain_turns(session)
     mgr.send_audio_turn.assert_not_awaited()
-    session.send_notice.assert_awaited_once()
-    text = session.send_notice.await_args.args[0]
+    session.notices.send_notice.assert_awaited_once()
+    text = session.notices.send_notice.await_args.args[0]
     assert Config.REACTION_GRANT_CONSENT in text
     assert Config.REACTION_TRIGGER_PTT in text
     assert "discarded, not sent" not in text

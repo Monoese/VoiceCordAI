@@ -23,6 +23,7 @@ from src.ai_services.providers.openai import config as openai
 from src.ai_services.providers.openai.connection import validate_session_updated
 from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
 from src.audio.playback import AudioPlaybackManager
+from src.bot.session.context import GLOBAL_DETECTORS
 from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotStateEnum, RecordingMethod
 from src.config import config as config_module
@@ -288,14 +289,14 @@ async def test_stalled_switch_and_revoke_fence_during_create(operation):
     manager.connect = connect
     session.ai_coordinator.provider_specs["gemini"] = spec("gemini", factory=lambda **kw: manager)
     token = await session.bot_state.grant_consent(1)
-    session._active_grant_token = token
+    session.turns.active_grant_token = token
     await session.bot_state.start_recording(user_id=1, method=RecordingMethod.WakeWord)
     await session.on_vad_speech_end(1)
     await asyncio.wait_for(wire.entered.wait(), 1)
     switch = asyncio.create_task(session.set_provider(AsyncMock(), "gemini"))
     await asyncio.wait_for(entered.wait(), 1)
-    assert not session._action_lock.locked()
-    async with session._action_lock:
+    assert not session.deps.lock.locked()
+    async with session.deps.lock:
         if operation == "remove":
             action = session.handle_consent_reaction(1, False)
         elif operation == "clear":
@@ -312,15 +313,15 @@ async def test_stalled_switch_and_revoke_fence_during_create(operation):
     await session.wait_quiescent()
     resume.set()
     await switch
-    assert session._last_sent_turn is None
+    assert session.turns.last_sent_turn is None
     await session.cleanup()
 
 
 @pytest.mark.asyncio
 async def test_queued_grant_does_not_resurrect_after_remove():
     session = await live()
-    session._audio_sink = None
-    async with session._action_lock:
+    session.turns.audio_sink = None
+    async with session.deps.lock:
         first = asyncio.create_task(session.handle_consent_reaction(1, True))
         remove = asyncio.create_task(session.handle_consent_reaction(1, False))
         await asyncio.sleep(0)
@@ -355,17 +356,17 @@ async def test_switch_mid_upload_frozen_owner(result):
         return result
 
     old.send_audio_turn = delayed
-    session._handle_finished_recording(PCM)
+    session.turns.handle_finished_recording(PCM)
     await asyncio.wait_for(entered.wait(), 1)
     await session.set_provider(AsyncMock(), "gemini")
     resume.set()
     await session.wait_quiescent()
     assert session.ai_coordinator.active_ai_service_manager is new
-    assert session._last_sent_turn is None
+    assert session.turns.last_sent_turn is None
     assert session.bot_state.current_state == BotStateEnum.STANDBY
     new.suppress_owner.assert_not_called()
     new.cancel_ongoing_response.assert_not_called()
-    session.send_notice.assert_not_awaited()
+    session.notices.send_notice.assert_not_awaited()
     await session.cleanup()
 
 
@@ -375,7 +376,7 @@ async def test_bad_turn_does_not_wedge_next_ptt(stage, caplog):
     manager = provider()
     session = await live(manager)
     if stage == "convert":
-        session._audio_processor.convert.side_effect = [ValueError(MARKER), PCM]
+        session.turns.audio_processor.convert.side_effect = [ValueError(MARKER), PCM]
     else:
         manager.send_audio_turn.side_effect = [
             TurnSendResult.FAILED,
@@ -387,9 +388,9 @@ async def test_bad_turn_does_not_wedge_next_ptt(stage, caplog):
         await session.handle_pushtotalk_reaction(1, False)
         await session.wait_quiescent()
         assert session.bot_state.current_state == BotStateEnum.STANDBY
-    assert session._last_sent_turn.session_id == 2
-    session.send_notice.assert_awaited_once()
-    assert MARKER not in str(session.send_notice.await_args) + caplog.text
+    assert session.turns.last_sent_turn.session_id == 2
+    session.notices.send_notice.assert_awaited_once()
+    assert MARKER not in str(session.notices.send_notice.await_args) + caplog.text
     await session.cleanup()
 
 
@@ -448,7 +449,7 @@ async def test_interrupt_records_while_remote_cancel_is_gated():
     await session.handle_pushtotalk_reaction(1, True)
     assert session.bot_state.current_state == BotStateEnum.RECORDING
     await asyncio.wait_for(wire.entered.wait(), 1)
-    assert not session._action_lock.locked()
+    assert not session.deps.lock.locked()
     session.voice_connection.stop_playback.assert_called()
 
     await session.handle_pushtotalk_reaction(1, False)
@@ -478,15 +479,15 @@ async def test_channel_isolation(path, ends):
     session = await live()
     session.origin_channel_id = 7
     token = await session.bot_state.grant_consent(1)
-    session._active_grant_token = token
+    session.turns.active_grant_token = token
     await session.bot_state.start_recording(user_id=1, method=RecordingMethod.WakeWord)
     results = [await session.handle_voice_connection_update(*hop) for hop in path]
     assert results[:-1] == [False] * (len(path) - 1)
     assert results[-1] is ends
     assert session.bot_state.current_state != BotStateEnum.RECORDING
-    session._audio_sink.stop_and_get_audio.assert_not_called()
+    session.turns.audio_sink.stop_and_get_audio.assert_not_called()
     if ends:
-        assert session._control_lost
+        assert session.flags.control_lost
         assert not session.bot_state.is_consent_token_valid(1, token)
         session.voice_connection.stop_playback.assert_called()
         session.ai_coordinator.active_ai_service_manager.suppress_owner.assert_called()
@@ -569,7 +570,7 @@ async def test_status_edit_loss_fails_closed(error):
     session.ui_manager.start()
     session.ui_manager.schedule_update()
     await asyncio.wait_for(await asyncio.wait_for(ended, 1), 1)
-    assert session._control_lost
+    assert session.flags.control_lost
     assert 1 not in cog._sessions
     assert session.is_cleaned_up
     assert message.edit.await_count == (2 if error is discord.Forbidden else 1)
@@ -584,9 +585,9 @@ async def test_wake_word_without_speech_is_discarded():
     sid = session.bot_state.current_session_id
     await session.on_vad_speech_end(sid, speech_detected=False)
     assert session.bot_state.current_state == BotStateEnum.STANDBY
-    session._audio_sink.abort_recording.assert_called_once_with(sid)
-    session._audio_sink.stop_and_get_audio.assert_not_called()
-    assert not session._turn_tasks
+    session.turns.audio_sink.abort_recording.assert_called_once_with(sid)
+    session.turns.audio_sink.stop_and_get_audio.assert_not_called()
+    assert not session.turns.tasks
     await session.cleanup()
 
 
@@ -606,12 +607,12 @@ async def test_turn_short_turn_dropped_locally(provider_name, size, sent, caplog
     session = await live(manager)
     session.ai_coordinator.provider_specs[provider_name] = spec(provider_name)
     await session.bot_state.set_active_ai_provider_name(provider_name)
-    session._audio_processor.convert = AsyncMock(return_value=bytes(size))
+    session.turns.audio_processor.convert = AsyncMock(return_value=bytes(size))
     await session.handle_pushtotalk_reaction(1, True)
     await session.handle_pushtotalk_reaction(1, False)
     await drain(session)
     assert manager.send_audio_turn.await_count == int(sent)
-    assert session.send_notice.await_count == int(not sent)
+    assert session.notices.send_notice.await_count == int(not sent)
     assert session.bot_state.current_state == BotStateEnum.STANDBY
     await session.cleanup()
 
@@ -659,7 +660,7 @@ class FakeSink:
 async def test_out_of_channel_grants_load_no_detectors():
     """X10/C5: consent is cheap; detectors load only for in-channel users."""
     session = await live()
-    sink = session._audio_sink = FakeSink()
+    sink = session.turns.audio_sink = FakeSink()
     for user_id in range(100, 150):
         await session.handle_consent_reaction(user_id, True)
     assert len(session.bot_state.get_consented_user_ids()) == 50
@@ -671,13 +672,13 @@ async def test_out_of_channel_grants_load_no_detectors():
     await session.handle_member_voice_update(
         member, SimpleNamespace(channel=channel), SimpleNamespace(channel=None)
     )
-    assert 1 not in sink._detectors and not GuildSession._global_detectors
+    assert 1 not in sink._detectors and not GLOBAL_DETECTORS
     await session.handle_member_voice_update(
         member, SimpleNamespace(channel=None), SimpleNamespace(channel=channel)
     )
     assert sink.loads == [1, 1] and 1 in sink._detectors
     await session.handle_consent_reaction(1, False)
-    assert not sink._detectors and not session._resident_detectors
+    assert not sink._detectors and not session.budget.resident
     await session.cleanup()
 
 
@@ -689,29 +690,29 @@ async def test_detector_budgets_and_load_failure(monkeypatch):
     sessions = []
     for guild_id in (1, 2):
         session = await live()
-        session.guild = SimpleNamespace(id=guild_id, voice_client=None)
+        session.guild.id = guild_id
         session.voice_connection.current_channel.return_value = SimpleNamespace(
             id=7, voice_states=users
         )
-        session._audio_sink = FakeSink(fail={3} if guild_id == 1 else ())
+        session.turns.audio_sink = FakeSink(fail={3} if guild_id == 1 else ())
         sessions.append(session)
     first, second = sessions
     for uid in (1, 2, 3):
         await first.handle_consent_reaction(uid, True)
-    assert first._audio_sink.loads == [1, 2]  # per-guild cap of 2
+    assert first.turns.audio_sink.loads == [1, 2]  # per-guild cap of 2
     for uid in (3, 4):
         await second.handle_consent_reaction(uid, True)
-    assert second._audio_sink.loads == [3]  # global cap of 3
-    assert len(GuildSession._global_detectors) == 3
+    assert second.turns.audio_sink.loads == [3]  # global cap of 3
+    assert len(GLOBAL_DETECTORS) == 3
     await first.handle_consent_reaction(1, False)
     await first.handle_consent_reaction(3, True)
-    assert first._audio_sink.loads == [1, 2, 3]  # failed load releases its slot
-    first.send_notice.assert_awaited_once()
-    assert first._resident_detectors == {2}
+    assert first.turns.audio_sink.loads == [1, 2, 3]  # failed load releases its slot
+    first.notices.send_notice.assert_awaited_once()
+    assert first.budget.resident == {2}
     await first.cleanup()
-    assert GuildSession._global_detectors == {(2, 3)}
+    assert GLOBAL_DETECTORS == {(2, 3)}
     await second.cleanup()
-    assert not GuildSession._global_detectors
+    assert not GLOBAL_DETECTORS
 
 
 @pytest.mark.asyncio
@@ -745,12 +746,12 @@ async def test_failing_reader_after_hook_aborts_and_recovers():
     session.voice_connection.start_listening = MagicMock(return_value=True)
     await session.handle_pushtotalk_reaction(1, True)
     sid = session.bot_state.current_session_id
-    session._on_reader_stopped()
+    session.deps.on_reader_stopped()
     await session.wait_quiescent()
     assert not session.reader_ok
     assert session.bot_state.current_state == BotStateEnum.CONNECTION_ERROR
-    session._audio_sink.abort_recording.assert_called_once_with(sid)
-    session.send_notice.assert_awaited_once()
+    session.turns.audio_sink.abort_recording.assert_called_once_with(sid)
+    session.notices.send_notice.assert_awaited_once()
     await session.handle_voice_connection_update(7, None)
     await session.handle_voice_connection_update(None, 7)
     assert session.reader_ok
@@ -900,9 +901,9 @@ def test_bot_never_pings_by_default():
 @pytest.mark.asyncio
 async def test_cue_is_prewarmed_on_connect():
     session = await live()
-    session.audio_playback_manager = MagicMock()
+    session.voice_connection.audio_playback_manager = MagicMock()
     session.audio_playback_manager.prewarm_cue = MagicMock()
-    session._prewarm_cue()
+    session.switcher.prewarm_cue()
     await session.wait_quiescent()
     session.audio_playback_manager.prewarm_cue.assert_called_once_with("start_recording")
     await session.cleanup()
@@ -926,7 +927,7 @@ async def test_merged_real_sink_no_speech_vad_discards_audio(monkeypatch):
         on_wake_word_detected=session.on_wake_word_detected,
         on_vad_speech_end=session.on_vad_speech_end,
     )
-    session._audio_sink = sink
+    session.turns.audio_sink = sink
     token = await session.bot_state.grant_consent(1)
     await session.on_wake_word_detected(SimpleNamespace(id=1, name="Alice"), token)
     assert session.bot_state.current_state == BotStateEnum.RECORDING
@@ -959,14 +960,14 @@ async def test_merged_real_sink_has_user_tracks_detector_residency(monkeypatch):
         on_wake_word_detected=session.on_wake_word_detected,
         on_vad_speech_end=session.on_vad_speech_end,
     )
-    session._audio_sink = sink
-    session.send_notice = AsyncMock()
+    session.turns.audio_sink = sink
+    session.notices.send_notice = AsyncMock()
 
     token = await session.bot_state.grant_consent(1)
     monkeypatch.setattr("src.audio.sinks.Model", MagicMock(return_value=MagicMock()))
     await session._ensure_detector(1)
     assert sink.has_user(1) is True
-    assert 1 in session._resident_detectors
+    assert 1 in session.budget.resident
 
     # Failed model load for user 2 must not retain a slot.
     session.voice_connection.current_channel().voice_states[2] = object()
@@ -976,8 +977,8 @@ async def test_merged_real_sink_has_user_tracks_detector_residency(monkeypatch):
     )
     await session._ensure_detector(2)
     assert sink.has_user(2) is False
-    assert 2 not in session._resident_detectors
-    assert (session.guild.id, 2) not in GuildSession._global_detectors
+    assert 2 not in session.budget.resident
+    assert (session.guild.id, 2) not in GLOBAL_DETECTORS
     assert token is not None
     await session.cleanup()
 
@@ -1042,20 +1043,20 @@ async def test_merged_provider_event_handlers_use_playback_handles():
 
 @pytest.mark.asyncio
 async def test_merged_real_playback_prewarm_and_cue_protection(monkeypatch):
-    """GuildSession._prewarm_cue warms real AudioPlaybackManager and is_playing_cue protects cues."""
+    """ProviderSwitcher.prewarm_cue warms real AudioPlaybackManager and is_playing_cue protects cues."""
     from src.audio.playback import AudioPlaybackManager
     from src.audio.processing import AudioFormat
 
     session = await live()
     pm = AudioPlaybackManager(session.guild)
-    session.audio_playback_manager = pm
+    session.voice_connection.audio_playback_manager = pm
     session.voice_connection.stop_playback = MagicMock()
 
     monkeypatch.setattr(
         "src.audio.playback.load_audio_file",
         AsyncMock(return_value=(b"\x01\x02" * 64, AudioFormat(24000, 1, 2))),
     )
-    session._prewarm_cue()
+    session.switcher.prewarm_cue()
     pending = list(pm._cue_loads.values())
     assert pending
     await asyncio.gather(*pending)
@@ -1064,13 +1065,13 @@ async def test_merged_real_playback_prewarm_and_cue_protection(monkeypatch):
     # Active/pending cue prevents _stop_response_playback from calling stop_playback.
     await pm.start_new_audio_stream("cue_start_recording_1", (24000, 1))
     assert pm.is_playing_cue() is True
-    session._stop_response_playback()
+    session.turns.stop_response_playback()
     session.voice_connection.stop_playback.assert_not_called()
 
     # Non-cue stream allows _stop_response_playback to stop playback.
     await pm.start_new_audio_stream("resp-1-item-1", (24000, 1))
     assert pm.is_playing_cue() is False
-    session._stop_response_playback()
+    session.turns.stop_response_playback()
     session.voice_connection.stop_playback.assert_called_once()
     await session.cleanup()
 
@@ -1091,7 +1092,7 @@ async def test_reader_restart_replaces_closed_sink_and_reloads_detectors(monkeyp
         on_wake_word_detected=session.on_wake_word_detected,
         on_vad_speech_end=session.on_vad_speech_end,
     )
-    session._audio_sink = old_sink
+    session.turns.audio_sink = old_sink
     monkeypatch.setattr("src.audio.sinks.Model", MagicMock(return_value=MagicMock()))
     await session.bot_state.grant_consent(1)
     await session._ensure_detector(1)
@@ -1106,7 +1107,7 @@ async def test_reader_restart_replaces_closed_sink_and_reloads_detectors(monkeyp
     session.voice_connection.start_listening = fake_listen
 
     # Simulate voice_recv AudioReader._stop(): after() then sink.cleanup().
-    session._on_reader_stopped()
+    session.deps.on_reader_stopped()
     old_sink.cleanup()
     await session.wait_quiescent()
     assert old_sink._closed is True
@@ -1119,18 +1120,18 @@ async def test_reader_restart_replaces_closed_sink_and_reloads_detectors(monkeyp
 
     assert session.reader_ok is True
     assert session.bot_state.current_state == BotStateEnum.STANDBY
-    assert session._audio_sink is not old_sink
-    assert session._audio_sink._closed is False
-    assert attached[-1] is session._audio_sink
-    assert session._audio_sink.has_user(1) is True
+    assert session.turns.audio_sink is not old_sink
+    assert session.turns.audio_sink._closed is False
+    assert attached[-1] is session.turns.audio_sink
+    assert session.turns.audio_sink.has_user(1) is True
 
     # PTT on the restarted sink actually captures audio.
     await session.handle_pushtotalk_reaction(1, True)
     assert session.bot_state.current_state == BotStateEnum.RECORDING
     sid = session.bot_state.current_session_id
     pkt = SimpleNamespace(pcm=b"\x01\x02" * 960)
-    session._audio_sink.write(SimpleNamespace(id=1, name="Alice"), pkt)
-    captured = session._audio_sink.stop_and_get_audio(sid)
+    session.turns.audio_sink.write(SimpleNamespace(id=1, name="Alice"), pkt)
+    captured = session.turns.audio_sink.stop_and_get_audio(sid)
     assert len(captured) == len(pkt.pcm)
     await session.cleanup()
 
@@ -1152,7 +1153,7 @@ async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_messag
 
     await session.bot_state.grant_consent(1)
     await session.bot_state.grant_consent(2)
-    session._resident_detectors.update({1, 2})
+    session.budget.resident.update({1, 2})
 
     async def _users(ids):
         for uid in ids:
@@ -1179,7 +1180,7 @@ async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_messag
 
     await cog.on_ready()
     assert session.bot_state.get_consented_user_ids() == {1}
-    assert 2 not in session._resident_detectors
+    assert 2 not in session.budget.resident
     assert session.guild.id in cog._sessions
 
     # Now status message was deleted during outage -> NotFound fails closed and ends session.

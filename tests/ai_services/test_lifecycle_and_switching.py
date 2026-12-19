@@ -308,9 +308,9 @@ class TestProviderSwitchingAndMidConversionSafety:
             session.ai_coordinator.active_ai_service_manager = gemini_mgr
             return b"\x01\x02" * 500
 
-        session._audio_processor.convert = AsyncMock(side_effect=convert_and_switch)
+        session.turns.audio_processor.convert = AsyncMock(side_effect=convert_and_switch)
 
-        await session._process_manual_audio_task(b"\x00\x01" * 1000)
+        await session.turns.process_manual_audio_task(b"\x00\x01" * 1000)
 
         # Neither provider receives mismatched audio and bot stays healthy in STANDBY
         openai_mgr.send_audio_turn.assert_not_awaited()
@@ -411,8 +411,8 @@ async def test_switch_with_stale_callback_and_same_provider():
     await session.bot_state.set_state(BotStateEnum.STANDBY)
     await session.bot_state.enter_connection_error_state()
     ctx = AsyncMock()
-    _, stale = coord._guard_callbacks(old, session._on_ai_connect, session._on_ai_disconnect)
-    async with session._action_lock:
+    _, stale = coord._guard_callbacks(old, session.deps.on_ai_connect, session.deps.on_ai_disconnect)
+    async with session.deps.lock:
         switch = asyncio.create_task(session.set_provider(ctx, "gemini"))
         await asyncio.sleep(0)
         callback = asyncio.create_task(stale())
@@ -662,14 +662,14 @@ class TestQuarantineReconnectIntegration:
         session.voice_connection.is_connected = MagicMock(return_value=True)
         session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
         session.voice_connection.stop_playback = MagicMock()
-        session._audio_sink = ManualControlSink(
+        session.turns.audio_sink = ManualControlSink(
             bot_state=session.bot_state,
             initial_consented_users=set(),
             on_wake_word_detected=session.on_wake_word_detected,
             on_vad_speech_end=session.on_vad_speech_end,
         )
         # Return two OpenAI chunks for turn 1 so chunk 2 sees should_abort().
-        session._audio_processor.convert = AsyncMock(
+        session.turns.audio_processor.convert = AsyncMock(
             side_effect=[b"\x11" * (OPENAI_MAX_AUDIO_CHUNK_BYTES + 100), b"\x22" * 4800]
         )
 
@@ -685,8 +685,8 @@ class TestQuarantineReconnectIntegration:
         ctx.send = AsyncMock()
         assert await session.ai_coordinator.ensure_connected(
             ctx,
-            on_connect=session._on_ai_connect,
-            on_disconnect=session._on_ai_disconnect,
+            on_connect=session.deps.on_ai_connect,
+            on_disconnect=session.deps.on_ai_disconnect,
         )
         await session.bot_state.set_state(BotStateEnum.STANDBY)
 
@@ -697,7 +697,7 @@ class TestQuarantineReconnectIntegration:
 
         # User 1 records and releases PTT -> starts uploading chunk 1 on sock1.
         await session.handle_pushtotalk_reaction(101, added=True, member=user1)
-        session._audio_sink.write(user1, frame1)
+        session.turns.audio_sink.write(user1, frame1)
         await session.handle_pushtotalk_reaction(101, added=False, member=user1)
         await asyncio.wait_for(first_append_started.wait(), timeout=1.0)
 
@@ -712,7 +712,7 @@ class TestQuarantineReconnectIntegration:
         assert BotStateEnum.CONNECTION_ERROR not in seen_states
 
         # User 2 writes audio and releases PTT BEFORE sock2 finishes reconnecting.
-        session._audio_sink.write(user2, frame2)
+        session.turns.audio_sink.write(user2, frame2)
         await session.handle_pushtotalk_reaction(202, added=False, member=user2)
         assert session.bot_state.current_state == BotStateEnum.STANDBY
 
@@ -774,13 +774,13 @@ class TestQuarantineReconnectIntegration:
         session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
         session.voice_connection.stop_playback = MagicMock()
         session.audio_playback_manager.play_cue = AsyncMock()
-        session._audio_sink = ManualControlSink(
+        session.turns.audio_sink = ManualControlSink(
             bot_state=session.bot_state,
             initial_consented_users=set(),
             on_wake_word_detected=session.on_wake_word_detected,
             on_vad_speech_end=session.on_vad_speech_end,
         )
-        session._audio_processor.convert = AsyncMock(
+        session.turns.audio_processor.convert = AsyncMock(
             side_effect=[b"\x33" * (OPENAI_MAX_AUDIO_CHUNK_BYTES + 100), b"\x44" * 4800]
         )
 
@@ -796,8 +796,8 @@ class TestQuarantineReconnectIntegration:
         ctx.send = AsyncMock()
         assert await session.ai_coordinator.ensure_connected(
             ctx,
-            on_connect=session._on_ai_connect,
-            on_disconnect=session._on_ai_disconnect,
+            on_connect=session.deps.on_ai_connect,
+            on_disconnect=session.deps.on_ai_disconnect,
         )
         await session.bot_state.set_state(BotStateEnum.STANDBY)
 
@@ -805,7 +805,7 @@ class TestQuarantineReconnectIntegration:
         user1 = MagicMock(id=101, name="User1")
         await session.on_wake_word_detected(user1, token)
         sid = session.bot_state.current_session_id
-        session._audio_sink.write(user1, MagicMock(pcm=b"\x01" * 3840))
+        session.turns.audio_sink.write(user1, MagicMock(pcm=b"\x01" * 3840))
         await session.on_vad_speech_end(sid)
         await asyncio.wait_for(first_append_started.wait(), timeout=1.0)
 
@@ -821,7 +821,7 @@ class TestQuarantineReconnectIntegration:
 
         # Follow-up PTT turn succeeds on replacement socket sock2.
         await session.handle_pushtotalk_reaction(101, added=True, member=user1)
-        session._audio_sink.write(user1, MagicMock(pcm=b"\x02" * 3840))
+        session.turns.audio_sink.write(user1, MagicMock(pcm=b"\x02" * 3840))
         await session.handle_pushtotalk_reaction(101, added=False, member=user1)
         await asyncio.wait_for(session.wait_quiescent(), timeout=2.0)
 
