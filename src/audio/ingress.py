@@ -13,7 +13,7 @@ from discord.ext import voice_recv
 
 from src.audio.contracts import CaptureIdentity
 from src.audio.dave_adapter import PacketArrivals
-from src.bot.session.consent import ConsentGrant, ConsentRegistry
+from src.core.consent import ConsentGrant, ConsentRegistry
 from src.config.config import Config
 
 PREROLL_FRAMES = min(3000, Config.LIVE_PREROLL_MAX_MS) // 20

@@ -23,7 +23,7 @@ from src.audio.contracts import (
     OwnerVadChanged,
 )
 from src.audio.owner_pump import CoalescedAsyncQueue, OwnerChunk
-from src.bot.session.consent import ConsentRegistry
+from src.core.consent import ConsentRegistry
 from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.live_window import (
     BusyNotice,

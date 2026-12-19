@@ -74,6 +74,7 @@ ignore = ["E501"]
 
 [tool.pyright]
 include = [
+  "src/core",
   "src/bot/session",
   "src/audio/contracts.py",
   "src/ai_services/interface.py",

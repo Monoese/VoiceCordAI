@@ -243,11 +243,7 @@ async def test_failed_initialization_rolls_back(failure):
 # --- P0-3: per-grant consent revocation through upload ---
 
 from src.ai_services.interface import TurnSendResult  # noqa: E402
-
-
-async def drain_turns(session):
-    tasks = [task for _, task in session._turn_tasks.values()]
-    await asyncio.gather(*tasks, return_exceptions=True)
+from tests.support.sessions import drain_turns  # noqa: E402
 
 
 async def finish_wake(session, user, pcm):

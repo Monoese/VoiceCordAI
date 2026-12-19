@@ -61,7 +61,7 @@ from src.ai_services.events import (
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession
 from src.audio.contracts import CaptureIdentity, OutputPort, OwnerVadChanged
-from src.bot.session.consent import ConsentGrant, ConsentRegistry, ConsentSnapshot
+from src.core.consent import ConsentGrant, ConsentRegistry, ConsentSnapshot
 from src.bot.session.conversation_memory import ConversationMemory, ScopeKey
 from src.config.config import Config
 from src.exceptions import ConfigurationError
@@ -1607,10 +1607,11 @@ class LiveWindowRuntime:
 
     def _teardown(self, ctx: _WindowContext) -> None:
         with self._consent.publication_lock:
-            self._teardown_locked(ctx)
+            self._teardown_publication_fenced(ctx)
         self._reset_output_owner_vad()
 
-    def _teardown_locked(self, ctx: _WindowContext) -> None:
+    def _teardown_publication_fenced(self, ctx: _WindowContext) -> None:
+        """Caller holds `ConsentRegistry.publication_lock` (not `_action_lock`)."""
         ctx.closing = True
         ctx.preroll.clear()
         ctx.preroll_ms = 0.0
@@ -1640,7 +1641,7 @@ class LiveWindowRuntime:
                     now=now,
                     user_id=ctx.owner.user_id,
                 )
-            self._teardown_locked(ctx)
+            self._teardown_publication_fenced(ctx)
         self._reset_output_owner_vad()
         logger.info(
             "Guild %s: Live window %s settled reason=%s server=%s usage=%s "

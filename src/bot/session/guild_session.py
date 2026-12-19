@@ -40,7 +40,7 @@ from src.audio.processing import (
 from src.audio.sinks import ManualControlSink
 from src.audio.wakeword import WakeWordPool
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
-from src.bot.session.consent import ConsentRegistry
+from src.core.consent import ConsentRegistry
 from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.interaction_handler import InteractionHandler, reaction_kind
 from src.bot.session.live_window import (
@@ -173,7 +173,7 @@ class GuildSession:
         # Cached audio processor instance for efficient reuse
         self._audio_processor = UnifiedAudioProcessor()
 
-        self.bot_state = BotState()
+        self.bot_state = BotState(consent=self._consent_registry)
         self.ui_manager = SessionUIManager(
             self.guild, self.bot_state, spec_lookup=lambda: self.ai_coordinator.active_spec,
             provider_names=lambda: self.ai_coordinator.provider_specs.keys(),
@@ -266,7 +266,7 @@ class GuildSession:
         tasks: tuple[asyncio.Task, ...] = ()
         try:
             async with self._action_lock:
-                self._abort_turns_locked(lambda _sub: True, cancel_uploads=True)
+                self._abort_turns(lambda _sub: True, cancel_uploads=True)
                 tasks = tuple(self._background_tasks)
                 for task in tasks:
                     task.cancel()
@@ -342,6 +342,7 @@ class GuildSession:
 
     async def _reconcile_locked(self) -> None:
         """Preserve recordings while all three transports remain healthy."""
+        assert self._action_lock.locked(), "_reconcile_locked requires _action_lock"
         if self._closed or self._control_lost:
             return
         voice_up = (
@@ -387,6 +388,7 @@ class GuildSession:
             await self._reconcile_locked()
 
     async def _connection_lost_locked(self) -> None:
+        assert self._action_lock.locked(), "_connection_lost_locked requires _action_lock"
         if self.bot_state.current_state == BotStateEnum.RECORDING:
             await self._finish_recording_locked(
                 self.bot_state.current_session_id,
@@ -442,7 +444,7 @@ class GuildSession:
                     self._live_runtime.on_voice_lost()
             elif not self.reader_ok:
                 if self._live_runtime is not None:
-                    restarted_reader = self._start_live_capture_locked()
+                    restarted_reader = self._start_live_capture()
                 else:
                     restarted_reader = self._restart_reader_locked()
             elif self._live_runtime is not None and (
@@ -458,7 +460,7 @@ class GuildSession:
                         channel_id=getattr(channel, "id", None),
                     )
                 else:
-                    restarted_reader = self._start_live_capture_locked()
+                    restarted_reader = self._start_live_capture()
             await self._reconcile_locked()
         if restarted_reader and not self._closed:
             await asyncio.gather(
@@ -478,11 +480,8 @@ class GuildSession:
         if self._live_runtime is not None:
             self._live_runtime.on_disconnect()
         self._revoke_sync(all_turns=True)
-        self._track_control(
-            self.ai_coordinator.cancel_for_manager(
-                self.ai_coordinator.active_ai_service_manager
-            )
-        )
+        coordinator = self.ai_coordinator
+        self._track_control(coordinator.cancel_for_manager(coordinator.active_ai_service_manager))
         try:
             self.voice_connection.stop_playback()
         except Exception as exc:
@@ -530,6 +529,7 @@ class GuildSession:
 
     def _restart_reader_locked(self) -> bool:
         """Replace a stopped/cleaned sink with a fresh ManualControlSink and re-attach."""
+        assert self._action_lock.locked(), "_restart_reader_locked requires _action_lock"
         old_sink = self._audio_sink
         if old_sink is None:
             return False
@@ -776,8 +776,9 @@ class GuildSession:
                 log_unexpected(logger, "Error cleaning up VoiceIngress in guild %s", self.guild.id, exc=exc, level=logging.ERROR)
         self._release_detector_slots()
 
-    def _start_live_capture_locked(self) -> bool:
-        """Create and attach VoiceIngress + WakeWordPool + OwnerStreamPump."""
+    def _start_live_capture(self) -> bool:
+        """Attach VoiceIngress + WakeWordPool + OwnerStreamPump; sync (no `await`), so
+        atomic on the loop and safe with or without `_action_lock`."""
         rt = self._live_runtime
         if rt is None:
             return False
@@ -819,8 +820,9 @@ class GuildSession:
         )
         return True
 
-    async def _start_live_mode_locked(self, provider: LiveProvider) -> bool:
-        """Activate LiveWindowRuntime and decoupled Live audio capture."""
+    async def _start_live_mode(self, provider: LiveProvider) -> bool:
+        """Activate Live capture without `_action_lock`: only from connect (no status card
+        yet) or switch phase 2 (`_switching_provider` blocks grants and PTT)."""
         if self._closed:
             return False
         if self._audio_sink is not None:
@@ -843,7 +845,7 @@ class GuildSession:
             on_health=self._on_live_health,
         )
         self._live_runtime = rt
-        if not self._start_live_capture_locked():
+        if not self._start_live_capture():
             await self._teardown_live_mode()
             return False
         return True
@@ -906,7 +908,6 @@ class GuildSession:
         if user_id is None:
             users = self.bot_state.get_consented_user_ids()
             self._pending_grants.clear()
-            self.bot_state.revoke_all_consent_sync()
             if wake_only:
                 self._consent_registry.revoke_all_grants_sync()
             else:
@@ -914,7 +915,6 @@ class GuildSession:
         else:
             users = {user_id}
             self._pending_grants.pop(user_id, None)
-            self.bot_state.revoke_consent_sync(user_id)
             self._consent_registry.revoke_sync(user_id)
 
         def matches(sub: TurnSubmission) -> bool:
@@ -923,7 +923,7 @@ class GuildSession:
                 and (user_id is None or sub.user_id == user_id)
             )
 
-        self._abort_turns_locked(matches)
+        self._abort_turns(matches)
         last = self._last_sent_turn
         if last and matches(last):
             self._last_sent_turn = None
@@ -938,6 +938,7 @@ class GuildSession:
         return users
 
     async def _abort_wake_recording_locked(self, user_id: int) -> None:
+        assert self._action_lock.locked(), "_abort_wake_recording_locked requires _action_lock"
         if (
             self.bot_state.current_state == BotStateEnum.RECORDING
             and self.bot_state.recording_method == RecordingMethod.WakeWord
@@ -971,7 +972,6 @@ class GuildSession:
                     return
                 del self._pending_grants[user_id]
                 await self.bot_state.grant_consent(user_id)
-                self._consent_registry.grant(user_id)
             else:
                 await self._abort_wake_recording_locked(user_id)
             self.ui_manager.schedule_update()
@@ -1275,16 +1275,12 @@ class GuildSession:
     def _interrupt_ongoing_playback(self) -> None:
         """Interrupt playback and the active response without awaiting the network.
 
-        Runs under `_action_lock`. The provider suppresses its response and
-        snapshots `played_ms` synchronously; the remote cancel/truncate runs in
-        a provider-owned control task ordered ahead of the next turn's first
-        write on the same socket.
+        Runs under `_action_lock`. The provider suppresses its response and snapshots
+        `played_ms` synchronously; the remote cancel/truncate runs in a provider-owned
+        control task ordered ahead of the next turn's first write on the same socket.
         """
-        self._track_control(
-            self.ai_coordinator.cancel_for_manager(
-                self.ai_coordinator.active_ai_service_manager
-            )
-        )
+        coordinator = self.ai_coordinator
+        self._track_control(coordinator.cancel_for_manager(coordinator.active_ai_service_manager))
         self.voice_connection.stop_playback()
 
     def _in_voice_channel(self, user_id: int, member: discord.Member | discord.User | None) -> bool:
@@ -1374,6 +1370,7 @@ class GuildSession:
         method: RecordingMethod,
         grant_token: int | None = None,
     ) -> None:
+        assert self._action_lock.locked(), "_start_recording_locked requires _action_lock"
         if (
             self._control_lost
             or self.bot_state.current_state != BotStateEnum.STANDBY
@@ -1392,7 +1389,7 @@ class GuildSession:
         ):
             return
         # Latest turn wins: anything still converting/uploading is superseded.
-        self._abort_turns_locked(lambda _sub: True)
+        self._abort_turns(lambda _sub: True)
         self._clear_turn_phase()
         self._last_sent_turn = None
         self._active_grant_token = grant_token
@@ -1459,10 +1456,10 @@ class GuildSession:
     ) -> None:
         """The sole owner of recording drain, discard, and timer cancellation.
 
-        Every way a recording can end (PTT release, VAD, time limit, speaker
-        leaving, consent revoke, AI/voice loss, channel move, cleanup) goes
-        through here. Caller holds `_action_lock`.
+        Every way a recording can end (PTT release, VAD, time limit, speaker leaving,
+        consent revoke, AI/voice loss, channel move, cleanup) goes through here.
         """
+        assert self._action_lock.locked(), "_finish_recording_locked requires _action_lock"
         state = self.bot_state
         if (
             state.current_state != BotStateEnum.RECORDING
@@ -1602,13 +1599,14 @@ class GuildSession:
             )
         )
 
-    def _abort_turns_locked(
+    def _abort_turns(
         self,
         predicate: Callable[[TurnSubmission], bool],
         *,
         cancel_uploads: bool = False,
     ) -> None:
-        """Marks matching pending turns aborted.
+        """Marks matching pending turns aborted; sync and lock-free (`_revoke_sync` runs it
+        before waiting for `_action_lock`).
 
         Turns still converting are cancelled outright; turns already uploading
         observe the abort through `should_abort` so the provider can stop
@@ -1840,9 +1838,7 @@ class GuildSession:
             log_unexpected(logger, "Cue prewarm failed in guild %s", self.guild.id, exc=exc)
 
     @staticmethod
-    def _missing_permissions(
-        ctx: commands.Context, voice_channel: object
-    ) -> tuple[list[str], list[str]]:
+    def _missing_permissions(ctx: commands.Context, voice_channel: object) -> tuple[list[str], list[str]]:
         """Check text & voice permissions; only flags explicit False booleans."""
         me = getattr(getattr(ctx, "guild", None), "me", None)
         if me is None:
@@ -1922,7 +1918,7 @@ class GuildSession:
         self._prewarm_cue()
         provider = self.ai_coordinator.active_ai_service_manager
         if is_live_provider(provider):
-            if self._closed or not await self._start_live_mode_locked(provider):
+            if self._closed or not await self._start_live_mode(provider):
                 await ctx.send("Failed to start Live listening in the voice channel.")
                 return False
             await asyncio.gather(
@@ -2033,7 +2029,7 @@ class GuildSession:
                             or vendor_changed
                         )
                         self.provider_epoch += 1
-                        self._abort_turns_locked(lambda _: True)
+                        self._abort_turns(lambda _: True)
                         self._clear_turn_phase()
                         self._last_sent_turn = None
                         if disclosure_changed:
@@ -2069,7 +2065,7 @@ class GuildSession:
                 if self._closed:
                     return
                 if is_live_provider(candidate) and had_capture:
-                    capture_ok = await self._start_live_mode_locked(candidate)
+                    capture_ok = await self._start_live_mode(candidate)
                     if self._closed:
                         # Idempotent; cleanup may already have passed its teardown.
                         await self._teardown_live_mode()

@@ -6,6 +6,7 @@ manages guild sessions, and provides proper error handling and cleanup.
 """
 
 import asyncio
+import gc
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import discord
@@ -73,6 +74,18 @@ class TestVoiceCogInitialization:
         assert voice_cog.bot == mock_bot
         assert voice_cog.provider_specs == provider_specs
         assert voice_cog._sessions == {}
+        assert len(voice_cog._session_locks) == 0
+
+    @pytest.mark.asyncio
+    async def test_session_lock_reused_while_held_and_pruned_when_idle(self, voice_cog):
+        """P2-11: per-guild locks are shared while in use and never accumulate."""
+        lock = voice_cog._session_lock(789)
+        async with lock:
+            gc.collect()
+            assert voice_cog._session_lock(789) is lock
+            assert voice_cog._session_lock(790) is not lock
+        del lock
+        gc.collect()
         assert len(voice_cog._session_locks) == 0
 
     @pytest.mark.asyncio
@@ -672,6 +685,9 @@ class TestVoiceCogConcurrency:
         assert mock_session.cleanup.call_count == 1
         sent = [call.args[0] for call in mock_ctx.send.await_args_list]
         assert sent == ["The bot is not currently in a session in this server."]
+        del task1, task2
+        gc.collect()
+        assert len(voice_cog._session_locks) == 0  # session ended: lock pruned
 
 
 class TestVoiceCogSetupFunction:

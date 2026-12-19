@@ -21,7 +21,7 @@ from src.audio.playback import (
     AudioPlaybackManager,
     _TrackedAudioSource,
 )
-from src.audio.sinks import _build_wake_word_model_kwargs
+from src.audio.wakeword_model import build_wake_word_model_kwargs
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotState, BotStateEnum, RecordingMethod
@@ -384,7 +384,7 @@ class TestPlaybackFrameTrackingAndWakeWordSmoke:
 
     def test_openwakeword_offline_model_loads_and_isolates_per_user(self):
         assert Config.WAKE_WORD_MODEL_PATH.exists()
-        kwargs = _build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH))
+        kwargs = build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH))
         assert "wakeword_model_paths" in kwargs
         assert kwargs["vad_threshold"] == Config.WAKE_WORD_VAD_THRESHOLD
 
@@ -718,9 +718,7 @@ class TestQuarantineReconnectIntegration:
 
         # Now let sock2 finish connecting; User 2's turn waits and delivers cleanly on sock2.
         allow_socket2_ready.set()
-        turn_tasks = [task for _, task in session._turn_tasks.values()]
-        if turn_tasks:
-            await asyncio.wait_for(asyncio.gather(*turn_tasks), timeout=2.0)
+        await asyncio.wait_for(session.wait_quiescent(), timeout=2.0)
 
         assert sock1.commits == 0
         assert sock1.creates == 0
@@ -814,9 +812,7 @@ class TestQuarantineReconnectIntegration:
         # Revoke consent mid-upload -> sock1 quarantined, zero CONNECTION_ERROR.
         await session.handle_consent_reaction(101, added=False)
         release_first_append.set()
-        turn_tasks = [task for _, task in session._turn_tasks.values()]
-        if turn_tasks:
-            await asyncio.wait_for(asyncio.gather(*turn_tasks), timeout=2.0)
+        await asyncio.wait_for(session.wait_quiescent(), timeout=2.0)
 
         assert sock1.commits == 0
         assert sock1.creates == 0
@@ -827,9 +823,7 @@ class TestQuarantineReconnectIntegration:
         await session.handle_pushtotalk_reaction(101, added=True, member=user1)
         session._audio_sink.write(user1, MagicMock(pcm=b"\x02" * 3840))
         await session.handle_pushtotalk_reaction(101, added=False, member=user1)
-        turn_tasks = [task for _, task in session._turn_tasks.values()]
-        if turn_tasks:
-            await asyncio.wait_for(asyncio.gather(*turn_tasks), timeout=2.0)
+        await asyncio.wait_for(session.wait_quiescent(), timeout=2.0)
 
         assert sock2.commits == 1
         assert sock2.creates == 1

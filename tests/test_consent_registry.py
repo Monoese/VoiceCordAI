@@ -6,7 +6,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from src.bot.session.consent import ConsentRegistry
+from src.core.consent import ConsentRegistry
 
 
 def test_monotonic_tokens_and_independent_ptt(monkeypatch):

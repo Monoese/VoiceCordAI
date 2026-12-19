@@ -77,7 +77,6 @@ async def test_uncertain_reset_keeps_wake_only_behaviour():
     mgr = fake_turn_provider()
     session = await make_turn_session(mgr)
     token = await session.bot_state.grant_consent(1)
-    session._consent_registry.grant(1)
     await session.on_wake_word_detected(SimpleNamespace(id=1, name="Alice"), token)
     sid = session.bot_state.current_session_id
     assert session.bot_state.recording_method is RecordingMethod.WakeWord

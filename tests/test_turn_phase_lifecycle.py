@@ -20,7 +20,6 @@ async def _session_with_bob(mgr):
 
 async def _start_wake_turn(session, user_id=2):
     token = await session.bot_state.grant_consent(user_id)
-    session._consent_registry.grant(user_id)
     await session.on_wake_word_detected(SimpleNamespace(id=user_id, name="Bob"), token)
     sid = session.bot_state.current_session_id
     assert session.bot_state.current_state is BotStateEnum.RECORDING

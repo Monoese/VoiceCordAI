@@ -25,7 +25,7 @@ from src.audio.processing import (
     AudioFormat,
     RealtimeAudioProcessor,
 )
-from src.bot.session.consent import ConsentGrant
+from src.core.consent import ConsentGrant
 from src.config.config import Config, bytes_for_ms
 from src.utils.logger import get_logger
 

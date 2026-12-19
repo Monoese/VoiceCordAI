@@ -14,9 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
 GS = ROOT / "src/bot/session/guild_session.py"
 
-GS_MAX_LOC = 2129
+GS_MAX_LOC = 2125
 GS_MAX_METHODS = 80
-TESTS_PRIVATE_MAX = 809
+TESTS_PRIVATE_MAX = 807
 SESSION_GETATTR_MAX = 35
 
 TEST_MODULE_IMPORT = re.compile(r"^tests(\.\w+)*\.test_\w+$")
@@ -453,3 +453,168 @@ def f(name):
         "openai-live",
         "x openai y",
     ]
+
+
+# --- Layering: lower layers never import higher ones --------------------------------
+
+SRC = ROOT / "src"
+LAYERS = {
+    "src.exceptions": 0,
+    "src.config": 0,
+    "src.utils": 0,
+    "src.core": 0,
+    "src.audio": 1,
+    "src.ai_services": 2,
+    "src.bot": 3,
+}
+# Extra rules on top of the layer order: package -> the only src packages it may import.
+LAYER_ONLY_IMPORTS = {
+    "src.core": {"src.exceptions", "src.core"},
+    "src.config": {"src.exceptions", "src.config"},
+}
+
+
+def _package(module: str) -> str | None:
+    parts = module.split(".")
+    if parts[0] != "src" or len(parts) < 2:
+        return None
+    package = ".".join(parts[:2])
+    return package if package in LAYERS else None
+
+
+def _module_name(path: Path) -> str:
+    parts = list(path.relative_to(ROOT).with_suffix("").parts)
+    if parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts)
+
+
+def _src_imports(source: str, module: str, is_package: bool) -> list[tuple[int, str]]:
+    """Every absolute `src.*` module this source imports, including function-level ones."""
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found.extend((node.lineno, a.name) for a in node.names if a.name.startswith("src."))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                base = module.split(".")
+                if not is_package:
+                    base = base[:-1]
+                base = base[: len(base) - (node.level - 1)]
+                target = ".".join([*base, node.module] if node.module else base)
+            else:
+                target = node.module or ""
+            if target == "src":
+                found.extend((node.lineno, f"src.{a.name}") for a in node.names)
+            elif target.startswith("src."):
+                found.append((node.lineno, target))
+    return found
+
+
+def _layering_violations(source: str, module: str, is_package: bool = False) -> list[str]:
+    own = _package(module)
+    if own is None:
+        return []
+    allowed_only = LAYER_ONLY_IMPORTS.get(own)
+    violations = []
+    for line, target in _src_imports(source, module, is_package):
+        target_pkg = _package(target)
+        if target_pkg is None:
+            violations.append(f"{module}:{line} imports unmapped {target}")
+        elif LAYERS[target_pkg] > LAYERS[own]:
+            violations.append(
+                f"{module}:{line} (layer {LAYERS[own]}) imports {target} "
+                f"(layer {LAYERS[target_pkg]})"
+            )
+        elif allowed_only is not None and target_pkg not in allowed_only:
+            violations.append(f"{module}:{line} may import only {sorted(allowed_only)}: {target}")
+    return violations
+
+
+def test_layering():
+    offenders = [
+        violation
+        for path in sorted(SRC.rglob("*.py"))
+        if "__pycache__" not in path.parts
+        for violation in _layering_violations(
+            path.read_text(encoding="utf-8"), _module_name(path), path.name == "__init__.py"
+        )
+    ]
+    assert not offenders, (
+        "Layers (low -> high): exceptions/config/utils/core -> audio -> ai_services -> bot. "
+        "Move shared types down into src/core instead of importing upwards:\n"
+        + "\n".join(offenders)
+    )
+
+
+def test_layering_detects_violations():
+    source = (
+        "from src.bot.state import BotState\n"
+        "import src.ai_services.events\n"
+        "from src.core.consent import ConsentRegistry\n"
+        "def f():\n"
+        "    from src.bot import state\n"
+    )
+    assert len(_layering_violations(source, "src.audio.sinks")) == 3
+    assert _layering_violations("from ..bot import state\n", "src.audio.sinks")
+    assert _layering_violations("from src.utils.logger import x\n", "src.core.recording")
+    assert _layering_violations("from src.utils.logger import x\n", "src.config.config")
+    assert _layering_violations("from src.audio import x\n", "src.utils.logger")
+    assert not _layering_violations("from .state_validator import V\n", "src.bot.state")
+
+
+# --- `*_locked` means the caller holds GuildSession._action_lock --------------------
+
+SESSION_DIR = ROOT / "src/bot/session"
+
+
+def _asserts_lock_held(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    body = func.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+        body = body[1:]
+    if not body or not isinstance(body[0], ast.Assert):
+        return False
+    test = body[0].test
+    return (
+        isinstance(test, ast.Call)
+        and isinstance(test.func, ast.Attribute)
+        and test.func.attr == "locked"
+        and not test.args
+    )
+
+
+def _unasserted_locked_methods(source: str) -> list[tuple[int, str]]:
+    return [
+        (node.lineno, node.name)
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name.endswith("_locked")
+        and not _asserts_lock_held(node)
+    ]
+
+
+def test_locked_methods_assert_lock():
+    offenders = [
+        f"{_rel(path)}:{line} {name}"
+        for path in sorted(SESSION_DIR.rglob("*.py"))
+        if "__pycache__" not in path.parts
+        for line, name in _unasserted_locked_methods(path.read_text(encoding="utf-8"))
+    ]
+    assert not offenders, (
+        "Every *_locked method must start with `assert self._action_lock.locked(), ...`; "
+        "rename it if it is meant to run without the lock:\n" + "\n".join(offenders)
+    )
+
+
+def test_locked_assert_check_detects_missing_assert():
+    source = '''
+class S:
+    async def a_locked(self):
+        """Doc."""
+        assert self._action_lock.locked(), "a_locked requires _action_lock"
+    def b_locked(self):
+        return 1
+    def c_locked(self):
+        assert self.ready
+'''
+    assert [name for _, name in _unasserted_locked_methods(source)] == ["b_locked", "c_locked"]

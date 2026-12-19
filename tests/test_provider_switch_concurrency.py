@@ -78,7 +78,7 @@ async def test_second_set_during_phase2_is_rejected_and_first_completes():
     session.ai_coordinator.provider_specs.update(
         {"openai-live": spec("openai-live", factory=lambda **_kw: a), "gemini-live": spec("gemini-live", factory=factory_b)}
     )
-    session._start_live_mode_locked = AsyncMock(return_value=True)
+    session._start_live_mode = AsyncMock(return_value=True)
     session.ui_manager.detach_for_disclosure = MagicMock(return_value=(None, None))
     entered, release = asyncio.Event(), asyncio.Event()
     rebuilds = 0
@@ -108,7 +108,7 @@ async def test_second_set_during_phase2_is_rejected_and_first_completes():
     assert session._switch_ticket is None
     assert session._switching_provider is False
     mgr1.disconnect.assert_awaited_once()
-    session._start_live_mode_locked.assert_awaited_once_with(a)
+    session._start_live_mode.assert_awaited_once_with(a)
     assert rebuilds == 1
     assert "Switched to 'OPENAI-LIVE'" in _replies(ctx1)[-1]
     assert not a.closed
@@ -278,7 +278,7 @@ async def test_start_live_mode_returns_false_when_closed(closed_at, monkeypatch)
     if closed_at == "entry":
         session._closed = True
 
-    assert await session._start_live_mode_locked(FakeLive()) is False
+    assert await session._start_live_mode(FakeLive()) is False
 
     if closed_at == "entry":
         session._ensure_pcm_output_for_live.assert_not_awaited()

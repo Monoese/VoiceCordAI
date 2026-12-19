@@ -19,7 +19,7 @@ from src.audio.ingress import PREROLL_FRAMES, VoiceIngress
 from src.audio.owner_pump import CoalescedAsyncQueue, OwnerStreamPump
 from src.audio.processing import DISCORD_FORMAT, OPENAI_FORMAT, RealtimeAudioProcessor
 from src.audio.wakeword import WakeWordPool
-from src.bot.session.consent import ConsentRegistry
+from src.core.consent import ConsentRegistry
 from src.config.config import Config
 from tests.support.ingress import identity, pcm, rtp, write
 
