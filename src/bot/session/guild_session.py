@@ -193,9 +193,7 @@ class GuildSession:
         )
         default_is_live = "live_window" in getattr(default_caps, "modes", ())
         if Config.AUDIO_OUTPUT_BACKEND == "pcm" or default_is_live:
-            self.audio_playback_manager = create_output_port(
-                self.guild, backend="pcm"
-            )
+            self.audio_playback_manager = create_output_port(self.guild, backend="pcm")
         else:
             self.audio_playback_manager = AudioPlaybackManager(self.guild)
         self.voice_connection = VoiceConnectionManager(
@@ -237,11 +235,12 @@ class GuildSession:
     def start_cleanup(self) -> asyncio.Task:
         """Start (or return) the one teardown task every caller joins.
 
-        `_closed` is set synchronously so in-flight operations (provider switch,
-        consent grant, turn upload) stop promoting new state immediately.
+        `_closed` is set and consent revoked synchronously so in-flight operations
+        stop promoting new state and audio threads are fenced before any `await`.
         """
         if self._cleanup_task is None:
             self._closed = True
+            self._consent_registry.revoke_all_sync()
             self._release_detector_slots()
             self._cleanup_task = asyncio.create_task(self._run_cleanup())
         return self._cleanup_task
@@ -251,11 +250,12 @@ class GuildSession:
         await asyncio.shield(self.start_cleanup())
 
     async def wait_quiescent(self) -> None:
-        """Wait until no session-owned notice/turn/control/Live-callback task is pending.
+        """Wait (to a fixpoint) until no notice/turn/control/Live-callback task is pending.
 
         Excludes the recording timer (sleeps MAX_RECORDING_SECONDS) and the turn-phase
         watcher (a poller), so it never waits on a live recording or an idle reply.
         """
+        live_idle = False
         while True:
             pending = {
                 *self._background_tasks,
@@ -263,12 +263,14 @@ class GuildSession:
                 *self._control_tasks,
             }
             pending.discard(self._recording_timer)
-            pending = {t for t in pending if not t.done()}
-            if not pending:
-                break
-            await asyncio.gather(*pending, return_exceptions=True)
-        if self._live_runtime is not None:
-            await self._live_runtime.wait_idle()
+            if pending := {t for t in pending if not t.done()}:
+                live_idle = False
+                await asyncio.gather(*pending, return_exceptions=True)
+            elif live_idle or self._live_runtime is None:
+                return
+            else:  # Live callbacks may spawn session tasks while we wait; re-check after.
+                await self._live_runtime.wait_idle()
+                live_idle = True
 
     async def _run_cleanup(self) -> None:
         logger.info("Cleaning up session for guild %s", self.guild.id)
@@ -1991,9 +1993,7 @@ class GuildSession:
         coord = self.ai_coordinator
         if provider_name not in coord.ai_service_factories:
             valid = ", ".join(coord.ai_service_factories)
-            await ctx.send(
-                f"Invalid provider name '{provider_name}'. Valid options are: {valid}."
-            )
+            await ctx.send(f"Invalid provider name '{provider_name}'. Valid options are: {valid}.")
             return
 
         ticket = object()
@@ -2080,9 +2080,7 @@ class GuildSession:
                             old_status_msg, rebuild_channel = (
                                 self.ui_manager.detach_for_disclosure(new_version)
                             )
-                        dispose = await coord.promote_candidate_provider(
-                            provider_name, candidate
-                        )
+                        dispose = await coord.promote_candidate_provider(provider_name, candidate)
                         self.ai_ok = True
                         promoted = True
                         self._switching_provider = True
@@ -2163,5 +2161,6 @@ class GuildSession:
             else:
                 await ctx.send(f"AI provider switched to '{provider_name.upper()}'.")
         finally:
-            if self._switch_ticket is ticket:
+            if self._switch_ticket is ticket:  # Also covers cancellation during dispose.
                 self._switch_ticket = None
+                self._switching_provider = False

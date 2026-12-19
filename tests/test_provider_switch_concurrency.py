@@ -184,6 +184,36 @@ async def test_ticket_released_on_every_exit(case):
 
 
 @pytest.mark.asyncio
+async def test_cancel_during_old_provider_dispose_does_not_wedge_later_switches():
+    mgr1 = fake_turn_provider()
+    session = await make_turn_session(mgr1)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def parked_disconnect():
+        entered.set()
+        await release.wait()
+
+    mgr1.disconnect = AsyncMock(side_effect=parked_disconnect)
+    factories = session.ai_coordinator.ai_service_factories
+    candidate, good = fake_turn_provider(), fake_turn_provider()
+    factories["gemini"] = (lambda **_kw: candidate, {})
+    factories["gemini-ok"] = (lambda **_kw: good, {})
+
+    switch = asyncio.create_task(session.set_provider(_ctx(), "gemini"))
+    await asyncio.wait_for(entered.wait(), 1.0)  # promoted; disposing the old provider
+    switch.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await switch
+    assert session.ai_coordinator.active_ai_service_manager is candidate
+
+    follow_up = _ctx()
+    await asyncio.wait_for(session.set_provider(follow_up, "gemini-ok"), 1.0)
+    assert _replies(follow_up) == ["AI provider switched to 'GEMINI-OK'."]
+    assert session.ai_coordinator.active_ai_service_manager is good
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_disconnect_during_phase2_does_not_resurrect_turn_sink(monkeypatch):
     mgr1 = fake_turn_provider()
     session = await make_turn_session(mgr1)
