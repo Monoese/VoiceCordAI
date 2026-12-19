@@ -35,6 +35,21 @@ def _resolve_path(value: str | None, default: Path) -> Path:
     return _BASE_DIR / path
 
 
+def parse_bool_env(name: str, default: bool) -> bool:
+    """Use the default for unset or blank values and reject unknown spellings."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    norm = raw.strip().lower()
+    if norm in {"1", "true", "yes", "on"}:
+        return True
+    if norm in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigurationError(
+        f"{name} must be a boolean (1/0, true/false, yes/no, on/off)."
+    )
+
+
 def parse_positive_float_env(
     name: str, default: str, *, max_value: float | None = None
 ) -> float:
@@ -129,7 +144,7 @@ class Config:
     DISCORD_TOKEN: str | None = os.getenv("DISCORD_TOKEN")
     COMMAND_PREFIX: str = os.getenv("COMMAND_PREFIX", "/")  # Prefix for bot commands
     AI_SERVICE_PROVIDER: str = os.getenv("AI_SERVICE_PROVIDER", "openai").lower()
-    CHECK_LATEST_MODELS: bool = os.getenv("CHECK_LATEST_MODELS", "1") == "1"
+    CHECK_LATEST_MODELS: bool = parse_bool_env("CHECK_LATEST_MODELS", True)
 
     # --- Voice & Connection Settings ---
     AI_SERVICE_CONNECTION_TIMEOUT: float = 30.0  # Timeout for AI service connections
@@ -211,7 +226,7 @@ class Config:
 
     # --- Live Conversation Window Settings ---
     SYSTEM_INSTRUCTION: str = os.getenv("SYSTEM_INSTRUCTION", _DEFAULT_SYSTEM_INSTRUCTION).strip()
-    LIVE_READY_CUE: bool = os.getenv("LIVE_READY_CUE", "1") == "1"
+    LIVE_READY_CUE: bool = parse_bool_env("LIVE_READY_CUE", True)
     LIVE_START_TIMEOUT_S: float = parse_positive_float_env(
         "LIVE_START_TIMEOUT_S", "5", max_value=15.0
     )
@@ -222,7 +237,7 @@ class Config:
     LIVE_BACKEND_REASONING_EFFORT: str = os.getenv(
         "LIVE_BACKEND_REASONING_EFFORT", "low"
     ).strip().lower()
-    LIVE_ENABLE_WEB_SEARCH: bool = os.getenv("LIVE_ENABLE_WEB_SEARCH", "1") == "1"
+    LIVE_ENABLE_WEB_SEARCH: bool = parse_bool_env("LIVE_ENABLE_WEB_SEARCH", True)
     LIVE_WINDOW_IDLE_SECONDS: float = parse_positive_float_env(
         "LIVE_WINDOW_IDLE_SECONDS", "30", max_value=300.0
     )
@@ -241,7 +256,7 @@ class Config:
     LIVE_FORK_TIMEOUT_MS: int = parse_positive_int_env(
         "LIVE_FORK_TIMEOUT_MS", "1500", max_value=15000
     )
-    LIVE_STORE_SESSIONS: bool = os.getenv("LIVE_STORE_SESSIONS", "0") == "1"
+    LIVE_STORE_SESSIONS: bool = parse_bool_env("LIVE_STORE_SESSIONS", False)
     LIVE_CONTEXT_SCOPE: str = os.getenv("LIVE_CONTEXT_SCOPE", "user").strip().lower()
     LIVE_CONTEXT_TTL_S: float = parse_positive_float_env(
         "LIVE_CONTEXT_TTL_S", "1800", max_value=86400.0
@@ -271,9 +286,7 @@ class Config:
     GEMINI_REALTIME_MODEL_NAME: str = os.getenv(
         "GEMINI_REALTIME_MODEL_NAME", "gemini-live-1"
     )
-    GEMINI_ENABLE_GOOGLE_SEARCH: bool = (
-        os.getenv("GEMINI_ENABLE_GOOGLE_SEARCH", "1") == "1"
-    )
+    GEMINI_ENABLE_GOOGLE_SEARCH: bool = parse_bool_env("GEMINI_ENABLE_GOOGLE_SEARCH", True)
     # Bounded timeouts for socket open and outbound send operations.
     GEMINI_SESSION_SETUP_TIMEOUT: float = parse_positive_float_env(
         "GEMINI_SESSION_SETUP_TIMEOUT", "10.0"
@@ -287,9 +300,7 @@ class Config:
         "GEMINI_LIVE_MODEL", "gemini-live-duplex-1"
     ).strip()
     GEMINI_LIVE_VOICE: str = os.getenv("GEMINI_LIVE_VOICE", "Kore").strip()
-    GEMINI_LIVE_ENABLE_GOOGLE_SEARCH: bool = (
-        os.getenv("GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", "1") == "1"
-    )
+    GEMINI_LIVE_ENABLE_GOOGLE_SEARCH: bool = parse_bool_env("GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", True)
 
     TURN_REPLY_WAIT_S: float = 30.0
 
@@ -305,9 +316,9 @@ class Config:
     LOG_FILE: str = os.getenv("LOG_FILE", str(BASE_DIR / "logs" / "discord_bot.log"))
     LOG_LEVEL: int | str = os.getenv("LOG_LEVEL", "INFO")
     LOG_CONSOLE_LEVEL: int | str = os.getenv("LOG_CONSOLE_LEVEL", "INFO")
-    LOG_THIRD_PARTY_DEBUG: bool = os.getenv("LOG_THIRD_PARTY_DEBUG", "") == "1"
+    LOG_THIRD_PARTY_DEBUG: bool = parse_bool_env("LOG_THIRD_PARTY_DEBUG", False)
     # Opt-in logging of transcripts and other provider payload content.
-    LOG_PROVIDER_CONTENT: bool = os.getenv("LOG_PROVIDER_CONTENT", "") == "1"
+    LOG_PROVIDER_CONTENT: bool = parse_bool_env("LOG_PROVIDER_CONTENT", False)
     LOG_MAX_SIZE: int = (
         5 * 1024 * 1024
     )  # Max size of a log file before rotation (in bytes)
