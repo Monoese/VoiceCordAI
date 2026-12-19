@@ -6,9 +6,7 @@ import asyncio
 import base64
 import json
 import math
-import threading
 import time
-from collections import deque
 from collections.abc import Callable
 from contextlib import AsyncExitStack
 from typing import Any, Literal
@@ -30,6 +28,7 @@ from src.ai_services.events import (
     WindowHealthEvent,
     WindowStartedEvent,
 )
+from src.ai_services.live_uplink import GatedPcmUplink
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
@@ -80,19 +79,13 @@ class GeminiLiveWindowSession:
         self._reader: asyncio.Task[None] | None = None
         self._writer: asyncio.Task[None] | None = None
         self._settlement: asyncio.Task[WindowCloseResult] | None = None
-        self._loop = asyncio.get_running_loop()
-        self._gate_lock = threading.Lock()
-        self._gate_open = False
-        self._quarantined = False
+        self._uplink = GatedPcmUplink(
+            asyncio.get_running_loop(), preroll_max_ms=config.preroll_max_ms
+        )
         self._abort_requested = asyncio.Event()
         self._output_handle: PlaybackStreamHandle | None = None
         self._stream_id: str | None = None
         self._interrupted_stream: str | None = None
-        self._audio: deque[bytes] = deque()
-        self._steady_audio_max = 64
-        preroll_ms = int(config.preroll_max_ms)
-        self._burst_allowance = max(math.ceil(max(0, preroll_ms) / 40), 250)
-        self._audio_ready = asyncio.Event()
         self._roles: dict[str, Literal["user", "assistant"]] = {}
         self._steps: dict[int, str] = {}
         self._calls: dict[str, str] = {}
@@ -150,6 +143,7 @@ class GeminiLiveWindowSession:
         async for event in self._conn.receive():
             if event.event_type in ("interaction.connected", "interaction.created"):
                 self.started = True
+                self._uplink.mark_started()
                 self._started_at = time.monotonic()
                 logger.info(
                     "Gemini Live window=%s.%s connected interaction=%s model=%s store=%s.",
@@ -172,66 +166,32 @@ class GeminiLiveWindowSession:
         raise AIConnectionError("Gemini Live connection ended before acknowledgement")
 
     def activate(self) -> None:
-        if self._settlement is not None:
+        self._uplink.bind_loop(asyncio.get_running_loop())
+        if not self._uplink.activate():
             return
-        with self._gate_lock:
-            if self._quarantined:
-                return
-            self._gate_open = True
         self._reader = asyncio.create_task(self._read())
         self._writer = asyncio.create_task(self._write())
 
-    def _on_loop(self, callback: Callable, *args: Any) -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-        if loop is self._loop:
-            callback(*args)
-        else:
-            try:
-                self._loop.call_soon_threadsafe(callback, *args)
-            except RuntimeError:
-                pass  # Loop closed during shutdown.
-
     def push(self, pcm: bytes) -> bool:
-        with self._gate_lock:
-            if (
-                not self._gate_open
-                or len(self._audio) >= self._steady_audio_max + self._burst_allowance
-            ):
-                return False
-            self._audio.append(pcm)
-            self._on_loop(self._audio_ready.set)
-            return True
+        return self._uplink.push(pcm)
 
     def gate_close_sync(self, *, quarantine: bool = False) -> None:
-        with self._gate_lock:
-            self._gate_open = False
-            self._quarantined |= quarantine
-            self._audio.clear()
+        handle: PlaybackStreamHandle | None = None
+
+        def detach() -> None:
+            nonlocal handle
             handle, self._output_handle = self._output_handle, None
-            self._on_loop(self._audio_ready.set)
-            if quarantine:
-                self._on_loop(self._abort_requested.set)
+
+        self._uplink.close_sync(quarantine=quarantine, under_lock=detach)
+        if quarantine:
+            self._uplink.call_on_loop(self._abort_requested.set)
         if handle is not None:
-            self._on_loop(self._output.flush, handle)
+            self._uplink.call_on_loop(self._output.flush, handle)
 
     async def _write(self) -> None:
         assert self._conn is not None
         try:
-            while True:
-                with self._gate_lock:
-                    if not self._gate_open:
-                        return
-                    pcm = self._audio.popleft() if self._audio else None
-                    if len(self._audio) <= self._steady_audio_max:
-                        self._burst_allowance = 0
-                    if pcm is None:
-                        self._audio_ready.clear()
-                if pcm is None:
-                    await self._audio_ready.wait()
-                    continue
+            while (pcm := await self._uplink.next_chunk()) is not None:
                 data = base64.b64encode(pcm).decode("ascii")
                 await self._send_if_open({"event_type": "input.audio.append", "data": data})
                 if not self._first_audio_sent:
@@ -248,8 +208,8 @@ class GeminiLiveWindowSession:
             self._request_close("error")
 
     async def _send_if_open(self, event: dict[str, Any]) -> None:
-        with self._gate_lock:
-            if not self._gate_open or self._conn is None:
+        with self._uplink.lock:
+            if not self._uplink.is_open or self._conn is None:
                 return
             conn = self._conn
         await conn.send(event)
@@ -315,8 +275,8 @@ class GeminiLiveWindowSession:
         end_handle: PlaybackStreamHandle | None = None
         need_begin_name: str | None = None
         enqueue_handle: PlaybackStreamHandle | None = None
-        with self._gate_lock:
-            if not self._gate_open:
+        with self._uplink.lock:
+            if not self._uplink.is_open:
                 return
             handle = self._output_handle
             if kind == "output.interrupted":
@@ -374,8 +334,8 @@ class GeminiLiveWindowSession:
                 profile=OutputProfile.LIVE,
             )
             orphan_flush = False
-            with self._gate_lock:
-                if not self._gate_open:
+            with self._uplink.lock:
+                if not self._uplink.is_open:
                     orphan_flush = True
                 else:
                     self._output_handle = new_handle
@@ -499,6 +459,7 @@ class GeminiLiveWindowSession:
     ) -> asyncio.Task[WindowCloseResult]:
         self.gate_close_sync(quarantine=quarantine)
         if self._settlement is None:
+            self._uplink.mark_settling()
             self._settlement = asyncio.create_task(self._settle(reason))
         return self._settlement
 
@@ -547,8 +508,7 @@ class GeminiLiveWindowSession:
             self._writer.cancel()
             await asyncio.gather(self._writer, return_exceptions=True)
         reader = self._reader
-        with self._gate_lock:
-            quarantined = self._quarantined
+        quarantined = self._uplink.quarantined
         if reader is not None and not reader.done() and not quarantined:
             assert self._conn is not None
             # Consent can be revoked even while waiting for completion.
@@ -568,8 +528,7 @@ class GeminiLiveWindowSession:
         if self._server_reason is None:
             await self._abort()
         await self._exit_transport()
-        with self._gate_lock:
-            quarantined = self._quarantined
+        quarantined = self._uplink.quarantined
         result = WindowCloseResult(
             session_id=self.session_id,
             local_reason=reason,

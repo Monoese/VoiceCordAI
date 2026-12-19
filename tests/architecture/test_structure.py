@@ -16,7 +16,7 @@ GS = ROOT / "src/bot/session/guild_session.py"
 
 GS_MAX_LOC = 2129
 GS_MAX_METHODS = 80
-TESTS_PRIVATE_MAX = 811
+TESTS_PRIVATE_MAX = 809
 SESSION_GETATTR_MAX = 35
 
 TEST_MODULE_IMPORT = re.compile(r"^tests(\.\w+)*\.test_\w+$")
