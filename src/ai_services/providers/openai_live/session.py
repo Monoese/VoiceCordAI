@@ -33,7 +33,7 @@ from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
 
-from .config import OPENAI_LIVE_CAPABILITIES
+from .config import OPENAI_LIVE_CAPABILITIES, OpenAILiveSettings
 
 logger = get_logger(__name__)
 
@@ -77,7 +77,7 @@ class OpenAILiveWindowSession:
         output: OutputPort,
         events: ControlEventSink,
         on_settled: Callable[[OpenAILiveWindowSession], None],
-        config: dict[str, Any],
+        config: OpenAILiveSettings,
         stored: bool,
         delegated: bool,
     ) -> None:
@@ -89,9 +89,9 @@ class OpenAILiveWindowSession:
         self._on_settled = on_settled
         self._output = output
         self._output_handle: PlaybackStreamHandle | None = None
-        self._close_timeout = config.get("close_timeout_s", 3)
-        self._model = config["model"]
-        self._log_content = config.get("log_provider_content", False)
+        self._close_timeout = config.close_timeout_s
+        self._model = config.model
+        self._log_content = config.log_provider_content
         self._stored = stored
         self._delegated = delegated
         self._pending: dict[str, str | None] = {}
@@ -107,7 +107,7 @@ class OpenAILiveWindowSession:
             self._loop = None
         self._audio: deque[bytes] = deque()
         self._steady_audio_max = 64
-        preroll_ms = int(config.get("preroll_max_ms", 10000))
+        preroll_ms = int(config.preroll_max_ms)
         # Reserve enough opening burst headroom for the maximum supported 10 s
         # pre-roll (250 x 40 ms chunks) on top of steady-state capacity, then
         # tighten back to steady-state once the writer drains below 64.

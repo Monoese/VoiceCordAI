@@ -13,18 +13,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from google.genai import types
 
-import src.ai_services.providers.gemini.config as gemini_config_mod
 import src.config.config as config_module
 from src.config.config import Config
 from src.ai_services.providers.gemini.config import (
-    GEMINI_DEFAULT_LIVE_CONNECT_CONFIG,
     GEMINI_LIVE_API_VERSION,
     GEMINI_MAX_AUDIO_CHUNK_BYTES,
-    GEMINI_REALTIME_MODEL_NAME,
-    GEMINI_SERVICE_CONFIG,
+    GeminiRealtimeSettings,
+    build_live_connect_config,
 )
 from src.ai_services.interface import TurnSendResult
 from src.ai_services.providers.gemini.manager import GeminiRealtimeManager
+from tests.support.providers import gemini_realtime_settings
 
 _TURN_END = object()
 _EOF = object()
@@ -118,18 +117,15 @@ def make_playback_mock() -> MagicMock:
     return pm
 
 
-def make_gemini_service_config(**overrides: Any) -> dict[str, Any]:
-    cfg = dict(GEMINI_SERVICE_CONFIG)
-    cfg.update(
-        {
-            "api_key": "test-gemini-key",
-            "connection_timeout": 2.0,
-            "session_setup_timeout": 0.5,
-            "request_timeout": 0.5,
-        }
-    )
-    cfg.update(overrides)
-    return cfg
+def make_gemini_service_config(**overrides: Any) -> GeminiRealtimeSettings:
+    settings: dict[str, Any] = {
+        "api_key": "test-gemini-key",
+        "connection_timeout": 2.0,
+        "session_setup_timeout": 0.5,
+        "request_timeout": 0.5,
+    }
+    settings.update(overrides)
+    return gemini_realtime_settings(**settings)
 
 
 async def wait_until(predicate, limit_s: float = 1.5, interval: float = 0.01) -> None:
@@ -150,38 +146,38 @@ class TestGeminiConfigContract:
         assert env_defaults.GEMINI_REALTIME_MODEL_NAME == "gemini-live-1"
         assert env_defaults.GEMINI_ENABLE_GOOGLE_SEARCH is True
         monkeypatch.setattr(Config, "GEMINI_ENABLE_GOOGLE_SEARCH", True)
-        defaults = runpy.run_path(gemini_config_mod.__file__)
-        assert GEMINI_LIVE_API_VERSION == "v1beta"
-        assert defaults["GEMINI_DEFAULT_LIVE_CONNECT_CONFIG"] == {
+        defaults = GeminiRealtimeSettings.from_config()
+        assert GEMINI_LIVE_API_VERSION == "v1beta" == defaults.api_version
+        assert defaults.live_connect_config == {
             "response_modalities": ["AUDIO"],
             "realtime_input_config": {
                 "automatic_activity_detection": {"disabled": True},
             },
             "tools": [{"google_search": {}}],
         }
+        assert GeminiRealtimeSettings.from_config().live_connect_config is not (
+            defaults.live_connect_config
+        )
         monkeypatch.setenv("GEMINI_ENABLE_GOOGLE_SEARCH", "0")
         assert runpy.run_path(config_module.__file__)["Config"].GEMINI_ENABLE_GOOGLE_SEARCH is False
         monkeypatch.setattr(Config, "GEMINI_ENABLE_GOOGLE_SEARCH", False)
-        no_search = runpy.run_path(gemini_config_mod.__file__)
-        assert "tools" not in no_search["GEMINI_DEFAULT_LIVE_CONNECT_CONFIG"]
+        no_search = GeminiRealtimeSettings.from_config().live_connect_config
+        assert "tools" not in no_search
+        assert no_search == build_live_connect_config(enable_google_search=False)
         # Unvalidated inherited options removed
-        assert "media_resolution" not in GEMINI_DEFAULT_LIVE_CONNECT_CONFIG
-        assert "speech_config" not in GEMINI_DEFAULT_LIVE_CONNECT_CONFIG
-        assert "context_window_compression" not in GEMINI_DEFAULT_LIVE_CONNECT_CONFIG
-        assert GEMINI_SERVICE_CONFIG["processing_audio_frame_rate"] == 16000
-        assert GEMINI_SERVICE_CONFIG["processing_audio_channels"] == 1
-        assert GEMINI_SERVICE_CONFIG["response_audio_frame_rate"] == 24000
-        assert GEMINI_SERVICE_CONFIG["response_audio_channels"] == 1
+        assert "media_resolution" not in no_search
+        assert "speech_config" not in no_search
+        assert "context_window_compression" not in no_search
+        assert defaults.processing_audio_format == (16000, 1)
+        assert defaults.response_audio_format == (24000, 1)
 
     def test_model_env_override_preserved(self, monkeypatch):
         monkeypatch.setenv("GEMINI_REALTIME_MODEL_NAME", "gemini-4-live-custom")
         env_config = runpy.run_path(config_module.__file__)["Config"]
         assert env_config.GEMINI_REALTIME_MODEL_NAME == "gemini-4-live-custom"
-        # The provider module takes its model from Config.
+        # Settings read the model from Config when built, not at import.
         monkeypatch.setattr(Config, "GEMINI_REALTIME_MODEL_NAME", "gemini-4-live-custom")
-        reloaded = runpy.run_path(gemini_config_mod.__file__)
-        assert reloaded["GEMINI_REALTIME_MODEL_NAME"] == "gemini-4-live-custom"
-        assert reloaded["GEMINI_SERVICE_CONFIG"]["model_name"] == "gemini-4-live-custom"
+        assert GeminiRealtimeSettings.from_config().model_name == "gemini-4-live-custom"
 
     def test_client_initialized_with_explicit_v1beta(self):
         fake_client = FakeGeminiClient([])
@@ -212,7 +208,7 @@ class TestGeminiLiveTurnContract:
             manager = GeminiRealtimeManager(pm, make_gemini_service_config())
 
         assert await manager.connect(AsyncMock(), AsyncMock()) is True
-        assert fake_client.connect_calls[0]["model"] == GEMINI_REALTIME_MODEL_NAME
+        assert fake_client.connect_calls[0]["model"] == Config.GEMINI_REALTIME_MODEL_NAME
         cfg = fake_client.connect_calls[0]["config"]
         assert isinstance(cfg, types.LiveConnectConfig)
         assert cfg.realtime_input_config.automatic_activity_detection.disabled is True

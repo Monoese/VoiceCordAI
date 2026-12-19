@@ -24,7 +24,7 @@ from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
-from .config import OPENAI_SERVICE_INITIAL_SESSION_DATA, OPENAI_SESSION_SETUP_TIMEOUT
+from .config import OPENAI_SERVICE_INITIAL_SESSION_DATA
 
 logger = get_logger(__name__)
 
@@ -134,7 +134,8 @@ class OpenAIRealtimeConnection(BaseConnectionHandler):
         client: AsyncOpenAI,
         model_name: str,
         initial_session_data: dict[str, Any] | None = None,
-        setup_timeout: float = OPENAI_SESSION_SETUP_TIMEOUT,
+        *,
+        setup_timeout: float,
         on_socket_reset: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__()

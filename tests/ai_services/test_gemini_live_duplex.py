@@ -32,7 +32,6 @@ from src.ai_services.interface import LiveProvider, LiveWindowSession, is_live_p
 from src.ai_services.providers.gemini_live import (
     GeminiLiveOpenCancelledError,
     GeminiLiveProvider,
-    get_gemini_live_service_config,
 )
 from src.ai_services.providers.gemini_live.config import (
     build_create_params,
@@ -41,6 +40,7 @@ from src.ai_services.providers.gemini_live.config import (
 )
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError, ConfigurationError
+from tests.support.providers import gemini_live_settings
 from tests.ai_services.fake_gemini_live_server import (
     FakeGeminiLiveServer,
     find_pydantic_extras,
@@ -67,9 +67,7 @@ APPEND = {"event_type": "output.audio.append", "stream_id": "a", "data": "AQI="}
 class Window:
     def __init__(self, server):
         self.server = server
-        self.config = dict(
-            get_gemini_live_service_config(),
-            api_key="local-only",
+        self.config = gemini_live_settings(
             base_url=server.base_url,
             model="gemini-live-duplex-1",
             voice="Kore",
@@ -186,21 +184,21 @@ async def test_config_and_readiness(window):
     provider.validate_ready()
     fingerprint = provider.config_fingerprint()
     assert len(fingerprint) == 64
-    assert fingerprint == compute_config_fingerprint(dict(config, api_key="different"))
+    assert fingerprint == compute_config_fingerprint(replace(config, api_key="different"))
     for key, value in [
         ("voice", "Aoede"),
         ("model", "another"),
         ("instructions", ""),
         ("enable_google_search", False),
-        ("tools", [{"type": "code_execution"}]),
+        ("tools", ({"type": "code_execution"},)),
     ]:
-        assert fingerprint != compute_config_fingerprint({**config, key: value})
-    extra = [{"type": "code_execution"}]
-    assert build_gemini_live_tools(dict(config, tools=extra)) == [{"type": "google_search"}, *extra]
-    assert build_gemini_live_tools(dict(config, enable_google_search=False, tools=extra)) == extra
+        assert fingerprint != compute_config_fingerprint(replace(config, **{key: value}))
+    extra = ({"type": "code_execution"},)
+    assert build_gemini_live_tools(replace(config, tools=extra)) == [{"type": "google_search"}, *extra]
+    assert build_gemini_live_tools(replace(config, enable_google_search=False, tools=extra)) == [*extra]
     for key in ("model", "api_key"):
         with pytest.raises(ConfigurationError):
-            GeminiLiveProvider(window.output, {**config, key: " "}).validate_ready()
+            GeminiLiveProvider(window.output, replace(config, **{key: " "})).validate_ready()
     await provider.aclose()
 
 
@@ -485,7 +483,7 @@ async def test_function_context_health_and_expiry(window):
 
 
 async def test_completion_timeout_aborts(window):
-    window.config["close_timeout_s"] = 0.1
+    window.config = replace(window.config, close_timeout_s=0.1)
     window.server.allow_completed.clear()
     session = await window.open()
     result = await session.close("idle")
@@ -528,7 +526,7 @@ async def test_cancelled_resumption_never_opens_fresh(window):
 
 
 async def test_missing_acknowledgement_aborts_billed_interaction(window):
-    window.config["start_timeout_s"] = 0.25
+    window.config = replace(window.config, start_timeout_s=0.25)
     window.server.allow_connected.clear()
     with pytest.raises(TimeoutError):
         await window.open()
@@ -570,7 +568,7 @@ async def test_shutdown_suppresses_callbacks_and_fences_audio(window):
 
 async def test_fresh_create_timeout_reaps_late_interaction(window):
     """B1 regression (R1): a fresh create() that completes after start_timeout_s is reaped via HTTP cancel."""
-    window.config["start_timeout_s"] = 0.15
+    window.config = replace(window.config, start_timeout_s=0.15)
     window.server.allow_create.clear()
     with pytest.raises(TimeoutError):
         await window.open()
@@ -584,7 +582,7 @@ async def test_fresh_create_timeout_reaps_late_interaction(window):
 
 async def test_slow_resumption_create_reaps_orphan_before_fresh_fallback(window):
     """B1 regression (R2): slow resumption create() exceeding fork_timeout_ms is reaped while fallback opens int_2."""
-    window.config["fork_timeout_ms"] = 150
+    window.config = replace(window.config, fork_timeout_ms=150)
     window.server.allow_create.clear()
 
     async def _release_after_fallback():

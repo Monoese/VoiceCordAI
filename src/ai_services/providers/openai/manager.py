@@ -25,13 +25,7 @@ from src.audio.processing import encode_pcm_to_base64_async
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
-from .config import (
-    OPENAI_MAX_AUDIO_CHUNK_BYTES,
-    OPENAI_REQUEST_TIMEOUT,
-    OPENAI_SERVICE_INITIAL_SESSION_DATA,
-    OPENAI_SERVICE_RESPONSE_CREATION_DATA,
-    OPENAI_SESSION_SETUP_TIMEOUT,
-)
+from .config import OPENAI_MAX_AUDIO_CHUNK_BYTES, OpenAIRealtimeSettings
 from .connection import OpenAIRealtimeConnection
 from .event_mapper import CancelSnapshot, OpenAIEventHandlerAdapter, _get_field
 
@@ -48,7 +42,7 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
     def __init__(
         self,
         audio_playback_manager: OutputPort,
-        service_config: dict[str, Any],
+        service_config: OpenAIRealtimeSettings,
     ):
         super().__init__(audio_playback_manager, service_config)
 
@@ -59,19 +53,13 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
         self._controls: set[asyncio.Task[bool]] = set()
         self._control_lock = asyncio.Lock()
 
-        connection_timeout = float(self._service_config.get("connection_timeout", 30.0))
-        configured_setup_timeout = float(
-            self._service_config.get(
-                "session_setup_timeout", OPENAI_SESSION_SETUP_TIMEOUT
-            )
+        setup_timeout = min(
+            float(service_config.session_setup_timeout),
+            float(service_config.connection_timeout),
         )
-        setup_timeout = min(configured_setup_timeout, connection_timeout)
-        self._request_timeout: float = float(
-            self._service_config.get("request_timeout", OPENAI_REQUEST_TIMEOUT)
-        )
-        initial_session_data: dict[str, Any] = self._service_config.get(
-            "initial_session_data", OPENAI_SERVICE_INITIAL_SESSION_DATA
-        )
+        self._request_timeout: float = float(service_config.request_timeout)
+        self._response_creation_data: dict[str, Any] = service_config.response_creation_data
+        initial_session_data: dict[str, Any] = service_config.initial_session_data
 
         self._event_handler_adapter: OpenAIEventHandlerAdapter = (
             OpenAIEventHandlerAdapter(
@@ -221,9 +209,7 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
             if not accepted or not current():
                 return TurnSendResult.FAILED
 
-            base = self._service_config.get(
-                "response_creation_data", OPENAI_SERVICE_RESPONSE_CREATION_DATA
-            )
+            base = self._response_creation_data
             metadata = {**(base.get("metadata") or {}), "voicecord_turn_id": turn_id}
             event_id = f"resp-create-{turn_id}"
             adapter.register_pending_turn(turn_id, event_id, owner_key=owner_key)

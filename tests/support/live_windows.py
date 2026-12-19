@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import MappingProxyType
 from unittest.mock import Mock
 
 from src.ai_services.events import (
@@ -10,11 +11,9 @@ from src.ai_services.events import (
     ContinuityPlan,
     WindowOwner,
 )
-from src.ai_services.providers.openai_live import (
-    OpenAILiveProvider,
-    get_openai_live_service_config,
-)
+from src.ai_services.providers.openai_live import OpenAILiveProvider
 from src.audio.contracts import OutputPort, PlaybackStreamHandle
+from tests.support.providers import openai_live_settings
 
 OWNER = WindowOwner(321, 123456789, "owner", "ptt", 10, 1, "v1")
 FRESH_PLAN = ContinuityPlan("fresh")
@@ -23,11 +22,9 @@ FRESH_PLAN = ContinuityPlan("fresh")
 class Window:
     def __init__(self, server):
         self.server = server
-        self.config = dict(
-            get_openai_live_service_config(),
-            api_key="local-only",
+        self.config = openai_live_settings(
             websocket_base_url=server.base_url,
-            websocket_connection_options={"proxy": None, "close_timeout": 1},
+            websocket_connection_options=MappingProxyType({"proxy": None, "close_timeout": 1}),
             safety_hmac_key=b"test-secret",
             model="gpt-live-1.1",
             speech_eagerness="",

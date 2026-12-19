@@ -620,6 +620,7 @@ class TestQuarantineReconnectIntegration:
     ):
         monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
         from src.ai_services.providers.openai.config import OPENAI_MAX_AUDIO_CHUNK_BYTES
+        from src.ai_services.providers.openai.config import OpenAIRealtimeSettings
         from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
         from src.audio.sinks import ManualControlSink
 
@@ -639,17 +640,13 @@ class TestQuarantineReconnectIntegration:
         bot = MagicMock()
         voice_channel = MagicMock(id=99, voice_states={101: MagicMock(), 202: MagicMock()})
 
-        config = {
-            "api_key": "test-key",
-            "model_name": "gpt-realtime-2.1-mini",
-            "processing_audio_frame_rate": 24000,
-            "processing_audio_channels": 1,
-            "response_audio_frame_rate": 24000,
-            "response_audio_channels": 1,
-            "connection_timeout": 5.0,
-            "session_setup_timeout": 5.0,
-            "request_timeout": 5.0,
-        }
+        config = OpenAIRealtimeSettings(
+            api_key="test-key",
+            model_name="gpt-realtime-2.1-mini",
+            connection_timeout=5.0,
+            session_setup_timeout=5.0,
+            request_timeout=5.0,
+        )
 
         def make_manager(audio_playback_manager, service_config):
             mgr = OpenAIRealtimeManager(audio_playback_manager, service_config)
@@ -739,6 +736,7 @@ class TestQuarantineReconnectIntegration:
     ):
         monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
         from src.ai_services.providers.openai.config import OPENAI_MAX_AUDIO_CHUNK_BYTES
+        from src.ai_services.providers.openai.config import OpenAIRealtimeSettings
         from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
         from src.audio.sinks import ManualControlSink
 
@@ -755,17 +753,13 @@ class TestQuarantineReconnectIntegration:
         guild.id = 888
         guild.voice_client = None
         voice_channel = MagicMock(id=55, voice_states={101: MagicMock()})
-        config = {
-            "api_key": "test-key",
-            "model_name": "gpt-realtime-2.1-mini",
-            "processing_audio_frame_rate": 24000,
-            "processing_audio_channels": 1,
-            "response_audio_frame_rate": 24000,
-            "response_audio_channels": 1,
-            "connection_timeout": 5.0,
-            "session_setup_timeout": 5.0,
-            "request_timeout": 5.0,
-        }
+        config = OpenAIRealtimeSettings(
+            api_key="test-key",
+            model_name="gpt-realtime-2.1-mini",
+            connection_timeout=5.0,
+            session_setup_timeout=5.0,
+            request_timeout=5.0,
+        )
 
         def make_manager(audio_playback_manager, service_config):
             mgr = OpenAIRealtimeManager(audio_playback_manager, service_config)

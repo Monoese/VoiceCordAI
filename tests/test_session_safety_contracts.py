@@ -13,7 +13,6 @@ from openai.types.realtime import RealtimeAudioConfigInput
 
 from src.ai_services.base_connection import BaseConnectionHandler
 from src.ai_services.interface import TurnSendResult
-from src.ai_services.providers.gemini import config as gemini
 from src.ai_services.providers.gemini.event_handler import (
     TurnStartEvent,
     TurnMessageEvent,
@@ -28,7 +27,7 @@ from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotStateEnum, RecordingMethod
 from src.config import config as config_module
 from src.exceptions import AIConnectionError, ConfigurationError
-from tests.support.providers import spec
+from tests.support.providers import gemini_realtime_settings, openai_realtime_settings, spec
 from tests.support.sessions import (
     PCM,
     drain_turns as drain,
@@ -112,22 +111,14 @@ class FaultTransport:
             with patch("src.ai_services.providers.openai.manager.AsyncOpenAI"):
                 self.manager = OpenAIRealtimeManager(
                     self.pm,
-                    dict(
-                        openai.OPENAI_SERVICE_CONFIG,
-                        api_key="test",
-                        request_timeout=timeout,
-                    ),
+                    openai_realtime_settings(api_key="test", request_timeout=timeout),
                 )
             self.manager._connection_handler._connection_object = self
         else:
             with patch("src.ai_services.providers.gemini.manager.genai.Client"):
                 self.manager = GeminiRealtimeManager(
                     self.pm,
-                    dict(
-                        gemini.GEMINI_SERVICE_CONFIG,
-                        api_key="test",
-                        request_timeout=timeout,
-                    ),
+                    gemini_realtime_settings(api_key="test", request_timeout=timeout),
                 )
             self.manager._connection_handler._session_object = self
         handler = self.manager._connection_handler

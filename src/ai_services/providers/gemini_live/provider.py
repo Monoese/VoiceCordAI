@@ -2,7 +2,6 @@
 
 import asyncio
 from collections.abc import Callable
-from copy import deepcopy
 from itertools import count
 from typing import Any
 
@@ -21,8 +20,8 @@ from src.exceptions import AIConnectionError, ConfigurationError
 from src.utils.logger import get_logger
 
 from .config import (
-    API_VERSION,
     GEMINI_LIVE_CAPABILITIES,
+    GeminiLiveSettings,
     build_create_params,
     compute_config_fingerprint,
 )
@@ -42,8 +41,11 @@ class GeminiLiveProvider:
     processing_audio_format = capabilities.input_format
     response_audio_format = capabilities.output_format
 
-    def __init__(self, audio_playback_manager: OutputPort, service_config: dict[str, Any]) -> None:
-        self._config = deepcopy(service_config)
+    def __init__(
+        self, audio_playback_manager: OutputPort, service_config: GeminiLiveSettings
+    ) -> None:
+        # Frozen settings; nested containers are copied where they are handed out.
+        self._config = service_config
         self._client: genai.Client | None = None
         self._socket_epoch = count(1)
         self._sessions: set[GeminiLiveWindowSession] = set()
@@ -52,9 +54,9 @@ class GeminiLiveProvider:
         self._suppressed = False
 
     def validate_ready(self) -> None:
-        if not (self._config.get("api_key") or "").strip():
+        if not (self._config.api_key or "").strip():
             raise ConfigurationError("GEMINI_API_KEY is required for gemini-live.")
-        if not (self._config.get("model") or "").strip():
+        if not (self._config.model or "").strip():
             raise ConfigurationError("GEMINI_LIVE_MODEL is required for gemini-live.")
 
     def config_fingerprint(self) -> str:
@@ -76,10 +78,10 @@ class GeminiLiveProvider:
             raise AIConnectionError("Gemini Live provider shut down")
         if self._client is None:
             # A retry of a billable POST could create a second interaction.
-            options = {"api_version": API_VERSION, "retry_options": {"attempts": 1}}
-            if base_url := self._config.get("base_url"):
+            options = {"api_version": self._config.api_version, "retry_options": {"attempts": 1}}
+            if base_url := self._config.base_url:
                 options["base_url"] = base_url
-            self._client = genai.Client(api_key=self._config["api_key"], http_options=options)
+            self._client = genai.Client(api_key=self._config.api_key, http_options=options)
 
         def emit(event: ControlEvent) -> None:
             if not self._suppressed:
@@ -132,9 +134,9 @@ class GeminiLiveProvider:
                 config=self._config,
                 stored=plan.store,
             )
-            timeout = self._config.get("start_timeout_s", 5)
+            timeout = self._config.start_timeout_s
             if previous:
-                timeout = self._config.get("fork_timeout_ms", 1500) / 1000
+                timeout = self._config.fork_timeout_ms / 1000
             try:
                 async with asyncio.timeout(timeout):
                     if not signal.cancelled:
@@ -179,7 +181,7 @@ class GeminiLiveProvider:
             try:
                 async with asyncio.timeout(cancel_timeout):
                     await client.aio.interactions.cancel(
-                        interaction_id, api_version=API_VERSION
+                        interaction_id, api_version=self._config.api_version
                     )
             except Exception as exc:
                 logger.warning(
@@ -208,7 +210,7 @@ class GeminiLiveProvider:
                 return_exceptions=True,
             )
             if self._reapers:
-                close_timeout = self._config.get("close_timeout_s", 3)
+                close_timeout = self._config.close_timeout_s
                 try:
                     async with asyncio.timeout(close_timeout):
                         await asyncio.gather(*list(self._reapers), return_exceptions=True)

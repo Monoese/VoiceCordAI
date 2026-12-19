@@ -12,26 +12,19 @@ Layering: this module imports the provider packages, which import
 
 from __future__ import annotations
 
-import copy
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal
 
-from src.ai_services.providers.gemini.config import GEMINI_SERVICE_CONFIG
+from src.ai_services.providers.gemini.config import GeminiRealtimeSettings
 from src.ai_services.providers.gemini.manager import GeminiRealtimeManager
-from src.ai_services.providers.gemini_live.config import (
-    get_gemini_live_service_config,
-    validate_gemini_live_service_config,
-)
+from src.ai_services.providers.gemini_live.config import GeminiLiveSettings
 from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
-from src.ai_services.providers.openai.config import OPENAI_SERVICE_CONFIG
+from src.ai_services.providers.openai.config import OpenAIRealtimeSettings
 from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
-from src.ai_services.providers.openai_live.config import (
-    get_openai_live_service_config,
-    validate_openai_live_service_config,
-)
+from src.ai_services.providers.openai_live.config import OpenAILiveSettings
 from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
 from src.audio.contracts import OutputPort
 from src.config.config import Config
@@ -80,7 +73,7 @@ class ProviderSpec:
     model_env: str
     api_key: Callable[[], str | None]
     factory: Callable[..., Any]  # factory(audio_playback_manager=..., service_config=...)
-    build_config: Callable[[], Any]  # built fresh on every call
+    build_config: Callable[[], Any]  # typed frozen settings, built fresh on every call
     validate: Callable[[], None]  # raises ConfigurationError; offline
     min_turn_ms: int | None
     catalog_models: Callable[[], tuple[str, ...]]
@@ -103,7 +96,7 @@ OPENAI = ProviderSpec(
     model_env="OPENAI_REALTIME_MODEL_NAME",
     api_key=lambda: Config.OPENAI_API_KEY,
     factory=OpenAIRealtimeManager,
-    build_config=lambda: copy.deepcopy(OPENAI_SERVICE_CONFIG),
+    build_config=OpenAIRealtimeSettings.from_config,
     validate=_no_validation,
     min_turn_ms=TURN_MIN_MS,
     catalog_models=lambda: (Config.OPENAI_REALTIME_MODEL_NAME,),
@@ -119,8 +112,8 @@ OPENAI_LIVE = ProviderSpec(
     model_env="LIVE_MODEL",
     api_key=lambda: Config.OPENAI_API_KEY,
     factory=OpenAILiveProvider,
-    build_config=get_openai_live_service_config,
-    validate=validate_openai_live_service_config,
+    build_config=OpenAILiveSettings.from_config,
+    validate=lambda: OpenAILiveSettings.from_config().validate(),
     min_turn_ms=None,
     catalog_models=lambda: (Config.LIVE_MODEL, Config.LIVE_BACKEND_MODEL),
     catalog=OPENAI_CATALOG,
@@ -138,7 +131,7 @@ GEMINI = ProviderSpec(
     model_env="GEMINI_REALTIME_MODEL_NAME",
     api_key=lambda: Config.GEMINI_API_KEY,
     factory=GeminiRealtimeManager,
-    build_config=lambda: copy.deepcopy(GEMINI_SERVICE_CONFIG),
+    build_config=GeminiRealtimeSettings.from_config,
     validate=_no_validation,
     min_turn_ms=TURN_MIN_MS,
     catalog_models=lambda: (Config.GEMINI_REALTIME_MODEL_NAME,),
@@ -154,8 +147,8 @@ GEMINI_LIVE = ProviderSpec(
     model_env="GEMINI_LIVE_MODEL",
     api_key=lambda: Config.GEMINI_API_KEY,
     factory=GeminiLiveProvider,
-    build_config=get_gemini_live_service_config,
-    validate=validate_gemini_live_service_config,
+    build_config=GeminiLiveSettings.from_config,
+    validate=lambda: GeminiLiveSettings.from_config().validate(),
     min_turn_ms=None,
     catalog_models=lambda: (Config.GEMINI_LIVE_MODEL,),
     catalog=GEMINI_CATALOG,

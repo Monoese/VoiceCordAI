@@ -13,7 +13,7 @@ from abc import abstractmethod
 from typing import Any, Protocol
 from collections.abc import Awaitable, Callable
 
-from src.ai_services.interface import IRealtimeAIServiceManager
+from src.ai_services.interface import IRealtimeAIServiceManager, TurnProviderSettings
 from src.audio.contracts import OutputPort
 from src.exceptions import AIAuthenticationError, AIModelError
 from src.utils.logger import get_logger
@@ -57,26 +57,28 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
     def __init__(
         self,
         audio_playback_manager: OutputPort,
-        service_config: dict[str, Any],
+        service_config: TurnProviderSettings,
     ) -> None:
         """
         Initializes the BaseRealtimeManager.
 
         Args:
             audio_playback_manager: An OutputPort implementation.
-            service_config: Configuration specific to the service instance.
+            service_config: The provider's frozen settings for this instance.
 
         Raises:
-            ValueError: If API key or model name is missing in the configuration.
+            AIAuthenticationError: If the API key is missing.
+            AIModelError: If the model name is missing.
         """
         super().__init__(audio_playback_manager, service_config)
-        self._api_key: str = self._service_config.get("api_key")
-        if not self._api_key:
+        api_key = service_config.api_key
+        if not api_key:
             raise AIAuthenticationError(
                 "API key is missing in the service configuration."
             )
+        self._api_key: str = api_key
 
-        self._model_name: str = self._service_config.get("model_name")
+        self._model_name: str = service_config.model_name
         if not self._model_name:
             raise AIModelError("Model name is missing in the service configuration.")
 
@@ -129,7 +131,7 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
             logger.info("%s: Already connected.", manager_name)
             return True
 
-        timeout = self._service_config.get("connection_timeout", 30.0)
+        timeout = self._service_config.connection_timeout
         try:
             await self._connection_handler.connect(
                 self._event_callback, on_connect, on_disconnect
@@ -206,7 +208,7 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
         if not callable(wait_fn):
             return False
         budget = min(
-            float(self._service_config.get("connection_timeout", 30.0)), 10.0
+            float(self._service_config.connection_timeout), 10.0
         )
         try:
             async with asyncio.timeout(budget):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
@@ -150,8 +150,8 @@ def test_live_settings_follow_config_changes(monkeypatch):
     captured = {}
     custom = spec("openai-live", factory=lambda **kw: captured.update(kw))
     custom.create(Mock())
-    assert captured["service_config"]["api_key"] == "new-key"
-    assert captured["service_config"]["model"] == "gpt-live-9"
+    assert captured["service_config"].api_key == "new-key"
+    assert captured["service_config"].model == "gpt-live-9"
 
 
 def test_catalog_groups_one_call_per_vendor_with_usable_keys(monkeypatch):
@@ -175,3 +175,18 @@ def test_catalog_groups_one_call_per_vendor_with_usable_keys(monkeypatch):
     only_live = specs(spec("gemini-live"))
     ((endpoint, _key, models),) = catalog_groups(only_live)
     assert endpoint.vendor_label == "Gemini" and models == (Config.GEMINI_LIVE_MODEL,)
+
+
+@pytest.mark.parametrize(
+    "provider, key_attr, patch_target",
+    [
+        (OPENAI, "OPENAI_API_KEY", "src.ai_services.providers.openai.manager.AsyncOpenAI"),
+        (GEMINI, "GEMINI_API_KEY", "src.ai_services.providers.gemini.manager.genai.Client"),
+    ],
+)
+def test_turn_spec_create_sees_config_changes(monkeypatch, provider, key_attr, patch_target):
+    """Regression: Turn settings were once frozen into a dict at import time."""
+    monkeypatch.setattr(Config, key_attr, "new")
+    with patch(patch_target) as client:
+        provider.create(MagicMock())
+    assert client.call_args.kwargs["api_key"] == "new"
