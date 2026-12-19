@@ -99,7 +99,7 @@ class GeminiEventHandlerAdapter:
         if self._active_turn_id is None:
             self._turn_in_flight = False
 
-    async def _clear_turn_playback(
+    async def clear_turn_playback(
         self, turn_id: str, handle: PlaybackStreamHandle | None = None
     ) -> None:
         """Clears queued/active playback for `turn_id` without stopping future turns."""
@@ -189,7 +189,7 @@ class GeminiEventHandlerAdapter:
         self._suppress_next_unstarted_turn = False
 
         if stream_to_clear is not None:
-            await self._clear_turn_playback(stream_to_clear, handle=handle_to_clear)
+            await self.clear_turn_playback(stream_to_clear, handle=handle_to_clear)
 
     # --- Event Dispatch ---
 
@@ -201,16 +201,16 @@ class GeminiEventHandlerAdapter:
                 await handler(event)
             except Exception:
                 logger.exception(
-                    f"Error in handler for Gemini event type {type(event).__name__}"
+                    "Error in handler for Gemini event type %s", type(event).__name__
                 )
         else:
             logger.warning(
-                f"No handler found for Gemini event type: {type(event).__name__}"
+                "No handler found for Gemini event type: %s", type(event).__name__
             )
 
     async def _handle_turn_start(self, event: TurnStartEvent) -> None:
         """Initializes turn tracking, suppressing an orphaned pre-cancelled turn."""
-        logger.info(f"GeminiEventHandler: New turn started with ID: {event.turn_id}")
+        logger.info("GeminiEventHandler: New turn started with ID: %s", event.turn_id)
         self._active_turn_id = event.turn_id
         self._active_stream_handle = None
         self._stream_started_for_turn = False
@@ -221,7 +221,7 @@ class GeminiEventHandlerAdapter:
             self._suppress_next_unstarted_turn = False
             self._turn_interrupted = True
             logger.info(
-                f"GeminiEventHandler: Suppressing turn '{event.turn_id}' due to prior local interruption."
+                "GeminiEventHandler: Suppressing turn '%s' due to prior local interruption.", event.turn_id
             )
         else:
             self._turn_interrupted = False
@@ -234,7 +234,7 @@ class GeminiEventHandlerAdapter:
         if server_content is not None:
             if getattr(server_content, "interrupted", False):
                 logger.info(
-                    f"GeminiEventHandler: Turn '{self._active_turn_id}' interrupted by server."
+                    "GeminiEventHandler: Turn '%s' interrupted by server.", self._active_turn_id
                 )
                 self._turn_interrupted = True
                 if (
@@ -248,7 +248,7 @@ class GeminiEventHandlerAdapter:
                     if self._last_playback_turn_id == self._active_turn_id:
                         self._last_playback_turn_id = None
                         self._last_playback_handle = None
-                    await self._clear_turn_playback(
+                    await self.clear_turn_playback(
                         self._active_turn_id, handle=handle_to_clear
                     )
                 return
@@ -264,8 +264,7 @@ class GeminiEventHandlerAdapter:
                             )
                             return
                         logger.info(
-                            f"GeminiEventHandler: First audio chunk received for turn '{turn_id}'. "
-                            "Starting new audio stream."
+                            "GeminiEventHandler: First audio chunk received for turn '%s'. Starting new audio stream.", turn_id
                         )
                         self._stream_started_for_turn = True
                         self._active_stream_handle = None
@@ -293,7 +292,7 @@ class GeminiEventHandlerAdapter:
                     # Re-check after await in case local cancel raced with stream start.
                     if self._turn_interrupted or self._turn_closed:
                         logger.debug(
-                            f"Dropping Gemini audio chunk for interrupted turn '{self._active_turn_id}'."
+                            "Dropping Gemini audio chunk for interrupted turn '%s'.", self._active_turn_id
                         )
                         return
 
@@ -325,7 +324,7 @@ class GeminiEventHandlerAdapter:
                             logger.debug("Gemini text=%s", text_data)
             else:
                 logger.debug(
-                    f"Suppressing Gemini message for interrupted/closed turn '{self._active_turn_id}'."
+                    "Suppressing Gemini message for interrupted/closed turn '%s'.", self._active_turn_id
                 )
 
         # The SDK iterator owns the interaction boundary. Intermediate
@@ -336,7 +335,7 @@ class GeminiEventHandlerAdapter:
         if event.turn_id == self._active_turn_id:
             if self._stream_started_for_turn and not self._turn_closed:
                 logger.info(
-                    f"GeminiEventHandler: Ending audio stream for turn: {event.turn_id}"
+                    "GeminiEventHandler: Ending audio stream for turn: %s", event.turn_id
                 )
                 handle_to_end = self._active_stream_handle
                 self._turn_closed = True
@@ -360,5 +359,5 @@ class GeminiEventHandlerAdapter:
             self._turn_interrupted = False
         else:
             logger.debug(
-                f"Received TurnEndEvent for '{event.turn_id}', active turn is '{self._active_turn_id}'."
+                "Received TurnEndEvent for '%s', active turn is '%s'.", event.turn_id, self._active_turn_id
             )

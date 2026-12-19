@@ -26,6 +26,7 @@ from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
 from src.audio.playback import AudioPlaybackManager
 from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotStateEnum, RecordingMethod
+from src.config import config as config_module
 from src.exceptions import AIConnectionError, ConfigurationError
 from tests.support.sessions import (
     PCM,
@@ -215,13 +216,13 @@ async def test_gemini_typed_interaction_and_pending_revoke(caplog):
 
 
 @pytest.mark.parametrize("field", ["SESSION_SETUP_TIMEOUT", "REQUEST_TIMEOUT"])
-@pytest.mark.parametrize("module,provider", [(openai, "OPENAI"), (gemini, "GEMINI")])
+@pytest.mark.parametrize("provider", ["OPENAI", "GEMINI"])
 @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "broken"])
-def test_invalid_timeout(module, provider, field, value, monkeypatch):
+def test_invalid_timeout(provider, field, value, monkeypatch):
     name = f"{provider}_{field}"
     monkeypatch.setenv(name, value)
     with pytest.raises(ConfigurationError, match=name):
-        runpy.run_path(module.__file__)
+        runpy.run_path(config_module.__file__)
 
 
 def test_session_echo_requires_explicit_null_and_consistent_formats():
@@ -432,7 +433,7 @@ import discord  # noqa: E402
 
 import main as main_module  # noqa: E402
 from src.bot.cogs.voice_cog import VoiceCog  # noqa: E402
-from src.bot.session.session_ui_manager import SessionUIManager  # noqa: E402
+from src.bot.session.session_ui_manager import SessionUIManager, escape_user_text  # noqa: E402
 from src.bot.session.voice_connection_manager import (  # noqa: E402
     VoiceConnectionManager,
 )
@@ -838,7 +839,7 @@ async def test_status_message_bounded_and_escaped():
     content = ui.get_message_content()
     assert len(content) <= 2000
     assert "more" in content and "Use `" in content
-    escaped = SessionUIManager._escape("**@everyone** _x_")
+    escaped = escape_user_text("**@everyone** _x_")
     assert "@everyone" not in escaped and "\\*\\*" in escaped
     assert escaped in content
 
@@ -1038,7 +1039,7 @@ async def test_merged_provider_event_handlers_use_playback_handles():
 
     gem_handle2 = await pm.start_new_audio_stream("turn-same", (24000, 1))
     await pm.add_audio_chunk(b"gem-new", handle=gem_handle2)
-    await ga._clear_turn_playback(cleared_id)
+    await ga.clear_turn_playback(cleared_id)
     assert pm._stream_queues["turn-same"].get_nowait() == b"gem-new"
 
 

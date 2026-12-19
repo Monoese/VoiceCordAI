@@ -14,9 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
 GS = ROOT / "src/bot/session/guild_session.py"
 
-GS_MAX_LOC = 2170
+GS_MAX_LOC = 2169
 GS_MAX_METHODS = 80
-TESTS_PRIVATE_MAX = 816
+TESTS_PRIVATE_MAX = 814
 
 TEST_MODULE_IMPORT = re.compile(r"^tests(\.\w+)*\.test_\w+$")
 PHASE_NAMED = re.compile(r"^test_(wave|phase)\d*")

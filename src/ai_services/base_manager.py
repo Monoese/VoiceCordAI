@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import asyncio
 from abc import abstractmethod
-from typing import Any, Awaitable, Callable, Dict, Protocol
+from typing import Any, Protocol
+from collections.abc import Awaitable, Callable
 
 from src.ai_services.interface import IRealtimeAIServiceManager
 from src.audio.contracts import OutputPort
@@ -56,7 +57,7 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
     def __init__(
         self,
         audio_playback_manager: OutputPort,
-        service_config: Dict[str, Any],
+        service_config: dict[str, Any],
     ) -> None:
         """
         Initializes the BaseRealtimeManager.
@@ -123,9 +124,9 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
             True if the connection was successful, False otherwise.
         """
         manager_name = self.__class__.__name__
-        logger.info(f"{manager_name}: Attempting to connect...")
+        logger.info("%s: Attempting to connect...", manager_name)
         if self.is_connected():
-            logger.info(f"{manager_name}: Already connected.")
+            logger.info("%s: Already connected.", manager_name)
             return True
 
         timeout = self._service_config.get("connection_timeout", 30.0)
@@ -138,20 +139,20 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
                 self._connection_handler.wait_until_connected(), timeout=timeout
             )
             logger.info(
-                f"{manager_name}: Connection successfully established with handler."
+                "%s: Connection successfully established with handler.", manager_name
             )
 
             if not await self._post_connect_hook():
                 logger.error(
-                    f"{manager_name}: Post-connect hook failed. Disconnecting."
+                    "%s: Post-connect hook failed. Disconnecting.", manager_name
                 )
                 await self.disconnect()
                 return False
 
             return True
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning(
-                f"{manager_name}: Failed to establish connection within {timeout}s timeout."
+                "%s: Failed to establish connection within %ss timeout.", manager_name, timeout
             )
             await self.disconnect()
             return False
@@ -168,9 +169,9 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
             None.
         """
         manager_name = self.__class__.__name__
-        logger.info(f"{manager_name}: Attempting to disconnect...")
+        logger.info("%s: Attempting to disconnect...", manager_name)
         await self._connection_handler.disconnect()
-        logger.info(f"{manager_name}: Disconnected.")
+        logger.info("%s: Disconnected.", manager_name)
 
     def is_connected(self) -> bool:
         """

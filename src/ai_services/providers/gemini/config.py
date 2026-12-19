@@ -2,18 +2,13 @@
 Configuration for the Gemini Live service adapter.
 """
 
-import os
 from typing import Any
 
-from src.config.config import Config, parse_positive_float_env
+from src.config.config import Config
 
-# Default Gemini Live GA model, overridable via environment variable.
-GEMINI_REALTIME_MODEL_NAME: str = os.getenv(
-    "GEMINI_REALTIME_MODEL_NAME", "gemini-live-1"
-)
-GEMINI_ENABLE_GOOGLE_SEARCH: bool = (
-    os.getenv("GEMINI_ENABLE_GOOGLE_SEARCH", "1") == "1"
-)
+# Default Gemini Live GA model and search grounding (env-backed in Config).
+GEMINI_REALTIME_MODEL_NAME: str = Config.GEMINI_REALTIME_MODEL_NAME
+GEMINI_ENABLE_GOOGLE_SEARCH: bool = Config.GEMINI_ENABLE_GOOGLE_SEARCH
 
 # Gemini Live Developer API requires explicit v1beta on google-genai >= 3.0.
 GEMINI_LIVE_API_VERSION: str = "v1beta"
@@ -27,13 +22,9 @@ GEMINI_OUTPUT_CHANNELS: int = 1
 # 100 ms of 16 kHz mono 16-bit PCM per realtime audio chunk (3200 bytes).
 GEMINI_MAX_AUDIO_CHUNK_BYTES: int = GEMINI_INPUT_SAMPLE_RATE * Config.SAMPLE_WIDTH // 10
 
-# Bounded timeouts for socket open and outbound send operations.
-GEMINI_SESSION_SETUP_TIMEOUT: float = parse_positive_float_env(
-    "GEMINI_SESSION_SETUP_TIMEOUT", "10.0"
-)
-GEMINI_REQUEST_TIMEOUT: float = parse_positive_float_env(
-    "GEMINI_REQUEST_TIMEOUT", "10.0"
-)
+# Bounded timeouts for socket open and outbound send operations (env-backed in Config).
+GEMINI_SESSION_SETUP_TIMEOUT: float = Config.GEMINI_SESSION_SETUP_TIMEOUT
+GEMINI_REQUEST_TIMEOUT: float = Config.GEMINI_REQUEST_TIMEOUT
 
 # Audio-only LiveConnectConfig with manual VAD (push-to-talk activity boundaries).
 GEMINI_DEFAULT_LIVE_CONNECT_CONFIG: dict[str, Any] = {

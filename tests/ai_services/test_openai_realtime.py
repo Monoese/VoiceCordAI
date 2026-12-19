@@ -41,6 +41,8 @@ from openai.types.realtime import (
 from openai.types.realtime.realtime_audio_formats import AudioPCM
 
 import src.ai_services.providers.openai.config as openai_config_mod
+import src.config.config as config_module
+from src.config.config import Config
 from src.ai_services.providers.openai.config import (
     OPENAI_MAX_AUDIO_CHUNK_BYTES,
     OPENAI_REALTIME_MODEL_NAME,
@@ -328,8 +330,8 @@ async def wait_until(predicate, limit_s: float = 1.5, interval: float = 0.01) ->
 class TestOpenAIConfigContract:
     def test_default_model_and_ga_nested_config(self, monkeypatch):
         monkeypatch.delenv("OPENAI_REALTIME_MODEL_NAME", raising=False)
-        defaults = runpy.run_path(openai_config_mod.__file__)
-        assert defaults["OPENAI_REALTIME_MODEL_NAME"] == "gpt-realtime-2.1-mini"
+        defaults = runpy.run_path(config_module.__file__)["Config"]
+        assert defaults.OPENAI_REALTIME_MODEL_NAME == "gpt-realtime-2.1-mini"
         assert OPENAI_SERVICE_INITIAL_SESSION_DATA == {
             "type": "realtime",
             "output_modalities": ["audio"],
@@ -351,6 +353,10 @@ class TestOpenAIConfigContract:
 
     def test_model_env_override_preserved(self, monkeypatch):
         monkeypatch.setenv("OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-custom")
+        env_config = runpy.run_path(config_module.__file__)["Config"]
+        assert env_config.OPENAI_REALTIME_MODEL_NAME == "gpt-realtime-custom"
+        # The provider module takes its model from Config.
+        monkeypatch.setattr(Config, "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-custom")
         reloaded = runpy.run_path(openai_config_mod.__file__)
         assert reloaded["OPENAI_REALTIME_MODEL_NAME"] == "gpt-realtime-custom"
         assert reloaded["OPENAI_SERVICE_CONFIG"]["model_name"] == "gpt-realtime-custom"

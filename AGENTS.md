@@ -37,7 +37,7 @@ VoiceCordAI is a Python 3.13 (`>=3.13,<3.14`) Discord voice bot managed by `uv` 
   - `ingress.py`, `wakeword.py`, `owner_pump.py` — Non-blocking Live capture (RTP arrival guard -> 20 ms owner clock pump / per-user openWakeWord pool).
   - `output.py` — Persistent in-process `PcmOutputSource` & `OutputController` (zero-FFmpeg Live playback, exact sample-counted `played_ms`, barge-in duck/flush).
   - `sinks.py`, `playback.py`, `processing.py` — Legacy Turn-mode capture, FFmpeg playback, and resampling.
-- `src/utils/` — `logger.py` (logging setup and third-party logger levels), `model_catalog.py` (best-effort startup catalog advisory, **on by default** via `CHECK_LATEST_MODELS=1`; one outbound `/models` call per configured vendor), `telemetry.py` (unused). There is no model downloader.
+- `src/utils/` — `logger.py` (logging setup and third-party logger levels), `model_catalog.py` (best-effort startup catalog advisory, **on by default** via `CHECK_LATEST_MODELS=1`; one outbound `/models` call per configured vendor). There is no model downloader.
 - `tests/` — Deterministic offline unit, contract, fuzz, and loopback WebSocket integration tests (no live vendor calls). Shared helpers live in `tests/support/`.
 
 ## Non-Negotiable Invariants
@@ -56,7 +56,7 @@ VoiceCordAI is a Python 3.13 (`>=3.13,<3.14`) Discord voice bot managed by `uv` 
 3. No `getattr(obj, "method", None)` probes on types defined in `src/`; declare the method on the Protocol/ABC.
 4. Never branch on provider-name strings outside `src/ai_services/` and `src/config/`.
 5. In `src/bot/**` and `src/ai_services/**`, log `type(exc).__name__` (+ a ref id), never exception text, `repr(exc)`, `logger.exception` or `exc_info=`.
-6. Read environment variables only in `src/config/`.
+6. Read environment variables only in `src/config/` (enforced by Ruff `TID251`).
 7. Legacy Turn audio stack (`sinks.py`, `playback.py`, `processing.py`) is maintenance-only: bug fixes, no features.
 8. Tests: shared helpers live in `tests/support/`; never import from another `test_*.py`; name files by behaviour (no `test_phaseN_*` / `test_waveN_*`). Only `tests/support/probe.py` may reach into `GuildSession` internals for the invariant kill tests and interleaving fuzz (`tests/test_session_invariants.py`, `tests/audio/test_ingress_owner_consent.py`, `tests/test_session_interleaving_fuzz.py`); settle a session with `await session.wait_quiescent()`.
 9. `tests/architecture/test_structure.py` holds ratchets (`GuildSession` size/method count, tests private-access count, cross-test imports, phase-named files). Lower a ratchet constant when you shrink the metric; never raise one to make a change pass.
@@ -70,7 +70,7 @@ providers report `type(exc).__name__` · `dave_adapter.py` seam · loopback fake
 ## Development & Verification Commands
 
 ```bash
-# Lint (matches GitHub Actions CI)
+# Lint (matches GitHub Actions CI; includes SLF001 private access in src/, TID251 env reads, G004 f-string logging, UP)
 uv run --no-sync ruff check --no-cache .
 
 # Full offline test suite (same env as CI; conftest also disables .env)

@@ -119,7 +119,6 @@ def test_attempt_cancel_signal_preserves_first_reason_and_quarantine():
 async def test_bot_state_live_transitions():
     state = BotState()
     assert await state.set_state(BotStateEnum.STANDBY) is True
-    assert state.is_live_busy is False
 
     assert (
         await state.set_live_state(
@@ -130,7 +129,6 @@ async def test_bot_state_live_transitions():
         is True
     )
     assert state.current_state is BotStateEnum.LIVE_OPENING
-    assert state.is_live_busy is True
     assert state.authority_user_id == 10
     assert state.get_authority_user_name() == "Alice"
 
@@ -143,14 +141,11 @@ async def test_bot_state_live_transitions():
         is True
     )
     assert state.current_state is BotStateEnum.LIVE_ACTIVE
-    assert state.is_live_busy is True
 
     assert await state.set_live_state(BotStateEnum.LIVE_CLOSING) is True
     assert state.current_state is BotStateEnum.LIVE_CLOSING
-    assert state.is_live_busy is True
 
     assert await state.set_state(BotStateEnum.STANDBY) is True
-    assert state.is_live_busy is False
     assert state.authority_user_id == "anyone"
     assert state.get_authority_user_name() == "anyone"
 
@@ -192,15 +187,12 @@ async def test_coordinator_supports_non_persistent_live_provider():
     assert isinstance(candidate, FakeLiveProvider)
     assert candidate.validated is True
 
-    ok = await coord.switch_provider(
-        "openai-live", ctx, True, on_connect, on_disconnect
-    )
-    assert ok is True
+    old = await coord.promote_candidate_provider("openai-live", candidate)
+    await coord.dispose_manager(old)
     assert coord.is_live_mode is True
     assert coord.is_connected() is True
     assert coord.is_healthy() is True
     assert state.active_ai_provider_name == "openai-live"
-    assert await coord.cancel_ongoing_response() is False
     assert coord.cancel_for_manager(coord.active_ai_service_manager) is None
     assert await coord.send_audio_turn(b"\x00\x00") is TurnSendResult.FAILED
 

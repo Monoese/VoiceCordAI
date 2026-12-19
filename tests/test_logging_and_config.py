@@ -104,7 +104,7 @@ def test_configure_twice_preserves_other_handlers(log_file, monkeypatch, capsys)
 
     assert unrelated in root.handlers
     assert not discord.handlers
-    owned = [h for h in root.handlers if hasattr(h, "_voicecord_handler")]
+    owned = [h for h in root.handlers if (h.get_name() or "").startswith("voicecord.")]
     assert len(owned) == 2
     assert sum(type(h) is logging.StreamHandler for h in owned) == 1
     assert sum(isinstance(h, RotatingFileHandler) for h in owned) == 1
@@ -409,7 +409,12 @@ async def test_coordinator_config_error_names_env_var_without_secret(monkeypatch
     if initial:
         assert not await coordinator.ensure_connected(ctx, AsyncMock(), AsyncMock())
     else:
-        assert not await coordinator.switch_provider("openai", ctx, True, AsyncMock(), AsyncMock())
+        assert (
+            await coordinator.prepare_candidate_provider(
+                "openai", ctx, True, AsyncMock(), AsyncMock()
+            )
+            is None
+        )
     text = ctx.send.await_args.args[0]
     assert "OPENAI_API_KEY" in text and "ref" in text
     assert ("AI_SERVICE_PROVIDER=gemini" if initial else "set gemini") in text
@@ -554,7 +559,7 @@ def test_third_party_loggers_clamped(
     # The app's own loggers are untouched.
     assert logging.getLogger("src.test").isEnabledFor(logging.getLogger().level)
     # Filters stay installed on both handlers as defense in depth.
-    owned = [h for h in logging.getLogger().handlers if hasattr(h, "_voicecord_handler")]
+    owned = [h for h in logging.getLogger().handlers if (h.get_name() or "").startswith("voicecord.")]
     assert len(owned) == 2
     assert all(
         any(isinstance(f, logger._DebugFilter) for f in h.filters) for h in owned

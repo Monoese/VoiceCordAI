@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Awaitable
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal, Optional, Protocol, Tuple, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 
 class OutputProfile(Enum):
@@ -31,7 +31,7 @@ class PlaybackStreamHandle:
 
     stream_id: str
     token: int
-    response_format: Tuple[int, int]
+    response_format: tuple[int, int]
     profile: OutputProfile = OutputProfile.TURN
 
 
@@ -40,9 +40,9 @@ class OutputStateSnapshot:
     """Read-only monotonic snapshot of the output controller state."""
 
     state: Literal["idle", "priming", "playing", "draining"]
-    active_handle: Optional[PlaybackStreamHandle]
+    active_handle: PlaybackStreamHandle | None
     queued_ms: float
-    last_delta_at: Optional[float]
+    last_delta_at: float | None
     underrun_frames: int
 
 
@@ -92,7 +92,7 @@ class OutputPort(Protocol):
     def begin(
         self,
         stream_id: str,
-        response_format: Tuple[int, int],
+        response_format: tuple[int, int],
         *,
         profile: OutputProfile = OutputProfile.TURN,
     ) -> PlaybackStreamHandle: ...
@@ -101,9 +101,9 @@ class OutputPort(Protocol):
 
     def end_stream(self, handle: PlaybackStreamHandle) -> None: ...
 
-    def flush(self, handle: Optional[PlaybackStreamHandle] = None) -> Optional[int]: ...
+    def flush(self, handle: PlaybackStreamHandle | None = None) -> int | None: ...
 
-    def get_played_ms(self, stream_id: str) -> Optional[int]: ...
+    def get_played_ms(self, stream_id: str) -> int | None: ...
 
     def stream_overflowed(self, stream_id: str) -> bool: ...
 

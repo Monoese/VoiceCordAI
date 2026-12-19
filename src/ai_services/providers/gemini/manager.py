@@ -75,7 +75,7 @@ class GeminiRealtimeManager(BaseRealtimeManager):
             http_options=types.HttpOptions(api_version=api_version),
         )
         logger.info(
-            f"Gemini client initialized with API version '{api_version}' and model '{self._model_name}'."
+            "Gemini client initialized with API version '%s' and model '%s'.", api_version, self._model_name
         )
 
         self._event_handler_adapter: GeminiEventHandlerAdapter = (
@@ -213,13 +213,13 @@ class GeminiRealtimeManager(BaseRealtimeManager):
                     self.suppress_owner(owner_key)
                     if (
                         self.is_connected()
-                        or self._connection_handler._planned_rotation
+                        or self._connection_handler.planned_rotation
                     ):
                         self._connection_handler.request_reconnect()
 
     async def _clear_playback(self, stream_id: str) -> bool:
         try:
-            await self._event_handler_adapter._clear_turn_playback(stream_id)
+            await self._event_handler_adapter.clear_turn_playback(stream_id)
             return True
         except Exception:
             logger.warning("Could not clear Gemini playback")

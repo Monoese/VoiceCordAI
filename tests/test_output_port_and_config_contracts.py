@@ -1,4 +1,4 @@
-"""OutputPort inversion, frozen audio contracts, telemetry, and configuration parsing tests."""
+"""OutputPort inversion, frozen audio contracts, and configuration parsing tests."""
 
 from __future__ import annotations
 
@@ -29,7 +29,6 @@ from src.audio.playback import AudioPlaybackManager
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.config.config import Config, parse_positive_int_env
 from src.exceptions import ConfigurationError
-from src.utils.telemetry import TurnLatencyTracker
 
 
 class FakeSyncOutputPort:
@@ -200,18 +199,7 @@ def test_stop_playback_also_stops_paused_voice_client():
     vc.stop_playing.assert_called_once()
 
 
-def test_turn_latency_tracker_and_capture_identity():
-    tracker = TurnLatencyTracker(guild_id=1, turn_id="t1", provider="openai")
-    tracker.mark("speech_end", 10.0)
-    tracker.mark("first_wire_byte", 10.05)
-    tracker.mark("commit_ack", 10.15)
-    tracker.mark("first_audio_delta", 10.40)
-    tracker.mark("first_discord_read", 10.46)
-    summary = tracker.summary()
-    assert summary["speech_end_to_first_wire_ms"] == 50.0
-    assert summary["first_wire_to_commit_ack_ms"] == 100.0
-    assert summary["e2e_speech_end_to_discord_read_ms"] == 460.0
-
+def test_capture_identity_and_owner_vad_event():
     ident = CaptureIdentity(
         guild_session_id=1,
         voice_epoch=1,

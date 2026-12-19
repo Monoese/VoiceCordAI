@@ -58,5 +58,14 @@ filterwarnings = [
 target-version = "py313"
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "B", "RUF006", "ASYNC"]
+select = ["E", "F", "W", "B", "RUF006", "ASYNC", "SLF001", "TID251", "G004", "UP"]
 ignore = ["E501"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"os.getenv".msg = "Read environment variables only in src/config/."
+"os.environ".msg = "Read environment variables only in src/config/."
+
+[tool.ruff.lint.per-file-ignores]
+"src/config/**" = ["TID251"]
+"tests/**" = ["SLF001", "TID251"]  # tests: private access is tracked by the architecture ratchet instead
+"src/audio/dave_adapter.py" = ["SLF001"]  # pinned third-party monkeypatch seam (protected)

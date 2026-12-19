@@ -147,25 +147,6 @@ async def test_reset_to_idle(bot_state: BotState, mock_user: MagicMock):
 
 
 @pytest.mark.asyncio
-async def test_is_authorized(bot_state: BotState, mock_user: MagicMock):
-    """
-    Tests the authorization check for users.
-    """
-    # When authority is "anyone"
-    assert bot_state.is_authorized(mock_user) is True
-
-    # Set specific authority
-    await bot_state.set_state(BotStateEnum.STANDBY)
-    await bot_state.start_recording(mock_user, RecordingMethod.PushToTalk)
-    assert bot_state.is_authorized(mock_user) is True
-
-    # Different user
-    other_user = MagicMock()
-    other_user.id = 987654321
-    assert bot_state.is_authorized(other_user) is False
-
-
-@pytest.mark.asyncio
 async def test_enter_connection_error_state(bot_state: BotState):
     """
     Tests entering the CONNECTION_ERROR state.

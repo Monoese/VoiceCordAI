@@ -1,4 +1,7 @@
 """
+Legacy Turn-mode audio stack: MAINTENANCE-ONLY (bug fixes only). New audio work
+belongs in ingress.py / owner_pump.py / wakeword.py / output.py.
+
 Audio Sink Implementations for voice audio processing.
 
 This module provides the ManualControlSink class for processing audio from
@@ -10,7 +13,8 @@ import asyncio
 import importlib.metadata
 import inspect
 import threading
-from typing import Any, Awaitable, Callable, Dict, Optional, Set
+from typing import Any
+from collections.abc import Awaitable, Callable
 
 import discord
 import numpy as np
@@ -113,7 +117,7 @@ def _reset_wake_word_model(model: Model) -> None:
         initial = getattr(model, _INITIAL_STATE_ATTR, None)
         if initial is None:
             melspectrogram = np.ones((76, 32))
-            features = preprocessor._get_embeddings(np.zeros(160000, dtype=np.int16))
+            features = preprocessor._get_embeddings(np.zeros(160000, dtype=np.int16))  # noqa: SLF001  openwakeword==0.4.0 pinned internals
         else:
             melspectrogram, features = initial
         preprocessor.melspectrogram_buffer = np.array(melspectrogram, copy=True)
@@ -124,9 +128,9 @@ def _reset_wake_word_model(model: Model) -> None:
         vad.reset_states()
 
 
-def _build_wake_word_model_kwargs(model_path: str) -> Dict[str, Any]:
+def _build_wake_word_model_kwargs(model_path: str) -> dict[str, Any]:
     """Builds verified Model(**kwargs) for the installed openwakeword API."""
-    model_kwargs: Dict[str, Any] = {
+    model_kwargs: dict[str, Any] = {
         OWW_PARAM_NAME: [model_path],
         "vad_threshold": Config.WAKE_WORD_VAD_THRESHOLD,
     }
@@ -189,7 +193,7 @@ class VADAnalyzer:
             return
         if len(frame) != self._frame_bytes:
             logger.debug(
-                f"Invalid VAD frame size: expected {self._frame_bytes}, got {len(frame)}"
+                "Invalid VAD frame size: expected %s, got %s", self._frame_bytes, len(frame)
             )
             return
         self._frames_processed += 1
@@ -236,8 +240,8 @@ class ManualControlSink(voice_recv.AudioSink):
     def __init__(
         self,
         bot_state: BotState,
-        initial_consented_users: Set[int],
-        on_wake_word_detected: Callable[[discord.User, Optional[int]], Awaitable[None]],
+        initial_consented_users: set[int],
+        on_wake_word_detected: Callable[[discord.User, int | None], Awaitable[None]],
         on_vad_speech_end: Callable[..., Awaitable[None]],
     ):
         """
@@ -255,12 +259,12 @@ class ManualControlSink(voice_recv.AudioSink):
         # Initialize unified audio processor for real-time processing
         self._audio_processor = UnifiedAudioProcessor()
 
-        self._detectors: Dict[int, Model] = {}
-        self._user_audio_buffers: Dict[int, bytearray] = {}
+        self._detectors: dict[int, Model] = {}
+        self._user_audio_buffers: dict[int, bytearray] = {}
         self._authority_buffer = bytearray()
         self._vad_raw_buffer = bytearray()
         self._vad_resampled_buffer = bytearray()
-        self._ww_resampled_buffers: Dict[int, bytearray] = {}
+        self._ww_resampled_buffers: dict[int, bytearray] = {}
 
         self._buffer_lock = threading.Lock()
         self._vad_lock = threading.Lock()
@@ -270,22 +274,22 @@ class ManualControlSink(voice_recv.AudioSink):
         # 2560 bytes = 1280 samples = 80 ms of 16 kHz mono: exactly one
         # openWakeWord feature step per predict() call.
         self._ww_chunk_size = Config.WAKE_WORD_CHUNK_SIZE
-        self._vad_analyzer: Optional[VADAnalyzer] = None
+        self._vad_analyzer: VADAnalyzer | None = None
 
         # VAD silence injection system - coordinates between real audio and synthetic silence
         self._has_received_audio_for_vad: bool = False
-        self._vad_monitor_task: Optional[asyncio.Task] = None
+        self._vad_monitor_task: asyncio.Task | None = None
         self._silence_chunk_vad = (
             b"\x00" * Config.DISCORD_CHUNK_SIZE
         )  # 20ms of 48kHz stereo 16-bit PCM silence
 
-        self._buffer_session_id: Optional[int] = None
+        self._buffer_session_id: int | None = None
         self._closed_through = 0
-        self._vad_session_id: Optional[int] = None
-        self._vad_triggered_session: Optional[int] = None
+        self._vad_session_id: int | None = None
+        self._vad_triggered_session: int | None = None
         self._closed = False
         self._pending_tasks: set[asyncio.Task] = set()
-        self._detector_tokens: dict[int, Optional[int]] = {}
+        self._detector_tokens: dict[int, int | None] = {}
 
         for user_id in initial_consented_users:
             self.add_user(user_id, self._bot_state.get_consent_token(user_id))
@@ -318,7 +322,7 @@ class ManualControlSink(voice_recv.AudioSink):
     def _at_detector_cap_locked(self) -> bool:
         return len(self._detectors) >= Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD
 
-    def add_user(self, user_id: int, grant_token: Optional[int] = None) -> bool:
+    def add_user(self, user_id: int, grant_token: int | None = None) -> bool:
         """Load a wake-word detector for `user_id`.
 
         Blocking (loads ONNX models); call it off the event loop.
@@ -341,7 +345,7 @@ class ManualControlSink(voice_recv.AudioSink):
                     Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD,
                 )
                 return False
-        logger.info(f"Adding user {user_id} to ManualControlSink detectors.")
+        logger.info("Adding user %s to ManualControlSink detectors.", user_id)
         try:
             # Validate and load the ONNX model outside _user_data_lock so
             # Discord's audio receive thread is never blocked on disk/model I/O.
@@ -373,7 +377,7 @@ class ManualControlSink(voice_recv.AudioSink):
                 return True
         except Exception as e:
             logger.error(
-                f"Failed to initialize wake word model for user {user_id}: {e}",
+                "Failed to initialize wake word model for user %s: %s", user_id, e,
                 exc_info=True,
             )
             return False
@@ -382,7 +386,7 @@ class ManualControlSink(voice_recv.AudioSink):
         with self._user_data_lock:
             if user_id not in self._detectors:
                 return
-            logger.info(f"Removing user {user_id} from ManualControlSink detectors.")
+            logger.info("Removing user %s from ManualControlSink detectors.", user_id)
             self._detector_tokens.pop(user_id, None)
             self._detectors.pop(user_id, None)
             self._user_audio_buffers.pop(user_id, None)
@@ -429,7 +433,7 @@ class ManualControlSink(voice_recv.AudioSink):
                     _reset_wake_word_model(model)
                 except Exception as e:
                     logger.error(
-                        f"Failed to reset wake word model for user {user_id}: {e}"
+                        "Failed to reset wake word model for user %s: %s", user_id, e
                     )
 
             for buffer in self._user_audio_buffers.values():
@@ -482,13 +486,13 @@ class ManualControlSink(voice_recv.AudioSink):
         else:
             self._stop_vad_monitor()
 
-    def stop_and_get_audio(self, session_id: Optional[int] = None) -> bytes:
+    def stop_and_get_audio(self, session_id: int | None = None) -> bytes:
         return self._close_recording(session_id, discard=False)
 
-    def abort_recording(self, session_id: Optional[int] = None) -> None:
+    def abort_recording(self, session_id: int | None = None) -> None:
         self._close_recording(session_id, discard=True)
 
-    def _close_recording(self, session_id: Optional[int], *, discard: bool) -> bytes:
+    def _close_recording(self, session_id: int | None, *, discard: bool) -> bytes:
         current = self._bot_state.current_session_id
         target = current if session_id is None else session_id
         with self._buffer_lock:
@@ -537,7 +541,7 @@ class ManualControlSink(voice_recv.AudioSink):
             logger.debug("ManualControlSink VAD monitor task cancelled.")
         except Exception as e:
             logger.error(
-                f"Error in ManualControlSink VAD monitor loop: {e}", exc_info=True
+                "Error in ManualControlSink VAD monitor loop: %s", e, exc_info=True
             )
 
     def _resample_and_convert(self, raw_chunk: bytes, user_id: int) -> bytes:
@@ -684,7 +688,7 @@ class ManualControlSink(voice_recv.AudioSink):
                     model_name in prediction
                     and prediction[model_name] > Config.WAKE_WORD_THRESHOLD
                 ):
-                    logger.info(f"Wake word detected for user {user.id}")
+                    logger.info("Wake word detected for user %s", user.id)
                     token = self._detector_tokens[user.id]
                     self._schedule_coro(
                         lambda user=user, token=token: self._on_wake_word_detected(

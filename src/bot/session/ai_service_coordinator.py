@@ -81,7 +81,7 @@ class AIServiceCoordinator:
 
         return guarded_on_connect, guarded_on_disconnect
 
-    async def _teardown_manager(
+    async def dispose_manager(
         self,
         manager: IRealtimeAIServiceManager | LiveProvider | None,
         provider_label: str = "provider",
@@ -95,18 +95,18 @@ class AIServiceCoordinator:
             try:
                 await manager.disconnect()
                 logger.info(
-                    f"Disconnected from {provider_label} for guild {self.guild_id}."
+                    "Disconnected from %s for guild %s.", provider_label, self.guild_id
                 )
             except Exception:
                 logger.exception(
-                    f"Error disconnecting '{provider_label}' for guild {self.guild_id}"
+                    "Error disconnecting '%s' for guild %s", provider_label, self.guild_id
                 )
         if isinstance(manager, IRealtimeAIServiceManager) or is_live_provider(manager):
             try:
                 await manager.aclose()
             except Exception:
                 logger.exception(
-                    f"Error closing '{provider_label}' client for guild {self.guild_id}"
+                    "Error closing '%s' client for guild %s", provider_label, self.guild_id
                 )
 
     @property
@@ -151,13 +151,6 @@ class AIServiceCoordinator:
             return suppress(owner_key)
         return asyncio.create_task(manager.cancel_ongoing_response())
 
-    async def cancel_ongoing_response(self) -> bool:
-        """Cancels any ongoing response from the AI service."""
-        manager = self.active_ai_service_manager
-        if manager and not is_live_provider(manager):
-            return await manager.cancel_ongoing_response()
-        return False
-
     async def send_audio_turn(
         self,
         pcm_data: bytes,
@@ -176,11 +169,11 @@ class AIServiceCoordinator:
         active = self.active_ai_service_manager
         if manager is not None and manager is not active:
             logger.info(
-                f"Dropping audio turn for guild {self.guild_id}: provider changed."
+                "Dropping audio turn for guild %s: provider changed.", self.guild_id
             )
             return TurnSendResult.ABORTED
         if not active or is_live_provider(active):
-            logger.error(f"Cannot send audio for guild {self.guild_id}: Not connected.")
+            logger.error("Cannot send audio for guild %s: Not connected.", self.guild_id)
             return TurnSendResult.FAILED
         if not active.is_connected():
             if should_abort is not None and should_abort():
@@ -193,7 +186,7 @@ class AIServiceCoordinator:
                 return TurnSendResult.ABORTED
             if not reconnected or not active.is_connected():
                 logger.error(
-                    f"Cannot send audio for guild {self.guild_id}: Not connected."
+                    "Cannot send audio for guild %s: Not connected.", self.guild_id
                 )
                 return TurnSendResult.FAILED
 
@@ -202,8 +195,7 @@ class AIServiceCoordinator:
             and active.processing_audio_format != expected_format
         ):
             logger.warning(
-                f"Aborting audio turn for guild {self.guild_id}: provider audio format "
-                f"changed from {expected_format} to {active.processing_audio_format}."
+                "Aborting audio turn for guild %s: provider audio format changed from %s to %s.", self.guild_id, expected_format, active.processing_audio_format
             )
             return TurnSendResult.FAILED
 
@@ -227,14 +219,14 @@ class AIServiceCoordinator:
             return TurnSendResult.ABORTED
 
         if result is TurnSendResult.ABORTED:
-            logger.info(f"Audio turn for guild {self.guild_id} was aborted.")
+            logger.info("Audio turn for guild %s was aborted.", self.guild_id)
         elif result is TurnSendResult.FAILED:
             logger.error(
-                f"Failed to send audio turn to AI service for guild {self.guild_id}."
+                "Failed to send audio turn to AI service for guild %s.", self.guild_id
             )
         else:
             logger.info(
-                f"Successfully sent audio and requested response from AI service for guild {self.guild_id}."
+                "Successfully sent audio and requested response from AI service for guild %s.", self.guild_id
             )
         return result
 
@@ -245,9 +237,9 @@ class AIServiceCoordinator:
         if manager is not None:
             provider_name = self.bot_state.active_ai_provider_name
             logger.info(
-                f"Shutting down AI provider '{provider_name}' for guild {self.guild_id}"
+                "Shutting down AI provider '%s' for guild %s", provider_name, self.guild_id
             )
-            await self._teardown_manager(manager, provider_label=provider_name)
+            await self.dispose_manager(manager, provider_label=provider_name)
 
     async def ensure_connected(
         self,
@@ -273,7 +265,7 @@ class AIServiceCoordinator:
                     await self._report_failure(
                         ctx, "configuration", provider_name=provider_name, exc=exc, initial=True
                     )
-                    await self._teardown_manager(
+                    await self.dispose_manager(
                         manager, provider_label=self.bot_state.active_ai_provider_name
                     )
                     self.active_ai_service_manager = None
@@ -292,33 +284,9 @@ class AIServiceCoordinator:
             await self._report_failure(
                 ctx, "connection", provider_name=provider_name, exc=failure, initial=True
             )
-            await self._teardown_manager(manager, provider_label=provider_name)
+            await self.dispose_manager(manager, provider_label=provider_name)
             self.active_ai_service_manager = None
             return False
-        return True
-
-    async def switch_provider(
-        self,
-        provider_name: str,
-        ctx: commands.Context,
-        is_voice_connected: bool,
-        on_connect: Callable[[IRealtimeAIServiceManager], Awaitable[None]],
-        on_disconnect: Callable[[IRealtimeAIServiceManager], Awaitable[None]],
-        is_closed: Callable[[], bool] = lambda: False,
-    ) -> bool:
-        """Convenience wrapper for callers without session-level promotion guards."""
-        candidate = await self.prepare_candidate_provider(
-            provider_name, ctx, is_voice_connected, on_connect, on_disconnect
-        )
-        if candidate is None:
-            return False
-        if is_closed() or (
-            not is_live_provider(candidate) and not candidate.is_connected()
-        ):
-            await self._teardown_manager(candidate, provider_name)
-            return False
-        old = await self.promote_candidate_provider(provider_name, candidate)
-        await self._teardown_manager(old)
         return True
 
     async def promote_candidate_provider(self, provider_name, candidate):
@@ -399,7 +367,7 @@ class AIServiceCoordinator:
             self.active_ai_service_manager = manager_instance
             await self.bot_state.set_active_ai_provider_name(provider_name)
             logger.info(
-                f"Successfully created AI manager for '{provider_name}' in guild {self.guild_id}."
+                "Successfully created AI manager for '%s' in guild %s.", provider_name, self.guild_id
             )
             return True
         except Exception as exc:
@@ -444,7 +412,7 @@ class AIServiceCoordinator:
                 candidate.validate_ready()
                 return candidate
             except Exception as exc:
-                await self._teardown_manager(candidate, provider_name)
+                await self.dispose_manager(candidate, provider_name)
                 await self._report_failure(ctx, "configuration", provider_name=provider_name, exc=exc)
                 return None
 
@@ -458,10 +426,10 @@ class AIServiceCoordinator:
             ):
                 return candidate
         except asyncio.CancelledError:
-            await self._teardown_manager(candidate, provider_name)
+            await self.dispose_manager(candidate, provider_name)
             raise
         except Exception as exc:
             failure = exc
-        await self._teardown_manager(candidate, provider_name)
+        await self.dispose_manager(candidate, provider_name)
         await self._report_failure(ctx, "connection", provider_name=provider_name, exc=failure)
         return None

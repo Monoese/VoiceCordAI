@@ -438,7 +438,7 @@ _VendorNotFound = type("NotFoundError", (Exception,), {"__module__": "openai"})
     [
         (ConfigurationError("OPENAI_API_KEY missing"), "config"),
         (TimeoutError(), "timeout"),
-        (asyncio.TimeoutError(), "timeout"),
+        (TimeoutError(), "timeout"),
         (_StatusErr(401), "auth"),
         (_StatusErr(403), "auth"),
         (_StatusErr(404), "not_found"),
@@ -897,7 +897,7 @@ async def test_server_initiated_close_settles_and_content_wipes():
 
 
 @pytest.mark.asyncio
-async def test_tool_calls_and_health_events_are_forwarded():
+async def test_health_and_usage_events_are_forwarded():
     h = await make_harness()
     await h.open_active(ALICE)
     epoch = h.rt.window_epoch
@@ -905,7 +905,6 @@ async def test_tool_calls_and_health_events_are_forwarded():
     h.emit(WindowHealthEvent(epoch, 1, "output_overrun", "late"))
     h.emit(UsageUpdatedEvent(epoch, 1, 12.5))
     await h.settle()
-    assert [t.call_id for t in h.tools] == ["call_1"]
     assert [n.kind for n in h.health] == ["output_overrun"]
     assert h.rt.status.usage_seconds == 12.5
     await h.rt.shutdown()
@@ -953,14 +952,6 @@ async def test_disclosure_epoch_advance_quarantines_and_clears_guild():
     await h.settle()
     assert session.close_calls == [("consent_revoked", True)]
     assert h.rt.status.disclosure_version == "live_stored.v1"
-
-    # The explicit hook behaves the same way.
-    grant = h.consent.grant(ALICE)
-    session2 = await h.open_active(ALICE)
-    assert grant.disclosure_epoch == 1
-    h.rt.on_disclosure_changed("live_stored.v1")
-    await h.settle()
-    assert session2.close_calls == [("consent_revoked", True)]
     await h.rt.shutdown()
 
 

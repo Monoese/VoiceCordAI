@@ -340,7 +340,7 @@ class OpenAIEventHandlerAdapter:
     async def dispatch_event(self, event: RealtimeEvent) -> None:
         """Dispatches an incoming GA OpenAI RealtimeServerEvent to its handler."""
         event_type = _get_field(event, "type", None)
-        logger.debug(f"Dispatching OpenAI event: {event_type}")
+        logger.debug("Dispatching OpenAI event: %s", event_type)
 
         handler = self.EVENT_HANDLERS.get(event_type)
 
@@ -392,7 +392,7 @@ class OpenAIEventHandlerAdapter:
 
         if response_id in self._suppressed_response_ids:
             logger.debug(
-                f"Ignoring response.created for already suppressed response '{response_id}'."
+                "Ignoring response.created for already suppressed response '%s'.", response_id
             )
             return
 
@@ -405,7 +405,7 @@ class OpenAIEventHandlerAdapter:
             if turn_id in self._suppressed_turn_ids:
                 self._reject_late_response(response_id)
                 logger.info(
-                    f"Suppressing response '{response_id}' matching cancelled turn '{turn_id}'."
+                    "Suppressing response '%s' matching cancelled turn '%s'.", response_id, turn_id
                 )
                 return
             if self._pending_turn_id == turn_id:
@@ -415,7 +415,7 @@ class OpenAIEventHandlerAdapter:
             self._unmatched_cancelled_without_metadata = False
             self._reject_late_response(response_id)
             logger.info(
-                f"Suppressing metadata-less response '{response_id}' due to prior cancellation."
+                "Suppressing metadata-less response '%s' due to prior cancellation.", response_id
             )
             return
 
@@ -424,7 +424,7 @@ class OpenAIEventHandlerAdapter:
             self._pending_create_event_id = None
         self._active_response_id = response_id
         self._response_in_flight = True
-        logger.debug(f"OpenAI response created: response_id='{response_id}'")
+        logger.debug("OpenAI response created: response_id='%s'", response_id)
 
     async def _handle_response_output_audio_delta(self, event: RealtimeEvent) -> None:
         """Handles GA `response.output_audio.delta` events containing PCM audio chunks."""
@@ -445,7 +445,7 @@ class OpenAIEventHandlerAdapter:
 
         if response_id in self._suppressed_response_ids:
             logger.debug(
-                f"Dropping stale audio delta for suppressed response '{response_id}'."
+                "Dropping stale audio delta for suppressed response '%s'.", response_id
             )
             return
 
@@ -456,7 +456,7 @@ class OpenAIEventHandlerAdapter:
             self._unmatched_cancelled_without_metadata = False
             self._reject_late_response(response_id)
             logger.info(
-                f"Dropping stale audio delta for unassigned cancelled response '{response_id}'."
+                "Dropping stale audio delta for unassigned cancelled response '%s'.", response_id
             )
             return
 
@@ -470,16 +470,16 @@ class OpenAIEventHandlerAdapter:
         try:
             decoded_audio = await decode_base64_to_pcm_async(base64_audio_chunk)
         except (ValueError, TypeError):
-            logger.error(f"Invalid base64 audio data for response '{response_id}'")
+            logger.error("Invalid base64 audio data for response '%s'", response_id)
             return
         except Exception:
-            logger.exception(f"Error decoding audio chunk for response '{response_id}'")
+            logger.exception("Error decoding audio chunk for response '%s'", response_id)
             return
 
         # Re-check after awaiting executor decode in case cancellation happened concurrently.
         if response_id in self._suppressed_response_ids:
             logger.debug(
-                f"Dropping decoded audio delta for suppressed response '{response_id}'."
+                "Dropping decoded audio delta for suppressed response '%s'.", response_id
             )
             return
 
@@ -495,8 +495,7 @@ class OpenAIEventHandlerAdapter:
             self._last_playback_content_index = content_index
             self._last_playback_received_bytes = 0
             logger.info(
-                f"OpenAIEventHandlerAdapter: Starting new audio stream "
-                f"'{self._active_response_stream_id}' for response.output_audio.delta."
+                "OpenAIEventHandlerAdapter: Starting new audio stream '%s' for response.output_audio.delta.", self._active_response_stream_id
             )
             if _is_sync_output_port(self.audio_playback_manager):
                 started = self.audio_playback_manager.begin(
@@ -522,8 +521,7 @@ class OpenAIEventHandlerAdapter:
             or self._active_response_stream_id != current_event_stream_id
         ):
             logger.debug(
-                f"Skipping audio chunk enqueue after concurrent stream change/cancel "
-                f"for response '{response_id}'."
+                "Skipping audio chunk enqueue after concurrent stream change/cancel for response '%s'.", response_id
             )
             return
 
@@ -546,7 +544,7 @@ class OpenAIEventHandlerAdapter:
                 await self.audio_playback_manager.add_audio_chunk(decoded_audio)
         except Exception:
             logger.exception(
-                f"Error adding audio chunk for stream '{current_event_stream_id}'"
+                "Error adding audio chunk for stream '%s'", current_event_stream_id
             )
 
     async def _handle_response_output_audio_done(self, event: RealtimeEvent) -> None:
@@ -563,14 +561,13 @@ class OpenAIEventHandlerAdapter:
 
         if response_id in self._suppressed_response_ids:
             logger.debug(
-                f"Ignoring response.output_audio.done for suppressed response '{response_id}'."
+                "Ignoring response.output_audio.done for suppressed response '%s'.", response_id
             )
             return
 
         event_stream_id = f"{response_id}-{item_id}"
         logger.info(
-            f"OpenAIEventHandlerAdapter: Received output_audio.done for stream "
-            f"'{event_stream_id}' (Current active: '{self._active_response_stream_id}')"
+            "OpenAIEventHandlerAdapter: Received output_audio.done for stream '%s' (Current active: '%s')", event_stream_id, self._active_response_stream_id
         )
 
         if self._active_response_stream_id == event_stream_id:
@@ -589,9 +586,7 @@ class OpenAIEventHandlerAdapter:
                 )
         else:
             logger.debug(
-                f"OpenAIEventHandlerAdapter: Received output_audio.done for stream "
-                f"'{event_stream_id}', but current active stream is "
-                f"'{self._active_response_stream_id}'. Ignoring."
+                "OpenAIEventHandlerAdapter: Received output_audio.done for stream '%s', but current active stream is '%s'. Ignoring.", event_stream_id, self._active_response_stream_id
             )
 
     async def _handle_response_done(self, event: RealtimeEvent) -> None:

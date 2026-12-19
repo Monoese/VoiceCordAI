@@ -2,15 +2,12 @@
 Configuration for the OpenAI Realtime GA service adapter.
 """
 
-import os
 from typing import Any
 
-from src.config.config import Config, parse_positive_float_env
+from src.config.config import Config
 
-# Default OpenAI Realtime GA model, overridable via environment variable.
-OPENAI_REALTIME_MODEL_NAME: str = os.getenv(
-    "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-2.1-mini"
-)
+# Default OpenAI Realtime GA model (env-backed in Config).
+OPENAI_REALTIME_MODEL_NAME: str = Config.OPENAI_REALTIME_MODEL_NAME
 
 # Audio format parameters for OpenAI Realtime PCM streams (24 kHz mono, 16-bit PCM).
 OPENAI_AUDIO_SAMPLE_RATE: int = 24000
@@ -18,15 +15,9 @@ OPENAI_AUDIO_CHANNELS: int = 1
 # 1 second of 24 kHz mono 16-bit PCM keeps each append frame well below WebSocket limits.
 OPENAI_MAX_AUDIO_CHUNK_BYTES: int = OPENAI_AUDIO_SAMPLE_RATE * Config.SAMPLE_WIDTH
 
-# Bounded wait for initial socket handshake and session.updated validation.
-OPENAI_SESSION_SETUP_TIMEOUT: float = parse_positive_float_env(
-    "OPENAI_SESSION_SETUP_TIMEOUT", "10.0"
-)
-
-# Bounded wait for individual outbound Realtime client operations (append/commit/create/cancel).
-OPENAI_REQUEST_TIMEOUT: float = parse_positive_float_env(
-    "OPENAI_REQUEST_TIMEOUT", "10.0"
-)
+# Bounded handshake and per-operation timeouts (env-backed in Config).
+OPENAI_SESSION_SETUP_TIMEOUT: float = Config.OPENAI_SESSION_SETUP_TIMEOUT
+OPENAI_REQUEST_TIMEOUT: float = Config.OPENAI_REQUEST_TIMEOUT
 
 # Default GA Realtime session.update payload for manual push-to-talk turn control.
 OPENAI_SERVICE_INITIAL_SESSION_DATA: dict[str, Any] = {

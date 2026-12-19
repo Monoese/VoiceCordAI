@@ -82,16 +82,3 @@ class StateTransitionValidator:
                 f"Invalid state transition from {from_state.value} to {to_state.value}. "
                 f"Valid transitions from {from_state.value}: {[s.value for s in valid_to_states]}"
             )
-
-    @classmethod
-    def get_valid_transitions(cls, from_state: BotStateEnum) -> set[BotStateEnum]:
-        """
-        Get the set of valid states that can be transitioned to from the given state.
-
-        Args:
-            from_state: The state to get valid transitions from
-
-        Returns:
-            Set of valid target states
-        """
-        return cls._VALID_TRANSITIONS.get(from_state, set()).copy()

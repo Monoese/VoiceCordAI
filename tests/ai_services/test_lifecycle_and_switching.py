@@ -206,7 +206,7 @@ class TestProviderSwitchingAndMidConversionSafety:
         on_connect = AsyncMock()
         on_disconnect = AsyncMock()
 
-        ok = await coord.switch_provider(
+        candidate = await coord.prepare_candidate_provider(
             "gemini",
             ctx,
             is_voice_connected=True,
@@ -214,7 +214,7 @@ class TestProviderSwitchingAndMidConversionSafety:
             on_disconnect=on_disconnect,
         )
 
-        assert ok is False
+        assert candidate is None
         assert coord.active_ai_service_manager is old_manager
         assert bot_state.active_ai_provider_name == "openai"
         candidate_manager.disconnect.assert_awaited_once()
@@ -257,15 +257,17 @@ class TestProviderSwitchingAndMidConversionSafety:
         ctx = MagicMock()
         ctx.send = AsyncMock()
 
-        ok = await coord.switch_provider(
+        candidate = await coord.prepare_candidate_provider(
             "gemini",
             ctx,
             is_voice_connected=True,
             on_connect=on_connect,
             on_disconnect=on_disconnect,
         )
+        assert candidate is new_manager
+        old = await coord.promote_candidate_provider("gemini", candidate)
+        await coord.dispose_manager(old)
 
-        assert ok is True
         assert coord.active_ai_service_manager is new_manager
         assert bot_state.active_ai_provider_name == "gemini"
         # Old retrying manager WAS suppressed and disconnected even though is_connected() was False

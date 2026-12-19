@@ -57,7 +57,7 @@ class FakeHandle:
     def cancel(self) -> None:
         self.cancelled = True
 
-    def __lt__(self, other: "FakeHandle") -> bool:
+    def __lt__(self, other: FakeHandle) -> bool:
         return (self.when, self.seq) < (other.when, other.seq)
 
 

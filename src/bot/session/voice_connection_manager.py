@@ -11,7 +11,6 @@ This module provides the VoiceConnectionManager class which handles:
 import asyncio
 import os
 from collections.abc import Callable
-from typing import Optional
 
 import discord
 from discord.ext import voice_recv
@@ -104,7 +103,7 @@ class VoiceConnectionManager:
             if voice_client and voice_client.is_connected():
                 if voice_client.channel != voice_channel:
                     await voice_client.move_to(voice_channel)
-                    logger.info(f"Moved to voice channel: {voice_channel.name}")
+                    logger.info("Moved to voice channel: %s", voice_channel.name)
             else:
                 # Install version-guarded in-repo DAVE inbound receive adapter before voice connect.
                 install_dave_receive_adapter()
@@ -117,7 +116,7 @@ class VoiceConnectionManager:
                     if isinstance(partial, voice_recv.VoiceRecvClient):
                         self._owned_client = partial
                     raise
-                logger.info(f"Connected to voice channel: {voice_channel.name}")
+                logger.info("Connected to voice channel: %s", voice_channel.name)
 
             # After connecting/moving, get the authoritative client again to start playback.
             current_vc = self._get_voice_client()
@@ -130,7 +129,7 @@ class VoiceConnectionManager:
             )
             return False
         except Exception as e:
-            logger.error(f"Error connecting to voice channel: {e}", exc_info=True)
+            logger.error("Error connecting to voice channel: %s", e, exc_info=True)
             return False
 
     async def disconnect(self) -> bool:
@@ -221,7 +220,7 @@ class VoiceConnectionManager:
         voice_client = self._get_voice_client()
         return voice_client is not None and voice_client.is_connected()
 
-    def current_channel(self) -> Optional[discord.abc.Connectable]:
+    def current_channel(self) -> discord.abc.Connectable | None:
         """Returns the voice channel the bot is connected to, if any."""
         voice_client = self._get_voice_client()
         if voice_client is None or not voice_client.is_connected():
