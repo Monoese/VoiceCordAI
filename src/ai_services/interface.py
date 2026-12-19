@@ -21,7 +21,6 @@ from src.ai_services.events import (
     WindowOwner,
 )
 from src.audio.contracts import OutputPort
-from src.exceptions import ValidationError
 
 
 class TurnSendResult(Enum):
@@ -44,6 +43,25 @@ class TurnSendResult(Enum):
 ShouldAbort = Callable[[], bool] | None
 
 
+class TurnProviderSettings(Protocol):
+    """What every Turn manager reads from its typed, frozen settings object."""
+
+    @property
+    def api_key(self) -> str | None: ...
+
+    @property
+    def model_name(self) -> str: ...
+
+    @property
+    def connection_timeout(self) -> float: ...
+
+    @property
+    def processing_audio_format(self) -> tuple[int, int]: ...
+
+    @property
+    def response_audio_format(self) -> tuple[int, int]: ...
+
+
 class IRealtimeAIServiceManager(ABC):
     """
     Abstract Base Class for a real-time AI service manager.
@@ -58,41 +76,20 @@ class IRealtimeAIServiceManager(ABC):
     def __init__(
         self,
         audio_playback_manager: OutputPort,
-        service_config: dict[str, Any],
+        service_config: TurnProviderSettings,
     ) -> None:
         """
         Initializes the AI service manager.
 
         Args:
             audio_playback_manager: An OutputPort implementation for handling audio playback.
-            service_config: A dictionary containing service-specific configurations,
-                            such as API keys, model names, endpoint URLs,
-                            initial session parameters, or other settings required by
-                            the specific AI service implementation. The following keys
-                            are required:
-                            - `processing_audio_frame_rate` and `processing_audio_channels`
-                            - `response_audio_frame_rate` and `response_audio_channels`
+            service_config: The provider's frozen settings (for example
+                `OpenAIRealtimeSettings`), built fresh for this manager.
         """
         self._audio_playback_manager: OutputPort = audio_playback_manager
-        self._service_config: dict[str, Any] = service_config
-
-        # --- Audio Format Configuration ---
-        # Directly access configuration keys. A KeyError will be raised if a key is
-        # missing, which indicates a configuration error that should be fixed.
-        try:
-            self._processing_audio_format: tuple[int, int] = (
-                service_config["processing_audio_frame_rate"],
-                service_config["processing_audio_channels"],
-            )
-
-            self._response_audio_format: tuple[int, int] = (
-                service_config["response_audio_frame_rate"],
-                service_config["response_audio_channels"],
-            )
-        except KeyError as e:
-            raise ValidationError(
-                f"Missing required audio format configuration: {e.args[0]!r}"
-            ) from e
+        self._service_config: TurnProviderSettings = service_config
+        self._processing_audio_format: tuple[int, int] = service_config.processing_audio_format
+        self._response_audio_format: tuple[int, int] = service_config.response_audio_format
 
     @property
     def processing_audio_format(self) -> tuple[int, int]:

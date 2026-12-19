@@ -34,7 +34,7 @@ from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
 
-from .config import API_VERSION, GEMINI_LIVE_CAPABILITIES
+from .config import GEMINI_LIVE_CAPABILITIES, GeminiLiveSettings
 
 logger = get_logger(__name__)
 
@@ -57,7 +57,7 @@ class GeminiLiveWindowSession:
         events: ControlEventSink,
         on_settled: Callable[[GeminiLiveWindowSession], None],
         on_orphaned_create: Callable[[asyncio.Task[Any], float], None] | None = None,
-        config: dict[str, Any],
+        config: GeminiLiveSettings,
         stored: bool,
     ) -> None:
         self.window_epoch = window_epoch
@@ -69,9 +69,10 @@ class GeminiLiveWindowSession:
         self._on_settled = on_settled
         self._on_orphaned_create = on_orphaned_create
         self._output = output
-        self._close_timeout = config.get("close_timeout_s", 3)
-        self._model = config["model"]
-        self._log_content = config.get("log_provider_content", False)
+        self._close_timeout = config.close_timeout_s
+        self._model = config.model
+        self._api_version = config.api_version
+        self._log_content = config.log_provider_content
         self._stored = stored
         self._interactions = client.aio.interactions
         self._transport = AsyncExitStack()
@@ -89,7 +90,7 @@ class GeminiLiveWindowSession:
         self._interrupted_stream: str | None = None
         self._audio: deque[bytes] = deque()
         self._steady_audio_max = 64
-        preroll_ms = int(config.get("preroll_max_ms", 10000))
+        preroll_ms = int(config.preroll_max_ms)
         self._burst_allowance = max(math.ceil(max(0, preroll_ms) / 40), 250)
         self._audio_ready = asyncio.Event()
         self._roles: dict[str, Literal["user", "assistant"]] = {}
@@ -109,7 +110,7 @@ class GeminiLiveWindowSession:
         if signal.cancelled:
             return
         create_task = asyncio.create_task(
-            self._interactions.create(**params, api_version=API_VERSION)
+            self._interactions.create(**params, api_version=self._api_version)
         )
         try:
             interaction = await asyncio.shield(create_task)
@@ -143,7 +144,7 @@ class GeminiLiveWindowSession:
     async def _connect(self, connect_timeout: float) -> None:
         assert self.session_id is not None
         context = self._interactions.connect(
-            self.session_id, api_version=API_VERSION, timeout=connect_timeout
+            self.session_id, api_version=self._api_version, timeout=connect_timeout
         )
         self._conn = await self._transport.enter_async_context(context)
         async for event in self._conn.receive():
@@ -526,7 +527,7 @@ class GeminiLiveWindowSession:
         # No upgrade, or the peer dropped the connection before cancellation.
         try:
             async with asyncio.timeout(self._close_timeout):
-                await self._interactions.cancel(self.session_id, api_version=API_VERSION)
+                await self._interactions.cancel(self.session_id, api_version=self._api_version)
         except Exception as exc:
             self._error = self._error or type(exc).__name__
 

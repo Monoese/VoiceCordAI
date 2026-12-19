@@ -256,7 +256,7 @@ class Config:
         "LIVE_BARGE_UNDUCK_MS", "300", max_value=5000
     )
 
-    # --- Turn provider settings (aliased by src/ai_services/providers/*/config.py) ---
+    # --- Turn provider settings (read by the *Settings.from_config() builders) ---
     OPENAI_REALTIME_MODEL_NAME: str = os.getenv(
         "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-2.1-mini"
     )

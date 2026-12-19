@@ -40,20 +40,19 @@ from openai.types.realtime import (
 )
 from openai.types.realtime.realtime_audio_formats import AudioPCM
 
-import src.ai_services.providers.openai.config as openai_config_mod
 import src.config.config as config_module
 from src.config.config import Config
 from src.ai_services.providers.openai.config import (
     OPENAI_MAX_AUDIO_CHUNK_BYTES,
-    OPENAI_REALTIME_MODEL_NAME,
-    OPENAI_SERVICE_CONFIG,
     OPENAI_SERVICE_INITIAL_SESSION_DATA,
     OPENAI_SERVICE_RESPONSE_CREATION_DATA,
+    OpenAIRealtimeSettings,
 )
 from src.ai_services.providers.openai.connection import validate_session_updated
 from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
 from src.ai_services.interface import TurnSendResult
 from src.exceptions import AIConnectionError
+from tests.support.providers import openai_realtime_settings
 
 # --- Helpers & Fakes ---
 
@@ -286,18 +285,15 @@ def make_playback_manager_mock(played_ms: int | None = None) -> MagicMock:
     return pm
 
 
-def make_service_config(**overrides: Any) -> dict[str, Any]:
-    cfg = dict(OPENAI_SERVICE_CONFIG)
-    cfg.update(
-        {
-            "api_key": "sk-test-key",
-            "connection_timeout": 2.0,
-            "session_setup_timeout": 0.5,
-            "request_timeout": 0.5,
-        }
-    )
-    cfg.update(overrides)
-    return cfg
+def make_service_config(**overrides: Any) -> OpenAIRealtimeSettings:
+    settings: dict[str, Any] = {
+        "api_key": "sk-test-key",
+        "connection_timeout": 2.0,
+        "session_setup_timeout": 0.5,
+        "request_timeout": 0.5,
+    }
+    settings.update(overrides)
+    return openai_realtime_settings(**settings)
 
 
 def build_manager(
@@ -346,20 +342,23 @@ class TestOpenAIConfigContract:
             },
         }
         assert OPENAI_SERVICE_RESPONSE_CREATION_DATA == {"output_modalities": ["audio"]}
-        assert OPENAI_SERVICE_CONFIG["processing_audio_frame_rate"] == 24000
-        assert OPENAI_SERVICE_CONFIG["processing_audio_channels"] == 1
-        assert OPENAI_SERVICE_CONFIG["response_audio_frame_rate"] == 24000
-        assert OPENAI_SERVICE_CONFIG["response_audio_channels"] == 1
+        settings = OpenAIRealtimeSettings.from_config()
+        assert settings.processing_audio_format == (24000, 1)
+        assert settings.response_audio_format == (24000, 1)
+        assert settings.initial_session_data == OPENAI_SERVICE_INITIAL_SESSION_DATA
+        assert settings.initial_session_data is not OPENAI_SERVICE_INITIAL_SESSION_DATA
+        assert (
+            OpenAIRealtimeSettings.from_config().initial_session_data
+            is not settings.initial_session_data
+        )
 
     def test_model_env_override_preserved(self, monkeypatch):
         monkeypatch.setenv("OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-custom")
         env_config = runpy.run_path(config_module.__file__)["Config"]
         assert env_config.OPENAI_REALTIME_MODEL_NAME == "gpt-realtime-custom"
-        # The provider module takes its model from Config.
+        # Settings read the model from Config when built, not at import.
         monkeypatch.setattr(Config, "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-custom")
-        reloaded = runpy.run_path(openai_config_mod.__file__)
-        assert reloaded["OPENAI_REALTIME_MODEL_NAME"] == "gpt-realtime-custom"
-        assert reloaded["OPENAI_SERVICE_CONFIG"]["model_name"] == "gpt-realtime-custom"
+        assert OpenAIRealtimeSettings.from_config().model_name == "gpt-realtime-custom"
 
     def test_no_beta_realtime_imports_in_openai_provider(self):
         provider_dir = Path("src/ai_services/providers/openai")
@@ -418,7 +417,7 @@ class TestOpenAIRealtimeConnectionContract:
             lambda: any(name == "session.update" for name, _ in socket.call_log)
         )
         assert client.connect_calls == [
-            {"model": OPENAI_REALTIME_MODEL_NAME, "max_retries": 0}
+            {"model": Config.OPENAI_REALTIME_MODEL_NAME, "max_retries": 0}
         ]
 
         # session.created alone MUST NOT mark the adapter ready

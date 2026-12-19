@@ -39,6 +39,7 @@ from src.audio.contracts import OutputProfile, PlaybackStreamHandle
 from src.exceptions import ConfigurationError
 from tests.ai_services.fake_live_server import FakeLiveWSServer
 from tests.support.live_windows import FRESH_PLAN, OWNER, Window
+from dataclasses import replace
 
 
 FRESH = "/v1/live/sessions"
@@ -274,7 +275,7 @@ async def test_fork_and_single_fallback_without_reconnect(window, failure, monke
     server = window.server
     server.fork_failure = failure
     if failure == "timeout":
-        window.config["fork_timeout_ms"] = 150
+        window.config = replace(window.config, fork_timeout_ms=150)
     calls = []
 
     def record_connect(original):
@@ -327,7 +328,7 @@ async def test_cancelled_fork_cannot_fall_back(window):
 @pytest.mark.asyncio
 async def test_cancel_with_missing_started_is_bounded(window):
     server = window.server
-    window.config["start_timeout_s"] = 0.2
+    window.config = replace(window.config, start_timeout_s=0.2)
     server.allow_started.clear()
     opening = asyncio.create_task(window.open())
     await asyncio.wait_for(server.start_received.wait(), 3)
@@ -452,7 +453,7 @@ async def test_delegation_tool_and_instructions(window):
 
 @pytest.mark.asyncio
 async def test_client_delegation_gets_immediate_explanation(window):
-    window.config.update(enable_web_search=False, backend_model="")
+    window.config = replace(window.config, enable_web_search=False, backend_model="")
     await window.open()
     server = window.server
     assert server.frames[0]["session"]["delegation"] is None
@@ -511,7 +512,7 @@ async def test_eof_settles_once_without_reconnecting(window):
 
 @pytest.mark.asyncio
 async def test_remote_expiry_and_close_timeout(window):
-    window.config["close_timeout_s"] = 0.1
+    window.config = replace(window.config, close_timeout_s=0.1)
     first = await window.open()
     await window.server.send(
         {
@@ -534,7 +535,7 @@ async def test_remote_expiry_and_close_timeout(window):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("plan", [FRESH_PLAN, FORK_PLAN])
 async def test_speech_eagerness_only_sent_for_fresh_sessions(window, plan):
-    window.config.update(model="gpt-live-1.2", speech_eagerness="low")
+    window.config = replace(window.config, model="gpt-live-1.2", speech_eagerness="low")
     session = await window.open(plan)
     params = window.server.frames[0]["session"]
     if plan.mode == "fresh":
@@ -551,9 +552,9 @@ async def test_settings_and_validation(window):
     provider = OpenAILiveProvider(window.output, config)
     provider.validate_ready()
     fingerprint = provider.config_fingerprint()
-    assert len(fingerprint) == 64 and fingerprint == compute_config_fingerprint(dict(config))
+    assert len(fingerprint) == 64 and fingerprint == compute_config_fingerprint(config)
     assert fingerprint == compute_config_fingerprint(
-        dict(config, api_key="rotated", safety_hmac_key=b"rotated")
+        replace(config, api_key="rotated", safety_hmac_key=b"rotated")
     )
     for key, value in (
         ("model", "other"),
@@ -563,15 +564,15 @@ async def test_settings_and_validation(window):
         ("backend_model", "other"),
         ("backend_reasoning_effort", "high"),
         ("enable_web_search", False),
-        ("tools", [{"type": "file_search"}]),
+        ("tools", ({"type": "file_search"},)),
         ("safety_key_version", 2),
     ):
-        assert fingerprint != compute_config_fingerprint({**config, key: value})
+        assert fingerprint != compute_config_fingerprint(replace(config, **{key: value}))
     for key, expected in (("api_key", "OPENAI_API_KEY"), ("backend_model", "LIVE_BACKEND_MODEL")):
-        invalid = OpenAILiveProvider(window.output, {**config, key: " "})
+        invalid = OpenAILiveProvider(window.output, replace(config, **{key: " "}))
         with pytest.raises(ConfigurationError, match=expected):
             invalid.validate_ready()
-    disabled = dict(config, enable_web_search=False, backend_model="")
+    disabled = replace(config, enable_web_search=False, backend_model="")
     assert build_delegation_param(disabled) is None
     OpenAILiveProvider(window.output, disabled).validate_ready()
     assert compute_safety_identifier(1, 23, b"k") != compute_safety_identifier(12, 3, b"k")

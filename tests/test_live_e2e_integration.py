@@ -12,16 +12,14 @@ import asyncio
 import base64
 import struct
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.ai_services.providers.gemini_live import (
-    GeminiLiveProvider,
-    get_gemini_live_service_config,
-)
-from src.ai_services.providers.openai_live import OpenAILiveProvider
+from src.ai_services.providers.gemini_live import GeminiLiveProvider, GeminiLiveSettings
+from src.ai_services.providers.openai_live import OpenAILiveProvider, OpenAILiveSettings
 from src.audio.output import OutputController
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.guild_session import GuildSession
@@ -34,7 +32,7 @@ from tests.support.sessions import (
     make_guild_and_channel as _make_guild_and_channel,
     wait_until as _wait_until,
 )
-from tests.support.providers import spec
+from tests.support.providers import openai_live_settings, spec
 
 
 def _make_discord_pcm_frame(sample_value: int = 3000) -> bytes:
@@ -65,21 +63,21 @@ async def test_live_e2e_ptt_audio_output_hangup_and_local_continuity(monkeypatch
     bot.user = SimpleNamespace(id=9999)
 
     async with FakeLiveWSServer() as server:
-        live_config = {
-            "api_key": "local-only",
-            "model": "gpt-live-1.1",
-            "voice": "marin",
-            "backend_model": "gpt-6-luna",
-            "backend_reasoning_effort": "low",
-            "enable_web_search": True,
-            "store_sessions": False,
-            "fork_timeout_ms": 1500,
-            "instructions": "Be concise.",
-            "log_provider_content": False,
-            "websocket_base_url": server.base_url,
-            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
-            "safety_hmac_key": b"e2e-hmac-secret",
-        }
+        live_config = OpenAILiveSettings(
+            api_key="local-only",
+            model="gpt-live-1.1",
+            voice="marin",
+            backend_model="gpt-6-luna",
+            backend_reasoning_effort="low",
+            enable_web_search=True,
+            store_sessions=False,
+            fork_timeout_ms=1500,
+            instructions="Be concise.",
+            log_provider_content=False,
+            websocket_base_url=server.base_url,
+            websocket_connection_options={"proxy": None, "close_timeout": 1},
+            safety_hmac_key=b"e2e-hmac-secret",
+        )
         factories = {"openai-live": spec("openai-live", OpenAILiveProvider, live_config)}
         session = GuildSession(guild=guild, bot=bot, provider_specs=factories)
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
@@ -190,21 +188,21 @@ async def test_live_e2e_consent_revoke_fences_and_wipes_memory(monkeypatch):
     bot.user = SimpleNamespace(id=9999)
 
     async with FakeLiveWSServer() as server:
-        live_config = {
-            "api_key": "local-only",
-            "model": "gpt-live-1.1",
-            "voice": "marin",
-            "backend_model": "gpt-6-luna",
-            "backend_reasoning_effort": "low",
-            "enable_web_search": True,
-            "store_sessions": False,
-            "fork_timeout_ms": 1500,
-            "instructions": "",
-            "log_provider_content": False,
-            "websocket_base_url": server.base_url,
-            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
-            "safety_hmac_key": b"e2e-hmac-secret",
-        }
+        live_config = OpenAILiveSettings(
+            api_key="local-only",
+            model="gpt-live-1.1",
+            voice="marin",
+            backend_model="gpt-6-luna",
+            backend_reasoning_effort="low",
+            enable_web_search=True,
+            store_sessions=False,
+            fork_timeout_ms=1500,
+            instructions="",
+            log_provider_content=False,
+            websocket_base_url=server.base_url,
+            websocket_connection_options={"proxy": None, "close_timeout": 1},
+            safety_hmac_key=b"e2e-hmac-secret",
+        )
         session = GuildSession(
             guild=guild,
             bot=bot,
@@ -312,21 +310,21 @@ async def test_turn_to_live_switch_rebuilds_status_message_and_revokes_prior_con
             pass
 
     async with FakeLiveWSServer() as server:
-        live_config = {
-            "api_key": "local-only",
-            "model": "gpt-live-1.1",
-            "voice": "marin",
-            "backend_model": "gpt-6-luna",
-            "backend_reasoning_effort": "low",
-            "enable_web_search": True,
-            "store_sessions": False,
-            "fork_timeout_ms": 1500,
-            "instructions": "",
-            "log_provider_content": False,
-            "websocket_base_url": server.base_url,
-            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
-            "safety_hmac_key": b"e2e-hmac-secret",
-        }
+        live_config = OpenAILiveSettings(
+            api_key="local-only",
+            model="gpt-live-1.1",
+            voice="marin",
+            backend_model="gpt-6-luna",
+            backend_reasoning_effort="low",
+            enable_web_search=True,
+            store_sessions=False,
+            fork_timeout_ms=1500,
+            instructions="",
+            log_provider_content=False,
+            websocket_base_url=server.base_url,
+            websocket_connection_options={"proxy": None, "close_timeout": 1},
+            safety_hmac_key=b"e2e-hmac-secret",
+        )
         factories = {
             "openai": spec("openai", factory=_StubTurnManager),
             "openai-live": spec("openai-live", OpenAILiveProvider, live_config),
@@ -423,21 +421,21 @@ async def test_b1_turn_to_live_and_back_stops_existing_voice_reader(monkeypatch)
             pass
 
     async with FakeLiveWSServer() as server:
-        live_config = {
-            "api_key": "local-only",
-            "model": "gpt-live-1.1",
-            "voice": "marin",
-            "backend_model": "gpt-6-luna",
-            "backend_reasoning_effort": "low",
-            "enable_web_search": True,
-            "store_sessions": False,
-            "fork_timeout_ms": 1500,
-            "instructions": "",
-            "log_provider_content": False,
-            "websocket_base_url": server.base_url,
-            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
-            "safety_hmac_key": b"e2e-hmac-secret",
-        }
+        live_config = OpenAILiveSettings(
+            api_key="local-only",
+            model="gpt-live-1.1",
+            voice="marin",
+            backend_model="gpt-6-luna",
+            backend_reasoning_effort="low",
+            enable_web_search=True,
+            store_sessions=False,
+            fork_timeout_ms=1500,
+            instructions="",
+            log_provider_content=False,
+            websocket_base_url=server.base_url,
+            websocket_connection_options={"proxy": None, "close_timeout": 1},
+            safety_hmac_key=b"e2e-hmac-secret",
+        )
         session = GuildSession(
             guild=guild,
             bot=bot,
@@ -493,21 +491,21 @@ async def test_b2_voice_reconnect_a_none_a_restores_live_capture_and_memory(monk
     bot.user = SimpleNamespace(id=9999)
 
     async with FakeLiveWSServer() as server:
-        live_config = {
-            "api_key": "local-only",
-            "model": "gpt-live-1.1",
-            "voice": "marin",
-            "backend_model": "gpt-6-luna",
-            "backend_reasoning_effort": "low",
-            "enable_web_search": True,
-            "store_sessions": False,
-            "fork_timeout_ms": 1500,
-            "instructions": "",
-            "log_provider_content": False,
-            "websocket_base_url": server.base_url,
-            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
-            "safety_hmac_key": b"e2e-hmac-secret",
-        }
+        live_config = OpenAILiveSettings(
+            api_key="local-only",
+            model="gpt-live-1.1",
+            voice="marin",
+            backend_model="gpt-6-luna",
+            backend_reasoning_effort="low",
+            enable_web_search=True,
+            store_sessions=False,
+            fork_timeout_ms=1500,
+            instructions="",
+            log_provider_content=False,
+            websocket_base_url=server.base_url,
+            websocket_connection_options={"proxy": None, "close_timeout": 1},
+            safety_hmac_key=b"e2e-hmac-secret",
+        )
         session = GuildSession(
             guild=guild,
             bot=bot,
@@ -601,15 +599,15 @@ async def test_b3_consent_reaction_during_disclosure_switch_gap_rejected(monkeyp
             pass
 
     async with FakeLiveWSServer() as server:
-        live_config = {
-            "api_key": "local-only",
-            "model": "gpt-live-1.1",
-            "voice": "marin",
-            "backend_model": "gpt-6-luna",
-            "backend_reasoning_effort": "low",
-            "enable_web_search": False,
-            "websocket_base_url": server.base_url,
-        }
+        live_config = OpenAILiveSettings(
+            api_key="local-only",
+            model="gpt-live-1.1",
+            voice="marin",
+            backend_model="gpt-6-luna",
+            backend_reasoning_effort="low",
+            enable_web_search=False,
+            websocket_base_url=server.base_url,
+        )
         session = GuildSession(
             guild=guild,
             bot=bot,
@@ -670,16 +668,16 @@ async def test_b4_and_nb1_handoff_state_sync_and_duplicate_ptt_add(monkeypatch):
     bot.user = SimpleNamespace(id=9999)
 
     async with FakeLiveWSServer() as server:
-        live_config = {
-            "api_key": "local-only",
-            "model": "gpt-live-1.1",
-            "voice": "marin",
-            "backend_model": "gpt-6-luna",
-            "backend_reasoning_effort": "low",
-            "enable_web_search": False,
-            "websocket_base_url": server.base_url,
-            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
-        }
+        live_config = OpenAILiveSettings(
+            api_key="local-only",
+            model="gpt-live-1.1",
+            voice="marin",
+            backend_model="gpt-6-luna",
+            backend_reasoning_effort="low",
+            enable_web_search=False,
+            websocket_base_url=server.base_url,
+            websocket_connection_options={"proxy": None, "close_timeout": 1},
+        )
         session = GuildSession(
             guild=guild,
             bot=bot,
@@ -836,7 +834,7 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
     # 4. B4: 4,000 ms (100 chunks) and 10,000 ms (250 chunks) pre-roll + live chunk arrive contiguously with 0 drops.
     for preroll_ms, count in ((4000, 100), (10000, 250)):
         async with FakeLiveWSServer() as server:
-            cfg = dict(LiveTestWindow(server).config, preroll_max_ms=preroll_ms)
+            cfg = replace(LiveTestWindow(server).config, preroll_max_ms=preroll_ms)
             h = await make_harness(
                 disclosure="live.v1",
                 store=False,
@@ -927,18 +925,18 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
     bot.user = SimpleNamespace(id=9999)
 
     async with FakeGeminiLiveServer() as server:
-        gemini_live_config = {
-            "api_key": "local-only",
-            "model": "gemini-live-duplex-1",
-            "voice": "Kore",
-            "enable_google_search": True,
-            "store_sessions": False,
-            "fork_timeout_ms": 1500,
-            "preroll_max_ms": 4000,
-            "instructions": "Be concise.",
-            "log_provider_content": False,
-            "base_url": server.base_url,
-        }
+        gemini_live_config = GeminiLiveSettings(
+            api_key="local-only",
+            model="gemini-live-duplex-1",
+            voice="Kore",
+            enable_google_search=True,
+            store_sessions=False,
+            fork_timeout_ms=1500,
+            preroll_max_ms=4000,
+            instructions="Be concise.",
+            log_provider_content=False,
+            base_url=server.base_url,
+        )
         factories = {"gemini-live": spec("gemini-live", GeminiLiveProvider, gemini_live_config)}
         session = GuildSession(guild=guild, bot=bot, provider_specs=factories)
         session.voice_connection._owned_client = vc
@@ -1118,31 +1116,31 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
     bot.user = SimpleNamespace(id=9999)
 
     async with FakeLiveWSServer() as openai_server, FakeGeminiLiveServer() as gemini_server:
-        openai_cfg = {
-            "api_key": "local-only",
-            "model": "gpt-live-1.1",
-            "voice": "marin",
-            "backend_model": "gpt-6-luna",
-            "backend_reasoning_effort": "low",
-            "enable_web_search": False,
-            "store_sessions": False,
-            "fork_timeout_ms": 1500,
-            "instructions": "",
-            "log_provider_content": False,
-            "websocket_base_url": openai_server.base_url,
-            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
-        }
-        gemini_cfg = {
-            "api_key": "local-only",
-            "model": "gemini-live-duplex-1",
-            "voice": "Kore",
-            "enable_google_search": True,
-            "store_sessions": False,
-            "fork_timeout_ms": 1500,
-            "instructions": "",
-            "log_provider_content": False,
-            "base_url": gemini_server.base_url,
-        }
+        openai_cfg = OpenAILiveSettings(
+            api_key="local-only",
+            model="gpt-live-1.1",
+            voice="marin",
+            backend_model="gpt-6-luna",
+            backend_reasoning_effort="low",
+            enable_web_search=False,
+            store_sessions=False,
+            fork_timeout_ms=1500,
+            instructions="",
+            log_provider_content=False,
+            websocket_base_url=openai_server.base_url,
+            websocket_connection_options={"proxy": None, "close_timeout": 1},
+        )
+        gemini_cfg = GeminiLiveSettings(
+            api_key="local-only",
+            model="gemini-live-duplex-1",
+            voice="Kore",
+            enable_google_search=True,
+            store_sessions=False,
+            fork_timeout_ms=1500,
+            instructions="",
+            log_provider_content=False,
+            base_url=gemini_server.base_url,
+        )
         session = GuildSession(
             guild=guild,
             bot=bot,
@@ -1231,11 +1229,10 @@ def test_main_registers_gemini_live_and_validates_lazily(monkeypatch):
     assert "gemini-live" in main_module.provider_specs
     gemini_live = main_module.provider_specs["gemini-live"]
     assert gemini_live.factory is GeminiLiveProvider
-    assert gemini_live.build_config()["model"] == Config.GEMINI_LIVE_MODEL
+    assert gemini_live.build_config().model == Config.GEMINI_LIVE_MODEL
 
     monkeypatch.setattr(Config, "GEMINI_API_KEY", None)
-    cfg = get_gemini_live_service_config()
-    provider = GeminiLiveProvider(MagicMock(), cfg)
+    provider = GeminiLiveProvider(MagicMock(), gemini_live.build_config())
     with pytest.raises(ConfigurationError, match="GEMINI_API_KEY"):
         provider.validate_ready()
 
@@ -1253,23 +1250,23 @@ async def test_degraded_live_vendor_switch_still_revokes_consent_and_advances_ep
     bot.user = SimpleNamespace(id=9999)
 
     async with FakeLiveWSServer() as openai_server, FakeGeminiLiveServer() as gemini_server:
-        openai_cfg = {
-            "api_key": "local-only",
-            "model": "gpt-live-1.1",
-            "voice": "marin",
-            "backend_model": "gpt-6-luna",
-            "backend_reasoning_effort": "low",
-            "enable_web_search": False,
-            "websocket_base_url": openai_server.base_url,
-            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
-        }
-        gemini_cfg = {
-            "api_key": "local-only",
-            "model": "gemini-live-duplex-1",
-            "voice": "Kore",
-            "enable_google_search": True,
-            "base_url": gemini_server.base_url,
-        }
+        openai_cfg = OpenAILiveSettings(
+            api_key="local-only",
+            model="gpt-live-1.1",
+            voice="marin",
+            backend_model="gpt-6-luna",
+            backend_reasoning_effort="low",
+            enable_web_search=False,
+            websocket_base_url=openai_server.base_url,
+            websocket_connection_options={"proxy": None, "close_timeout": 1},
+        )
+        gemini_cfg = GeminiLiveSettings(
+            api_key="local-only",
+            model="gemini-live-duplex-1",
+            voice="Kore",
+            enable_google_search=True,
+            base_url=gemini_server.base_url,
+        )
         session = GuildSession(
             guild=guild,
             bot=bot,
@@ -1323,7 +1320,7 @@ def test_live_default_provider_initializes_pcm_output_directly_and_shows_live_pt
     session = GuildSession(
         guild=guild,
         bot=bot,
-        provider_specs={"openai-live": spec("openai-live", OpenAILiveProvider, {"api_key": "x"})},
+        provider_specs={"openai-live": spec("openai-live", OpenAILiveProvider, openai_live_settings(api_key="x"))},
     )
     assert isinstance(session.audio_playback_manager, OutputController)
 

@@ -25,7 +25,6 @@ from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
-from .config import GEMINI_SESSION_SETUP_TIMEOUT
 from .event_handler import TurnEndEvent, TurnMessageEvent, TurnStartEvent
 
 logger = get_logger(__name__)
@@ -39,7 +38,8 @@ class GeminiRealtimeConnection(BaseConnectionHandler):
         gemini_client: genai.Client,
         model_name: str,
         live_connect_config_params: dict[str, Any],
-        setup_timeout: float = GEMINI_SESSION_SETUP_TIMEOUT,
+        *,
+        setup_timeout: float,
         on_socket_reset: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__()

@@ -353,12 +353,12 @@ def test_invalid_live_and_wake_settings(name, value):
 def test_system_instruction_default_and_override():
     check_services = """
         from src.config.config import Config
-        from src.ai_services.providers.openai_live.config import get_openai_live_service_config
-        from src.ai_services.providers.gemini_live.config import get_gemini_live_service_config
-        for config in (get_openai_live_service_config(), get_gemini_live_service_config()):
-            assert config["instructions"] == Config.SYSTEM_INSTRUCTION
-            assert config["start_timeout_s"] == Config.LIVE_START_TIMEOUT_S
-        assert get_openai_live_service_config()["speech_eagerness"] == Config.LIVE_SPEECH_EAGERNESS
+        from src.ai_services.providers.openai_live.config import OpenAILiveSettings
+        from src.ai_services.providers.gemini_live.config import GeminiLiveSettings
+        for config in (OpenAILiveSettings.from_config(), GeminiLiveSettings.from_config()):
+            assert config.instructions == Config.SYSTEM_INSTRUCTION
+            assert config.start_timeout_s == Config.LIVE_START_TIMEOUT_S
+        assert OpenAILiveSettings.from_config().speech_eagerness == Config.LIVE_SPEECH_EAGERNESS
     """
     run_python(
         check_services + """

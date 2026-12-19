@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from src.ai_services.interface import TurnSendResult
-from src.ai_services.providers.openai_live import OpenAILiveProvider
+from src.ai_services.providers.openai_live import OpenAILiveProvider, OpenAILiveSettings
 from src.audio.output import OutputController
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_window import (
@@ -229,16 +229,16 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
             pass
 
     async with FakeLiveWSServer() as server:
-        live_cfg = {
-            "api_key": "local-only",
-            "model": "gpt-live-1.2",
-            "voice": "marin",
-            "backend_model": "gpt-6-luna",
-            "backend_reasoning_effort": "low",
-            "enable_web_search": False,
-            "websocket_base_url": server.base_url,
-            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
-        }
+        live_cfg = OpenAILiveSettings(
+            api_key="local-only",
+            model="gpt-live-1.2",
+            voice="marin",
+            backend_model="gpt-6-luna",
+            backend_reasoning_effort="low",
+            enable_web_search=False,
+            websocket_base_url=server.base_url,
+            websocket_connection_options={"proxy": None, "close_timeout": 1},
+        )
         session = GuildSession(
             guild=guild,
             bot=bot,
@@ -303,16 +303,16 @@ async def test_bulk_consent_clear_closes_history_tainted_ptt_window(monkeypatch)
     )
 
     async with FakeLiveWSServer() as server:
-        live_cfg = {
-            "api_key": "local-only",
-            "model": "gpt-live-1.2",
-            "voice": "marin",
-            "backend_model": "gpt-6-luna",
-            "backend_reasoning_effort": "low",
-            "enable_web_search": False,
-            "websocket_base_url": server.base_url,
-            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
-        }
+        live_cfg = OpenAILiveSettings(
+            api_key="local-only",
+            model="gpt-live-1.2",
+            voice="marin",
+            backend_model="gpt-6-luna",
+            backend_reasoning_effort="low",
+            enable_web_search=False,
+            websocket_base_url=server.base_url,
+            websocket_connection_options={"proxy": None, "close_timeout": 1},
+        )
         session = GuildSession(
             guild=guild,
             bot=bot,
@@ -543,16 +543,16 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
     bot = MagicMock(user=SimpleNamespace(id=9999))
 
     async with FakeLiveWSServer() as server:
-        live_cfg = {
-            "api_key": "local-only",
-            "model": "gpt-live-1.2",
-            "voice": "marin",
-            "backend_model": "gpt-6-luna",
-            "backend_reasoning_effort": "low",
-            "enable_web_search": False,
-            "websocket_base_url": server.base_url,
-            "websocket_connection_options": {"proxy": None, "close_timeout": 1},
-        }
+        live_cfg = OpenAILiveSettings(
+            api_key="local-only",
+            model="gpt-live-1.2",
+            voice="marin",
+            backend_model="gpt-6-luna",
+            backend_reasoning_effort="low",
+            enable_web_search=False,
+            websocket_base_url=server.base_url,
+            websocket_connection_options={"proxy": None, "close_timeout": 1},
+        )
         session = GuildSession(
             guild=guild,
             bot=bot,

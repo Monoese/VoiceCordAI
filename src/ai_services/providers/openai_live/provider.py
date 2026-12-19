@@ -3,7 +3,6 @@
 import asyncio
 import os
 from collections.abc import Callable
-from copy import deepcopy
 from itertools import count
 from typing import Any
 
@@ -26,6 +25,7 @@ from .config import (
     build_delegation_param,
     compute_config_fingerprint,
     compute_safety_identifier,
+    OpenAILiveSettings,
 )
 from .session import OpenAILiveWindowSession
 
@@ -46,8 +46,11 @@ class OpenAILiveProvider:
     processing_audio_format = capabilities.input_format
     response_audio_format = capabilities.output_format
 
-    def __init__(self, audio_playback_manager: OutputPort, service_config: dict[str, Any]) -> None:
-        self._config = deepcopy(service_config)
+    def __init__(
+        self, audio_playback_manager: OutputPort, service_config: OpenAILiveSettings
+    ) -> None:
+        # Frozen settings; nested containers are copied where they are handed out.
+        self._config = service_config
         self._socket_epoch = count(1)
         self._sessions: set[OpenAILiveWindowSession] = set()
         self._opening: dict[asyncio.Task[OpenAILiveWindowSession], AttemptCancelSignal] = {}
@@ -57,11 +60,10 @@ class OpenAILiveProvider:
         self._client: AsyncOpenAI | None = None
 
     def validate_ready(self) -> None:
-        if not (self._config.get("api_key") or "").strip():
+        config = self._config
+        if not (config.api_key or "").strip():
             raise ConfigurationError("OPENAI_API_KEY is required for openai-live.")
-        if (self._config.get("enable_web_search") or self._config.get("tools")) and not (
-            self._config.get("backend_model") or ""
-        ).strip():
+        if (config.enable_web_search or config.tools) and not (config.backend_model or "").strip():
             raise ConfigurationError("LIVE_BACKEND_MODEL is required for Responses delegation.")
 
     def config_fingerprint(self) -> str:
@@ -76,18 +78,18 @@ class OpenAILiveProvider:
         if fork:
             return params
 
-        if eagerness := config.get("speech_eagerness"):
+        if eagerness := config.speech_eagerness:
             params["speech_eagerness"] = eagerness
-        secret = config.get("safety_hmac_key") or _EPHEMERAL_SAFETY_HMAC_KEY
+        secret = config.safety_hmac_key or _EPHEMERAL_SAFETY_HMAC_KEY
         if isinstance(secret, str):
             secret = secret.encode()
         params.update(
-            model=config["model"],
-            instructions=config.get("instructions", ""),
+            model=config.model,
+            instructions=config.instructions,
             safety_identifier=compute_safety_identifier(owner.guild_id, owner.user_id, secret),
             delegation=delegation,
         )
-        params["audio"]["output"] = {"voice": config["voice"]}
+        params["audio"]["output"] = {"voice": config.voice}
         if plan.initial_input:
             params["input"] = [
                 {
@@ -120,8 +122,8 @@ class OpenAILiveProvider:
             raise AIConnectionError("Live provider shut down")
         if self._client is None:
             self._client = AsyncOpenAI(
-                api_key=self._config["api_key"],
-                websocket_base_url=self._config.get("websocket_base_url"),
+                api_key=self._config.api_key,
+                websocket_base_url=self._config.websocket_base_url,
             )
 
         def emit(event: ControlEvent) -> None:
@@ -167,7 +169,7 @@ class OpenAILiveProvider:
     ) -> OpenAILiveWindowSession:
         assert self._client is not None
         live = self._client.live
-        options = self._config.get("websocket_connection_options") or {}
+        options = dict(self._config.websocket_connection_options)
         fork_id = plan.fork_session_id if plan.mode == "fork" else None
         while True:
             params = self._start_params(owner, plan, bool(fork_id))
@@ -181,9 +183,9 @@ class OpenAILiveProvider:
                 stored=plan.store,
                 delegated=bool(params.get("delegation")),
             )
-            timeout = self._config.get("start_timeout_s", 5)
+            timeout = self._config.start_timeout_s
             if fork_id:
-                timeout = self._config.get("fork_timeout_ms", 1500) / 1000
+                timeout = self._config.fork_timeout_ms / 1000
             try:
                 async with asyncio.timeout(timeout):
                     if not signal.cancelled:

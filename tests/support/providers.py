@@ -1,4 +1,4 @@
-"""Provider specs for tests: real registry metadata with test factories and settings."""
+"""Provider specs and typed settings for tests (real metadata, local-only keys)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,10 @@ import dataclasses
 from collections.abc import Callable
 from typing import Any
 
+from src.ai_services.providers.gemini.config import GeminiRealtimeSettings
+from src.ai_services.providers.gemini_live.config import GeminiLiveSettings
+from src.ai_services.providers.openai.config import OpenAIRealtimeSettings
+from src.ai_services.providers.openai_live.config import OpenAILiveSettings
 from src.ai_services.registry import PROVIDERS, ProviderSpec
 
 
@@ -34,3 +38,24 @@ def specs(*items: ProviderSpec, **by_name: ProviderSpec) -> dict[str, ProviderSp
     mapping = {item.name: item for item in items}
     mapping.update({name.replace("_", "-"): value for name, value in by_name.items()})
     return mapping
+
+
+def _local(settings_cls: Any, overrides: dict[str, Any]) -> Any:
+    """`settings_cls.from_config()` with a local-only key, then `overrides`."""
+    return dataclasses.replace(settings_cls.from_config(), **{"api_key": "local-only", **overrides})
+
+
+def openai_realtime_settings(**overrides: Any) -> OpenAIRealtimeSettings:
+    return _local(OpenAIRealtimeSettings, overrides)
+
+
+def gemini_realtime_settings(**overrides: Any) -> GeminiRealtimeSettings:
+    return _local(GeminiRealtimeSettings, overrides)
+
+
+def openai_live_settings(**overrides: Any) -> OpenAILiveSettings:
+    return _local(OpenAILiveSettings, overrides)
+
+
+def gemini_live_settings(**overrides: Any) -> GeminiLiveSettings:
+    return _local(GeminiLiveSettings, overrides)

@@ -26,8 +26,8 @@ from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
 from src.exceptions import ConfigurationError
-from src.ai_services.registry import validate_selected_provider
-from tests.support.providers import spec
+from src.ai_services.providers.openai_live.config import OpenAILiveSettings
+from tests.support.providers import openai_live_settings, spec
 
 
 LIVE_CAPABILITIES = ProviderCapabilities(
@@ -50,7 +50,7 @@ class FakeLiveProvider:
     def __init__(
         self,
         audio_playback_manager: OutputPort,
-        service_config: dict,
+        service_config: object,
         *,
         ready_error: Exception | None = None,
     ) -> None:
@@ -175,7 +175,7 @@ async def test_coordinator_supports_non_persistent_live_provider():
     coord = AIServiceCoordinator(
         bot_state=state,
         audio_playback_manager=output,
-        provider_specs={"openai-live": spec("openai-live", factory, {"model": "gpt-live-1.1"})},
+        provider_specs={"openai-live": spec("openai-live", factory, openai_live_settings(model="gpt-live-1.1"))},
         guild_id=123,
     )
     ctx = MagicMock()
@@ -284,18 +284,18 @@ def test_validate_live_provider_lazy_rules(monkeypatch):
     monkeypatch.setattr(Config, "OPENAI_API_KEY", "sk-test")
     monkeypatch.setattr(Config, "LIVE_ENABLE_WEB_SEARCH", True)
     monkeypatch.setattr(Config, "LIVE_BACKEND_MODEL", "gpt-6-luna")
-    validate_selected_provider("openai-live")
+    OpenAILiveSettings.from_config().validate()
 
     monkeypatch.setattr(Config, "LIVE_BACKEND_MODEL", "")
     with pytest.raises(ConfigurationError, match="LIVE_BACKEND_MODEL"):
-        validate_selected_provider("openai-live")
+        OpenAILiveSettings.from_config().validate()
 
     monkeypatch.setattr(Config, "LIVE_ENABLE_WEB_SEARCH", False)
-    validate_selected_provider("openai-live")
+    OpenAILiveSettings.from_config().validate()
 
     monkeypatch.setattr(Config, "OPENAI_API_KEY", "")
     with pytest.raises(ConfigurationError, match="OPENAI_API_KEY"):
-        validate_selected_provider("openai-live")
+        OpenAILiveSettings.from_config().validate()
 
 
 def test_window_close_result_dataclass_frozen():

@@ -25,13 +25,7 @@ from src.audio.contracts import OutputPort
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
-from .config import (
-    GEMINI_DEFAULT_LIVE_CONNECT_CONFIG,
-    GEMINI_LIVE_API_VERSION,
-    GEMINI_MAX_AUDIO_CHUNK_BYTES,
-    GEMINI_REQUEST_TIMEOUT,
-    GEMINI_SESSION_SETUP_TIMEOUT,
-)
+from .config import GEMINI_MAX_AUDIO_CHUNK_BYTES, GeminiRealtimeSettings
 from .connection import GeminiRealtimeConnection
 from .event_handler import GeminiEventHandlerAdapter
 
@@ -48,29 +42,20 @@ class GeminiRealtimeManager(BaseRealtimeManager):
     def __init__(
         self,
         audio_playback_manager: OutputPort,
-        service_config: dict[str, Any],
+        service_config: GeminiRealtimeSettings,
     ):
         super().__init__(audio_playback_manager, service_config)
 
         self._turn_lock = asyncio.Lock()
         self._controls: set[asyncio.Task[bool]] = set()
 
-        self._live_connect_config_params: dict[str, Any] = self._service_config.get(
-            "live_connect_config", GEMINI_DEFAULT_LIVE_CONNECT_CONFIG
+        self._live_connect_config_params: dict[str, Any] = service_config.live_connect_config
+        api_version: str = service_config.api_version
+        setup_timeout = min(
+            float(service_config.session_setup_timeout),
+            float(service_config.connection_timeout),
         )
-        api_version: str = self._service_config.get(
-            "api_version", GEMINI_LIVE_API_VERSION
-        )
-        connection_timeout = float(self._service_config.get("connection_timeout", 30.0))
-        configured_setup_timeout = float(
-            self._service_config.get(
-                "session_setup_timeout", GEMINI_SESSION_SETUP_TIMEOUT
-            )
-        )
-        setup_timeout = min(configured_setup_timeout, connection_timeout)
-        self._request_timeout: float = float(
-            self._service_config.get("request_timeout", GEMINI_REQUEST_TIMEOUT)
-        )
+        self._request_timeout: float = float(service_config.request_timeout)
 
         self._gemini_client: genai.Client = genai.Client(
             api_key=self._api_key,
