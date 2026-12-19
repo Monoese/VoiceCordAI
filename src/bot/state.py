@@ -13,6 +13,7 @@ prevents conflicting operations from occurring simultaneously.
 
 import asyncio
 import itertools
+import logging
 from src.exceptions import StateTransitionError, ValidationError
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -21,6 +22,7 @@ from collections.abc import Callable, Awaitable
 import discord
 from src.config.config import Config
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
@@ -142,7 +144,7 @@ class BotState:
     def _listener_done(self, task: asyncio.Task) -> None:
         self._listener_tasks.discard(task)
         if not task.cancelled() and (error := task.exception()):
-            logger.error("State listener failed", exc_info=error)
+            log_unexpected(logger, "State listener failed", exc=error, level=logging.ERROR)
 
     async def _notify_listeners(self, event: StateEvent) -> None:
         for listener in self._listeners:

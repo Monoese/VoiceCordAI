@@ -3,6 +3,7 @@ UI Manager module for handling GuildSession UI components.
 """
 
 import asyncio
+import logging
 import os
 from collections.abc import Callable
 from typing import Literal
@@ -13,6 +14,7 @@ from src.bot.session.live_window import LiveWindowState, LiveWindowStatus
 from src.config.config import Config
 from src.bot.state import BotState, BotStateEnum, StateEvent
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
@@ -342,9 +344,12 @@ class SessionUIManager:
             await self.standby_message.add_reaction(Config.REACTION_TRIGGER_PTT)
             return True
         except discord.DiscordException as e:
-            logger.error(
-                "Failed to create standby message for guild %s: %s", self.guild_id, e,
-                exc_info=True,
+            log_unexpected(
+                logger,
+                "Failed to create standby message for guild %s",
+                self.guild_id,
+                exc=e,
+                level=logging.ERROR,
             )
             return False
 
@@ -357,9 +362,11 @@ class SessionUIManager:
             except discord.NotFound:
                 pass  # Message was already deleted
             except discord.DiscordException as e:
-                logger.warning(
-                    "Failed to delete standby message during cleanup for guild %s: %s", self.guild_id, e,
-                    exc_info=True,
+                log_unexpected(
+                    logger,
+                    "Failed to delete standby message during cleanup for guild %s",
+                    self.guild_id,
+                    exc=e,
                 )
             finally:
                 self.standby_message = None
@@ -371,7 +378,7 @@ class SessionUIManager:
         try:
             await self.standby_message.channel.send(text)
         except discord.DiscordException as e:
-            logger.warning("Failed to send notice in guild %s: %s", self.guild_id, e)
+            log_unexpected(logger, "Failed to send notice in guild %s", self.guild_id, exc=e)
 
     def get_message_id(self) -> int | None:
         """Returns the ID of the standby message, if it exists."""
@@ -407,8 +414,11 @@ class SessionUIManager:
             except discord.NotFound:
                 pass
             except discord.DiscordException as e:
-                logger.warning(
-                    "Failed to delete superseded standby message in guild %s: %s", self.guild_id, e
+                log_unexpected(
+                    logger,
+                    "Failed to delete superseded standby message in guild %s",
+                    self.guild_id,
+                    exc=e,
                 )
         if channel is None:
             return True
@@ -443,6 +453,10 @@ class SessionUIManager:
             try:
                 await message.add_reaction(emoji)
             except discord.DiscordException as e:
-                logger.warning(
-                    "Failed to restore reaction %s in guild %s: %s", emoji, self.guild_id, e
+                log_unexpected(
+                    logger,
+                    "Failed to restore reaction %s in guild %s",
+                    emoji,
+                    self.guild_id,
+                    exc=e,
                 )

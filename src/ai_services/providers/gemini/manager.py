@@ -11,6 +11,7 @@ Coordinates interactions with the Google Gemini Live API (`v1beta`):
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -22,6 +23,7 @@ from src.ai_services.base_manager import BaseRealtimeManager
 from src.ai_services.interface import ShouldAbort, TurnSendResult
 from src.audio.contracts import OutputPort
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 from .config import (
     GEMINI_DEFAULT_LIVE_CONNECT_CONFIG,
@@ -261,5 +263,10 @@ class GeminiRealtimeManager(BaseRealtimeManager):
             return
         try:
             await close()
-        except Exception:
-            logger.exception("GeminiRealtimeManager: Error closing genai client")
+        except Exception as exc:
+            log_unexpected(
+                logger,
+                "GeminiRealtimeManager: Error closing genai client",
+                exc=exc,
+                level=logging.ERROR,
+            )

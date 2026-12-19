@@ -91,7 +91,7 @@ class IRealtimeAIServiceManager(ABC):
             )
         except KeyError as e:
             raise ValidationError(
-                f"Missing required audio format configuration: {e}"
+                f"Missing required audio format configuration: {e.args[0]!r}"
             ) from e
 
     @property

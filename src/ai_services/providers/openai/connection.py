@@ -9,6 +9,7 @@ validation, then iterates normally with `async for` after readiness.
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -21,6 +22,7 @@ from openai.resources.realtime.realtime import (
 from src.ai_services.base_connection import BaseConnectionHandler
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 from .config import OPENAI_SERVICE_INITIAL_SESSION_DATA, OPENAI_SESSION_SETUP_TIMEOUT
 
@@ -230,9 +232,12 @@ class OpenAIRealtimeConnection(BaseConnectionHandler):
             if was_ready and self._on_socket_reset:
                 try:
                     await self._on_socket_reset()
-                except Exception:
-                    logger.exception(
-                        "Error resetting OpenAI adapter state on socket close"
+                except Exception as exc:
+                    log_unexpected(
+                        logger,
+                        "Error resetting OpenAI adapter state on socket close",
+                        exc=exc,
+                        level=logging.ERROR,
                     )
 
     def get_active_connection(self) -> OpenAIConnectionObject | None:

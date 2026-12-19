@@ -34,6 +34,7 @@ the policy lock.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from collections import deque
@@ -65,6 +66,7 @@ from src.bot.session.conversation_memory import ConversationMemory, ScopeKey
 from src.config.config import Config
 from src.exceptions import ConfigurationError
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 if TYPE_CHECKING:
     from src.audio.owner_pump import OwnerChunk
@@ -1271,8 +1273,13 @@ class LiveWindowRuntime:
         self._tasks.discard(task)
         self._open_tasks.discard(task)
         if not task.cancelled() and (exc := task.exception()) is not None:
-            logger.error(
-                "Guild %s: Live task %s failed: %r", self.guild_id, task.get_name(), exc
+            log_unexpected(
+                logger,
+                "Guild %s: Live task %s failed",
+                self.guild_id,
+                task.get_name(),
+                exc=exc,
+                level=logging.ERROR,
             )
 
     def _notify_health(self, notice: LiveHealthNotice) -> None:
@@ -1310,8 +1317,12 @@ class LiveWindowRuntime:
                     )
                     fingerprint = self._provider.config_fingerprint()
                 except Exception as exc:
-                    logger.error(
-                        "Guild %s: cannot open Live window: %r", self.guild_id, exc
+                    log_unexpected(
+                        logger,
+                        "Guild %s: cannot open Live window",
+                        self.guild_id,
+                        exc=exc,
+                        level=logging.ERROR,
                     )
                     ctx = None
                 else:
@@ -1354,7 +1365,9 @@ class LiveWindowRuntime:
                             capture.pump.activate(identity)  # Wake boundary aged out.
                     except (ValueError, RuntimeError) as exc:
                         logger.info(
-                            "Guild %s: Live capture refused: %s", self.guild_id, exc
+                            "Guild %s: Live capture refused (%s)",
+                            self.guild_id,
+                            type(exc).__name__,
                         )
                         ctx = None
                     else:
@@ -1496,7 +1509,9 @@ class LiveWindowRuntime:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning("Guild %s: orphan Live close failed: %r", self.guild_id, exc)
+            log_unexpected(
+                logger, "Guild %s: orphan Live close failed", self.guild_id, exc=exc
+            )
 
     # ============================================================= close
     def _flush_output(self) -> None:
@@ -1574,8 +1589,8 @@ class LiveWindowRuntime:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning(
-                "Guild %s: Live window %s close failed: %r", self.guild_id, ctx.epoch, exc
+            log_unexpected(
+                logger, "Guild %s: Live window %s close failed", self.guild_id, ctx.epoch, exc=exc
             )
             result = WindowCloseResult(
                 session_id=session.session_id,
@@ -1585,7 +1600,7 @@ class LiveWindowRuntime:
                 stored=False,
                 quarantined=quarantine,
                 usage_seconds=None,
-                error=repr(exc),
+                error=type(exc).__name__,
             )
         self._settle(ctx, result)
 
@@ -1716,7 +1731,9 @@ class LiveWindowRuntime:
             try:
                 await callback(status)
             except Exception as exc:
-                logger.warning("Guild %s: Live status callback failed: %r", self.guild_id, exc)
+                log_unexpected(
+                    logger, "Guild %s: Live status callback failed", self.guild_id, exc=exc
+                )
 
     # =========================================================== lifecycle
     async def wait_idle(self) -> None:

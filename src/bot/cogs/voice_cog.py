@@ -8,6 +8,7 @@ bot to support concurrent voice sessions across multiple guilds.
 """
 
 import asyncio
+import logging
 from collections import defaultdict
 
 import discord
@@ -17,6 +18,7 @@ from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
 from src.exceptions import SessionError, StateTransitionError
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 
 logger = get_logger(__name__)
@@ -120,7 +122,13 @@ class VoiceCog(commands.Cog):
         try:
             await session.cleanup()
         except Exception as exc:
-            logger.exception("Error cleaning up session for guild %s", guild_id)
+            log_unexpected(
+                logger,
+                "Error cleaning up session for guild %s",
+                guild_id,
+                exc=exc,
+                level=logging.ERROR,
+            )
             return exc
         return None
 
@@ -184,9 +192,12 @@ class VoiceCog(commands.Cog):
     async def _end_session_for_error(
         self, guild_id: int, session: GuildSession, error: Exception
     ) -> None:
-        logger.critical(
-            "Caught unrecoverable state error in guild %s: %s", guild_id, error,
-            exc_info=True,
+        log_unexpected(
+            logger,
+            "Caught unrecoverable state error in guild %s",
+            guild_id,
+            exc=error,
+            level=logging.CRITICAL,
         )
         async with self._session_locks[guild_id]:
             await self._end_session(guild_id, session, "unrecoverable state error")
@@ -222,17 +233,24 @@ class VoiceCog(commands.Cog):
                 try:
                     success = await session.initialize_session(ctx)
                 except StateTransitionError as e:
-                    logger.critical(
-                        "Caught unrecoverable state error in guild %s during connect: %s", ctx.guild.id, e,
-                        exc_info=True,
+                    log_unexpected(
+                        logger,
+                        "Caught unrecoverable state error in guild %s during connect",
+                        ctx.guild.id,
+                        exc=e,
+                        level=logging.CRITICAL,
                     )
                     await self._safe_send(
                         ctx,
                         "An unexpected internal error occurred. The session will now terminate.",
                     )
-                except Exception:
-                    logger.exception(
-                        "Unexpected error during connect in guild %s", ctx.guild.id
+                except Exception as exc:
+                    log_unexpected(
+                        logger,
+                        "Unexpected error during connect in guild %s",
+                        ctx.guild.id,
+                        exc=exc,
+                        level=logging.ERROR,
                     )
                     await self._safe_send(
                         ctx, "Failed to start the session due to an unexpected error."
@@ -511,7 +529,7 @@ class VoiceCog(commands.Cog):
                     f"Use `{Config.COMMAND_PREFIX}connect` to start a new one."
                 )
             except discord.DiscordException as e:
-                logger.warning("Failed to send session-ended notice: %s", e)
+                log_unexpected(logger, "Failed to send session-ended notice", exc=e)
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
@@ -535,9 +553,14 @@ class VoiceCog(commands.Cog):
                 continue
             try:
                 alive = await session.reconcile_after_gateway_reset()
-            except Exception:
-                logger.exception(
-                    "Gateway %s reconciliation failed in guild %s", event_name, guild_id
+            except Exception as exc:
+                log_unexpected(
+                    logger,
+                    "Gateway %s reconciliation failed in guild %s",
+                    event_name,
+                    guild_id,
+                    exc=exc,
+                    level=logging.ERROR,
                 )
                 continue
             if not alive and self._sessions.get(guild_id) is session:
@@ -575,9 +598,12 @@ class VoiceCog(commands.Cog):
         elif isinstance(error, commands.NoPrivateMessage):
             await ctx.send("This command can only be used in a server.")
         else:
-            logger.error(
-                "Unhandled error in command %s", getattr(ctx.command, 'qualified_name', '?'),
-                exc_info=error,
+            log_unexpected(
+                logger,
+                "Unhandled error in command %s",
+                getattr(ctx.command, "qualified_name", "?"),
+                exc=getattr(error, "original", error),
+                level=logging.ERROR,
             )
 
     @commands.command(name="connect")
@@ -622,9 +648,12 @@ class VoiceCog(commands.Cog):
         try:
             await session.set_provider(ctx, provider_name)
         except StateTransitionError as e:
-            logger.critical(
-                "Caught unrecoverable state error in guild %s during set provider: %s", ctx.guild.id, e,
-                exc_info=True,
+            log_unexpected(
+                logger,
+                "Caught unrecoverable state error in guild %s during set provider",
+                ctx.guild.id,
+                exc=e,
+                level=logging.CRITICAL,
             )
             await ctx.send(
                 "An unexpected internal error occurred. The session will now terminate."
