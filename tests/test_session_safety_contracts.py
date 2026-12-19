@@ -309,7 +309,7 @@ async def test_stalled_switch_and_revoke_fence_during_create(operation):
         wire.pm.add_audio_chunk.assert_not_awaited()
     wire.release.set()
     await revoke
-    await asyncio.gather(*(t for _, t in session._turn_tasks.values()))
+    await session.wait_quiescent()
     resume.set()
     await switch
     assert session._last_sent_turn is None
@@ -359,7 +359,7 @@ async def test_switch_mid_upload_frozen_owner(result):
     await asyncio.wait_for(entered.wait(), 1)
     await session.set_provider(AsyncMock(), "gemini")
     resume.set()
-    await asyncio.gather(*(t for _, t in session._turn_tasks.values()))
+    await session.wait_quiescent()
     assert session.ai_coordinator.active_ai_service_manager is new
     assert session._last_sent_turn is None
     assert session.bot_state.current_state == BotStateEnum.STANDBY
@@ -385,7 +385,7 @@ async def test_bad_turn_does_not_wedge_next_ptt(stage, caplog):
         await session.handle_pushtotalk_reaction(1, True)
         assert session.bot_state.current_state == BotStateEnum.RECORDING
         await session.handle_pushtotalk_reaction(1, False)
-        await asyncio.gather(*(t for _, t in session._turn_tasks.values()))
+        await session.wait_quiescent()
         assert session.bot_state.current_state == BotStateEnum.STANDBY
     assert session._last_sent_turn.session_id == 2
     session.send_notice.assert_awaited_once()

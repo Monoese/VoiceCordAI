@@ -5,9 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import math
-import threading
 import time
-from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -29,6 +27,7 @@ from src.ai_services.events import (
     WindowHealthEvent,
     WindowStartedEvent,
 )
+from src.ai_services.live_uplink import GatedPcmUplink
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
@@ -99,23 +98,12 @@ class OpenAILiveWindowSession:
         self._reader: asyncio.Task[None] | None = None
         self._writer: asyncio.Task[None] | None = None
         self._settlement: asyncio.Task[WindowCloseResult] | None = None
-        self._gate_lock = threading.Lock()
-        self._loop: asyncio.AbstractEventLoop | None = None
         try:
-            self._loop = asyncio.get_running_loop()
+            loop = asyncio.get_running_loop()
         except RuntimeError:
-            self._loop = None
-        self._audio: deque[bytes] = deque()
-        self._steady_audio_max = 64
-        preroll_ms = int(config.preroll_max_ms)
-        # Reserve enough opening burst headroom for the maximum supported 10 s
-        # pre-roll (250 x 40 ms chunks) on top of steady-state capacity, then
-        # tighten back to steady-state once the writer drains below 64.
-        self._burst_allowance = max(math.ceil(max(0, preroll_ms) / 40), 250)
-        self._audio_ready = asyncio.Event()
+            loop = None
+        self._uplink = GatedPcmUplink(loop, preroll_max_ms=config.preroll_max_ms)
         self._started = False
-        self._gate_open = False
-        self._quarantined = False
         self._server_reason: str | None = None
         self._seconds: float | None = None
         self._error: str | None = None
@@ -162,6 +150,7 @@ class OpenAILiveWindowSession:
                 ):
                     self.session_id = session_id
                     self._started = True
+                    self._uplink.mark_started()
                     self._started_at = time.monotonic()
                     if isinstance(getattr(session, "store", None), bool):
                         self._stored = session.store
@@ -190,114 +179,60 @@ class OpenAILiveWindowSession:
                 raise AIConnectionError("Live session.start rejected")
             self._unknown(kind)
 
-    def _wake_writer_locked(self) -> None:
-        loop = self._loop
-        if loop is None or loop.is_closed():
-            return
-        try:
-            if asyncio.get_running_loop() is loop:
-                self._audio_ready.set()
-                return
-        except RuntimeError:
-            pass
-        try:
-            loop.call_soon_threadsafe(self._audio_ready.set)
-        except RuntimeError:
-            pass
-
     def activate(self) -> None:
-        if self._settlement is not None:
+        self._uplink.bind_loop(asyncio.get_running_loop())
+        if not self._uplink.activate():
             return
-        self._loop = asyncio.get_running_loop()
-        with self._gate_lock:
-            self._gate_open = True
         self._reader = asyncio.create_task(self._read())
         self._writer = asyncio.create_task(self._write())
 
     def push(self, pcm: bytes) -> bool:
-        with self._gate_lock:
-            cap = self._steady_audio_max + self._burst_allowance
-            if (
-                not self._gate_open
-                or not self._started
-                or self._settlement is not None
-                or len(self._audio) >= cap
-            ):
-                return False
-            self._audio.append(pcm)
-            self._wake_writer_locked()
-            return True
+        return self._uplink.push(pcm)
 
     def gate_close_sync(self, *, quarantine: bool = False) -> None:
-        with self._gate_lock:
-            self._gate_open = False
-            self._quarantined |= quarantine
-            self._audio.clear()
-            handle = self._output_handle
-            self._output_handle = None
-            loop = self._loop
-            self._wake_writer_locked()
+        handle: PlaybackStreamHandle | None = None
+
+        def detach() -> None:
+            nonlocal handle
+            handle, self._output_handle = self._output_handle, None
+
+        self._uplink.close_sync(quarantine=quarantine, under_lock=detach)
         if handle is not None:
-            if loop is not None and not loop.is_closed():
-                try:
-                    if asyncio.get_running_loop() is loop:
-                        self._output.flush(handle)
-                        return
-                except RuntimeError:
-                    pass
-                try:
-                    loop.call_soon_threadsafe(self._output.flush, handle)
-                    return
-                except RuntimeError:
-                    return
-            self._output.flush(handle)
+            self._uplink.call_on_loop(self._output.flush, handle)
 
     async def _write(self) -> None:
         assert self._conn is not None
         try:
-            while True:
-                pcm: bytes | None = None
-                with self._gate_lock:
-                    if not self._gate_open:
+            while (pcm := await self._uplink.next_chunk()) is not None:
+                data = base64.b64encode(pcm).decode()
+                with self._uplink.lock:
+                    if not self._uplink.is_open or self._conn is None:
                         return
-                    if self._audio:
-                        pcm = self._audio.popleft()
-                        if self._burst_allowance and len(self._audio) <= self._steady_audio_max:
-                            self._burst_allowance = 0
-                    else:
-                        if self._burst_allowance:
-                            self._burst_allowance = 0
-                        self._audio_ready.clear()
-                if pcm is None:
-                    await self._audio_ready.wait()
-                    continue
-                if self._gate_open:
-                    await self._conn.session.input_audio.append(
-                        audio=base64.b64encode(pcm).decode()
+                    conn = self._conn
+                await conn.session.input_audio.append(audio=data)
+                if not self._first_audio_sent:
+                    self._first_audio_sent = True
+                    logger.debug(
+                        "OpenAI Live window=%s.%s first outbound audio chunk sent bytes=%d.",
+                        self.window_epoch,
+                        self.socket_epoch,
+                        len(pcm),
                     )
-                    if not self._first_audio_sent:
-                        self._first_audio_sent = True
-                        logger.debug(
-                            "OpenAI Live window=%s.%s first outbound audio chunk sent bytes=%d.",
-                            self.window_epoch,
-                            self.socket_epoch,
-                            len(pcm),
-                        )
         except Exception as exc:
             self._error = type(exc).__name__
             self._events(WindowHealthEvent(*self._epochs, "error", self._error))
             self._request_close("error")
 
     async def inject_context(self, text: str) -> None:
-        if self._gate_open and self._conn is not None:
+        if self._uplink.is_open and self._conn is not None:
             await self._conn.session.instructions.append(content=text, delegation_id=None)
 
     async def submit_tool_output(self, call_id: str, output: str) -> None:
-        if self._gate_open and self._conn is not None:
+        if self._uplink.is_open and self._conn is not None:
             await self._conn.response.item.create(
                 item={"type": "function_call_output", "call_id": call_id, "output": output}
             )
-            if self._gate_open:
+            if self._uplink.is_open:
                 await self._conn.response.create()
 
     async def _receive(self) -> Any:
@@ -346,9 +281,10 @@ class OpenAILiveWindowSession:
             self._events(WindowHealthEvent(*self._epochs, "error", self._error))
         finally:
             if self._settlement is None:
-                if self._output_handle is not None:
-                    self._output.end_stream(self._output_handle)
-                    self._output_handle = None
+                with self._uplink.lock:
+                    handle, self._output_handle = self._output_handle, None
+                if handle is not None:
+                    self._output.end_stream(handle)
                 reason: CloseReason = "disconnect"
                 if self._server_reason in ("expired", "content"):
                     reason = self._server_reason
@@ -384,8 +320,8 @@ class OpenAILiveWindowSession:
                         pcm = base64.b64decode(delta, validate=True)
                     except ValueError:
                         return self._unknown(kind)
-                    with self._gate_lock:
-                        if not self._gate_open:
+                    with self._uplink.lock:
+                        if not self._uplink.is_open:
                             return
                         if self._output_handle is None:
                             self._output_handle = self._output.begin(
@@ -455,7 +391,7 @@ class OpenAILiveWindowSession:
             target,
         )
         self._events(DelegationStartedEvent(*self._epochs, identifier, response, target, offset))
-        if target == "client" and not self._delegated and self._gate_open:
+        if target == "client" and not self._delegated and self._uplink.is_open:
             assert self._conn is not None
             await self._conn.session.commentary.append(
                 delegation_id=identifier,
@@ -527,15 +463,17 @@ class OpenAILiveWindowSession:
                 )
         return True
 
-    def _request_close(self, reason: CloseReason) -> asyncio.Task[WindowCloseResult]:
+    def _request_close(
+        self, reason: CloseReason, *, quarantine: bool = False
+    ) -> asyncio.Task[WindowCloseResult]:
+        self.gate_close_sync(quarantine=quarantine)
         if self._settlement is None:
-            self.gate_close_sync()
+            self._uplink.mark_settling()
             self._settlement = asyncio.create_task(self._settle(reason))
         return self._settlement
 
     async def close(self, reason: CloseReason, *, quarantine: bool = False) -> WindowCloseResult:
-        self._quarantined |= quarantine
-        return await asyncio.shield(self._request_close(reason))
+        return await asyncio.shield(self._request_close(reason, quarantine=quarantine))
 
     async def discard_transport(self) -> None:
         if self._conn is not None:
@@ -572,7 +510,7 @@ class OpenAILiveWindowSession:
             server_reason=self._server_reason,
             finalized=self._server_reason is not None,
             stored=self._started and self._stored,
-            quarantined=self._quarantined,
+            quarantined=self._uplink.quarantined,
             usage_seconds=self._seconds,
             error=self._error,
         )

@@ -788,9 +788,9 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
                 )
                 server.allow_started.set()
                 await _wait_until(
-                    lambda h=h: h.rt.state is S.ACTIVE
+                    lambda h=h, s=server, count=count: h.rt.state is S.ACTIVE
                     and h.rt.session is not None
-                    and not h.rt.session._audio
+                    and sum("audio" in frame for frame in s.frames) == count
                 )
                 live_marker = bytes([254]) * len(chunk(0))
                 assert h.pump.feed(live_marker)
