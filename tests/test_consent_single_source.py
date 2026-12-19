@@ -79,15 +79,15 @@ async def _disclosure_changing_set(session):
     session.ai_coordinator.provider_specs.update(
         {"openai-live": spec("openai-live", factory=lambda **_kw: live)}
     )
-    session._start_live_mode = AsyncMock(return_value=True)
+    session.live.start_live_mode = AsyncMock(return_value=True)
     session.ui_manager.detach_for_disclosure = MagicMock(return_value=(None, None))
     session.ui_manager.finish_disclosure_rebuild = AsyncMock(return_value=True)
-    epoch = session._consent_registry.disclosure_epoch
+    epoch = session.consent_registry.disclosure_epoch
     ctx = MagicMock()
     ctx.send = AsyncMock()
     await session.set_provider(ctx, "openai-live")
     assert session.ai_coordinator.active_ai_service_manager is live
-    assert session._consent_registry.disclosure_epoch == epoch + 1
+    assert session.consent_registry.disclosure_epoch == epoch + 1
 
 
 REVOKE_ENTRY_POINTS = [
@@ -106,7 +106,7 @@ REVOKE_ENTRY_POINTS = [
 @pytest.mark.parametrize("revoke", REVOKE_ENTRY_POINTS, ids=lambda f: f.__name__.strip("_"))
 async def test_every_public_revoke_entry_point_clears_the_single_ledger(revoke):
     session = await make_turn_session()
-    registry = session._consent_registry
+    registry = session.consent_registry
     token_1 = await session.bot_state.grant_consent(1)
     token_2 = await session.bot_state.grant_consent(2)
     assert {uid: g.token for uid, g in registry.snapshot.grants.items()} == {

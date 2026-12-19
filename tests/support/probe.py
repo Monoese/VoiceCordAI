@@ -12,13 +12,14 @@ from typing import Any
 
 from src.core.consent import ConsentRegistry
 from src.bot.session.conversation_memory import ConversationMemory
+from src.bot.session.context import GLOBAL_DETECTORS
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_window import LiveWindowRuntime
 from src.bot.state import BotState
 
 
 def consent(session: GuildSession) -> ConsentRegistry:
-    return session._consent_registry
+    return session.consent_registry
 
 
 def bot_state(session: GuildSession) -> BotState:
@@ -30,65 +31,65 @@ def action_lock(session: GuildSession) -> asyncio.Lock:
 
 
 def live_runtime(session: GuildSession) -> LiveWindowRuntime | None:
-    return session._live_runtime
+    return session.live.runtime
 
 
 def install_live_runtime(session: GuildSession, rt: Any) -> None:
-    session._live_runtime = rt
+    session.live.runtime = rt
 
 
 def sink(session: GuildSession) -> Any:
-    return session._audio_sink
+    return session.turns.audio_sink
 
 
 def install_sink(session: GuildSession, audio_sink: Any) -> None:
-    session._audio_sink = audio_sink
+    session.turns.audio_sink = audio_sink
 
 
 def resident_detectors(session: GuildSession) -> set[int]:
-    return session._resident_detectors
+    return session.budget.resident
 
 
 def turn_tasks(session: GuildSession) -> dict[int, tuple[Any, asyncio.Task]]:
-    return session._turn_tasks
+    return session.turns.tasks
 
 
 def uploading_sessions(session: GuildSession) -> set[int]:
-    return session._uploading_sessions
+    return session.turns.uploading
 
 
 def pending_tasks(session: GuildSession) -> set[asyncio.Task]:
     tasks: set[asyncio.Task] = {
-        *session._background_tasks,
-        *(task for _sub, task in session._turn_tasks.values()),
-        *session._control_tasks,
+        *session.task_registry.background,
+        *(task for _sub, task in session.turns.tasks.values()),
+        *session.task_registry.control,
     }
-    tasks.discard(session._recording_timer)  # type: ignore[arg-type]
+    tasks.discard(session.turns.recording_timer)  # type: ignore[arg-type]
     return {t for t in tasks if not t.done()}
 
 
 def conversation_memory(session: GuildSession) -> ConversationMemory:
-    return session._conversation_memory
+    return session.conversation_memory
 
 
 def audio_processor(session: GuildSession) -> Any:
-    return session._audio_processor
+    return session.turns.audio_processor
 
 
 def global_detectors() -> set[tuple[int, int]]:
-    return GuildSession._global_detectors
+    return GLOBAL_DETECTORS
 
 
 def live_pump(session: GuildSession) -> Any:
-    return session._live_pump
+    return session.live.pump
 
 
 def install_live_pump(session: GuildSession, pump: Any) -> None:
-    session._live_pump = pump
+    session.live.pump = pump
 
 
 def live_ingress(session: GuildSession) -> Any:
-    return session._live_ingress
+    return session.live.ingress
 
 
 def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
@@ -97,9 +98,9 @@ def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
     Kept inside ``probe.py`` so Phase 5's collaborator split only updates this
     module without touching ``tests/test_session_interleaving_fuzz.py``.
     """
-    from unittest.mock import MagicMock
+    from unittest.mock import AsyncMock
 
-    from src.bot.session import guild_session as gs_mod
+    from src.bot.session import guild_session as gs_mod, live_controller, turn_controller
     from src.bot.session.live_window import LiveWindowRuntime as RealLiveWindowRuntime
     from tests.support.live_harness import FakeOutput, FakePump
     from tests.support.sessions import PCM
@@ -169,10 +170,11 @@ def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
             kwargs.setdefault("tick_interval_s", None)
             super().__init__(*args, **kwargs)
 
-    monkeypatch.setattr(gs_mod, "ManualControlSink", _FastManualSink)
-    monkeypatch.setattr(gs_mod, "WakeWordPool", _FastWakeWordPool)
-    monkeypatch.setattr(gs_mod, "OwnerStreamPump", _FastOwnerPump)
-    monkeypatch.setattr(gs_mod, "LiveWindowRuntime", _DeterministicLiveRuntime)
+    monkeypatch.setattr(turn_controller, "ManualControlSink", _FastManualSink)
+    monkeypatch.setattr(live_controller, "WakeWordPool", _FastWakeWordPool)
+    monkeypatch.setattr(live_controller, "OwnerStreamPump", _FastOwnerPump)
+    monkeypatch.setattr(live_controller, "LiveWindowRuntime", _DeterministicLiveRuntime)
     monkeypatch.setattr(gs_mod, "create_output_port", lambda *_a, **_kw: FakeOutput())
-    _ = MagicMock  # keep import symmetry if extended
+    monkeypatch.setattr(live_controller, "create_output_port", lambda *_a, **_kw: FakeOutput())
+    monkeypatch.setattr(gs_mod.SessionNotices, "send_notice", AsyncMock())
 

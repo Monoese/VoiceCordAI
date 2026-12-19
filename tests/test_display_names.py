@@ -49,11 +49,11 @@ async def test_raw_names_are_escaped_in_cards_and_live_notices(raw, span, inline
         probe.install_live_runtime(session, runtime)
         await session.handle_pushtotalk_reaction(1, True, member)
         runtime.on_ptt_added.assert_called_once_with(1, user_name=raw)
-        await session._on_live_busy(BusyNotice(2, 1))
-        await session._on_live_health(LiveHealthNotice(1, "open_failed", "auth", user_id=1))
+        await session.live.on_busy(BusyNotice(2, 1))
+        await session.live.on_health(LiveHealthNotice(1, "open_failed", "auth", user_id=1))
         await session.wait_quiescent()
-        assert session.send_notice.await_count == 3
-        for call in session.send_notice.await_args_list:
+        assert session.notices.send_notice.await_count == 3
+        for call in session.notices.send_notice.await_args_list:
             assert inline in call.args[0]
             assert raw not in call.args[0]
     finally:

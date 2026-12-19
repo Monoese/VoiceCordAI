@@ -14,9 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
 GS = ROOT / "src/bot/session/guild_session.py"
 
-GS_MAX_LOC = 2125
-GS_MAX_METHODS = 80
-TESTS_PRIVATE_MAX = 807
+GS_MAX_LOC = 673
+GS_MAX_METHODS = 43
+TESTS_PRIVATE_MAX = 500
 SESSION_GETATTR_MAX = 35
 
 TEST_MODULE_IMPORT = re.compile(r"^tests(\.\w+)*\.test_\w+$")
@@ -601,7 +601,7 @@ def test_locked_methods_assert_lock():
         for line, name in _unasserted_locked_methods(path.read_text(encoding="utf-8"))
     ]
     assert not offenders, (
-        "Every *_locked method must start with `assert self._action_lock.locked(), ...`; "
+        "Every *_locked method must assert the session lock via self._action_lock or self._deps.lock. "
         "rename it if it is meant to run without the lock:\n" + "\n".join(offenders)
     )
 

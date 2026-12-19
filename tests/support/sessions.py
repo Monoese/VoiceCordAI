@@ -24,10 +24,10 @@ async def make_turn_session(manager=None):
     )
     session.voice_connection.stop_playback = MagicMock()
     session.ai_coordinator.active_ai_service_manager = manager or fake_turn_provider()
-    session._audio_processor.convert = AsyncMock(return_value=PCM)
-    session.send_notice = AsyncMock()
-    session._audio_sink = MagicMock()
-    session._audio_sink.stop_and_get_audio.return_value = PCM
+    session.turns.audio_processor.convert = AsyncMock(return_value=PCM)
+    session.send_notice = session.notices.send_notice = AsyncMock()
+    session.turns.audio_sink = MagicMock()
+    session.turns.audio_sink.stop_and_get_audio.return_value = PCM
     await session.bot_state.set_state(BotStateEnum.STANDBY)
     await session.bot_state.set_active_ai_provider_name("openai")
     return session

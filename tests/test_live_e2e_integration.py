@@ -98,26 +98,26 @@ async def test_live_e2e_ptt_audio_output_hangup_and_local_continuity(monkeypatch
             assert await session.initialize_session(ctx) is True
             assert session.ai_coordinator.is_live_mode is True
             assert isinstance(session.audio_playback_manager, OutputController)
-            assert session._live_runtime is not None
-            assert session._live_ingress is not None
+            assert session.live.runtime is not None
+            assert session.live.ingress is not None
             assert session.ui_manager.disclosure_version == "live.v1"
             assert "live.v1" in session.ui_manager.get_message_content()
 
             # 1. Start PTT Live window.
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(
-                lambda: session._live_runtime is not None
-                and session._live_runtime.state is LiveWindowState.ACTIVE
+                lambda: session.live.runtime is not None
+                and session.live.runtime.state is LiveWindowState.ACTIVE
             )
             await _wait_until(lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE)
 
             # 2. Feed Discord voice packets through VoiceIngress -> OwnerStreamPump -> OpenAILiveWindowSession.
             for idx in range(6):
                 pkt = _make_fake_packet(idx + 1, (idx + 1) * 960)
-                session._live_ingress.arrivals.record(
+                session.live.ingress.arrivals.record(
                     pkt.packet, member.id, time.monotonic()
                 )
-                session._live_ingress.write(member, pkt)
+                session.live.ingress.write(member, pkt)
             await _wait_until(
                 lambda: any(
                     f.get("type") == "session.input_audio.append"
@@ -152,7 +152,7 @@ async def test_live_e2e_ptt_audio_output_hangup_and_local_continuity(monkeypatch
             hangup_ctx = MagicMock()
             hangup_ctx.send = AsyncMock()
             await session.hangup_live_window(hangup_ctx)
-            assert session._live_runtime.state is LiveWindowState.STANDBY
+            assert session.live.runtime.state is LiveWindowState.STANDBY
             await _wait_until(lambda: session.bot_state.current_state is BotStateEnum.STANDBY)
             assert any(f.get("type") == "session.close" for f in server.frames)
             assert "ended" in hangup_ctx.send.call_args[0][0].lower()
@@ -163,8 +163,8 @@ async def test_live_e2e_ptt_audio_output_hangup_and_local_continuity(monkeypatch
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(lambda: len(server.connections) >= 2)
             await _wait_until(
-                lambda: session._live_runtime is not None
-                and session._live_runtime.state is LiveWindowState.ACTIVE
+                lambda: session.live.runtime is not None
+                and session.live.runtime.state is LiveWindowState.ACTIVE
             )
             start_frame = next(
                 f for f in server.frames[frame_offset:] if f.get("type") == "session.start"
@@ -226,8 +226,8 @@ async def test_live_e2e_consent_revoke_fences_and_wipes_memory(monkeypatch):
             assert await session.initialize_session(ctx) is True
             # Grant wake consent and trigger a wake-word Live window.
             await session.handle_consent_reaction(member.id, True)
-            grant = session._consent_registry.snapshot.grants[member.id]
-            session._on_live_wake_detected(
+            grant = session.consent_registry.snapshot.grants[member.id]
+            session.live.on_wake_detected(
                 member.id,
                 grant.token,
                 grant.disclosure_epoch,
@@ -235,8 +235,8 @@ async def test_live_e2e_consent_revoke_fences_and_wipes_memory(monkeypatch):
                 0,
             )
             await _wait_until(
-                lambda: session._live_runtime is not None
-                and session._live_runtime.state is LiveWindowState.ACTIVE
+                lambda: session.live.runtime is not None
+                and session.live.runtime.state is LiveWindowState.ACTIVE
             )
             await server.send(
                 {"type": "session.input_transcript.delta", "delta": "Secret message"}
@@ -245,16 +245,16 @@ async def test_live_e2e_consent_revoke_fences_and_wipes_memory(monkeypatch):
 
             # Revoke 👂: must synchronously fence, close window with quarantine, and wipe memory!
             await session.handle_consent_reaction(member.id, False)
-            await session._live_runtime.wait_idle()
-            assert session._live_runtime.state is LiveWindowState.STANDBY
-            assert session._live_runtime.last_result is not None
-            assert session._live_runtime.last_result.quarantined is True
+            await session.live.runtime.wait_idle()
+            assert session.live.runtime.state is LiveWindowState.STANDBY
+            assert session.live.runtime.last_result is not None
+            assert session.live.runtime.last_result.quarantined is True
 
             # Re-grant and open again: MUST NOT carry "Secret message" into the new window!
             frame_offset = len(server.frames)
             await session.handle_consent_reaction(member.id, True)
-            grant2 = session._consent_registry.snapshot.grants[member.id]
-            session._on_live_wake_detected(
+            grant2 = session.consent_registry.snapshot.grants[member.id]
+            session.live.on_wake_detected(
                 member.id,
                 grant2.token,
                 grant2.disclosure_epoch,
@@ -340,7 +340,7 @@ async def test_turn_to_live_switch_rebuilds_status_message_and_revokes_prior_con
             first_msg.delete.assert_awaited_once()
             # Prior Turn consent must NOT silently carry over to Live mode!
             assert session.bot_state.get_consented_user_ids() == set()
-            assert session._consent_registry.snapshot.grants == {}
+            assert session.consent_registry.snapshot.grants == {}
         finally:
             await session.cleanup()
 
@@ -415,20 +415,20 @@ async def test_b1_turn_to_live_and_back_stops_existing_voice_reader(monkeypatch)
         try:
             assert await session.initialize_session(ctx) is True
             assert vc.is_listening() is True
-            assert session._audio_sink is not None
+            assert session.turns.audio_sink is not None
 
             # Turn -> Live: must stop old reader before attaching VoiceIngress.
             await session.set_provider(ctx, "openai-live")
-            assert session._live_runtime is not None
-            assert session._live_ingress is not None
+            assert session.live.runtime is not None
+            assert session.live.ingress is not None
             assert session.reader_ok is True
             assert vc.is_listening() is True
             assert session.bot_state.current_state is BotStateEnum.STANDBY
 
             # Live -> Turn: must stop VoiceIngress reader before attaching ManualControlSink.
             await session.set_provider(ctx, "openai")
-            assert session._live_runtime is None
-            assert session._audio_sink is not None
+            assert session.live.runtime is None
+            assert session.turns.audio_sink is not None
             assert session.reader_ok is True
             assert vc.is_listening() is True
             assert session.bot_state.current_state is BotStateEnum.STANDBY
@@ -482,8 +482,8 @@ async def test_b2_voice_reconnect_a_none_a_restores_live_capture_and_memory(monk
             assert await session.initialize_session(ctx) is True
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(
-                lambda: session._live_runtime is not None
-                and session._live_runtime.state is LiveWindowState.ACTIVE
+                lambda: session.live.runtime is not None
+                and session.live.runtime.state is LiveWindowState.ACTIVE
             )
             await server.send(
                 {"type": "session.input_transcript.delta", "delta": "Before drop"}
@@ -493,13 +493,13 @@ async def test_b2_voice_reconnect_a_none_a_restores_live_capture_and_memory(monk
             # A -> None (reader_ok stays True as in a transient voice-gateway drop)
             ended = await session.handle_voice_connection_update(voice_channel.id, None)
             assert ended is False
-            await session._live_runtime.wait_idle()
-            assert session._live_runtime.has_capture is False
+            await session.live.runtime.wait_idle()
+            assert session.live.runtime.has_capture is False
 
             # None -> A (back to origin channel): capture MUST be re-attached!
             ended = await session.handle_voice_connection_update(None, voice_channel.id)
             assert ended is False
-            assert session._live_runtime.has_capture is True
+            assert session.live.runtime.has_capture is True
 
             # Release stale PTT and open again: must succeed and carry "Before drop"!
             frame_offset = len(server.frames)
@@ -507,8 +507,8 @@ async def test_b2_voice_reconnect_a_none_a_restores_live_capture_and_memory(monk
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(lambda: len(server.connections) >= 2)
             await _wait_until(
-                lambda: session._live_runtime is not None
-                and session._live_runtime.state is LiveWindowState.ACTIVE
+                lambda: session.live.runtime is not None
+                and session.live.runtime.state is LiveWindowState.ACTIVE
             )
             start_frame = next(
                 f for f in server.frames[frame_offset:] if f.get("type") == "session.start"
@@ -581,11 +581,11 @@ async def test_b3_consent_reaction_during_disclosure_switch_gap_rejected(monkeyp
             assert session.ui_manager.get_message_id() != old_msg_id
             # Even if a reaction callback arrives in the gap, it must be rejected.
             await session.handle_consent_reaction(member.id, True)
-            assert session._consent_registry.snapshot.grants == {}
+            assert session.consent_registry.snapshot.grants == {}
             assert session.bot_state.get_consented_user_ids() == set()
             release_gap.set()
             await switch_task
-            assert session._consent_registry.snapshot.grants == {}
+            assert session.consent_registry.snapshot.grants == {}
         finally:
             await session.cleanup()
 
@@ -632,13 +632,13 @@ async def test_b4_and_nb1_handoff_state_sync_and_duplicate_ptt_add(monkeypatch):
             # Open via PTT, then replay duplicate PTT add: must stay ACTIVE!
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(
-                lambda: session._live_runtime is not None
-                and session._live_runtime.state is LiveWindowState.ACTIVE
+                lambda: session.live.runtime is not None
+                and session.live.runtime.state is LiveWindowState.ACTIVE
             )
             await _wait_until(lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE)
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await asyncio.sleep(0.05)
-            assert session._live_runtime.state is LiveWindowState.ACTIVE
+            assert session.live.runtime.state is LiveWindowState.ACTIVE
             assert session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
 
             # Verify LIVE_CLOSING -> LIVE_OPENING -> LIVE_ACTIVE (soft handoff) updates BotState cleanly!
@@ -887,10 +887,10 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
             assert await session.initialize_session(ctx) is True
             assert session.ai_coordinator.is_live_mode is True
             assert isinstance(session.audio_playback_manager, OutputController)
-            assert session._live_runtime is not None
-            assert session._live_ingress is not None
-            assert session._live_pump is not None
-            assert session._live_pump._target.sample_rate == 16000
+            assert session.live.runtime is not None
+            assert session.live.ingress is not None
+            assert session.live.pump is not None
+            assert session.live.pump._target.sample_rate == 16000
             assert session.ui_manager.disclosure_version == "live.v1"
             msg_text = session.ui_manager.get_message_content()
             assert "live.v1" in msg_text
@@ -899,8 +899,8 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
             # 1. Start PTT Live window -> HTTP POST /v1beta/interactions + WS connect.
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(
-                lambda: session._live_runtime is not None
-                and session._live_runtime.state is LiveWindowState.ACTIVE
+                lambda: session.live.runtime is not None
+                and session.live.runtime.state is LiveWindowState.ACTIVE
             )
             await _wait_until(
                 lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
@@ -913,10 +913,10 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
             # 2. Feed 48 kHz Discord voice packets -> OwnerStreamPump resamples to 16 kHz mono PCM -> input.audio.append.
             for idx in range(6):
                 pkt = _make_fake_packet(idx + 1, (idx + 1) * 960)
-                session._live_ingress.arrivals.record(
+                session.live.ingress.arrivals.record(
                     pkt.packet, member.id, time.monotonic()
                 )
-                session._live_ingress.write(member, pkt)
+                session.live.ingress.write(member, pkt)
             audio_frame = await server.wait_for("input.audio.append")
             sent_pcm = base64.b64decode(audio_frame["data"])
             # 40 ms @ 16 kHz mono s16le = 1280 bytes (or multiples of 20 ms = 640 bytes)
@@ -981,7 +981,7 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
             # 4. Owner VAD updates policy activity but must NOT arm local ducking (Gemini uses server_event interruption).
             from src.audio.contracts import CaptureIdentity, OwnerVadChanged
 
-            ctx_live = session._live_runtime._ctx
+            ctx_live = session.live.runtime._ctx
             assert ctx_live is not None
             vad_identity = CaptureIdentity(
                 guild_session_id=ctx_live.capture.guild_session_id,
@@ -994,11 +994,11 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
                 captured_at=time.monotonic(),
                 seq=1,
             )
-            session._live_runtime._on_owner_vad(
+            session.live.runtime._on_owner_vad(
                 ctx_live.capture,
                 OwnerVadChanged(vad_identity, True, time.monotonic()),
             )
-            assert session._live_runtime.policy.owner_speaking is True
+            assert session.live.runtime.policy.owner_speaking is True
             assert session.audio_playback_manager._ducked is False
             assert session.audio_playback_manager._owner_speaking is False
 
@@ -1012,7 +1012,7 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
             hangup_ctx = MagicMock()
             hangup_ctx.send = AsyncMock()
             await session.hangup_live_window(hangup_ctx)
-            assert session._live_runtime.state is LiveWindowState.STANDBY
+            assert session.live.runtime.state is LiveWindowState.STANDBY
             await _wait_until(
                 lambda: session.bot_state.current_state is BotStateEnum.STANDBY
             )
@@ -1023,8 +1023,8 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(lambda: len(server.creates) >= 2)
             await _wait_until(
-                lambda: session._live_runtime is not None
-                and session._live_runtime.state is LiveWindowState.ACTIVE
+                lambda: session.live.runtime is not None
+                and session.live.runtime.state is LiveWindowState.ACTIVE
             )
             injected_input = server.creates[1].get("input", [])
             assert len(injected_input) == 2
@@ -1095,37 +1095,37 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
 
         try:
             assert await session.initialize_session(ctx) is True
-            assert session._live_pump is not None
-            assert session._live_pump._target.sample_rate == 24000
+            assert session.live.pump is not None
+            assert session.live.pump._target.sample_rate == 24000
             assert "OpenAI" in session.ui_manager.get_message_content()
             msg1 = session.ui_manager.standby_message
             assert msg1 is not None
-            epoch1 = session._consent_registry.disclosure_epoch
+            epoch1 = session.consent_registry.disclosure_epoch
 
             # Seed local memory via PTT on openai-live, then hangup and release PTT (zero active grants/permits!).
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(
-                lambda: session._live_runtime is not None
-                and session._live_runtime.state is LiveWindowState.ACTIVE
+                lambda: session.live.runtime is not None
+                and session.live.runtime.state is LiveWindowState.ACTIVE
             )
             await openai_server.send(
                 {"type": "session.input_transcript.delta", "delta": "OpenAI private note"}
             )
-            key = session._conversation_memory.key_for(
+            key = session.conversation_memory.key_for(
                 guild.id, user_id=member.id, channel_id=voice_channel.id
             )
-            await _wait_until(lambda: key in session._conversation_memory)
+            await _wait_until(lambda: key in session.conversation_memory)
             await session.hangup_live_window(ctx)
             await session.handle_pushtotalk_reaction(member.id, False, member)
-            assert session._consent_registry.snapshot.grants == {}
-            assert session._consent_registry.snapshot.permits == {}
+            assert session.consent_registry.snapshot.grants == {}
+            assert session.consent_registry.snapshot.permits == {}
 
             # Switch openai-live -> gemini-live!
             await session.set_provider(ctx, "gemini-live")
-            assert session._consent_registry.disclosure_epoch == epoch1 + 1
-            assert key not in session._conversation_memory
-            assert session._live_pump is not None
-            assert session._live_pump._target.sample_rate == 16000
+            assert session.consent_registry.disclosure_epoch == epoch1 + 1
+            assert key not in session.conversation_memory
+            assert session.live.pump is not None
+            assert session.live.pump._target.sample_rate == 16000
             msg1.delete.assert_awaited_once()
             msg2 = session.ui_manager.standby_message
             assert msg2 is not None and msg2.id != msg1.id
@@ -1134,8 +1134,8 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
             # Opening PTT on gemini-live must NOT leak OpenAI's private note.
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(
-                lambda: session._live_runtime is not None
-                and session._live_runtime.state is LiveWindowState.ACTIVE
+                lambda: session.live.runtime is not None
+                and session.live.runtime.state is LiveWindowState.ACTIVE
             )
             assert "input" not in gemini_server.creates[0]
             await session.hangup_live_window(ctx)
@@ -1143,12 +1143,12 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
 
             # Grant wake consent under gemini-live, then switch back to openai-live -> consent revoked & pump back to 24 kHz.
             await session.handle_consent_reaction(member.id, True)
-            assert member.id in session._consent_registry.snapshot.grants
+            assert member.id in session.consent_registry.snapshot.grants
             await session.set_provider(ctx, "openai-live")
-            assert session._consent_registry.snapshot.grants == {}
+            assert session.consent_registry.snapshot.grants == {}
             assert session.bot_state.get_consented_user_ids() == set()
-            assert session._live_pump is not None
-            assert session._live_pump._target.sample_rate == 24000
+            assert session.live.pump is not None
+            assert session.live.pump._target.sample_rate == 24000
             assert "OpenAI" in session.ui_manager.get_message_content()
         finally:
             await session.cleanup()
@@ -1222,17 +1222,17 @@ async def test_degraded_live_vendor_switch_still_revokes_consent_and_advances_ep
         try:
             assert await session.initialize_session(ctx) is True
             await session.handle_consent_reaction(member.id, True)
-            assert member.id in session._consent_registry.snapshot.grants
-            epoch_before = session._consent_registry.disclosure_epoch
+            assert member.id in session.consent_registry.snapshot.grants
+            epoch_before = session.consent_registry.disclosure_epoch
 
             # Simulate degraded Live state where capture failed and _live_runtime was torn down.
-            await session._teardown_live_mode()
-            assert session._live_runtime is None
+            await session.live.teardown_live_mode()
+            assert session.live.runtime is None
             assert session.ai_coordinator.is_live_mode is True
 
             await session.set_provider(ctx, "gemini-live")
-            assert session._consent_registry.disclosure_epoch == epoch_before + 1
-            assert session._consent_registry.snapshot.grants == {}
+            assert session.consent_registry.disclosure_epoch == epoch_before + 1
+            assert session.consent_registry.snapshot.grants == {}
             assert session.bot_state.get_consented_user_ids() == set()
             assert "Google Gemini" in session.ui_manager.get_message_content()
         finally:

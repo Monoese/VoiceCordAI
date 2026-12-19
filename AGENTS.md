@@ -25,14 +25,24 @@ VoiceCordAI is a Python 3.13 (`>=3.13,<3.14`) Discord voice bot managed by `uv` 
   - `cogs/voice_cog.py` — Prefix commands (`commands.command`: `/connect`, `/disconnect`, `/set`, `/hangup` with the default prefix) and voice-state/gateway listeners.
   - `state.py` — Per-guild `BotState` and recording snapshot; its consent methods are a view over the session's `ConsentRegistry` (re-exports the `src.core.recording` types).
   - `state_validator.py` — `StateTransitionValidator`, the single source of truth for allowed state transitions.
-  - `session/guild_session.py` — Session coordinator gluing Discord voice, UI card, consent, Turn sink, and Live runtime.
+  - `session/guild_session.py` — Per-guild facade for lifecycle, event routing, reader supervision and synchronous consent fences.
+  - `session/context.py` — Frozen `SessionDeps`, shared `SessionFlags`, owned tasks in `TaskRegistry` and per-guild and global wake-word limits in `DetectorBudget`.
+  - `session/turn_controller.py` — `TurnController` owns the Turn sink, detectors, recording end, frozen `TurnSubmission`, uploads and reply tracking.
+  - `session/live_controller.py` — `LiveModeController` owns Live capture, detectors, PCM output setup, window callbacks and hangup.
+  - `session/provider_switcher.py` — `ProviderSwitcher` initializes capture and serializes two-phase provider changes, disclosure resets and capture handoff.
+  - `session/notices.py` — `SessionNotices` handles permission checks, display escaping, scheduling and throttling.
   - `session/live_window.py` — Pure `LiveWindowPolicy` state machine + async `LiveWindowRuntime` (single-owner calls, soft handoff, timers, sync consent fence).
   - `session/conversation_memory.py` — Bounded, consent-fenced continuity memory (`ConversationMemory`).
   - `session/session_ui_manager.py` — Status card rendering and Discord reaction setup.
   - `session/interaction_handler.py` — Raw-gateway reaction routing (consent, PTT) into `GuildSession`.
   - `session/ai_service_coordinator.py` — Active provider lifecycle, health, and `/set` candidate staging.
   - `session/voice_connection_manager.py` — Discord voice connection, `libopus` loading, DAVE patch wiring.
-- `src/ai_services/` — `registry.py` (`ProviderSpec` per provider plus `PROVIDERS`: labels, key/model env names, factory, settings builder, validation, `min_turn_ms`, catalog endpoint, retention copy; the single source of provider identity, and `src/config/` must never import it), `interface.py` (`IRealtimeAIServiceManager` ABC), `events.py` (Live data models, capabilities, epoch-tagged events), `base_manager.py` / `base_connection.py` (Turn manager and connection bases), `model_catalog.py` (best-effort startup catalog advisory, **on by default** via `CHECK_LATEST_MODELS=1`; one outbound `/models` call per catalog endpoint with a usable key; uses `httpx2`), and `providers/<name>/` (each `config.py` holds a frozen settings dataclass, e.g. `OpenAILiveSettings`, whose `from_config()` reads `Config` when a manager is created; there are no import-time config snapshots).
+- `src/ai_services/`
+  - `registry.py` — `PROVIDERS` and `ProviderSpec` define provider identity, labels, key/model env names, factories, settings builders, validation, `min_turn_ms`, catalog endpoints and retention copy. Never import the registry from `src/config/`.
+  - `interface.py`, `events.py`, `base_manager.py`, `base_connection.py` — Manager interfaces, Live capabilities and epoch-tagged events, and Turn base classes.
+  - `live_uplink.py` — Shared `GatedPcmUplink` for Live provider audio.
+  - `model_catalog.py` — Best-effort startup advisory enabled by default with `CHECK_LATEST_MODELS=1`. Uses `httpx2` for one `/models` call per catalog endpoint with a usable key.
+  - `providers/<name>/config.py` — Frozen settings such as `OpenAILiveSettings` read `Config` via `from_config()` at manager creation. Avoid import-time snapshots.
 - `src/audio/` — Decoupled audio pipelines:
   - `contracts.py` — Zero-dependency shared audio contracts.
   - `dave_adapter.py` — Isolation seam over `discord-ext-voice-recv` + `davey` DAVE E2EE decryption.
@@ -48,21 +58,21 @@ VoiceCordAI is a Python 3.13 (`>=3.13,<3.14`) Discord voice bot managed by `uv` 
 1. **Consent & Privacy Fence**: Unconsented audio must never leave the process. Consent revocation must synchronously fence capture (`gate_close_sync`) and wipe tainted continuity memory before any `await`.
 2. **Never Log Secrets or Exception Text**: Never log API keys, tokens, DAVE `secret_key`, or provider `error.message`. In `src/bot/**` and `src/ai_services/**`, unexpected exceptions are logged only via `src.utils.safe_log.log_unexpected(logger, msg, *args, exc=exc)`, which records the type name plus a ref id and attaches tracebacks only when `LOG_PROVIDER_CONTENT=1`. Never `repr(exc)`, `str(exc)`, f-string/`%` of an exception, `logger.exception`, or `exc_info=`. Enforced by the privacy AST gate in `tests/architecture/test_structure.py` and the runtime `MARKER` tests in `tests/test_privacy_logging.py`.
 3. **Never Block the Audio Receive Thread or Event Loop**: `VoiceIngress.write()` and `PcmOutputSource.read()` must stay lock-light and O(1) without I/O, resampling, or model loading. Never load ONNX wake-word models on the event loop.
-4. **Lock & Background-Task Discipline**: Keep network I/O outside `GuildSession._action_lock`. `GuildSession.wait_quiescent()` excludes the recording timer and turn-phase watcher; do not register other pollers in `_background_tasks`.
+4. **Lock & Background-Task Discipline** — Keep network I/O outside `GuildSession._action_lock`. `GuildSession.wait_quiescent()` drains tasks and Live callbacks to a fixpoint, excluding the recording timer and turn-phase watcher. Keep other pollers out of `TaskRegistry.background`.
 5. **Pinned Voice & Wake-Word Dependencies**: `discord.py==2.7.1`, `discord-ext-voice-recv==0.5.2a179`, `davey==0.1.7`, `PyNaCl==1.5.0`, and `openwakeword==0.4.0` are intentionally pinned for Python 3.13 + DAVE + Linux ONNX compatibility. Do not casually bump them without verifying DAVE and Linux CI.
 6. **Offline-Only Automated Tests**: Tests must never make real network calls to Discord, OpenAI, or Google. Use loopback fakes (`tests/ai_services/fake_live_server.py`, `fake_gemini_live_server.py`) and stub env vars. `tests/conftest.py` sets `PYTHON_DOTENV_DISABLED=1` and a dummy `DISCORD_TOKEN` before `src.config` is imported, and restores `Config` after every test; still `monkeypatch` `Config` rather than assigning to it. `ResourceWarning` and unraisable-exception warnings are errors.
 
 ## Agent Drift Guards
 
-1. Don't grow `GuildSession`; put new behaviour in a cohesive collaborator under `src/bot/session/`.
-2. `*_locked` means the caller holds `GuildSession._action_lock`. Never call one without it; each one starts with `assert self._action_lock.locked(), ...` (AST-gated). Rename a method that must run off-lock instead.
+1. New session behaviour goes into the matching collaborator (`TurnController`, `LiveModeController`, `ProviderSwitcher`, `SessionNotices`). `GuildSession` only routes, owns `_action_lock` and fans out consent fences. Size is ratcheted.
+2. `*_locked` means the caller holds `GuildSession._action_lock`. Start each method with `assert self._action_lock.locked(), ...` on the facade or `assert self._deps.lock.locked(), ...` on collaborators. Both refer to the same lock. Rename methods that must run off-lock.
 3. No `getattr(obj, "method", None)` probes on types defined in `src/`; declare the method on the Protocol/ABC.
 4. Never branch on provider-name strings outside `src/ai_services/` and `src/config/`; read `ProviderSpec` fields via `AIServiceCoordinator.active_spec` / `provider_specs` (AST-gated in `tests/architecture/test_structure.py`).
 5. In `src/bot/**` and `src/ai_services/**`, log unexpected exceptions with `log_unexpected(..., exc=exc)` (type name + ref id), never exception text, `repr(exc)`, `logger.exception` or `exc_info=` (invariant 2; AST-gated).
 6. Read environment variables only in `src/config/` (enforced by Ruff `TID251`).
 7. Legacy Turn audio stack (`sinks.py`, `playback.py`, `processing.py`) is maintenance-only: bug fixes, no features.
-8. Tests: shared helpers live in `tests/support/`; never import from another `test_*.py`; name files by behaviour (no `test_phaseN_*` / `test_waveN_*`). Only `tests/support/probe.py` may reach into `GuildSession` internals for the invariant kill tests and interleaving fuzz (`tests/test_session_invariants.py`, `tests/audio/test_ingress_owner_consent.py`, `tests/test_session_interleaving_fuzz.py`); settle a session with `await session.wait_quiescent()`.
-9. Layers (low -> high): `src.exceptions`/`src.config`/`src.utils`/`src.core` -> `src.audio` -> `src.ai_services` -> `src.bot`; import only from your own layer or below (AST-gated `test_layering`, no allowlist). Move shared types down into `src/core/`.
+8. Put test builders and shared helpers in `tests/support/`. Never import from another `test_*.py`. Name files by behaviour (no `test_phaseN_*` / `test_waveN_*`). Prefer public collaborator attributes such as `session.turns.audio_sink` and `session.live.runtime`. Settle work with `await session.wait_quiescent()`. Only `tests/support/probe.py` may access session internals for `tests/test_session_invariants.py`, `tests/audio/test_ingress_owner_consent.py` and `tests/test_session_interleaving_fuzz.py`.
+9. Import only from your own layer or below. The order is `exceptions/core/config/utils → audio → ai_services → bot`. Move shared domain types into `src/core/`. The layering check in `tests/architecture/` has no allowlist.
 10. `tests/architecture/test_structure.py` holds ratchets (`GuildSession` size/method count, tests private-access count, cross-test imports, phase-named files). Lower a ratchet constant when you shrink the metric; never raise one to make a change pass.
 
 ## Protected (load-bearing) code: do not "simplify"
@@ -77,9 +87,12 @@ providers report `type(exc).__name__` · `dave_adapter.py` seam · loopback fake
 # Lint (matches GitHub Actions CI; includes SLF001 private access in src/, TID251 env reads, G004 f-string logging, UP)
 uv run --no-sync ruff check --no-cache .
 
-# Full offline test suite (same env as CI; conftest also disables .env)
-PYTHON_DOTENV_DISABLED=1 PYTHONDONTWRITEBYTECODE=1 DISCORD_TOKEN=test OPENAI_API_KEY=test GEMINI_API_KEY=test \
-  uv run --no-sync pytest -p no:cacheprovider -q
+# CI also checks types, runs the full offline suite and imports main.
+uv run --no-sync pyright
+uv lock --check
+
+# tests/conftest.py disables .env and supplies a dummy Discord token.
+uv run --no-sync pytest -p no:cacheprovider -q
 
 # Deep session fuzz (default 8 seeds)
 VCAI_FUZZ_SEEDS=2000 uv run --no-sync pytest -p no:cacheprovider -q tests/test_session_interleaving_fuzz.py
@@ -90,5 +103,5 @@ PYTHON_DOTENV_DISABLED=1 PYTHONDONTWRITEBYTECODE=1 DISCORD_TOKEN=test uv run --n
 
 ## Git & CI Workflow
 
-- Develop and verify on `dev` first; merge to `main` only after `ruff`, full `pytest`, and GitHub Actions (`ci.yml`: `test` + `docker`) are green.
+- Develop and verify on `dev` first. Merge to `main` only after `ruff`, `pyright`, full `pytest` and both GitHub Actions jobs (`test` and `docker`) are green.
 - Keep `git status` clean and never commit `.env`, logs, or scratch files.

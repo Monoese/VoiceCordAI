@@ -43,7 +43,7 @@ async def test_aborted_turn_never_strands_sending_phase(stage):
             await gate.wait()
         return PCM
 
-    session._audio_processor.convert = convert
+    session.turns.audio_processor.convert = convert
     await _start_wake_turn(session)
     assert session.ui_manager.turn_phase == "sending"
     if stage == "before_convert":
@@ -55,8 +55,8 @@ async def test_aborted_turn_never_strands_sending_phase(stage):
     await drain_turns(session)
 
     assert session.ui_manager.turn_phase is None
-    assert session._turn_phase_sid is None
-    assert session._turn_phase_task is None
+    assert session.turns.turn_phase_sid is None
+    assert session.turns.turn_phase_task is None
     mgr.send_audio_turn.assert_not_awaited()
     await session.cleanup()
 
@@ -75,9 +75,9 @@ async def test_superseded_turn_does_not_clear_newer_turn_phase():
         await (gate_a if calls == 1 else gate_b).wait()
         return PCM
 
-    session._audio_processor.convert = convert
+    session.turns.audio_processor.convert = convert
     sid_a = await _start_wake_turn(session)
-    task_a = session._turn_tasks[sid_a][1]
+    task_a = session.turns.tasks[sid_a][1]
     await asyncio.sleep(0)  # A parks in convert()
     assert calls == 1
 
@@ -89,12 +89,12 @@ async def test_superseded_turn_does_not_clear_newer_turn_phase():
     assert task_a.cancelled()
 
     # A's unwind must not clobber B's phase.
-    assert session._turn_phase_sid == sid_b
+    assert session.turns.turn_phase_sid == sid_b
     assert session.ui_manager.turn_phase == "sending"
 
     gate_b.set()
     await drain_turns(session)
     mgr.send_audio_turn.assert_awaited_once()
-    assert session._turn_phase_sid == sid_b
+    assert session.turns.turn_phase_sid == sid_b
     assert session.ui_manager.turn_phase == "thinking"
     await session.cleanup()

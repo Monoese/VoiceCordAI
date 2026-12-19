@@ -33,8 +33,8 @@ async def test_waits_for_pending_notice():
         await gate.wait()
         delivered.append(text)
 
-    session.send_notice = slow_notice
-    session._spawn_notice("hello")
+    session.notices.send_notice = slow_notice
+    session.notices.spawn_notice("hello")
     waiter = asyncio.create_task(session.wait_quiescent())
     await asyncio.sleep(0.02)
     assert not waiter.done()
@@ -78,7 +78,7 @@ async def test_returns_after_cleanup_with_recording_in_flight(monkeypatch):
     monkeypatch.setattr(Config, "MAX_RECORDING_SECONDS", 60.0)
     session = await make_turn_session()
     await session.handle_pushtotalk_reaction(1, True)
-    session._spawn_notice("pending")
+    session.notices.spawn_notice("pending")
 
     await session.cleanup()
 

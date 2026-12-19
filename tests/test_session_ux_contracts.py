@@ -40,19 +40,19 @@ async def test_empty_ptt_release_posts_throttled_notice():
     """#16: empty Turn PTT posts throttled notice once per 30 s; empty wake-word stays silent."""
     mgr = provider()
     session = await live(mgr)
-    session._audio_sink.stop_and_get_audio = MagicMock(return_value=b"")
+    session.turns.audio_sink.stop_and_get_audio = MagicMock(return_value=b"")
 
     await session.handle_pushtotalk_reaction(1, True)
     await session.handle_pushtotalk_reaction(1, False)
     await flush_background(session)
-    assert session.send_notice.await_count == 1
-    assert "didn't receive any audio" in session.send_notice.call_args[0][0]
+    assert session.notices.send_notice.await_count == 1
+    assert "didn't receive any audio" in session.notices.send_notice.call_args[0][0]
 
     # Second empty PTT within 30 s is throttled.
     await session.handle_pushtotalk_reaction(1, True)
     await session.handle_pushtotalk_reaction(1, False)
     await flush_background(session)
-    assert session.send_notice.await_count == 1
+    assert session.notices.send_notice.await_count == 1
 
     # Wake-word empty recording stays quiet.
     token = await session.bot_state.grant_consent(2)
@@ -60,7 +60,7 @@ async def test_empty_ptt_release_posts_throttled_notice():
     sid = session.bot_state.current_session_id
     await session.on_vad_speech_end(sid, speech_detected=True)
     await flush_background(session)
-    assert session.send_notice.await_count == 1
+    assert session.notices.send_notice.await_count == 1
     await session.cleanup()
 
 
@@ -70,21 +70,21 @@ async def test_recording_limit_autosend_posts_notice(monkeypatch):
     monkeypatch.setattr(Config, "MAX_RECORDING_SECONDS", 0.02)
     mgr = provider()
     session = await live(mgr)
-    session._audio_processor.convert = AsyncMock(return_value=bytes(9600))
+    session.turns.audio_processor.convert = AsyncMock(return_value=bytes(9600))
 
     await session.handle_pushtotalk_reaction(1, True)
     await asyncio.sleep(0.06)
     await drain(session)
     assert any(
         "limit and was sent" in call.args[0]
-        for call in session.send_notice.await_args_list
+        for call in session.notices.send_notice.await_args_list
     )
     await session.cleanup()
 
 
 @pytest.mark.asyncio
 async def test_turn_phase_overlay_sending_thinking_then_cleared(monkeypatch):
-    """#18: Turn-phase overlay shows sending -> thinking -> cleared on playback, and watcher stays off _background_tasks."""
+    """#18: Turn-phase overlay shows sending -> thinking -> cleared on playback, and watcher stays out of the background task registry."""
     monkeypatch.setattr(Config, "TURN_REPLY_WAIT_S", 5.0)
     send_gate = asyncio.Event()
     send_started = asyncio.Event()
@@ -97,7 +97,7 @@ async def test_turn_phase_overlay_sending_thinking_then_cleared(monkeypatch):
 
     mgr.send_audio_turn = AsyncMock(side_effect=slow_send)
     session = await live(mgr)
-    session._audio_processor.convert = AsyncMock(return_value=bytes(9600))
+    session.turns.audio_processor.convert = AsyncMock(return_value=bytes(9600))
     session.voice_connection.is_playing = MagicMock(return_value=False)
 
     await session.handle_pushtotalk_reaction(1, True)
@@ -110,8 +110,8 @@ async def test_turn_phase_overlay_sending_thinking_then_cleared(monkeypatch):
     await drain(session)
     assert session.ui_manager.turn_phase == "thinking"
     assert "Thinking" in session.ui_manager.get_message_content()
-    assert session._turn_phase_task is not None
-    assert session._turn_phase_task not in session._background_tasks
+    assert session.turns.turn_phase_task is not None
+    assert session.turns.turn_phase_task not in session.task_registry.background
 
     # Playback starting clears the thinking overlay automatically.
     session.voice_connection.is_playing = MagicMock(return_value=True)
@@ -122,20 +122,20 @@ async def test_turn_phase_overlay_sending_thinking_then_cleared(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_turn_error_callback_notifies_with_safe_code_only():
-    """#19: _on_turn_error formats friendly codes, sanitizes unsafe strings, and throttles."""
+    """#19: on_turn_error formats friendly codes, sanitizes unsafe strings, and throttles."""
     mgr = provider()
     session = await live(mgr)
 
     session.ai_coordinator.on_turn_error("insufficient_quota")
     session.ai_coordinator.on_turn_error("insufficient_quota")
     await flush_background(session)
-    assert session.send_notice.await_count == 1
-    assert "out of quota" in session.send_notice.call_args[0][0]
+    assert session.notices.send_notice.await_count == 1
+    assert "out of quota" in session.notices.send_notice.call_args[0][0]
 
     session.ai_coordinator.on_turn_error("bad code with spaces <@1>")
     await flush_background(session)
-    assert session.send_notice.await_count == 2
-    last_msg = session.send_notice.call_args[0][0]
+    assert session.notices.send_notice.await_count == 2
+    last_msg = session.notices.send_notice.call_args[0][0]
     assert "<@1>" not in last_msg
     assert "`error`" in last_msg
     await session.cleanup()
@@ -250,11 +250,11 @@ async def test_bulk_consent_clear_keeps_unrelated_live_ptt_permit():
     mgr = provider()
     session = await live(mgr)
     await session.bot_state.grant_consent(2)
-    p1 = session._consent_registry.issue_ptt_permit(1)
+    p1 = session.consent_registry.issue_ptt_permit(1)
 
     await session.handle_reactions_cleared("consent")
-    assert session._consent_registry.snapshot.grants == {}
-    assert session._consent_registry.snapshot.permits == {1: p1}
+    assert session.consent_registry.snapshot.grants == {}
+    assert session.consent_registry.snapshot.permits == {1: p1}
     await session.cleanup()
 
 
@@ -309,17 +309,17 @@ async def test_bulk_consent_clear_closes_history_tainted_ptt_window(monkeypatch)
             import time
             from src.ai_services.events import WindowCloseResult
 
-            mem_key = session._conversation_memory.key_for(
+            mem_key = session.conversation_memory.key_for(
                 guild.id, user_id=bob.id, channel_id=voice_channel.id
             )
             now = time.monotonic()
-            session._conversation_memory.record_transcript_delta(
+            session.conversation_memory.record_transcript_delta(
                 mem_key, "user", "bob's secret context", now=now
             )
-            session._conversation_memory.record_transcript_delta(
+            session.conversation_memory.record_transcript_delta(
                 mem_key, "assistant", "noted", now=now
             )
-            session._conversation_memory.record_window_closed(
+            session.conversation_memory.record_window_closed(
                 mem_key,
                 WindowCloseResult(
                     session_id="s_bob",
@@ -331,29 +331,29 @@ async def test_bulk_consent_clear_closes_history_tainted_ptt_window(monkeypatch)
                     quarantined=False,
                 ),
                 config_fingerprint=session.ai_coordinator.active_ai_service_manager.config_fingerprint,
-                grant_token=session._consent_registry.snapshot.grants[bob.id],
-                disclosure_epoch=session._consent_registry.snapshot.disclosure_epoch,
+                grant_token=session.consent_registry.snapshot.grants[bob.id],
+                disclosure_epoch=session.consent_registry.snapshot.disclosure_epoch,
                 now=now,
                 user_id=bob.id,
             )
             # Alice opens a Live window via PTT — because scope="channel", her window carries Bob's history!
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await wait_until(
-                lambda: session._live_runtime is not None
-                and session._live_runtime.state is LiveWindowState.ACTIVE
+                lambda: session.live.runtime is not None
+                and session.live.runtime.state is LiveWindowState.ACTIVE
             )
-            assert session._live_runtime._ctx is not None
-            assert session._live_runtime._ctx.plan.initial_input
+            assert session.live.runtime._ctx is not None
+            assert session.live.runtime._ctx.plan.initial_input
 
             # Clearing the 👂 reaction group revokes Bob's grant -> MUST quarantine-close Alice's PTT window!
             await session.handle_reactions_cleared("consent")
             await wait_until(
-                lambda: session._live_runtime is not None
-                and session._live_runtime.state is LiveWindowState.STANDBY
+                lambda: session.live.runtime is not None
+                and session.live.runtime.state is LiveWindowState.STANDBY
             )
-            assert session._consent_registry.snapshot.grants == {}
-            assert session._conversation_memory.entry(mem_key) is None
-            assert session._live_runtime.status.last_close_reason == "consent_revoked"
+            assert session.consent_registry.snapshot.grants == {}
+            assert session.conversation_memory.entry(mem_key) is None
+            assert session.live.runtime.status.last_close_reason == "consent_revoked"
         finally:
             await session.cleanup()
 
@@ -392,8 +392,8 @@ async def test_gateway_reconcile_normalizes_variation_selector_and_enumeration_f
     session.ui_manager.fetch_status_message = AsyncMock(return_value=broken_msg)
     assert await session.reconcile_after_gateway_reset() is True
     assert session.bot_state.get_consented_user_ids() == set()
-    assert session._consent_registry.snapshot.grants == {}
-    assert Config.REACTION_TRIGGER_PTT in session.send_notice.call_args[0][0]
+    assert session.consent_registry.snapshot.grants == {}
+    assert Config.REACTION_TRIGGER_PTT in session.notices.send_notice.call_args[0][0]
     await session.cleanup()
 
 
@@ -407,43 +407,43 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     await session.bot_state.set_active_ai_provider_name("openai-live")
 
     # Self-busy suppressed
-    await session._on_live_busy(BusyNotice(1, 1))
+    await session.live.on_busy(BusyNotice(1, 1))
     await flush_background(session)
-    assert session.send_notice.await_count == 0
+    assert session.notices.send_notice.await_count == 0
 
     # Other-busy throttled and explains ~8s quiet handoff
-    await session._on_live_busy(BusyNotice(2, 1))
-    await session._on_live_busy(BusyNotice(2, 1))
+    await session.live.on_busy(BusyNotice(2, 1))
+    await session.live.on_busy(BusyNotice(2, 1))
     await flush_background(session)
-    assert session.send_notice.await_count == 1
-    busy_text = session.send_notice.call_args[0][0]
+    assert session.notices.send_notice.await_count == 1
+    busy_text = session.notices.send_notice.call_args[0][0]
     assert "frees up after" in busy_text
     assert "Please wait or use" not in busy_text
 
     # open_failed deduped per epoch and names OPENAI_API_KEY + ref
-    await session._on_live_health(LiveHealthNotice(3, "open_failed", "auth", user_id=1))
-    await session._on_live_health(LiveHealthNotice(3, "open_failed", "auth", user_id=1))
+    await session.live.on_health(LiveHealthNotice(3, "open_failed", "auth", user_id=1))
+    await session.live.on_health(LiveHealthNotice(3, "open_failed", "auth", user_id=1))
     await flush_background(session)
-    assert session.send_notice.await_count == 2
-    err_text = session.send_notice.call_args[0][0]
+    assert session.notices.send_notice.await_count == 2
+    err_text = session.notices.send_notice.call_args[0][0]
     assert "OPENAI_API_KEY" in err_text
     assert "ref" in err_text
 
     # Provider error with unsafe detail (spaces) must NOT echo raw text
-    session._notice_at.clear()
-    await session._on_live_health(
+    session.notices.notice_at.clear()
+    await session.live.on_health(
         LiveHealthNotice(4, "error", "raw secret message with spaces")
     )
     await flush_background(session)
-    assert session.send_notice.await_count == 3
-    assert "raw secret" not in session.send_notice.call_args[0][0]
+    assert session.notices.send_notice.await_count == 3
+    assert "raw secret" not in session.notices.send_notice.call_args[0][0]
 
     # With LOG_PROVIDER_CONTENT=True, even safe-looking error detail is withheld from Discord
     monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", True)
-    session._notice_at.clear()
-    await session._on_live_health(LiveHealthNotice(5, "error", "some_code"))
+    session.notices.notice_at.clear()
+    await session.live.on_health(LiveHealthNotice(5, "error", "some_code"))
     await flush_background(session)
-    assert "some_code" not in session.send_notice.call_args[0][0]
+    assert "some_code" not in session.notices.send_notice.call_args[0][0]
 
     # Wake-opened Live call + PTT add explains /hangup
     fake_rt = MagicMock()
@@ -461,11 +461,11 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
         disclosure_version="live.v1",
         stale_ptt_hint=False,
     )
-    session._live_runtime = fake_rt
+    session.live.runtime = fake_rt
     await session.handle_pushtotalk_reaction(1, True, SimpleNamespace(id=1, display_name="Alice"))
     await flush_background(session)
-    assert "hangup" in session.send_notice.call_args[0][0].lower()
-    session._live_runtime = None
+    assert "hangup" in session.notices.send_notice.call_args[0][0].lower()
+    session.live.runtime = None
     await session.cleanup()
 
 
@@ -544,7 +544,7 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
         orig_create = session.ui_manager.create
 
         async def _wrapped_create(ch):
-            create_observed["wake_pool"] = session._live_wake_pool
+            create_observed["wake_pool"] = session.live.wake_pool
             create_observed["state"] = session.bot_state.current_state
             return await orig_create(ch)
 
@@ -562,19 +562,19 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
 
             # Early consent loads detector cleanly.
             await session.handle_consent_reaction(member.id, True)
-            assert member.id in session._resident_detectors
-            assert session._live_wake_pool.has_user(member.id)
+            assert member.id in session.budget.resident
+            assert session.live.wake_pool.has_user(member.id)
 
             # PTT open plays cached ready cue once and renders PTT Live trigger copy.
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await wait_until(
-                lambda: session._live_runtime is not None
-                and session._live_runtime.state is LiveWindowState.ACTIVE
+                lambda: session.live.runtime is not None
+                and session.live.runtime.state is LiveWindowState.ACTIVE
             )
             await wait_until(
                 lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
             )
-            assert session._live_cued_epoch == 1
+            assert session.live.cued_epoch == 1
             assert session.audio_playback_manager.is_playing_cue() is True
             active_card = session.ui_manager.get_message_content()
             assert f"Live ({Config.REACTION_TRIGGER_PTT})" in active_card

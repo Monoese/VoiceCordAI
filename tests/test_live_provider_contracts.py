@@ -255,7 +255,7 @@ async def test_guild_session_set_provider_blocks_live_busy_and_promotes_live_pro
         bot=bot,
         provider_specs={"openai-live": spec("openai-live", factory=live_factory)},
     )
-    session.voice_ok = True
+    session.flags.voice_ok = True
     session.voice_connection.is_connected = MagicMock(return_value=True)
     session.ui_manager.update_status_message = AsyncMock()
 

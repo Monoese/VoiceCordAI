@@ -7,7 +7,7 @@ os.environ.setdefault("DISCORD_TOKEN", "test")
 
 import pytest  # noqa: E402
 
-from src.bot.session.guild_session import GuildSession  # noqa: E402
+from src.bot.session.context import DetectorBudget  # noqa: E402
 from src.config.config import Config  # noqa: E402
 
 _MISSING = object()
@@ -27,6 +27,6 @@ def _restore_config():
 
 @pytest.fixture(autouse=True)
 def _fresh_detector_budget():
-    GuildSession._global_detectors.clear()
+    DetectorBudget.clear()
     yield
-    GuildSession._global_detectors.clear()
+    DetectorBudget.clear()
