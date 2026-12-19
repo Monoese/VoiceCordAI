@@ -42,6 +42,7 @@ dev = [
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
     "pip-audit>=2.10.1",
+    "pyright[nodejs]==1.1.414",
 ]
 
 [tool.uv]
@@ -70,3 +71,19 @@ ignore = ["E501"]
 "src/config/**" = ["TID251"]
 "tests/**" = ["SLF001", "TID251"]  # tests: private access is tracked by the architecture ratchet instead
 "src/audio/dave_adapter.py" = ["SLF001"]  # pinned third-party monkeypatch seam (protected)
+
+[tool.pyright]
+include = [
+  "src/bot/session",
+  "src/audio/contracts.py",
+  "src/ai_services/interface.py",
+  "src/ai_services/events.py",
+  "src/ai_services/registry.py",
+  "src/ai_services/live_uplink.py",
+]
+pythonVersion = "3.13"
+typeCheckingMode = "basic"
+venvPath = "."
+venv = ".venv"
+reportMissingTypeStubs = false
+reportUnnecessaryTypeIgnoreComment = "error"

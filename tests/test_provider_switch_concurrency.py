@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from src.ai_services.interface import LiveProviderBase
+from tests.support.fakes import FakeTurnManager
 from src.bot.session import guild_session as guild_session_module
 from src.bot.state import BotStateEnum
 from tests.support.sessions import drain_turns, fake_turn_provider, make_turn_session
@@ -14,7 +16,7 @@ from tests.support.providers import spec
 IN_PROGRESS = "A provider switch is already in progress"
 
 
-class FakeLive:
+class FakeLive(LiveProviderBase):
     capabilities = SimpleNamespace(modes=frozenset({"live_window"}))
     processing_audio_format = (24000, 1)
     response_audio_format = (24000, 1)
@@ -46,7 +48,7 @@ def _replies(ctx) -> list[str]:
     return [c.args[0] for c in ctx.send.await_args_list]
 
 
-class GatedTurnCandidate:
+class GatedTurnCandidate(FakeTurnManager):
     """A Turn candidate whose `connect` parks until released."""
 
     processing_audio_format = (24000, 1)

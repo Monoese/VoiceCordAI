@@ -6,9 +6,10 @@ allowing the bot to interact with different AI services (like OpenAI, Gemini)
 through a common set of methods.
 """
 
+import asyncio
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, TypeGuard, runtime_checkable
 from collections.abc import Awaitable, Callable
 
 from src.ai_services.events import (
@@ -188,6 +189,14 @@ class IRealtimeAIServiceManager(ABC):
     ) -> TurnSendResult:
         """Submit a whole turn on one socket, quarantining ambiguous writes."""
 
+    def set_turn_error_listener(self, listener: Callable[[str], None] | None) -> None:
+        """Optionally report deferred provider errors."""
+        return None
+
+    def suppress_owner(self, owner_key: object = None) -> asyncio.Task[bool] | None:
+        """Suppress this owner, falling back to cancelling the current response."""
+        return asyncio.create_task(self.cancel_ongoing_response())
+
     def is_replacing_socket(self) -> bool:
         return False
 
@@ -239,7 +248,8 @@ class LiveWindowSession(Protocol):
 class LiveProvider(Protocol):
     """On-demand full-duplex Live provider (disconnected while STANDBY = $0 idle)."""
 
-    capabilities: ProviderCapabilities
+    @property
+    def capabilities(self) -> ProviderCapabilities: ...
 
     @property
     def processing_audio_format(self) -> tuple[int, int]: ...
@@ -268,11 +278,48 @@ class LiveProvider(Protocol):
     async def aclose(self) -> None: ...
 
 
-def is_live_provider(provider: Any) -> bool:
-    """True when `provider` implements the on-demand LiveProvider contract."""
-    return (
-        provider is not None
-        and callable(getattr(type(provider), "open_window", None))
-        and hasattr(provider, "capabilities")
-        and "live_window" in getattr(provider.capabilities, "modes", ())
-    )
+class LiveProviderBase(ABC):
+    """Nominal provider contract for lifecycle management and mode selection."""
+
+    @property
+    @abstractmethod
+    def capabilities(self) -> ProviderCapabilities: ...
+
+    @property
+    @abstractmethod
+    def processing_audio_format(self) -> tuple[int, int]: ...
+
+    @property
+    @abstractmethod
+    def response_audio_format(self) -> tuple[int, int]: ...
+
+    @abstractmethod
+    def config_fingerprint(self) -> str: ...
+
+    @abstractmethod
+    def validate_ready(self) -> None: ...
+
+    @abstractmethod
+    async def open_window(
+        self,
+        *,
+        window_epoch: int,
+        continuity: ContinuityPlan,
+        output: OutputPort,
+        events: ControlEventSink,
+        owner: WindowOwner,
+        cancel_signal: AttemptCancelSignal,
+        on_ready_check: Callable[[], bool] | None = None,
+    ) -> LiveWindowSession: ...
+
+    def suppress_callbacks(self) -> None:
+        """Optionally silence callbacks before teardown."""
+        return None
+
+    async def aclose(self) -> None:
+        """Optionally release client resources."""
+        return None
+
+
+def is_live_provider(provider: object) -> TypeGuard[LiveProviderBase]:
+    return isinstance(provider, LiveProviderBase)

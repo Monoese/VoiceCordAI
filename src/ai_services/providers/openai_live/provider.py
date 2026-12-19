@@ -8,6 +8,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
+from src.ai_services.interface import LiveProviderBase
 from src.ai_services.events import (
     AttemptCancelSignal,
     ContinuityPlan,
@@ -41,7 +42,7 @@ class LiveWindowOpenCancelledError(AIConnectionError):
         self.result = result
 
 
-class OpenAILiveProvider:
+class OpenAILiveProvider(LiveProviderBase):
     capabilities = OPENAI_LIVE_CAPABILITIES
     processing_audio_format = capabilities.input_format
     response_audio_format = capabilities.output_format

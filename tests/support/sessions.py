@@ -4,7 +4,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-from src.ai_services.interface import TurnSendResult
+from tests.support.fakes import FakeTurnManager
 from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotStateEnum
 
@@ -12,16 +12,7 @@ PCM = bytes(9600)  # 200 ms, 24 kHz mono
 
 
 def fake_turn_provider():
-    return SimpleNamespace(
-        is_connected=lambda: True,
-        processing_audio_format=(24000, 1),
-        connect=AsyncMock(return_value=True),
-        disconnect=AsyncMock(),
-        cancel_ongoing_response=AsyncMock(return_value=True),
-        suppress_callbacks=MagicMock(),
-        suppress_owner=MagicMock(return_value=None),
-        send_audio_turn=AsyncMock(return_value=TurnSendResult.SENT),
-    )
+    return FakeTurnManager()
 
 
 async def make_turn_session(manager=None):

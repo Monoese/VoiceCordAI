@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 
+from tests.support.fakes import FakeTurnManager, turn_manager_factory
+
 from src.ai_services.interface import TurnSendResult
 from src.ai_services.providers.openai_live import OpenAILiveProvider, OpenAILiveSettings
 from src.audio.output import OutputController
@@ -146,7 +148,7 @@ async def test_set_provider_cancel_reason_is_reported():
     stage_entered = asyncio.Event()
     stage_release = asyncio.Event()
 
-    class _SlowCandidate:
+    class _SlowCandidate(FakeTurnManager):
         processing_audio_format = (24000, 1)
         response_audio_format = (24000, 1)
 
@@ -205,29 +207,6 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
 
     text_channel.send = AsyncMock(side_effect=_send_with_jump)
 
-    class _StubTurnManager:
-        processing_audio_format = (24000, 1)
-        response_audio_format = (24000, 1)
-
-        def __init__(self, audio_playback_manager, service_config):
-            self._connected = False
-
-        async def connect(self, on_connect, on_disconnect):
-            self._connected = True
-            return True
-
-        async def disconnect(self):
-            self._connected = False
-
-        def is_connected(self):
-            return self._connected
-
-        def suppress_callbacks(self):
-            pass
-
-        async def aclose(self):
-            pass
-
     async with FakeLiveWSServer() as server:
         live_cfg = OpenAILiveSettings(
             api_key="local-only",
@@ -243,7 +222,7 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
             guild=guild,
             bot=bot,
             provider_specs={
-                "openai": spec("openai", factory=_StubTurnManager),
+                "openai": spec("openai", factory=turn_manager_factory),
                 "openai-live": spec("openai-live", OpenAILiveProvider, live_cfg),
             },
         )

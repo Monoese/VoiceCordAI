@@ -8,13 +8,12 @@ state conflicts.
 """
 
 import asyncio
-import inspect
 import logging
 import re
 import secrets
 from collections import deque
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, Literal
 from collections.abc import Callable, Mapping
 
 import discord
@@ -23,6 +22,7 @@ from discord.ext import commands
 from src.ai_services.interface import (
     IRealtimeAIServiceManager,
     LiveProvider,
+    LiveProviderBase,
     TurnSendResult,
     is_live_provider,
 )
@@ -50,9 +50,9 @@ from src.bot.session.live_window import (
     LiveWindowState,
     LiveWindowStatus,
 )
+from src.bot.session.notices import member_display_name, escape_inline
 from src.bot.session.session_ui_manager import (
     SessionUIManager,
-    escape_user_text,
     wake_word_name,
 )
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
@@ -81,7 +81,7 @@ class TurnSubmission:
     """
 
     session_id: int
-    user_id: object
+    user_id: int | Literal["anyone"]
     method: RecordingMethod | None
     grant_token: int | None
     manager: IRealtimeAIServiceManager | None
@@ -92,17 +92,6 @@ class TurnSubmission:
     owner_key: object
     provider_name: str | None = None
     min_turn_ms: int | None = None
-
-
-def _sink_has_detector(sink: object, user_id: int) -> bool:
-    for method_name in ("has_user", "has_detector"):
-        check = getattr(sink, method_name, None)
-        if callable(check):
-            result = check(user_id)
-            if isinstance(result, bool):
-                return result
-    detectors = getattr(sink, "_detectors", None)
-    return user_id in detectors if isinstance(detectors, dict) else True
 
 
 class GuildSession:
@@ -156,7 +145,7 @@ class GuildSession:
         self._background_tasks: set[asyncio.Task] = set()
         self._audio_sink: ManualControlSink | None = None
         self._consent_registry = ConsentRegistry(disclosure_version="turn.v1")
-        self._conversation_memory = ConversationMemory(scope=Config.LIVE_CONTEXT_SCOPE)
+        self._conversation_memory = ConversationMemory()
         self._live_ingress: VoiceIngress | None = None
         self._live_pump: OwnerStreamPump | None = None
         self._live_wake_pool: WakeWordPool | None = None
@@ -324,14 +313,7 @@ class GuildSession:
         await self.ui_manager.send_notice(text)
 
     def _member_name(self, user_id: int | None) -> str:
-        if user_id is None:
-            return "another user"
-        get_member = getattr(self.guild, "get_member", None)
-        member = get_member(user_id) if callable(get_member) else None
-        raw = getattr(member, "display_name", None) or getattr(member, "name", None)
-        if not raw:
-            return f"User {user_id}"
-        return escape_user_text(str(raw))
+        return escape_inline(member_display_name(self.guild, user_id))
 
     def _spawn_notice(self, text: str) -> None:
         """Schedule a channel notice without awaiting Discord I/O under locks."""
@@ -552,8 +534,7 @@ class GuildSession:
         if old_sink is None:
             return False
         try:
-            if not getattr(old_sink, "_closed", False):
-                old_sink.cleanup()
+            old_sink.cleanup()
         except Exception as exc:
             log_unexpected(logger, "Error cleaning up previous audio sink in guild %s", self.guild.id, exc=exc, level=logging.ERROR)
         self._release_detector_slots()
@@ -629,25 +610,27 @@ class GuildSession:
                     status.owner_user_id is not None
                     and self.bot_state.authority_user_id != status.owner_user_id
                 ):
+                    owner_id = status.owner_user_id if status.owner_user_id is not None else "anyone"
+                    owner_name = status.owner_user_name or "anyone"
                     if current is BotStateEnum.STANDBY and target in (
                         BotStateEnum.LIVE_ACTIVE,
                         BotStateEnum.LIVE_CLOSING,
                     ):
                         await self.bot_state.set_live_state(
                             BotStateEnum.LIVE_OPENING,
-                            user_id=status.owner_user_id,
-                            user_name=status.owner_user_name,
+                            user_id=owner_id,
+                            user_name=owner_name,
                         )
                     elif current is BotStateEnum.LIVE_CLOSING and target is BotStateEnum.LIVE_ACTIVE:
                         await self.bot_state.set_live_state(
                             BotStateEnum.LIVE_OPENING,
-                            user_id=status.owner_user_id,
-                            user_name=status.owner_user_name,
+                            user_id=owner_id,
+                            user_name=owner_name,
                         )
                     await self.bot_state.set_live_state(
                         target,
-                        user_id=status.owner_user_id,
-                        user_name=status.owner_user_name,
+                        user_id=owner_id,
+                        user_name=owner_name,
                     )
             except Exception as exc:
                 logger.warning(
@@ -665,12 +648,10 @@ class GuildSession:
             and not self._control_lost
         ):
             self._live_cued_epoch = status.window_epoch
-            play = getattr(self.audio_playback_manager, "try_play_cue_if_idle", None)
-            if callable(play):
-                try:
-                    play("start_recording")
-                except Exception:
-                    logger.warning("Live ready cue failed in guild %s", self.guild.id)
+            try:
+                self.audio_playback_manager.try_play_cue_if_idle("start_recording")
+            except Exception as exc:
+                log_unexpected(logger, "Live ready cue failed in guild %s", self.guild.id, exc=exc)
         self.ui_manager.schedule_update()
 
     async def _on_live_health(self, notice: LiveHealthNotice) -> None:
@@ -769,8 +750,7 @@ class GuildSession:
             or not self._in_voice_channel(user_id, None)
         ):
             return
-        member = self.guild.get_member(user_id)
-        name = getattr(member, "display_name", f"User {user_id}")
+        name = member_display_name(self.guild, user_id)
         self._live_runtime.on_wake_word_detected(
             user_id, grant_token, user_name=name, after_seq=serial
         )
@@ -902,8 +882,7 @@ class GuildSession:
             task.add_done_callback(self._control_tasks.discard)
 
     def _stop_response_playback(self) -> None:
-        cue = getattr(self.audio_playback_manager, "is_playing_cue", None)
-        if not (callable(cue) and cue() is True):
+        if not self.audio_playback_manager.is_playing_cue():
             self.voice_connection.stop_playback()
 
     def _suppress_submission(self, sub: TurnSubmission) -> None:
@@ -974,7 +953,7 @@ class GuildSession:
         """A queued grant cannot revive consent after a later remove or clear."""
         if self._closed or self._control_lost or (added and self._switching_provider):
             return
-        msg_epoch = getattr(self.ui_manager, "message_epoch", 0)
+        msg_epoch = self.ui_manager.message_epoch
         ticket = object()
         if added:
             self._pending_grants[user_id] = ticket
@@ -986,7 +965,7 @@ class GuildSession:
             if added:
                 if (
                     self._switching_provider
-                    or getattr(self.ui_manager, "message_epoch", 0) != msg_epoch
+                    or self.ui_manager.message_epoch != msg_epoch
                     or self._pending_grants.get(user_id) is not ticket
                 ):
                     return
@@ -1102,7 +1081,7 @@ class GuildSession:
             return False
         if self.ui_manager.standby_message is None:
             return True
-        msg_epoch = getattr(self.ui_manager, "message_epoch", 0)
+        msg_epoch = self.ui_manager.message_epoch
         try:
             message = await self.ui_manager.fetch_status_message()
         except (discord.NotFound, discord.Forbidden):
@@ -1249,7 +1228,7 @@ class GuildSession:
                     user_id, token
                 ):
                     await asyncio.to_thread(sink.add_user, user_id, token)
-                    loaded = _sink_has_detector(sink, user_id)
+                    loaded = sink.has_user(user_id)
         except Exception as exc:
             log_unexpected(logger, "Wake-word detector load failed in guild %s", self.guild.id, exc=exc, level=logging.ERROR)
         finally:
@@ -1277,7 +1256,7 @@ class GuildSession:
             "Wake word detection could not start for a user. Push-to-talk still works."
         )
 
-    async def _evict_detector(self, user_id: int, sink: object = None) -> None:
+    async def _evict_detector(self, user_id: int, sink: ManualControlSink | None = None) -> None:
         if sink is None and self._live_wake_pool is not None:
             try:
                 self._live_wake_pool.remove_user(user_id)
@@ -1308,7 +1287,7 @@ class GuildSession:
         )
         self.voice_connection.stop_playback()
 
-    def _in_voice_channel(self, user_id: int, member: discord.Member | None) -> bool:
+    def _in_voice_channel(self, user_id: int, member: discord.Member | discord.User | None) -> bool:
         """True if `user_id` is in the bot's current voice channel."""
         channel = self.voice_connection.current_channel()
         if channel is None:
@@ -1323,7 +1302,7 @@ class GuildSession:
         self,
         user_id: int,
         added: bool,
-        member: discord.Member | None = None,
+        member: discord.Member | discord.User | None = None,
     ) -> None:
         if added and self._switching_provider:
             return
@@ -1336,11 +1315,7 @@ class GuildSession:
                     return
                 if self._consent_registry.snapshot.permits.get(user_id) is None:
                     self._consent_registry.issue_ptt_permit(user_id)
-                name = getattr(
-                    member or self.guild.get_member(user_id),
-                    "display_name",
-                    f"User {user_id}",
-                )
+                name = member_display_name(self.guild, user_id, member)
                 admission = rt.on_ptt_added(user_id, user_name=name)
                 if (
                     admission == "already_owner"
@@ -1348,7 +1323,7 @@ class GuildSession:
                 ):
                     self._throttled_notice(
                         ("wake_ptt", user_id),
-                        f"{escape_user_text(str(name))}: this call was started with the wake word, "
+                        f"{escape_inline(name)}: this call was started with the wake word, "
                         f"so {Config.REACTION_TRIGGER_PTT} won't end it. "
                         f"Use `{Config.COMMAND_PREFIX}hangup` when you're done.",
                         60.0,
@@ -1379,7 +1354,7 @@ class GuildSession:
                 )
 
     async def on_wake_word_detected(
-        self, user: discord.Member, grant_token: int | None = None
+        self, user: discord.Member | discord.User, grant_token: int | None = None
     ) -> None:
         """Sink callback. Starts a wake-word recording only under the live grant."""
         logger.info("Wake word event for user %s in guild %s", user.id, self.guild.id)
@@ -1395,7 +1370,7 @@ class GuildSession:
     async def _start_recording_locked(
         self,
         user_id: int,
-        member: discord.Member | None,
+        member: discord.Member | discord.User | None,
         method: RecordingMethod,
         grant_token: int | None = None,
     ) -> None:
@@ -1424,7 +1399,7 @@ class GuildSession:
         await self.bot_state.start_recording(
             method=method,
             user_id=user_id,
-            user_name=getattr(member, "name", None),
+            user_name=member_display_name(self.guild, user_id, member),
         )
         if self._audio_sink:
             self._audio_sink.enable_vad(method == RecordingMethod.WakeWord)
@@ -1459,12 +1434,13 @@ class GuildSession:
     def _freeze_submission(self) -> TurnSubmission:
         state = self.bot_state
         spec = self.ai_coordinator.active_spec
+        manager = self.ai_coordinator.active_ai_service_manager
         return TurnSubmission(
             session_id=state.current_session_id,
             user_id=state.authority_user_id,
             method=state.recording_method,
             grant_token=self._active_grant_token,
-            manager=self.ai_coordinator.active_ai_service_manager,
+            manager=None if isinstance(manager, LiveProviderBase) else manager,
             processing_format=self.ai_coordinator.get_processing_audio_format(),
             provider_epoch=self.provider_epoch,
             voice_epoch=self.voice_epoch,
@@ -1495,8 +1471,9 @@ class GuildSession:
             return
         self._cancel_recording_timer()
         if state.recording_method == RecordingMethod.WakeWord:
-            send_audio = send_audio and state.is_consent_token_valid(
-                state.authority_user_id, self._active_grant_token
+            uid = state.authority_user_id
+            send_audio = send_audio and isinstance(uid, int) and state.is_consent_token_valid(
+                uid, self._active_grant_token
             )
         send_audio = send_audio and not self._closed and not self._control_lost
         submission = self._freeze_submission() if send_audio else None
@@ -1619,8 +1596,9 @@ class GuildSession:
             return True
         return (
             submission.method == RecordingMethod.WakeWord
-            and not self.bot_state.is_consent_token_valid(
-                submission.user_id, submission.grant_token
+            and (
+                not isinstance(submission.user_id, int)
+                or not self.bot_state.is_consent_token_valid(submission.user_id, submission.grant_token)
             )
         )
 
@@ -1856,25 +1834,10 @@ class GuildSession:
         return True
 
     def _prewarm_cue(self) -> None:
-        prewarm = getattr(self.audio_playback_manager, "prewarm_cue", None)
-        if not callable(prewarm):
-            return
         try:
-            result = prewarm("start_recording")
-        except Exception:
-            logger.warning("Cue prewarm failed in guild %s", self.guild.id)
-            return
-        if inspect.isawaitable(result):
-
-            async def run() -> None:
-                try:
-                    await result
-                except Exception:
-                    logger.warning("Cue prewarm failed in guild %s", self.guild.id)
-
-            task = asyncio.create_task(run())
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
+            self.audio_playback_manager.prewarm_cue("start_recording")
+        except Exception as exc:
+            log_unexpected(logger, "Cue prewarm failed in guild %s", self.guild.id, exc=exc)
 
     @staticmethod
     def _missing_permissions(
@@ -1915,7 +1878,7 @@ class GuildSession:
         re-checked afterwards. Any False return leaves partial resources for
         the caller's cleanup().
         """
-        voice_channel = getattr(ctx.author.voice, "channel", None)
+        voice_channel = getattr(getattr(ctx.author, "voice", None), "channel", None)
         if voice_channel is None:
             await ctx.send("You are not connected to a voice channel.")
             return False
@@ -1939,7 +1902,7 @@ class GuildSession:
 
         if self._closed:
             return False
-        if getattr(ctx.author.voice, "channel", None) != voice_channel:
+        if getattr(getattr(ctx.author, "voice", None), "channel", None) != voice_channel:
             await ctx.send("You left the voice channel before I could join.")
             return False
         # Bind the session to this channel before joining, so the join's own
@@ -1957,9 +1920,9 @@ class GuildSession:
             self._consent_registry.advance_disclosure_epoch(version)
 
         self._prewarm_cue()
-        if self.ai_coordinator.is_live_mode:
-            provider = self.ai_coordinator.active_ai_service_manager
-            if self._closed or not await self._start_live_mode_locked(provider):  # type: ignore[arg-type]
+        provider = self.ai_coordinator.active_ai_service_manager
+        if is_live_provider(provider):
+            if self._closed or not await self._start_live_mode_locked(provider):
                 await ctx.send("Failed to start Live listening in the voice channel.")
                 return False
             await asyncio.gather(
@@ -2038,7 +2001,7 @@ class GuildSession:
             was_live = False
             had_capture = False
             old_status_msg: discord.Message | None = None
-            rebuild_channel: object = None
+            rebuild_channel: discord.abc.MessageableChannel | None = None
             promoted = False
             try:
                 async with self._action_lock:
@@ -2053,7 +2016,7 @@ class GuildSession:
                         cancel_reason = "a recording or Live window started while connecting"
                     elif not self.voice_ok or not self.voice_connection.is_connected():
                         cancel_reason = "the voice connection dropped"
-                    elif not is_live_provider(candidate) and not candidate.is_connected():
+                    elif not isinstance(candidate, LiveProviderBase) and not candidate.is_connected():
                         cancel_reason = "the new provider connection closed before activation"
                     elif epochs != (self.provider_epoch, self.voice_epoch):
                         cancel_reason = "the session changed while connecting"
@@ -2106,7 +2069,7 @@ class GuildSession:
                 if self._closed:
                     return
                 if is_live_provider(candidate) and had_capture:
-                    capture_ok = await self._start_live_mode_locked(candidate)  # type: ignore[arg-type]
+                    capture_ok = await self._start_live_mode_locked(candidate)
                     if self._closed:
                         # Idempotent; cleanup may already have passed its teardown.
                         await self._teardown_live_mode()

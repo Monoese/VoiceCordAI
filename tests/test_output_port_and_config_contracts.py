@@ -79,6 +79,12 @@ class FakeSyncOutputPort:
     def stream_overflowed(self, stream_id: str) -> bool:
         return False
 
+    def reset_owner_vad(self) -> None:
+        pass
+
+    def try_play_cue_if_idle(self, cue_name: str) -> bool:
+        return False
+
     def is_playing_cue(self) -> bool:
         return False
 
