@@ -24,7 +24,9 @@ def pcm(value: int) -> bytes:
     return struct.pack("<h", value) * 1920
 
 
-def write(sink, seq: int, *, uid: int = 1, ssrc: int = 7, ts=None, at=None, value=None) -> None:
+def write(
+    sink, seq: int, *, uid: int = 1, ssrc: int = 7, ts=None, at=None, value=None
+) -> None:
     packet = rtp(seq, ts, ssrc)
     sink.arrivals.record(packet, uid, time.monotonic() if at is None else at)
     sink.write(

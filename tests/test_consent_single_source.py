@@ -66,7 +66,9 @@ async def _control_lost(session):
 
 async def _gateway_reconcile_fetch_failure(session):
     session.ui_manager.standby_message = MagicMock()
-    session.ui_manager.fetch_status_message = AsyncMock(side_effect=RuntimeError("http 500"))
+    session.ui_manager.fetch_status_message = AsyncMock(
+        side_effect=RuntimeError("http 500")
+    )
     assert await session.reconcile_after_gateway_reset() is True
 
 
@@ -103,7 +105,9 @@ REVOKE_ENTRY_POINTS = [
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("revoke", REVOKE_ENTRY_POINTS, ids=lambda f: f.__name__.strip("_"))
+@pytest.mark.parametrize(
+    "revoke", REVOKE_ENTRY_POINTS, ids=lambda f: f.__name__.strip("_")
+)
 async def test_every_public_revoke_entry_point_clears_the_single_ledger(revoke):
     session = await make_turn_session()
     registry = session.consent_registry
@@ -116,7 +120,11 @@ async def test_every_public_revoke_entry_point_clears_the_single_ledger(revoke):
 
     await revoke(session)
 
-    assert session.bot_state.get_consented_user_ids() == set(registry.snapshot.grants) == set()
+    assert (
+        session.bot_state.get_consented_user_ids()
+        == set(registry.snapshot.grants)
+        == set()
+    )
     assert not session.bot_state.is_consent_token_valid(1, token_1)
     await session.cleanup()
 

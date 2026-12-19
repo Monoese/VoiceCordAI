@@ -56,7 +56,9 @@ class OpenAILiveProvider(LiveProviderBase):
         self._config = service_config
         self._socket_epoch = count(1)
         self._sessions: set[OpenAILiveWindowSession] = set()
-        self._opening: dict[asyncio.Task[OpenAILiveWindowSession], AttemptCancelSignal] = {}
+        self._opening: dict[
+            asyncio.Task[OpenAILiveWindowSession], AttemptCancelSignal
+        ] = {}
         self._suppressed = False
         # Defer client construction so validate_ready can report missing credentials
         # as a ConfigurationError even if the process has no default API key.
@@ -66,13 +68,19 @@ class OpenAILiveProvider(LiveProviderBase):
         config = self._config
         if not (config.api_key or "").strip():
             raise ConfigurationError("OPENAI_API_KEY is required for openai-live.")
-        if (config.enable_web_search or config.tools) and not (config.backend_model or "").strip():
-            raise ConfigurationError("LIVE_BACKEND_MODEL is required for Responses delegation.")
+        if (config.enable_web_search or config.tools) and not (
+            config.backend_model or ""
+        ).strip():
+            raise ConfigurationError(
+                "LIVE_BACKEND_MODEL is required for Responses delegation."
+            )
 
     def config_fingerprint(self) -> str:
         return compute_config_fingerprint(self._config)
 
-    def _start_params(self, owner: WindowOwner, plan: ContinuityPlan, fork: bool) -> dict[str, Any]:
+    def _start_params(
+        self, owner: WindowOwner, plan: ContinuityPlan, fork: bool
+    ) -> dict[str, Any]:
         config = self._config
         params: dict[str, Any] = {"audio": {"format": PCM_24KHZ}, "store": plan.store}
         delegation = build_delegation_param(config)
@@ -89,7 +97,9 @@ class OpenAILiveProvider(LiveProviderBase):
         params.update(
             model=config.model,
             instructions=config.instructions,
-            safety_identifier=compute_safety_identifier(owner.guild_id, owner.user_id, secret),
+            safety_identifier=compute_safety_identifier(
+                owner.guild_id, owner.user_id, secret
+            ),
             delegation=delegation,
         )
         params["audio"]["output"] = {"voice": config.voice}
@@ -100,7 +110,9 @@ class OpenAILiveProvider(LiveProviderBase):
                     "role": message.role,
                     "content": [
                         {
-                            "type": "output_text" if message.role == "assistant" else "input_text",
+                            "type": "output_text"
+                            if message.role == "assistant"
+                            else "input_text",
                             "text": message.text,
                         }
                     ],
@@ -135,7 +147,15 @@ class OpenAILiveProvider(LiveProviderBase):
 
         # Even Task.cancel() must not tear down a potentially billable session.start.
         attempt = asyncio.create_task(
-            self._open(window_epoch, continuity, output, emit, owner, cancel_signal, on_ready_check)
+            self._open(
+                window_epoch,
+                continuity,
+                output,
+                emit,
+                owner,
+                cancel_signal,
+                on_ready_check,
+            )
         )
         self._opening[attempt] = cancel_signal
         try:
@@ -143,7 +163,8 @@ class OpenAILiveProvider(LiveProviderBase):
             # Cancellation can also arrive while the shield schedules our wakeup.
             if cancel_signal.cancelled:
                 result = await session.close(
-                    cancel_signal.reason or "open_cancelled", quarantine=cancel_signal.quarantine
+                    cancel_signal.reason or "open_cancelled",
+                    quarantine=cancel_signal.quarantine,
                 )
                 raise LiveWindowOpenCancelledError(result)
             session.activate()
@@ -155,7 +176,9 @@ class OpenAILiveProvider(LiveProviderBase):
             except Exception:
                 pass  # The attempt cleaned up its transport before raising.
             else:
-                await session.close("open_cancelled", quarantine=cancel_signal.quarantine)
+                await session.close(
+                    "open_cancelled", quarantine=cancel_signal.quarantine
+                )
             raise
         finally:
             self._opening.pop(attempt, None)
@@ -172,7 +195,9 @@ class OpenAILiveProvider(LiveProviderBase):
     ) -> OpenAILiveWindowSession:
         assert self._client is not None
         live = self._client.live
-        options = cast(WebSocketConnectionOptions, dict(self._config.websocket_connection_options))
+        options = cast(
+            WebSocketConnectionOptions, dict(self._config.websocket_connection_options)
+        )
         fork_id = plan.fork_session_id if plan.mode == "fork" else None
         while True:
             params = self._start_params(owner, plan, bool(fork_id))

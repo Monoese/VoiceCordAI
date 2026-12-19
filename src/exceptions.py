@@ -6,7 +6,6 @@ throughout the codebase, making error handling more precise and maintainable.
 """
 
 
-
 class VoiceCordAIError(Exception):
     """Base exception for all VoiceCordAI application-specific errors."""
 

@@ -199,8 +199,14 @@ def pcm_const(value: int, ms: float, rate: int = 24000, channels: int = 1) -> by
     return np.full(n, value, dtype="<i2").tobytes()
 
 
-def pcm_sine(ms: float, rate: int = 24000, channels: int = 1, freq: float = 440.0,
-             amp: float = 12000.0, start: int = 0) -> bytes:
+def pcm_sine(
+    ms: float,
+    rate: int = 24000,
+    channels: int = 1,
+    freq: float = 440.0,
+    amp: float = 12000.0,
+    start: int = 0,
+) -> bytes:
     n = int(round(rate * ms / 1000.0))
     t = (np.arange(n) + start) / rate
     mono = np.rint(amp * np.sin(2 * np.pi * freq * t)).astype("<i2")
@@ -298,7 +304,9 @@ def test_ten_minute_24k_stream_has_exact_sample_count():
 
 
 # --------------------------------------------------------------------------- 3. DSP equivalence
-@pytest.mark.parametrize("rate,channels", [(24000, 1), (16000, 1), (32000, 1), (48000, 2)])
+@pytest.mark.parametrize(
+    "rate,channels", [(24000, 1), (16000, 1), (32000, 1), (48000, 2)]
+)
 def test_chunked_output_matches_full_buffer_realtime_dsp(rate, channels):
     fmt = AudioFormat(rate, channels, 2)
     full = pcm_sine(1000, rate=rate, channels=channels, freq=997.0)
@@ -633,7 +641,9 @@ def test_sustained_speech_ducks_minus_12db_with_5ms_ramp(ctrl, vc, loop):
     assert np.max(np.abs(np.diff(frame))) <= 20000 * (1 - DUCK_GAIN) / 240 + 1
 
 
-def test_no_delta_for_200ms_after_duck_fade_flushes_but_keeps_live_handle(ctrl, vc, loop):
+def test_no_delta_for_200ms_after_duck_fade_flushes_but_keeps_live_handle(
+    ctrl, vc, loop
+):
     h = _live_playing(ctrl, vc, loop, ms=300)
     ctrl.on_owner_vad(vad(True, loop.now))
     loop.advance(0.121)  # Duck.
@@ -719,7 +729,9 @@ async def test_wav_cue_plays_without_ffmpeg_as_high_priority_stream(
     guild, vc, tmp_path, monkeypatch
 ):
     _write_wav(tmp_path / "start_recording.wav")
-    monkeypatch.setattr(Config, "AUDIO_CUE_START_RECORDING", tmp_path / "start_recording.mp3")
+    monkeypatch.setattr(
+        Config, "AUDIO_CUE_START_RECORDING", tmp_path / "start_recording.mp3"
+    )
 
     async def no_ffmpeg(*_a, **_k):
         raise AssertionError("FFmpeg/pydub must not be used when a .wav exists")
@@ -732,16 +744,23 @@ async def test_wav_cue_plays_without_ffmpeg_as_high_priority_stream(
         if "start_recording" in ctrl._cue_cache:
             break
         await asyncio.sleep(0.01)
-    assert len(ctrl._cue_cache["start_recording"]) == 4800 * 2 * 2  # 100 ms @ 48k stereo
+    assert (
+        len(ctrl._cue_cache["start_recording"]) == 4800 * 2 * 2
+    )  # 100 ms @ 48k stereo
 
     resp = ctrl.begin("resp", (24000, 1))
     ctrl.enqueue(resp, pcm_const(1000, 100))
     await ctrl.play_cue("start_recording")
     assert ctrl.is_playing_cue()
     assert ctrl.snapshot().active_handle.stream_id == "cue_start_recording_1"
-    assert ctrl.enqueue(resp, pcm_const(1, 20)) is None and ctrl.snapshot().queued_ms == 100
+    assert (
+        ctrl.enqueue(resp, pcm_const(1, 20)) is None
+        and ctrl.snapshot().queued_ms == 100
+    )
     frames = [frames_of(f) for f in vc.pump(6)]
-    assert abs(frames[2][500, 0] - 6000) <= 10 and frames[2][500, 1] == frames[2][500, 0]
+    assert (
+        abs(frames[2][500, 0] - 6000) <= 10 and frames[2][500, 1] == frames[2][500, 0]
+    )
     await asyncio.sleep(0)
     assert not ctrl.is_playing_cue()
     assert ctrl.get_played_ms("cue_start_recording_1") == 100

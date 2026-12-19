@@ -34,7 +34,9 @@ async def test_activation_and_start_are_both_required():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("preroll_ms, capacity", [(-1, 314), (4000, 314), (10000, 314), (10001, 315)])
+@pytest.mark.parametrize(
+    "preroll_ms, capacity", [(-1, 314), (4000, 314), (10000, 314), (10001, 315)]
+)
 async def test_exact_opening_capacity_and_drop_at_steady_boundary(preroll_ms, capacity):
     uplink = opened(preroll_ms)
     chunks = [i.to_bytes(2) for i in range(capacity)]

@@ -80,7 +80,9 @@ async def test_live_e2e_ptt_audio_output_hangup_and_local_continuity(monkeypatch
             websocket_connection_options={"proxy": None, "close_timeout": 1},
             safety_hmac_key=b"e2e-hmac-secret",
         )
-        factories = {"openai-live": spec("openai-live", OpenAILiveProvider, live_config)}
+        factories = {
+            "openai-live": spec("openai-live", OpenAILiveProvider, live_config)
+        }
         session = GuildSession(guild=guild, bot=bot, provider_specs=factories)
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
         session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
@@ -106,10 +108,14 @@ async def test_live_e2e_ptt_audio_output_hangup_and_local_continuity(monkeypatch
             # 1. Start PTT Live window.
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(
-                lambda: session.live.runtime is not None
-                and session.live.runtime.state is LiveWindowState.ACTIVE
+                lambda: (
+                    session.live.runtime is not None
+                    and session.live.runtime.state is LiveWindowState.ACTIVE
+                )
             )
-            await _wait_until(lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE)
+            await _wait_until(
+                lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
+            )
 
             # 2. Feed Discord voice packets through VoiceIngress -> OwnerStreamPump -> OpenAILiveWindowSession.
             for idx in range(6):
@@ -120,14 +126,16 @@ async def test_live_e2e_ptt_audio_output_hangup_and_local_continuity(monkeypatch
                 session.live.ingress.write(member, pkt)
             await _wait_until(
                 lambda: any(
-                    f.get("type") == "session.input_audio.append"
-                    for f in server.frames
+                    f.get("type") == "session.input_audio.append" for f in server.frames
                 )
             )
 
             # 3. Server streams back transcripts + 24 kHz PCM output -> OutputController / PcmOutputSource.
             await server.send(
-                {"type": "session.input_transcript.delta", "delta": "Hello from Discord"}
+                {
+                    "type": "session.input_transcript.delta",
+                    "delta": "Hello from Discord",
+                }
             )
             await server.send(
                 {"type": "session.output_transcript.delta", "delta": "Hi Alice!"}
@@ -139,9 +147,12 @@ async def test_live_e2e_ptt_audio_output_hangup_and_local_continuity(monkeypatch
                 }
             )
             await _wait_until(
-                lambda: vc.source is not None
-                and (h := session.audio_playback_manager.snapshot().active_handle) is not None
-                and not h.stream_id.startswith("cue_")
+                lambda: (
+                    vc.source is not None
+                    and (h := session.audio_playback_manager.snapshot().active_handle)
+                    is not None
+                    and not h.stream_id.startswith("cue_")
+                )
             )
             # Read 48 kHz stereo frames directly from PcmOutputSource and confirm non-silent audio!
             rendered = b"".join(vc.source.read() for _ in range(4))
@@ -153,7 +164,9 @@ async def test_live_e2e_ptt_audio_output_hangup_and_local_continuity(monkeypatch
             hangup_ctx.send = AsyncMock()
             await session.hangup_live_window(hangup_ctx)
             assert session.live.runtime.state is LiveWindowState.STANDBY
-            await _wait_until(lambda: session.bot_state.current_state is BotStateEnum.STANDBY)
+            await _wait_until(
+                lambda: session.bot_state.current_state is BotStateEnum.STANDBY
+            )
             assert any(f.get("type") == "session.close" for f in server.frames)
             assert "ended" in hangup_ctx.send.call_args[0][0].lower()
 
@@ -163,11 +176,15 @@ async def test_live_e2e_ptt_audio_output_hangup_and_local_continuity(monkeypatch
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(lambda: len(server.connections) >= 2)
             await _wait_until(
-                lambda: session.live.runtime is not None
-                and session.live.runtime.state is LiveWindowState.ACTIVE
+                lambda: (
+                    session.live.runtime is not None
+                    and session.live.runtime.state is LiveWindowState.ACTIVE
+                )
             )
             start_frame = next(
-                f for f in server.frames[frame_offset:] if f.get("type") == "session.start"
+                f
+                for f in server.frames[frame_offset:]
+                if f.get("type") == "session.start"
             )
             injected_input = start_frame["session"].get("input", [])
             assert len(injected_input) == 2
@@ -208,7 +225,9 @@ async def test_live_e2e_consent_revoke_fences_and_wipes_memory(monkeypatch):
         session = GuildSession(
             guild=guild,
             bot=bot,
-            provider_specs={"openai-live": spec("openai-live", OpenAILiveProvider, live_config)},
+            provider_specs={
+                "openai-live": spec("openai-live", OpenAILiveProvider, live_config)
+            },
         )
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
         session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
@@ -235,8 +254,10 @@ async def test_live_e2e_consent_revoke_fences_and_wipes_memory(monkeypatch):
                 0,
             )
             await _wait_until(
-                lambda: session.live.runtime is not None
-                and session.live.runtime.state is LiveWindowState.ACTIVE
+                lambda: (
+                    session.live.runtime is not None
+                    and session.live.runtime.state is LiveWindowState.ACTIVE
+                )
             )
             await server.send(
                 {"type": "session.input_transcript.delta", "delta": "Secret message"}
@@ -269,7 +290,9 @@ async def test_live_e2e_consent_revoke_fences_and_wipes_memory(monkeypatch):
                 )
             )
             start2 = next(
-                f for f in server.frames[frame_offset:] if f.get("type") == "session.start"
+                f
+                for f in server.frames[frame_offset:]
+                if f.get("type") == "session.start"
             )
             assert "input" not in start2["session"]
         finally:
@@ -437,7 +460,9 @@ async def test_b1_turn_to_live_and_back_stops_existing_voice_reader(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_b2_voice_reconnect_a_none_a_restores_live_capture_and_memory(monkeypatch):
+async def test_b2_voice_reconnect_a_none_a_restores_live_capture_and_memory(
+    monkeypatch,
+):
     """B2 regression: A -> None -> A preserves ConversationMemory and re-attaches capture."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
     monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
@@ -465,7 +490,9 @@ async def test_b2_voice_reconnect_a_none_a_restores_live_capture_and_memory(monk
         session = GuildSession(
             guild=guild,
             bot=bot,
-            provider_specs={"openai-live": spec("openai-live", OpenAILiveProvider, live_config)},
+            provider_specs={
+                "openai-live": spec("openai-live", OpenAILiveProvider, live_config)
+            },
         )
         session.voice_connection._owned_client = vc
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
@@ -482,8 +509,10 @@ async def test_b2_voice_reconnect_a_none_a_restores_live_capture_and_memory(monk
             assert await session.initialize_session(ctx) is True
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(
-                lambda: session.live.runtime is not None
-                and session.live.runtime.state is LiveWindowState.ACTIVE
+                lambda: (
+                    session.live.runtime is not None
+                    and session.live.runtime.state is LiveWindowState.ACTIVE
+                )
             )
             await server.send(
                 {"type": "session.input_transcript.delta", "delta": "Before drop"}
@@ -507,16 +536,18 @@ async def test_b2_voice_reconnect_a_none_a_restores_live_capture_and_memory(monk
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(lambda: len(server.connections) >= 2)
             await _wait_until(
-                lambda: session.live.runtime is not None
-                and session.live.runtime.state is LiveWindowState.ACTIVE
+                lambda: (
+                    session.live.runtime is not None
+                    and session.live.runtime.state is LiveWindowState.ACTIVE
+                )
             )
             start_frame = next(
-                f for f in server.frames[frame_offset:] if f.get("type") == "session.start"
+                f
+                for f in server.frames[frame_offset:]
+                if f.get("type") == "session.start"
             )
             injected = start_frame["session"].get("input", [])
-            assert any(
-                m["content"][0]["text"] == "Before drop" for m in injected
-            )
+            assert any(m["content"][0]["text"] == "Before drop" for m in injected)
         finally:
             await session.cleanup()
 
@@ -614,7 +645,9 @@ async def test_b4_and_nb1_handoff_state_sync_and_duplicate_ptt_add(monkeypatch):
         session = GuildSession(
             guild=guild,
             bot=bot,
-            provider_specs={"openai-live": spec("openai-live", OpenAILiveProvider, live_config)},
+            provider_specs={
+                "openai-live": spec("openai-live", OpenAILiveProvider, live_config)
+            },
         )
         session.voice_connection._owned_client = vc
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
@@ -632,10 +665,14 @@ async def test_b4_and_nb1_handoff_state_sync_and_duplicate_ptt_add(monkeypatch):
             # Open via PTT, then replay duplicate PTT add: must stay ACTIVE!
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(
-                lambda: session.live.runtime is not None
-                and session.live.runtime.state is LiveWindowState.ACTIVE
+                lambda: (
+                    session.live.runtime is not None
+                    and session.live.runtime.state is LiveWindowState.ACTIVE
+                )
             )
-            await _wait_until(lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE)
+            await _wait_until(
+                lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
+            )
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await asyncio.sleep(0.05)
             assert session.live.runtime.state is LiveWindowState.ACTIVE
@@ -735,7 +772,9 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
             assert h.rt.on_wake_word_detected(BOB, g_bob.token) == "opened"
             await _wait_until(lambda: h.rt.state is S.ACTIVE)
             assert server.paths[-1] == "/v1/live/sessions"
-            last_start = [f for f in server.frames if f.get("type") == "session.start"][-1]
+            last_start = [f for f in server.frames if f.get("type") == "session.start"][
+                -1
+            ]
             assert "input" not in last_start["session"]
         finally:
             await h.rt.shutdown()
@@ -783,14 +822,17 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
                 for i in range(count):
                     assert h.pump.feed(chunk(i % 251))
                 await _wait_until(
-                    lambda h=h, count=count: h.rt._ctx is not None
-                    and len(h.rt._ctx.preroll) == count
+                    lambda h=h, count=count: (
+                        h.rt._ctx is not None and len(h.rt._ctx.preroll) == count
+                    )
                 )
                 server.allow_started.set()
                 await _wait_until(
-                    lambda h=h, s=server, count=count: h.rt.state is S.ACTIVE
-                    and h.rt.session is not None
-                    and sum("audio" in frame for frame in s.frames) == count
+                    lambda h=h, s=server, count=count: (
+                        h.rt.state is S.ACTIVE
+                        and h.rt.session is not None
+                        and sum("audio" in frame for frame in s.frames) == count
+                    )
                 )
                 live_marker = bytes([254]) * len(chunk(0))
                 assert h.pump.feed(live_marker)
@@ -870,7 +912,9 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
             log_provider_content=False,
             base_url=server.base_url,
         )
-        factories = {"gemini-live": spec("gemini-live", GeminiLiveProvider, gemini_live_config)}
+        factories = {
+            "gemini-live": spec("gemini-live", GeminiLiveProvider, gemini_live_config)
+        }
         session = GuildSession(guild=guild, bot=bot, provider_specs=factories)
         session.voice_connection._owned_client = vc
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
@@ -899,8 +943,10 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
             # 1. Start PTT Live window -> HTTP POST /v1beta/interactions + WS connect.
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(
-                lambda: session.live.runtime is not None
-                and session.live.runtime.state is LiveWindowState.ACTIVE
+                lambda: (
+                    session.live.runtime is not None
+                    and session.live.runtime.state is LiveWindowState.ACTIVE
+                )
             )
             await _wait_until(
                 lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
@@ -959,9 +1005,7 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
             await server.send(
                 {"event_type": "output.transcript.stop", "transcript_id": "t_m1"}
             )
-            await server.send(
-                {"event_type": "output.audio.start", "stream_id": "s1"}
-            )
+            await server.send({"event_type": "output.audio.start", "stream_id": "s1"})
             await server.send(
                 {
                     "event_type": "output.audio.append",
@@ -970,9 +1014,12 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
                 }
             )
             await _wait_until(
-                lambda: vc.source is not None
-                and (h := session.audio_playback_manager.snapshot().active_handle) is not None
-                and not h.stream_id.startswith("cue_")
+                lambda: (
+                    vc.source is not None
+                    and (h := session.audio_playback_manager.snapshot().active_handle)
+                    is not None
+                    and not h.stream_id.startswith("cue_")
+                )
             )
             rendered = b"".join(vc.source.read() for _ in range(2))
             assert len(rendered) == 3840 * 2
@@ -1023,13 +1070,18 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(lambda: len(server.creates) >= 2)
             await _wait_until(
-                lambda: session.live.runtime is not None
-                and session.live.runtime.state is LiveWindowState.ACTIVE
+                lambda: (
+                    session.live.runtime is not None
+                    and session.live.runtime.state is LiveWindowState.ACTIVE
+                )
             )
             injected_input = server.creates[1].get("input", [])
             assert len(injected_input) == 2
             assert injected_input[0]["type"] == "user_input"
-            assert injected_input[0]["content"][0]["text"] == "What is the weather in Tokyo?"
+            assert (
+                injected_input[0]["content"][0]["text"]
+                == "What is the weather in Tokyo?"
+            )
             assert injected_input[1]["type"] == "model_output"
             assert injected_input[1]["content"][0]["text"] == "It is sunny in Tokyo."
         finally:
@@ -1048,7 +1100,10 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
     bot = MagicMock()
     bot.user = SimpleNamespace(id=9999)
 
-    async with FakeLiveWSServer() as openai_server, FakeGeminiLiveServer() as gemini_server:
+    async with (
+        FakeLiveWSServer() as openai_server,
+        FakeGeminiLiveServer() as gemini_server,
+    ):
         openai_cfg = OpenAILiveSettings(
             api_key="local-only",
             model="gpt-live-1.1",
@@ -1105,11 +1160,16 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
             # Seed local memory via PTT on openai-live, then hangup and release PTT (zero active grants/permits!).
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(
-                lambda: session.live.runtime is not None
-                and session.live.runtime.state is LiveWindowState.ACTIVE
+                lambda: (
+                    session.live.runtime is not None
+                    and session.live.runtime.state is LiveWindowState.ACTIVE
+                )
             )
             await openai_server.send(
-                {"type": "session.input_transcript.delta", "delta": "OpenAI private note"}
+                {
+                    "type": "session.input_transcript.delta",
+                    "delta": "OpenAI private note",
+                }
             )
             key = session.conversation_memory.key_for(
                 guild.id, user_id=member.id, channel_id=voice_channel.id
@@ -1134,8 +1194,10 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
             # Opening PTT on gemini-live must NOT leak OpenAI's private note.
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(
-                lambda: session.live.runtime is not None
-                and session.live.runtime.state is LiveWindowState.ACTIVE
+                lambda: (
+                    session.live.runtime is not None
+                    and session.live.runtime.state is LiveWindowState.ACTIVE
+                )
             )
             assert "input" not in gemini_server.creates[0]
             await session.hangup_live_window(ctx)
@@ -1182,7 +1244,10 @@ async def test_degraded_live_vendor_switch_still_revokes_consent_and_advances_ep
     bot = MagicMock()
     bot.user = SimpleNamespace(id=9999)
 
-    async with FakeLiveWSServer() as openai_server, FakeGeminiLiveServer() as gemini_server:
+    async with (
+        FakeLiveWSServer() as openai_server,
+        FakeGeminiLiveServer() as gemini_server,
+    ):
         openai_cfg = OpenAILiveSettings(
             api_key="local-only",
             model="gpt-live-1.1",
@@ -1253,7 +1318,11 @@ def test_live_default_provider_initializes_pcm_output_directly_and_shows_live_pt
     session = GuildSession(
         guild=guild,
         bot=bot,
-        provider_specs={"openai-live": spec("openai-live", OpenAILiveProvider, openai_live_settings(api_key="x"))},
+        provider_specs={
+            "openai-live": spec(
+                "openai-live", OpenAILiveProvider, openai_live_settings(api_key="x")
+            )
+        },
     )
     assert isinstance(session.audio_playback_manager, OutputController)
 

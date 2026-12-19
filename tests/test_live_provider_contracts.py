@@ -157,7 +157,12 @@ async def test_bot_state_live_transitions():
 async def test_bot_state_live_opening_can_abort_directly_to_standby():
     state = BotState()
     await state.set_state(BotStateEnum.STANDBY)
-    assert await state.set_live_state(BotStateEnum.LIVE_OPENING, user_id=7, user_name="Bob") is True
+    assert (
+        await state.set_live_state(
+            BotStateEnum.LIVE_OPENING, user_id=7, user_name="Bob"
+        )
+        is True
+    )
     assert await state.set_state(BotStateEnum.STANDBY) is True
     assert state.current_state is BotStateEnum.STANDBY
 
@@ -176,7 +181,11 @@ async def test_coordinator_supports_non_persistent_live_provider():
     coord = AIServiceCoordinator(
         bot_state=state,
         audio_playback_manager=output,
-        provider_specs={"openai-live": spec("openai-live", factory, openai_live_settings(model="gpt-live-1.1"))},
+        provider_specs={
+            "openai-live": spec(
+                "openai-live", factory, openai_live_settings(model="gpt-live-1.1")
+            )
+        },
         guild_id=123,
     )
     ctx = MagicMock()

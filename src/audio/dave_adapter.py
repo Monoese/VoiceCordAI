@@ -51,7 +51,9 @@ class PacketArrivals:
     def __init__(self, reader_epoch: int, capacity: int = 2048):
         self.reader_epoch = reader_epoch
         self._capacity = capacity
-        self._entries: OrderedDict[tuple[int, int, int], tuple[Any, PacketArrival]] = OrderedDict()
+        self._entries: OrderedDict[tuple[int, int, int], tuple[Any, PacketArrival]] = (
+            OrderedDict()
+        )
         self._lock = threading.Lock()
         self._closed = False
 
@@ -93,7 +95,9 @@ def verify_dave_receive_environment() -> None:
         try:
             installed_version = importlib.metadata.version(dist_name)
         except importlib.metadata.PackageNotFoundError:
-            mismatches.append(f"{dist_name}: not installed (expected {expected_version})")
+            mismatches.append(
+                f"{dist_name}: not installed (expected {expected_version})"
+            )
             continue
         if installed_version != expected_version:
             mismatches.append(
@@ -141,7 +145,9 @@ def decrypt_inbound_rtp_packet(packet: Any, voice_client: Any) -> bool:
     if not isinstance(raw_payload, (bytes, bytearray)):
         return False
 
-    payload = strip_rtp_padding(bytes(raw_payload), bool(getattr(packet, "padding", False)))
+    payload = strip_rtp_padding(
+        bytes(raw_payload), bool(getattr(packet, "padding", False))
+    )
     if payload is None:
         logger.debug("Dropping RTP packet with empty or malformed padding.")
         return False
@@ -156,12 +162,16 @@ def decrypt_inbound_rtp_packet(packet: Any, voice_client: Any) -> bool:
 
     conn = getattr(voice_client, "_connection", None)
     if conn is None:
-        logger.debug("Dropping RTP packet: voice client has no active connection state.")
+        logger.debug(
+            "Dropping RTP packet: voice client has no active connection state."
+        )
         return False
 
     protocol_version = getattr(conn, "dave_protocol_version", None)
     if not isinstance(protocol_version, int) or protocol_version < 0:
-        logger.debug("Dropping RTP packet: invalid DAVE protocol version %r.", protocol_version)
+        logger.debug(
+            "Dropping RTP packet: invalid DAVE protocol version %r.", protocol_version
+        )
         return False
 
     # Protocol version 0 indicates unencrypted voice transport (no DAVE active).
@@ -181,9 +191,7 @@ def decrypt_inbound_rtp_packet(packet: Any, voice_client: Any) -> bool:
     ssrc = getattr(packet, "ssrc", None)
     user_id = ssrc_to_id.get(ssrc) if isinstance(ssrc_to_id, dict) else None
     if user_id is None:
-        logger.debug(
-            "Dropping DAVE RTP packet for unknown speaker SSRC %r.", ssrc
-        )
+        logger.debug("Dropping DAVE RTP packet for unknown speaker SSRC %r.", ssrc)
         return False
 
     try:

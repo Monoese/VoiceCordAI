@@ -64,10 +64,20 @@ class OpenAIRealtimeSettings:
     connection_timeout: float
     session_setup_timeout: float
     request_timeout: float
-    initial_session_data: RealtimeSessionCreateRequestParam = field(default_factory=_default_session_data)
-    response_creation_data: dict[str, Any] = field(default_factory=_default_response_data)
-    processing_audio_format: tuple[int, int] = (OPENAI_AUDIO_SAMPLE_RATE, OPENAI_AUDIO_CHANNELS)
-    response_audio_format: tuple[int, int] = (OPENAI_AUDIO_SAMPLE_RATE, OPENAI_AUDIO_CHANNELS)
+    initial_session_data: RealtimeSessionCreateRequestParam = field(
+        default_factory=_default_session_data
+    )
+    response_creation_data: dict[str, Any] = field(
+        default_factory=_default_response_data
+    )
+    processing_audio_format: tuple[int, int] = (
+        OPENAI_AUDIO_SAMPLE_RATE,
+        OPENAI_AUDIO_CHANNELS,
+    )
+    response_audio_format: tuple[int, int] = (
+        OPENAI_AUDIO_SAMPLE_RATE,
+        OPENAI_AUDIO_CHANNELS,
+    )
 
     @classmethod
     def from_config(cls) -> Self:

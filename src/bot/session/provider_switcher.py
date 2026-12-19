@@ -59,11 +59,15 @@ class ProviderSwitcher:
         try:
             self._deps.voice.audio_playback_manager.prewarm_cue("start_recording")
         except Exception as exc:
-            log_unexpected(logger, "Cue prewarm failed in guild %s", self._deps.guild.id, exc=exc)
+            log_unexpected(
+                logger, "Cue prewarm failed in guild %s", self._deps.guild.id, exc=exc
+            )
 
     async def initialize_capture(self, ctx: commands.Context) -> bool:
         """Apply the initial disclosure and activate capture after voice connects."""
-        version = self._target_disclosure_version(self._deps.coordinator.active_ai_service_manager)
+        version = self._target_disclosure_version(
+            self._deps.coordinator.active_ai_service_manager
+        )
         self._deps.ui.disclosure_version = version
         if version != self._deps.consent.disclosure_version:
             self._deps.consent.advance_disclosure_epoch(version)
@@ -86,14 +90,18 @@ class ProviderSwitcher:
         coord = self._deps.coordinator
         if provider_name not in coord.provider_specs:
             valid = ", ".join(coord.provider_specs)
-            await ctx.send(f"Invalid provider name '{provider_name}'. Valid options are: {valid}.")
+            await ctx.send(
+                f"Invalid provider name '{provider_name}'. Valid options are: {valid}."
+            )
             return
 
         ticket = object()
         async with self._deps.lock:
             if self._flags.closed or self._flags.control_lost:
                 return
-            in_progress = self._switch_ticket is not None or self._flags.switching_provider
+            in_progress = (
+                self._switch_ticket is not None or self._flags.switching_provider
+            )
             busy = False
             if not in_progress:
                 busy = self._deps.bot_state.current_state in (
@@ -107,10 +115,14 @@ class ProviderSwitcher:
             epochs = self._flags.provider_epoch, self._flags.voice_epoch
             voice_connected = self._flags.voice_ok and self._deps.voice.is_connected()
         if in_progress:
-            await ctx.send("A provider switch is already in progress. Try again in a moment.")
+            await ctx.send(
+                "A provider switch is already in progress. Try again in a moment."
+            )
             return
         if busy:
-            await ctx.send("Finish the current recording or Live window before switching providers.")
+            await ctx.send(
+                "Finish the current recording or Live window before switching providers."
+            )
             return
         try:
             candidate = await coord.prepare_candidate_provider(
@@ -141,12 +153,24 @@ class ProviderSwitcher:
                         BotStateEnum.LIVE_ACTIVE,
                         BotStateEnum.LIVE_CLOSING,
                     ):
-                        cancel_reason = "a recording or Live window started while connecting"
-                    elif not self._flags.voice_ok or not self._deps.voice.is_connected():
+                        cancel_reason = (
+                            "a recording or Live window started while connecting"
+                        )
+                    elif (
+                        not self._flags.voice_ok or not self._deps.voice.is_connected()
+                    ):
                         cancel_reason = "the voice connection dropped"
-                    elif not isinstance(candidate, LiveProviderBase) and not candidate.is_connected():
-                        cancel_reason = "the new provider connection closed before activation"
-                    elif epochs != (self._flags.provider_epoch, self._flags.voice_epoch):
+                    elif (
+                        not isinstance(candidate, LiveProviderBase)
+                        and not candidate.is_connected()
+                    ):
+                        cancel_reason = (
+                            "the new provider connection closed before activation"
+                        )
+                    elif epochs != (
+                        self._flags.provider_epoch,
+                        self._flags.voice_epoch,
+                    ):
                         cancel_reason = "the session changed while connecting"
                     else:
                         was_live = self._live.runtime is not None
@@ -154,10 +178,12 @@ class ProviderSwitcher:
                         vendor_changed = (
                             is_live_provider(coord.active_ai_service_manager)
                             and is_live_provider(candidate)
-                            and self._deps.bot_state.active_ai_provider_name != provider_name
+                            and self._deps.bot_state.active_ai_provider_name
+                            != provider_name
                         )
                         disclosure_changed = (
-                            new_version != self._deps.consent.disclosure_version or vendor_changed
+                            new_version != self._deps.consent.disclosure_version
+                            or vendor_changed
                         )
                         self._flags.provider_epoch += 1
                         self._turns.abort_turns(lambda _: True)
@@ -167,8 +193,12 @@ class ProviderSwitcher:
                             self._revoke_sync(all_turns=True)
                             self._deps.memory.clear_guild(self._deps.guild.id)
                             self._deps.consent.advance_disclosure_epoch(new_version)
-                            old_status_msg, rebuild_channel = self._deps.ui.detach_for_disclosure(new_version)
-                        dispose = await coord.promote_candidate_provider(provider_name, candidate)
+                            old_status_msg, rebuild_channel = (
+                                self._deps.ui.detach_for_disclosure(new_version)
+                            )
+                        dispose = await coord.promote_candidate_provider(
+                            provider_name, candidate
+                        )
                         self._flags.ai_ok = True
                         promoted = True
                         self._flags.switching_provider = True
@@ -223,7 +253,9 @@ class ProviderSwitcher:
                 self._flags.switching_provider = False
             if not rebuild_ok:
                 self._deps.on_ui_control_lost()
-                await ctx.send("Failed to update the status message for the new provider. Ending session.")
+                await ctx.send(
+                    "Failed to update the status message for the new provider. Ending session."
+                )
                 return
             if not capture_ok:
                 await ctx.send(
@@ -242,6 +274,8 @@ class ProviderSwitcher:
             else:
                 await ctx.send(f"AI provider switched to '{provider_name.upper()}'.")
         finally:
-            if self._switch_ticket is ticket:  # Also covers cancellation during dispose.
+            if (
+                self._switch_ticket is ticket
+            ):  # Also covers cancellation during dispose.
                 self._switch_ticket = None
                 self._flags.switching_provider = False

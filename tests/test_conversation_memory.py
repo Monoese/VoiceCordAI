@@ -317,7 +317,9 @@ def test_unsettled_entry_is_never_replayed():
 def test_no_entry_is_fresh():
     memory = ConversationMemory("user")
     plan = _plan(memory, memory.key_for(GUILD, user_id=ALICE), store=False)
-    assert plan == dataclasses.replace(plan, mode="fresh", initial_input=(), store=False)
+    assert plan == dataclasses.replace(
+        plan, mode="fresh", initial_input=(), store=False
+    )
 
 
 # --------------------------------------------------------------- invalidation

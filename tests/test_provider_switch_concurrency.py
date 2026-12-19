@@ -76,7 +76,10 @@ async def test_second_set_during_phase2_is_rejected_and_first_completes():
     a = FakeLive()
     factory_b = MagicMock(return_value=FakeLive())
     session.ai_coordinator.provider_specs.update(
-        {"openai-live": spec("openai-live", factory=lambda **_kw: a), "gemini-live": spec("gemini-live", factory=factory_b)}
+        {
+            "openai-live": spec("openai-live", factory=lambda **_kw: a),
+            "gemini-live": spec("gemini-live", factory=factory_b),
+        }
     )
     session.live.start_live_mode = AsyncMock(return_value=True)
     session.ui_manager.detach_for_disclosure = MagicMock(return_value=(None, None))
@@ -123,7 +126,10 @@ async def test_second_set_during_candidate_staging_is_rejected():
     candidate = GatedTurnCandidate(entered, release)
     factory_b = MagicMock(return_value=FakeLive())
     session.ai_coordinator.provider_specs.update(
-        {"gemini": spec("gemini", factory=lambda **_kw: candidate), "openai-live": spec("openai-live", factory=factory_b)}
+        {
+            "gemini": spec("gemini", factory=lambda **_kw: candidate),
+            "openai-live": spec("openai-live", factory=factory_b),
+        }
     )
     ctx1, ctx2 = _ctx(), _ctx()
 
@@ -177,7 +183,9 @@ async def test_ticket_released_on_every_exit(case):
         await session.handle_pushtotalk_reaction(1, False)
         await drain_turns(session)
     good = fake_turn_provider()
-    factories["gemini-ok"] = spec("gemini", name="gemini-ok", factory=lambda **_kw: good)
+    factories["gemini-ok"] = spec(
+        "gemini", name="gemini-ok", factory=lambda **_kw: good
+    )
     follow_up = _ctx()
     await asyncio.wait_for(session.set_provider(follow_up, "gemini-ok"), 1.0)
     assert session.ai_coordinator.active_ai_service_manager is good
@@ -200,7 +208,9 @@ async def test_cancel_during_old_provider_dispose_does_not_wedge_later_switches(
     factories = session.ai_coordinator.provider_specs
     candidate, good = fake_turn_provider(), fake_turn_provider()
     factories["gemini"] = spec("gemini", factory=lambda **_kw: candidate)
-    factories["gemini-ok"] = spec("gemini", name="gemini-ok", factory=lambda **_kw: good)
+    factories["gemini-ok"] = spec(
+        "gemini", name="gemini-ok", factory=lambda **_kw: good
+    )
 
     switch = asyncio.create_task(session.set_provider(_ctx(), "gemini"))
     await asyncio.wait_for(entered.wait(), 1.0)  # promoted; disposing the old provider
@@ -228,7 +238,9 @@ async def test_disconnect_during_phase2_does_not_resurrect_turn_sink(monkeypatch
     sink_cls = MagicMock()
     monkeypatch.setattr(turn_controller, "ManualControlSink", sink_cls)
     candidate = fake_turn_provider()
-    session.ai_coordinator.provider_specs["openai"] = spec("openai", factory=lambda **_kw: candidate)
+    session.ai_coordinator.provider_specs["openai"] = spec(
+        "openai", factory=lambda **_kw: candidate
+    )
 
     original_teardown = session.live.teardown_live_mode
     entered, release = asyncio.Event(), asyncio.Event()

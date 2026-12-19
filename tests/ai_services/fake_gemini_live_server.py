@@ -80,7 +80,8 @@ class FakeGeminiLiveServer:
         if body.get("previous_interaction_id"):
             if isinstance(self.reject_resumption, int):
                 return web.json_response(
-                    {"error": {"message": "Cannot resume"}}, status=self.reject_resumption
+                    {"error": {"message": "Cannot resume"}},
+                    status=self.reject_resumption,
                 )
             self._resumed.add(identifier)
         return web.json_response(
@@ -114,11 +115,16 @@ class FakeGeminiLiveServer:
                 self._frame_received.set()
                 if frame["event_type"] == "interaction.connect":
                     if frame["id"] in self._resumed and self.reject_resumption == "ws":
-                        await ws.send_json({"event_type": "error", "error": {"code": "not_found"}})
+                        await ws.send_json(
+                            {"event_type": "error", "error": {"code": "not_found"}}
+                        )
                     else:
                         replies.append(
                             asyncio.create_task(
-                                reply(self.allow_connected, {"event_type": self.connected_event})
+                                reply(
+                                    self.allow_connected,
+                                    {"event_type": self.connected_event},
+                                )
                             )
                         )
                 elif frame["event_type"] == "interaction.complete":
@@ -128,7 +134,9 @@ class FakeGeminiLiveServer:
                                 self.allow_completed,
                                 {
                                     "event_type": "interaction.completed",
-                                    "usage": {"total_audio_seconds": self.final_seconds},
+                                    "usage": {
+                                        "total_audio_seconds": self.final_seconds
+                                    },
                                 },
                             )
                         )

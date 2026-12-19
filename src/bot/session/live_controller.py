@@ -15,7 +15,12 @@ from src.audio.ingress import VoiceIngress
 from src.audio.output import OutputController, create_output_port
 from src.audio.owner_pump import OwnerStreamPump
 from src.audio.wakeword import WakeWordPool
-from src.bot.session.context import DetectorBudget, SessionDeps, SessionFlags, in_voice_channel
+from src.bot.session.context import (
+    DetectorBudget,
+    SessionDeps,
+    SessionFlags,
+    in_voice_channel,
+)
 from src.bot.session.live_window import (
     BusyNotice,
     LiveHealthNotice,
@@ -40,7 +45,11 @@ class LiveModeController:
     """Own Live capture and mirror the window runtime into session state."""
 
     def __init__(
-        self, deps: SessionDeps, flags: SessionFlags, budget: DetectorBudget, turns: TurnController
+        self,
+        deps: SessionDeps,
+        flags: SessionFlags,
+        budget: DetectorBudget,
+        turns: TurnController,
     ) -> None:
         self._deps = deps
         self._flags = flags
@@ -97,7 +106,11 @@ class LiveModeController:
                     status.owner_user_id is not None
                     and self._deps.bot_state.authority_user_id != status.owner_user_id
                 ):
-                    owner_id = status.owner_user_id if status.owner_user_id is not None else "anyone"
+                    owner_id = (
+                        status.owner_user_id
+                        if status.owner_user_id is not None
+                        else "anyone"
+                    )
                     owner_name = status.owner_user_name or "anyone"
                     if current is BotStateEnum.STANDBY and target in (
                         BotStateEnum.LIVE_ACTIVE,
@@ -108,7 +121,10 @@ class LiveModeController:
                             user_id=owner_id,
                             user_name=owner_name,
                         )
-                    elif current is BotStateEnum.LIVE_CLOSING and target is BotStateEnum.LIVE_ACTIVE:
+                    elif (
+                        current is BotStateEnum.LIVE_CLOSING
+                        and target is BotStateEnum.LIVE_ACTIVE
+                    ):
                         await self._deps.bot_state.set_live_state(
                             BotStateEnum.LIVE_OPENING,
                             user_id=owner_id,
@@ -136,9 +152,16 @@ class LiveModeController:
         ):
             self.cued_epoch = status.window_epoch
             try:
-                self._deps.voice.audio_playback_manager.try_play_cue_if_idle("start_recording")
+                self._deps.voice.audio_playback_manager.try_play_cue_if_idle(
+                    "start_recording"
+                )
             except Exception as exc:
-                log_unexpected(logger, "Live ready cue failed in guild %s", self._deps.guild.id, exc=exc)
+                log_unexpected(
+                    logger,
+                    "Live ready cue failed in guild %s",
+                    self._deps.guild.id,
+                    exc=exc,
+                )
         self._deps.ui.schedule_update()
 
     async def on_health(self, notice: LiveHealthNotice) -> None:
@@ -203,7 +226,10 @@ class LiveModeController:
         self._deps.notices.spawn_notice(text)
 
     async def on_busy(self, notice: BusyNotice) -> None:
-        if notice.active_owner_user_id is not None and notice.user_id == notice.active_owner_user_id:
+        if (
+            notice.active_owner_user_id is not None
+            and notice.user_id == notice.active_owner_user_id
+        ):
             return
         requester = self._deps.notices.member_name(notice.user_id)
         owner = self._deps.notices.member_name(notice.active_owner_user_id)
@@ -235,7 +261,9 @@ class LiveModeController:
         ):
             return
         name = member_display_name(self._deps.guild, user_id)
-        self.runtime.on_wake_word_detected(user_id, grant_token, user_name=name, after_seq=serial)
+        self.runtime.on_wake_word_detected(
+            user_id, grant_token, user_name=name, after_seq=serial
+        )
 
     def _stop_live_capture_sync(self) -> None:
         pump, self.pump = self.pump, None
@@ -294,7 +322,9 @@ class LiveModeController:
         pump = OwnerStreamPump(ingress, target_rate=target_rate)
         pump.start()
         try:
-            started = bool(self._deps.voice.start_listening(ingress, self._deps.on_reader_stopped))
+            started = bool(
+                self._deps.voice.start_listening(ingress, self._deps.on_reader_stopped)
+            )
         except Exception as exc:
             log_unexpected(
                 logger,
@@ -434,7 +464,10 @@ class LiveModeController:
                     self._deps.consent.issue_ptt_permit(user_id)
                 name = member_display_name(self._deps.guild, user_id, member)
                 admission = rt.on_ptt_added(user_id, user_name=name)
-                if admission == "already_owner" and rt.status.consent_source == "wake_word":
+                if (
+                    admission == "already_owner"
+                    and rt.status.consent_source == "wake_word"
+                ):
                     self._deps.notices.throttled_notice(
                         ("wake_ptt", user_id),
                         f"{escape_inline(name)}: this call was started with the wake word, "

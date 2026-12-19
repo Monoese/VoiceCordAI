@@ -168,7 +168,9 @@ async def test_set_provider_cancel_reason_is_reported():
             return self._connected
 
     session = await live(mgr1)
-    session.ai_coordinator.provider_specs["gemini"] = spec("gemini", factory=_SlowCandidate)
+    session.ai_coordinator.provider_specs["gemini"] = spec(
+        "gemini", factory=_SlowCandidate
+    )
     ctx = MagicMock()
     ctx.send = AsyncMock()
 
@@ -181,7 +183,10 @@ async def test_set_provider_cancel_reason_is_reported():
 
     ctx.send.assert_awaited()
     msg = ctx.send.call_args[0][0]
-    assert "Provider switch cancelled: a recording or Live window started while connecting" in msg
+    assert (
+        "Provider switch cancelled: a recording or Live window started while connecting"
+        in msg
+    )
     assert session.ai_coordinator.active_ai_service_manager is mgr1
     await session.cleanup()
 
@@ -202,7 +207,9 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
 
     async def _send_with_jump(content: str):
         msg = await orig_send(content)
-        msg.jump_url = f"https://discord.com/channels/{guild.id}/{text_channel.id}/{msg.id}"
+        msg.jump_url = (
+            f"https://discord.com/channels/{guild.id}/{text_channel.id}/{msg.id}"
+        )
         return msg
 
     text_channel.send = AsyncMock(side_effect=_send_with_jump)
@@ -230,7 +237,9 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
         session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
         session.voice_connection.disconnect = AsyncMock()
-        ctx = MagicMock(guild=guild, channel=text_channel, author=member, send=AsyncMock())
+        ctx = MagicMock(
+            guild=guild, channel=text_channel, author=member, send=AsyncMock()
+        )
 
         try:
             assert await session.initialize_session(ctx) is True
@@ -294,13 +303,17 @@ async def test_bulk_consent_clear_closes_history_tainted_ptt_window(monkeypatch)
         session = GuildSession(
             guild=guild,
             bot=bot,
-            provider_specs={"openai-live": spec("openai-live", OpenAILiveProvider, live_cfg)},
+            provider_specs={
+                "openai-live": spec("openai-live", OpenAILiveProvider, live_cfg)
+            },
         )
         session.voice_connection._owned_client = vc
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
         session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
         session.voice_connection.disconnect = AsyncMock()
-        ctx = MagicMock(guild=guild, channel=text_channel, author=member, send=AsyncMock())
+        ctx = MagicMock(
+            guild=guild, channel=text_channel, author=member, send=AsyncMock()
+        )
 
         try:
             assert await session.initialize_session(ctx) is True
@@ -339,8 +352,10 @@ async def test_bulk_consent_clear_closes_history_tainted_ptt_window(monkeypatch)
             # Alice opens a Live window via PTT — because scope="channel", her window carries Bob's history!
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await wait_until(
-                lambda: session.live.runtime is not None
-                and session.live.runtime.state is LiveWindowState.ACTIVE
+                lambda: (
+                    session.live.runtime is not None
+                    and session.live.runtime.state is LiveWindowState.ACTIVE
+                )
             )
             assert session.live.runtime._ctx is not None
             assert session.live.runtime._ctx.plan.initial_input
@@ -348,8 +363,10 @@ async def test_bulk_consent_clear_closes_history_tainted_ptt_window(monkeypatch)
             # Clearing the 👂 reaction group revokes Bob's grant -> MUST quarantine-close Alice's PTT window!
             await session.handle_reactions_cleared("consent")
             await wait_until(
-                lambda: session.live.runtime is not None
-                and session.live.runtime.state is LiveWindowState.STANDBY
+                lambda: (
+                    session.live.runtime is not None
+                    and session.live.runtime.state is LiveWindowState.STANDBY
+                )
             )
             assert session.consent_registry.snapshot.grants == {}
             assert session.conversation_memory.entry(mem_key) is None
@@ -462,7 +479,9 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
         stale_ptt_hint=False,
     )
     session.live.runtime = fake_rt
-    await session.handle_pushtotalk_reaction(1, True, SimpleNamespace(id=1, display_name="Alice"))
+    await session.handle_pushtotalk_reaction(
+        1, True, SimpleNamespace(id=1, display_name="Alice")
+    )
     await flush_background(session)
     assert "hangup" in session.notices.send_notice.call_args[0][0].lower()
     session.live.runtime = None
@@ -533,7 +552,9 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
         session = GuildSession(
             guild=guild,
             bot=bot,
-            provider_specs={"openai-live": spec("openai-live", OpenAILiveProvider, live_cfg)},
+            provider_specs={
+                "openai-live": spec("openai-live", OpenAILiveProvider, live_cfg)
+            },
         )
         session.voice_connection._owned_client = vc
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
@@ -554,7 +575,9 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             np.ones(48000 * 2 * 40 // 1000, dtype=np.int16) * 1000
         ).tobytes()
 
-        ctx = MagicMock(guild=guild, channel=text_channel, author=member, send=AsyncMock())
+        ctx = MagicMock(
+            guild=guild, channel=text_channel, author=member, send=AsyncMock()
+        )
         try:
             assert await session.initialize_session(ctx) is True
             assert create_observed["wake_pool"] is not None
@@ -568,8 +591,10 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             # PTT open plays cached ready cue once and renders PTT Live trigger copy.
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await wait_until(
-                lambda: session.live.runtime is not None
-                and session.live.runtime.state is LiveWindowState.ACTIVE
+                lambda: (
+                    session.live.runtime is not None
+                    and session.live.runtime.state is LiveWindowState.ACTIVE
+                )
             )
             await wait_until(
                 lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE

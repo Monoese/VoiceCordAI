@@ -84,9 +84,8 @@ class TestStateTransitionValidator:
         ):
             with pytest.raises(StateTransitionError) as exc_info:
                 StateTransitionValidator.validate(BotStateEnum.RECORDING, target)
-            assert (
-                f"Invalid state transition from recording to {target.value}"
-                in str(exc_info.value)
+            assert f"Invalid state transition from recording to {target.value}" in str(
+                exc_info.value
             )
 
     def test_invalid_transitions_from_connection_error(self):
@@ -107,7 +106,10 @@ class TestStateTransitionValidator:
             )
 
         error_message = str(exc_info.value)
-        assert "Invalid state transition from connection_error to recording" in error_message
+        assert (
+            "Invalid state transition from connection_error to recording"
+            in error_message
+        )
         assert "Valid transitions from connection_error:" in error_message
         assert "standby" in error_message
         assert "idle" in error_message

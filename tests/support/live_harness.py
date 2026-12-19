@@ -103,7 +103,9 @@ class FakeOutput:
     def is_playing_cue(self) -> bool:
         return self.cue
 
-    def prewarm_cue(self, cue_name: str = "start_recording") -> None:  # pragma: no cover
+    def prewarm_cue(
+        self, cue_name: str = "start_recording"
+    ) -> None:  # pragma: no cover
         pass
 
     async def play_cue(self, cue_name: str) -> None:  # pragma: no cover
@@ -134,7 +136,9 @@ class FakePump:
         self.seq = 0
         self.reject_after_seq = False
 
-    def activate(self, identity: CaptureIdentity, *, after_seq: int | None = None) -> None:
+    def activate(
+        self, identity: CaptureIdentity, *, after_seq: int | None = None
+    ) -> None:
         if after_seq is not None and self.reject_after_seq:
             raise ValueError("Invalid wake boundary")
         self.identity = identity
@@ -201,7 +205,9 @@ class FakeSession:
     async def inject_context(self, text: str) -> None:  # pragma: no cover
         pass
 
-    async def submit_tool_output(self, call_id: str, output: str) -> None:  # pragma: no cover
+    async def submit_tool_output(
+        self, call_id: str, output: str
+    ) -> None:  # pragma: no cover
         pass
 
     async def close(self, reason, *, quarantine: bool = False) -> WindowCloseResult:
@@ -346,11 +352,17 @@ class Harness:
     def emit(self, event) -> None:
         self.provider.sink()(event)
 
-    async def open_active(self, user_id: int = ALICE, *, via: str = "wake") -> FakeSession:
+    async def open_active(
+        self, user_id: int = ALICE, *, via: str = "wake"
+    ) -> FakeSession:
         if via == "wake":
-            grant = self.consent.snapshot.grants.get(user_id) or self.consent.grant(user_id)
+            grant = self.consent.snapshot.grants.get(user_id) or self.consent.grant(
+                user_id
+            )
             assert (
-                self.rt.on_wake_word_detected(user_id, grant.token, user_name=f"u{user_id}")
+                self.rt.on_wake_word_detected(
+                    user_id, grant.token, user_name=f"u{user_id}"
+                )
                 == "opened"
             )
         else:
@@ -438,7 +450,9 @@ def chunk(i: int) -> bytes:
     return bytes([i % 256]) * CHUNK_BYTES
 
 
-def owner(user_id: int = ALICE, *, source: str = "wake_word", token: int = 11, epoch: int = 0):
+def owner(
+    user_id: int = ALICE, *, source: str = "wake_word", token: int = 11, epoch: int = 0
+):
     return WindowOwner(
         guild_id=GUILD,
         user_id=user_id,

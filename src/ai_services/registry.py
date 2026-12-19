@@ -72,7 +72,9 @@ class ProviderSpec:
     key_env: str
     model_env: str
     api_key: Callable[[], str | None]
-    factory: Callable[..., Any]  # factory(audio_playback_manager=..., service_config=...)
+    factory: Callable[
+        ..., Any
+    ]  # factory(audio_playback_manager=..., service_config=...)
     build_config: Callable[[], Any]  # typed frozen settings, built fresh on every call
     validate: Callable[[], None]  # raises ConfigurationError; offline
     min_turn_ms: int | None
@@ -82,7 +84,9 @@ class ProviderSpec:
 
     def create(self, output: OutputPort) -> Any:
         """Build a new manager with settings read from `Config` now."""
-        return self.factory(audio_playback_manager=output, service_config=self.build_config())
+        return self.factory(
+            audio_playback_manager=output, service_config=self.build_config()
+        )
 
     def is_usable(self) -> bool:
         return bool((self.api_key() or "").strip())

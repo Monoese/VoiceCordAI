@@ -102,7 +102,10 @@ def build_create_params(
         "model": settings.model,
         "store": plan.store,
         "generation_config": {
-            "audio_config": {"input_stream": "audio/pcm;rate=16000", "vad_mode": "auto"},
+            "audio_config": {
+                "input_stream": "audio/pcm;rate=16000",
+                "vad_mode": "auto",
+            },
             "speech_config": [{"voice": settings.voice}],
         },
         "response_format": {
@@ -119,7 +122,11 @@ def build_create_params(
     if previous_id:
         params["previous_interaction_id"] = previous_id
     elif plan.initial_input:
-        roles = {"user": "user_input", "assistant": "model_output", "developer": "system_input"}
+        roles = {
+            "user": "user_input",
+            "assistant": "model_output",
+            "developer": "system_input",
+        }
         params["input"] = [
             {"type": roles[msg.role], "content": [{"type": "text", "text": msg.text}]}
             for msg in plan.initial_input

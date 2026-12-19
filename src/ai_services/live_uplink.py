@@ -20,7 +20,9 @@ class GatedPcmUplink:
     CHUNK_MS = 40
     MIN_BURST_CHUNKS = 250
 
-    def __init__(self, loop: asyncio.AbstractEventLoop | None, *, preroll_max_ms: int) -> None:
+    def __init__(
+        self, loop: asyncio.AbstractEventLoop | None, *, preroll_max_ms: int
+    ) -> None:
         self._loop = loop
         self._lock = threading.Lock()
         self._ready = asyncio.Event()

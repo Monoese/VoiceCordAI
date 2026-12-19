@@ -290,7 +290,9 @@ async def test_main_catalog_lifetime_and_voice_preflight(monkeypatch, enabled):
     bot.start.side_effect = start
     monkeypatch.setattr(main, "bot", bot)
     monkeypatch.setattr(main, "configure_logging", Mock())
-    monkeypatch.setattr(main, "verify_dave_receive_environment", Mock(side_effect=RuntimeError()))
+    monkeypatch.setattr(
+        main, "verify_dave_receive_environment", Mock(side_effect=RuntimeError())
+    )
     monkeypatch.setattr(main, "verify_opus_available", Mock(side_effect=RuntimeError()))
     monkeypatch.setattr(Config, "CHECK_LATEST_MODELS", enabled)
     check = AsyncMock(side_effect=catalog)
@@ -362,7 +364,8 @@ def test_system_instruction_default_and_override():
         assert OpenAILiveSettings.from_config().speech_eagerness == Config.LIVE_SPEECH_EAGERNESS
     """
     run_python(
-        check_services + """
+        check_services
+        + """
         assert "Discord voice" in Config.SYSTEM_INSTRUCTION
         assert Config.LIVE_READY_CUE and Config.CHECK_LATEST_MODELS
         assert Config.LIVE_START_TIMEOUT_S == 5
@@ -371,7 +374,8 @@ def test_system_instruction_default_and_override():
         Config.BASE_DIR,
     )
     run_python(
-        check_services + """
+        check_services
+        + """
         assert Config.SYSTEM_INSTRUCTION == ""
         assert not Config.LIVE_READY_CUE and not Config.CHECK_LATEST_MODELS
         assert Config.LIVE_START_TIMEOUT_S == 7.5
@@ -393,7 +397,7 @@ def test_startup_warnings_for_missing_default_key(monkeypatch):
     monkeypatch.setattr(Config, "LIVE_START_TIMEOUT_S", 5)
     monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 5000)
     monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
-    warning, = registry.startup_warnings()
+    (warning,) = registry.startup_warnings()
     assert "OPENAI_API_KEY" in warning and "gemini, gemini-live" in warning
     assert "x" not in warning
     assert Config.startup_warnings() == []
@@ -403,12 +407,16 @@ def test_startup_warnings_for_missing_default_key(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("initial", [True, False])
-async def test_coordinator_config_error_names_env_var_without_secret(monkeypatch, caplog, initial):
+async def test_coordinator_config_error_names_env_var_without_secret(
+    monkeypatch, caplog, initial
+):
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
     monkeypatch.setattr(Config, "OPENAI_API_KEY", None)
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "secret-gem")
     factory = Mock(side_effect=AIAuthenticationError("API key is missing."))
-    coordinator = AIServiceCoordinator(BotState(), Mock(), specs(spec("openai", factory), spec("gemini")), 1)
+    coordinator = AIServiceCoordinator(
+        BotState(), Mock(), specs(spec("openai", factory), spec("gemini")), 1
+    )
     ctx = AsyncMock()
     if initial:
         assert not await coordinator.ensure_connected(ctx, AsyncMock(), AsyncMock())
@@ -501,14 +509,24 @@ def test_parse_bool_env_default(monkeypatch, default, value):
 @pytest.mark.parametrize("value", ["ture", "2"])
 def test_parse_bool_env_rejects_invalid_values(monkeypatch, value):
     monkeypatch.setenv("VOICECORD_TEST_BOOL", value)
-    with pytest.raises(ConfigurationError, match="VOICECORD_TEST_BOOL must be a boolean"):
+    with pytest.raises(
+        ConfigurationError, match="VOICECORD_TEST_BOOL must be a boolean"
+    ):
         parse_bool_env("VOICECORD_TEST_BOOL", False)
 
 
 @pytest.mark.parametrize(
     ("value", "max_value"),
-    [("inf", None), ("nan", None), ("0", None), ("-1", None), ("abc", None),
-     ("", None), ("600.5", 600.0), ("1e9", 600.0)],
+    [
+        ("inf", None),
+        ("nan", None),
+        ("0", None),
+        ("-1", None),
+        ("abc", None),
+        ("", None),
+        ("600.5", 600.0),
+        ("1e9", 600.0),
+    ],
 )
 def test_parse_positive_float_env_rejects(monkeypatch, value, max_value):
     monkeypatch.setenv("VOICECORD_TEST_FLOAT", value)
@@ -596,7 +614,11 @@ def test_third_party_loggers_clamped(
     # The app's own loggers are untouched.
     assert logging.getLogger("src.test").isEnabledFor(logging.getLogger().level)
     # Filters stay installed on both handlers as defense in depth.
-    owned = [h for h in logging.getLogger().handlers if (h.get_name() or "").startswith("voicecord.")]
+    owned = [
+        h
+        for h in logging.getLogger().handlers
+        if (h.get_name() or "").startswith("voicecord.")
+    ]
     assert len(owned) == 2
     assert all(
         any(isinstance(f, logger._DebugFilter) for f in h.filters) for h in owned
@@ -639,9 +661,7 @@ def test_voice_recv_chatter_suppressed_while_errors_preserved(
     logging.getLogger("discord.ext.voice_recv.reader").error(
         "CryptoError decoding packet data"
     )
-    logging.getLogger("discord.ext.voice_recv.opus").error(
-        "Opus decode failed"
-    )
+    logging.getLogger("discord.ext.voice_recv.opus").error("Opus decode failed")
 
     for output in (capsys.readouterr().err, log_file.read_text()):
         assert "Received unexpected rtcp packet" not in output

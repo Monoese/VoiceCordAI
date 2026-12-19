@@ -59,7 +59,9 @@ def verify_opus_available() -> None:
         discord.opus.Encoder()
         discord.opus.Decoder()
     except Exception as exc:
-        raise RuntimeError("Install libopus and make it visible to discord.py.") from exc
+        raise RuntimeError(
+            "Install libopus and make it visible to discord.py."
+        ) from exc
 
 
 class VoiceConnectionManager:
@@ -98,7 +100,9 @@ class VoiceConnectionManager:
             bool: True if connection was successful, False otherwise.
         """
         voice_client = self.guild.voice_client
-        if voice_client is not None and not isinstance(voice_client, voice_recv.VoiceRecvClient):
+        if voice_client is not None and not isinstance(
+            voice_client, voice_recv.VoiceRecvClient
+        ):
             return False
         self._owned_client = voice_client
         try:
@@ -111,7 +115,9 @@ class VoiceConnectionManager:
                 install_dave_receive_adapter()
                 # Let discord.py handle the state. It will set guild.voice_client.
                 try:
-                    self._owned_client = await voice_channel.connect(cls=voice_recv.VoiceRecvClient)
+                    self._owned_client = await voice_channel.connect(
+                        cls=voice_recv.VoiceRecvClient
+                    )
                 except BaseException:
                     # discord.py can register a half-open client before connect raises.
                     partial = self.guild.voice_client
@@ -131,7 +137,9 @@ class VoiceConnectionManager:
             )
             return False
         except Exception as e:
-            log_unexpected(logger, "Error connecting to voice channel", exc=e, level=logging.ERROR)
+            log_unexpected(
+                logger, "Error connecting to voice channel", exc=e, level=logging.ERROR
+            )
             return False
 
     async def disconnect(self) -> bool:
@@ -139,22 +147,34 @@ class VoiceConnectionManager:
         self._listening_sink = None
         client = self._owned_client
         self._owned_client = None
-        if client is None or (self.guild.voice_client is not None and self.guild.voice_client is not client):
+        if client is None or (
+            self.guild.voice_client is not None
+            and self.guild.voice_client is not client
+        ):
             return True
         try:
             if getattr(client, "is_listening", lambda: False)():
                 client.stop_listening()
         except Exception as exc:
-            log_unexpected(logger, "Error stopping voice receive", exc=exc, level=logging.ERROR)
+            log_unexpected(
+                logger, "Error stopping voice receive", exc=exc, level=logging.ERROR
+            )
         try:
             await self.audio_playback_manager.stop()
         except Exception as exc:
-            log_unexpected(logger, "Error stopping voice playback", exc=exc, level=logging.ERROR)
+            log_unexpected(
+                logger, "Error stopping voice playback", exc=exc, level=logging.ERROR
+            )
         try:
             await client.disconnect(force=True)
             return True
         except Exception as exc:
-            log_unexpected(logger, "Error disconnecting from voice channel", exc=exc, level=logging.ERROR)
+            log_unexpected(
+                logger,
+                "Error disconnecting from voice channel",
+                exc=exc,
+                level=logging.ERROR,
+            )
             return False
 
     def stop_listening(self) -> None:
@@ -165,7 +185,9 @@ class VoiceConnectionManager:
             try:
                 client.stop_listening()
             except Exception as exc:
-                log_unexpected(logger, "Error stopping voice reader", exc=exc, level=logging.ERROR)
+                log_unexpected(
+                    logger, "Error stopping voice reader", exc=exc, level=logging.ERROR
+                )
 
     def start_listening(
         self, sink: voice_recv.AudioSink, on_failure: Callable[[], None]
@@ -190,7 +212,9 @@ class VoiceConnectionManager:
             return True
         except Exception as exc:
             self._listening_sink = None
-            log_unexpected(logger, "Error starting voice reader", exc=exc, level=logging.ERROR)
+            log_unexpected(
+                logger, "Error starting voice reader", exc=exc, level=logging.ERROR
+            )
             return False
 
     def stop_playback(self) -> None:
@@ -228,4 +252,3 @@ class VoiceConnectionManager:
         if voice_client is None or not voice_client.is_connected():
             return None
         return voice_client.channel
-

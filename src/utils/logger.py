@@ -51,7 +51,10 @@ class _VoiceRecvNoiseFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if Config.LOG_THIRD_PARTY_DEBUG:
             return True
-        if record.name == "discord.ext.voice_recv.opus" and record.levelno == logging.WARNING:
+        if (
+            record.name == "discord.ext.voice_recv.opus"
+            and record.levelno == logging.WARNING
+        ):
             return "packets were lost being flushed" not in record.getMessage()
         return True
 
@@ -113,7 +116,8 @@ def _configure_handlers(root: logging.Logger) -> None:
     path = Config.BASE_DIR / Config.LOG_FILE if Config.LOG_FILE else None
     file_handler = owned.get("file")
     if file_handler is not None and (
-        not isinstance(file_handler, logging.FileHandler) or file_handler.baseFilename != str(path)
+        not isinstance(file_handler, logging.FileHandler)
+        or file_handler.baseFilename != str(path)
     ):
         root.removeHandler(file_handler)
         file_handler.close()

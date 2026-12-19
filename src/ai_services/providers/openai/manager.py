@@ -58,7 +58,9 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
             float(service_config.connection_timeout),
         )
         self._request_timeout: float = float(service_config.request_timeout)
-        self._response_creation_data: dict[str, Any] = service_config.response_creation_data
+        self._response_creation_data: dict[str, Any] = (
+            service_config.response_creation_data
+        )
         initial_session_data = service_config.initial_session_data
 
         self._event_handler_adapter: OpenAIEventHandlerAdapter = (
@@ -78,9 +80,7 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
             )
         )
 
-    def set_turn_error_listener(
-        self, callback: Callable[[str], None] | None
-    ) -> None:
+    def set_turn_error_listener(self, callback: Callable[[str], None] | None) -> None:
         """Register a listener invoked with safe error codes on failed turns."""
         self._event_handler_adapter.on_turn_error = callback
 
@@ -247,7 +247,9 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
         try:
             await close()
         except Exception as exc:
-            log_unexpected(logger, "Error closing AsyncOpenAI client", exc=exc, level=logging.ERROR)
+            log_unexpected(
+                logger, "Error closing AsyncOpenAI client", exc=exc, level=logging.ERROR
+            )
 
     async def _drain_controls(self) -> None:
         while self._controls:

@@ -221,7 +221,8 @@ class GeminiEventHandlerAdapter:
             self._suppress_next_unstarted_turn = False
             self._turn_interrupted = True
             logger.info(
-                "GeminiEventHandler: Suppressing turn '%s' due to prior local interruption.", event.turn_id
+                "GeminiEventHandler: Suppressing turn '%s' due to prior local interruption.",
+                event.turn_id,
             )
         else:
             self._turn_interrupted = False
@@ -234,7 +235,8 @@ class GeminiEventHandlerAdapter:
         if server_content is not None:
             if getattr(server_content, "interrupted", False):
                 logger.info(
-                    "GeminiEventHandler: Turn '%s' interrupted by server.", self._active_turn_id
+                    "GeminiEventHandler: Turn '%s' interrupted by server.",
+                    self._active_turn_id,
                 )
                 self._turn_interrupted = True
                 if (
@@ -264,7 +266,8 @@ class GeminiEventHandlerAdapter:
                             )
                             return
                         logger.info(
-                            "GeminiEventHandler: First audio chunk received for turn '%s'. Starting new audio stream.", turn_id
+                            "GeminiEventHandler: First audio chunk received for turn '%s'. Starting new audio stream.",
+                            turn_id,
                         )
                         self._stream_started_for_turn = True
                         self._active_stream_handle = None
@@ -292,14 +295,17 @@ class GeminiEventHandlerAdapter:
                     # Re-check after await in case local cancel raced with stream start.
                     if self._turn_interrupted or self._turn_closed:
                         logger.debug(
-                            "Dropping Gemini audio chunk for interrupted turn '%s'.", self._active_turn_id
+                            "Dropping Gemini audio chunk for interrupted turn '%s'.",
+                            self._active_turn_id,
                         )
                         return
 
                     try:
                         if is_sync_output_port(self.audio_playback_manager):
                             if self._active_stream_handle is not None:
-                                self.audio_playback_manager.enqueue(self._active_stream_handle, audio_data)
+                                self.audio_playback_manager.enqueue(
+                                    self._active_stream_handle, audio_data
+                                )
                         elif self._active_stream_handle is not None:
                             await self.audio_playback_manager.add_audio_chunk(
                                 audio_data, handle=self._active_stream_handle
@@ -323,7 +329,8 @@ class GeminiEventHandlerAdapter:
                             logger.debug("Gemini text=%s", text_data)
             else:
                 logger.debug(
-                    "Suppressing Gemini message for interrupted/closed turn '%s'.", self._active_turn_id
+                    "Suppressing Gemini message for interrupted/closed turn '%s'.",
+                    self._active_turn_id,
                 )
 
         # The SDK iterator owns the interaction boundary. Intermediate
@@ -334,7 +341,8 @@ class GeminiEventHandlerAdapter:
         if event.turn_id == self._active_turn_id:
             if self._stream_started_for_turn and not self._turn_closed:
                 logger.info(
-                    "GeminiEventHandler: Ending audio stream for turn: %s", event.turn_id
+                    "GeminiEventHandler: Ending audio stream for turn: %s",
+                    event.turn_id,
                 )
                 handle_to_end = self._active_stream_handle
                 self._turn_closed = True
@@ -356,5 +364,7 @@ class GeminiEventHandlerAdapter:
             self._turn_interrupted = False
         else:
             logger.debug(
-                "Received TurnEndEvent for '%s', active turn is '%s'.", event.turn_id, self._active_turn_id
+                "Received TurnEndEvent for '%s', active turn is '%s'.",
+                event.turn_id,
+                self._active_turn_id,
             )

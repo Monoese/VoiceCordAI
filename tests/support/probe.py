@@ -100,7 +100,11 @@ def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
     """
     from unittest.mock import AsyncMock
 
-    from src.bot.session import guild_session as gs_mod, live_controller, turn_controller
+    from src.bot.session import (
+        guild_session as gs_mod,
+        live_controller,
+        turn_controller,
+    )
     from src.bot.session.live_window import LiveWindowRuntime as RealLiveWindowRuntime
     from tests.support.live_harness import FakeOutput, FakePump
     from tests.support.sessions import PCM
@@ -175,6 +179,7 @@ def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
     monkeypatch.setattr(live_controller, "OwnerStreamPump", _FastOwnerPump)
     monkeypatch.setattr(live_controller, "LiveWindowRuntime", _DeterministicLiveRuntime)
     monkeypatch.setattr(gs_mod, "create_output_port", lambda *_a, **_kw: FakeOutput())
-    monkeypatch.setattr(live_controller, "create_output_port", lambda *_a, **_kw: FakeOutput())
+    monkeypatch.setattr(
+        live_controller, "create_output_port", lambda *_a, **_kw: FakeOutput()
+    )
     monkeypatch.setattr(gs_mod.SessionNotices, "send_notice", AsyncMock())
-

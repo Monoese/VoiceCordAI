@@ -159,7 +159,10 @@ class TestGeminiConfigContract:
             defaults.live_connect_config
         )
         monkeypatch.setenv("GEMINI_ENABLE_GOOGLE_SEARCH", "0")
-        assert runpy.run_path(config_module.__file__)["Config"].GEMINI_ENABLE_GOOGLE_SEARCH is False
+        assert (
+            runpy.run_path(config_module.__file__)["Config"].GEMINI_ENABLE_GOOGLE_SEARCH
+            is False
+        )
         monkeypatch.setattr(Config, "GEMINI_ENABLE_GOOGLE_SEARCH", False)
         no_search = GeminiRealtimeSettings.from_config().live_connect_config
         assert "tools" not in no_search
@@ -176,7 +179,9 @@ class TestGeminiConfigContract:
         env_config = runpy.run_path(config_module.__file__)["Config"]
         assert env_config.GEMINI_REALTIME_MODEL_NAME == "gemini-4-live-custom"
         # Settings read the model from Config when built, not at import.
-        monkeypatch.setattr(Config, "GEMINI_REALTIME_MODEL_NAME", "gemini-4-live-custom")
+        monkeypatch.setattr(
+            Config, "GEMINI_REALTIME_MODEL_NAME", "gemini-4-live-custom"
+        )
         assert GeminiRealtimeSettings.from_config().model_name == "gemini-4-live-custom"
 
     def test_client_initialized_with_explicit_v1beta(self):
@@ -208,7 +213,9 @@ class TestGeminiLiveTurnContract:
             manager = GeminiRealtimeManager(pm, make_gemini_service_config())
 
         assert await manager.connect(AsyncMock(), AsyncMock()) is True
-        assert fake_client.connect_calls[0]["model"] == Config.GEMINI_REALTIME_MODEL_NAME
+        assert (
+            fake_client.connect_calls[0]["model"] == Config.GEMINI_REALTIME_MODEL_NAME
+        )
         cfg = fake_client.connect_calls[0]["config"]
         assert isinstance(cfg, types.LiveConnectConfig)
         assert cfg.realtime_input_config.automatic_activity_detection.disabled is True
@@ -384,8 +391,10 @@ class TestGeminiLiveTurnContract:
         )
 
         await wait_until(
-            lambda: manager.is_connected()
-            and manager._connection_handler.get_active_session() is session2
+            lambda: (
+                manager.is_connected()
+                and manager._connection_handler.get_active_session() is session2
+            )
         )
         on_disconnect.assert_not_awaited()
         assert on_connect.await_count == 2
@@ -504,7 +513,9 @@ class TestGeminiTurnAbort:
             "src.ai_services.providers.gemini.manager.genai.Client",
             return_value=fake_client,
         ):
-            manager = GeminiRealtimeManager(make_playback_mock(), make_gemini_service_config())
+            manager = GeminiRealtimeManager(
+                make_playback_mock(), make_gemini_service_config()
+            )
         return manager, fake_client
 
     @pytest.mark.asyncio
@@ -513,7 +524,9 @@ class TestGeminiTurnAbort:
         manager, _ = self._manager([session])
         assert await manager.connect(AsyncMock(), AsyncMock()) is True
 
-        result = await manager.send_audio_turn(b"\x01\x02" * 100, should_abort=lambda: True)
+        result = await manager.send_audio_turn(
+            b"\x01\x02" * 100, should_abort=lambda: True
+        )
 
         assert result is TurnSendResult.ABORTED and not result
         assert session.sent_inputs == []
@@ -544,7 +557,9 @@ class TestGeminiTurnAbort:
         assert result is TurnSendResult.ABORTED
         assert [next(iter(c)) for c in first.sent_inputs] == ["activity_start", "audio"]
         assert not any("activity_end" in c for c in first.sent_inputs)
-        await wait_until(lambda: len(fake_client.connect_calls) == 2 and manager.is_connected())
+        await wait_until(
+            lambda: len(fake_client.connect_calls) == 2 and manager.is_connected()
+        )
         assert first.closed
         on_disconnect.assert_not_awaited()
         assert on_connect.await_count == 2

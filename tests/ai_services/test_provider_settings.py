@@ -67,7 +67,11 @@ GEMINI_LIVE_BASE = GeminiLiveSettings(
     [
         ({}, "0b6b46ccf6ca3483d0439efe8dc75a8a6aeca9aead492935ff8c019e181328c6"),
         (
-            {"enable_web_search": False, "speech_eagerness": "", "safety_key_version": 2},
+            {
+                "enable_web_search": False,
+                "speech_eagerness": "",
+                "safety_key_version": 2,
+            },
             "ef007c4e997c3780624890f2bb56be434006571c32c48bb80c72e014a2add501",
         ),
         (
@@ -110,13 +114,20 @@ def test_fingerprints_ignore_secrets_and_transport():
         start_timeout_s=1.0,
     )
     assert openai_fingerprint(rotated) == openai_fingerprint(OPENAI_LIVE_BASE)
-    moved = dataclasses.replace(GEMINI_LIVE_BASE, api_key="other", base_url="http://127.0.0.1:1")
+    moved = dataclasses.replace(
+        GEMINI_LIVE_BASE, api_key="other", base_url="http://127.0.0.1:1"
+    )
     assert gemini_fingerprint(moved) == gemini_fingerprint(GEMINI_LIVE_BASE)
 
 
 @pytest.mark.parametrize(
     "settings_cls",
-    [OpenAIRealtimeSettings, GeminiRealtimeSettings, OpenAILiveSettings, GeminiLiveSettings],
+    [
+        OpenAIRealtimeSettings,
+        GeminiRealtimeSettings,
+        OpenAILiveSettings,
+        GeminiLiveSettings,
+    ],
 )
 def test_settings_are_frozen_and_fresh_per_call(settings_cls):
     first, second = settings_cls.from_config(), settings_cls.from_config()
@@ -126,10 +137,17 @@ def test_settings_are_frozen_and_fresh_per_call(settings_cls):
 
 
 def test_turn_settings_nested_payloads_are_not_shared():
-    first, second = OpenAIRealtimeSettings.from_config(), OpenAIRealtimeSettings.from_config()
-    first.initial_session_data["audio"]["input"]["turn_detection"] = {"type": "server_vad"}
+    first, second = (
+        OpenAIRealtimeSettings.from_config(),
+        OpenAIRealtimeSettings.from_config(),
+    )
+    first.initial_session_data["audio"]["input"]["turn_detection"] = {
+        "type": "server_vad"
+    }
     assert second.initial_session_data == OPENAI_SERVICE_INITIAL_SESSION_DATA
-    assert OPENAI_SERVICE_INITIAL_SESSION_DATA["audio"]["input"]["turn_detection"] is None
+    assert (
+        OPENAI_SERVICE_INITIAL_SESSION_DATA["audio"]["input"]["turn_detection"] is None
+    )
     g1, g2 = GeminiRealtimeSettings.from_config(), GeminiRealtimeSettings.from_config()
     assert g1.live_connect_config is not g2.live_connect_config
 
@@ -162,23 +180,36 @@ def test_openai_live_validate_rules():
     dataclasses.replace(valid, backend_model="", enable_web_search=False).validate()
     with pytest.raises(ConfigurationError) as info:
         dataclasses.replace(valid, api_key="").validate()
-    assert info.value.message == "OPENAI_API_KEY is required for openai-live. See .env.example."
+    assert (
+        info.value.message
+        == "OPENAI_API_KEY is required for openai-live. See .env.example."
+    )
 
 
 def test_gemini_live_validate_rules():
     GEMINI_LIVE_BASE.validate()
     with pytest.raises(ConfigurationError) as info:
         dataclasses.replace(GEMINI_LIVE_BASE, api_key=None).validate()
-    assert info.value.message == "GEMINI_API_KEY is required for gemini-live. See .env.example."
+    assert (
+        info.value.message
+        == "GEMINI_API_KEY is required for gemini-live. See .env.example."
+    )
     with pytest.raises(ConfigurationError, match="GEMINI_LIVE_MODEL must not be empty"):
         dataclasses.replace(GEMINI_LIVE_BASE, model="").validate()
 
 
 def test_delegation_and_create_params_take_settings():
-    delegation = build_delegation_param(dataclasses.replace(OPENAI_LIVE_BASE, tools=(LOOKUP_TOOL,)))
+    delegation = build_delegation_param(
+        dataclasses.replace(OPENAI_LIVE_BASE, tools=(LOOKUP_TOOL,))
+    )
     assert delegation is not None
     assert delegation["responses"]["tools"] == [LOOKUP_TOOL, {"type": "web_search"}]
-    assert build_delegation_param(dataclasses.replace(OPENAI_LIVE_BASE, enable_web_search=False)) is None
+    assert (
+        build_delegation_param(
+            dataclasses.replace(OPENAI_LIVE_BASE, enable_web_search=False)
+        )
+        is None
+    )
     params = build_create_params(GEMINI_LIVE_BASE, ContinuityPlan("fresh"), None)
     assert params["model"] == "gemini-live-duplex-1"
     assert params["system_instruction"] == "Be brief."
@@ -202,7 +233,9 @@ def test_delegation_and_create_params_take_settings():
         ),
     ],
 )
-def test_turn_managers_read_typed_settings(manager_cls, settings_cls, patch_target, fmt):
+def test_turn_managers_read_typed_settings(
+    manager_cls, settings_cls, patch_target, fmt
+):
     settings = dataclasses.replace(settings_cls.from_config(), api_key="local-only")
     with patch(patch_target):
         manager = manager_cls(MagicMock(), settings)

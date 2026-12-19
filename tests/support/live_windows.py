@@ -24,7 +24,9 @@ class Window:
         self.server = server
         self.config = openai_live_settings(
             websocket_base_url=server.base_url,
-            websocket_connection_options=MappingProxyType({"proxy": None, "close_timeout": 1}),
+            websocket_connection_options=MappingProxyType(
+                {"proxy": None, "close_timeout": 1}
+            ),
             safety_hmac_key=b"test-secret",
             model="gpt-live-1.1",
             speech_eagerness="",
@@ -38,8 +40,8 @@ class Window:
             close_timeout_s=1,
         )
         self.output = Mock(spec=OutputPort)
-        self.output.begin.side_effect = lambda stream, fmt, profile: PlaybackStreamHandle(
-            stream, 1, fmt, profile
+        self.output.begin.side_effect = lambda stream, fmt, profile: (
+            PlaybackStreamHandle(stream, 1, fmt, profile)
         )
         self.events = []
         self.changed = asyncio.Event()

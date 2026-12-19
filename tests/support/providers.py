@@ -42,7 +42,9 @@ def specs(*items: ProviderSpec, **by_name: ProviderSpec) -> dict[str, ProviderSp
 
 def _local(settings_cls: Any, overrides: dict[str, Any]) -> Any:
     """`settings_cls.from_config()` with a local-only key, then `overrides`."""
-    return dataclasses.replace(settings_cls.from_config(), **{"api_key": "local-only", **overrides})
+    return dataclasses.replace(
+        settings_cls.from_config(), **{"api_key": "local-only", **overrides}
+    )
 
 
 def openai_realtime_settings(**overrides: Any) -> OpenAIRealtimeSettings:

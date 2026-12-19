@@ -86,6 +86,7 @@ providers report `type(exc).__name__` · `dave_adapter.py` seam · loopback fake
 ```bash
 # Lint (matches GitHub Actions CI; includes SLF001 private access in src/, TID251 env reads, G004 f-string logging, UP)
 uv run --no-sync ruff check --no-cache .
+uv run --no-sync ruff format --check --no-cache .
 
 # CI also checks types, runs the full offline suite and imports main.
 uv run --no-sync pyright

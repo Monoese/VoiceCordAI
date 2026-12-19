@@ -654,15 +654,23 @@ def test_quality_mono_to_stereo_duplicates_channels():
     assert struct.unpack("6h", out) == (1, 1, -2, -2, 3, 3)
 
 
-@pytest.mark.parametrize("processor_cls", [RealtimeAudioProcessor, QualityAudioProcessor])
+@pytest.mark.parametrize(
+    "processor_cls", [RealtimeAudioProcessor, QualityAudioProcessor]
+)
 def test_unsupported_formats_raise_audio_processing_error(processor_cls):
     processor = processor_cls()
     with pytest.raises(AudioProcessingError):
-        processor.convert_sync(b"\x00" * 6, AudioFormat(48000, 2, 3), AudioFormat(16000, 1, 3))
+        processor.convert_sync(
+            b"\x00" * 6, AudioFormat(48000, 2, 3), AudioFormat(16000, 1, 3)
+        )
     with pytest.raises(AudioProcessingError):
-        processor.convert_sync(b"\x00" * 12, AudioFormat(48000, 3), AudioFormat(16000, 1))
+        processor.convert_sync(
+            b"\x00" * 12, AudioFormat(48000, 3), AudioFormat(16000, 1)
+        )
     with pytest.raises(AudioProcessingError):
-        processor.convert_sync(b"\x00" * 4, AudioFormat(48000, 2, 2), AudioFormat(16000, 1, 4))
+        processor.convert_sync(
+            b"\x00" * 4, AudioFormat(48000, 2, 2), AudioFormat(16000, 1, 4)
+        )
 
 
 @pytest.mark.asyncio

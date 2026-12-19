@@ -23,7 +23,11 @@ def test_name_fallbacks_and_truncation():
 @pytest.mark.parametrize(
     "raw, span, inline",
     [
-        ("a`b\n@everyone **x**", "aʼb @\u200beveryone **x**", "a\\`b @\u200beveryone \\*\\*x\\*\\*"),
+        (
+            "a`b\n@everyone **x**",
+            "aʼb @\u200beveryone **x**",
+            "a\\`b @\u200beveryone \\*\\*x\\*\\*",
+        ),
         ("<@123>", "<@\u200b123>", "<@\u200b123>"),
     ],
 )
@@ -34,7 +38,9 @@ async def test_raw_names_are_escaped_in_cards_and_live_notices(raw, span, inline
     session.guild.get_member = lambda uid: member if uid == 1 else None
     state = session.bot_state
     try:
-        await state.start_recording(method=RecordingMethod.PushToTalk, user_id=1, user_name=raw)
+        await state.start_recording(
+            method=RecordingMethod.PushToTalk, user_id=1, user_name=raw
+        )
         assert span in session.ui_manager.get_message_content()
         await state.set_state(BotStateEnum.STANDBY)
         for target in (BotStateEnum.LIVE_OPENING, BotStateEnum.LIVE_ACTIVE):
@@ -50,7 +56,9 @@ async def test_raw_names_are_escaped_in_cards_and_live_notices(raw, span, inline
         await session.handle_pushtotalk_reaction(1, True, member)
         runtime.on_ptt_added.assert_called_once_with(1, user_name=raw)
         await session.live.on_busy(BusyNotice(2, 1))
-        await session.live.on_health(LiveHealthNotice(1, "open_failed", "auth", user_id=1))
+        await session.live.on_health(
+            LiveHealthNotice(1, "open_failed", "auth", user_id=1)
+        )
         await session.wait_quiescent()
         assert session.notices.send_notice.await_count == 3
         for call in session.notices.send_notice.await_args_list:

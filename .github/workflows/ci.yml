@@ -40,6 +40,9 @@ jobs:
       - name: Lint (Ruff rules in pyproject.toml)
         run: uv run --no-sync ruff check --no-cache .
 
+      - name: Format check (Ruff)
+        run: uv run --no-sync ruff format --check --no-cache .
+
       - name: Type check (pyright basic)
         run: uv run --no-sync pyright
 

@@ -335,7 +335,9 @@ class PcmOutputSource(discord.AudioSource):
                 # Crossfade out of the previous stream's last sample.
                 n = min(FLUSH_FADE_SAMPLES, audio_n)
                 down_ramp = 1.0 - np.arange(1, n + 1) / FLUSH_FADE_SAMPLES
-                buf[:n] = buf[:n] * (1.0 - down_ramp)[:, None] + last * down_ramp[:, None]
+                buf[:n] = (
+                    buf[:n] * (1.0 - down_ramp)[:, None] + last * down_ramp[:, None]
+                )
         if audio_n < FRAME_SAMPLES:
             start = buf[audio_n - 1].copy() if audio_n else last
             n = min(FLUSH_FADE_SAMPLES, FRAME_SAMPLES - audio_n)
@@ -357,7 +359,11 @@ class PcmOutputSource(discord.AudioSource):
             self._last_sample = pcm[-1].astype(np.float64)
             still_empty = stream is None or stream.queued_bytes == 0
             finished_now = stream_eos and still_empty and not len(rest)
-            if (audio_n == 0 or finished_now) and still_empty and not self._drain_notified:
+            if (
+                (audio_n == 0 or finished_now)
+                and still_empty
+                and not self._drain_notified
+            ):
                 self._drain_notified = True
                 post = True
         self._carry = rest
@@ -438,7 +444,9 @@ class PcmOutputSource(discord.AudioSource):
         atomically with the swap so no delivered frame is missed.
         """
         if audio_format.sample_width != 2 or audio_format.channels not in (1, 2):
-            raise AudioProcessingError(f"Unsupported output source format: {audio_format}")
+            raise AudioProcessingError(
+                f"Unsupported output source format: {audio_format}"
+            )
         stream = _SourceStream(token, audio_format, profile, max_bytes)
         with self._lock:
             if self._closed:
@@ -469,7 +477,10 @@ class PcmOutputSource(discord.AudioSource):
                 stream.append(data)
                 self._overrun_drops += stream.drop_oldest_until_fits()
             else:
-                if stream.overflowed or stream.queued_bytes + len(data) > stream.max_bytes:
+                if (
+                    stream.overflowed
+                    or stream.queued_bytes + len(data) > stream.max_bytes
+                ):
                     # Keep the contiguous prefix; played_ms can then describe it.
                     stream.overflowed = True
                     stream.partial = b""
@@ -488,7 +499,9 @@ class PcmOutputSource(discord.AudioSource):
             self._drain_notified = False
             return True
 
-    def flush(self, token: int | None = None, *, keep_stream: bool = False) -> int | None:
+    def flush(
+        self, token: int | None = None, *, keep_stream: bool = False
+    ) -> int | None:
         """Clear queued audio and arm a fade; returns the stream's played_ms.
 
         Without `keep_stream` the stream is detached so later enqueues for its
@@ -699,10 +712,18 @@ class OutputController:
         return self._active.profile if self._active is not None else self._last_profile
 
     def _prefill_ms(self) -> float:
-        return LIVE_PREFILL_MS if self._profile() is OutputProfile.LIVE else TURN_PREFILL_MS
+        return (
+            LIVE_PREFILL_MS
+            if self._profile() is OutputProfile.LIVE
+            else TURN_PREFILL_MS
+        )
 
     def _hangover_s(self) -> float:
-        ms = LIVE_HANGOVER_MS if self._profile() is OutputProfile.LIVE else TURN_HANGOVER_MS
+        ms = (
+            LIVE_HANGOVER_MS
+            if self._profile() is OutputProfile.LIVE
+            else TURN_HANGOVER_MS
+        )
         return ms / 1000.0
 
     def _record_played(self, stream_id: str, token: int, played_ms: int) -> None:
@@ -774,7 +795,9 @@ class OutputController:
             try:
                 vc.play(self._source, after=self._make_after(self._player_gen))
             except Exception as exc:
-                logger.warning("Guild %s: PCM player could not start: %s", self.guild.id, exc)
+                logger.warning(
+                    "Guild %s: PCM player could not start: %s", self.guild.id, exc
+                )
                 return False
             self._mounted = True
             self._paused = False
@@ -809,7 +832,9 @@ class OutputController:
             return
         if self._state != "draining" or not self._hangover_timer.armed:
             self._state = "draining"
-            self._hangover_timer.arm(self._ensure_loop(), self._hangover_s(), self._on_hangover)
+            self._hangover_timer.arm(
+                self._ensure_loop(), self._hangover_s(), self._on_hangover
+            )
 
     def _on_audio_available(self) -> None:
         if self._player_running():
@@ -820,7 +845,9 @@ class OutputController:
         if self._state != "priming":
             self._state = "priming"
             self._priming_timer.arm(
-                self._ensure_loop(), PRIMING_TIMEOUT_MS / 1000.0, self._on_priming_timeout
+                self._ensure_loop(),
+                PRIMING_TIMEOUT_MS / 1000.0,
+                self._on_priming_timeout,
             )
         if self._active_eos or self._source.queued_ms() >= self._prefill_ms():
             self._start_output()
@@ -863,7 +890,9 @@ class OutputController:
         if player_gen != self._player_gen or not self._mounted:
             return  # Stale player.
         if error is not None:
-            logger.error("Guild %s: PCM player stopped with error: %s", self.guild.id, error)
+            logger.error(
+                "Guild %s: PCM player stopped with error: %s", self.guild.id, error
+            )
         self._mounted = False
         self._paused = False
         self._mounted_vc = None
@@ -953,7 +982,9 @@ class OutputController:
         self._last_profile = profile
         if self._player_running():
             self._state = "draining"
-            self._hangover_timer.arm(self._ensure_loop(), self._hangover_s(), self._on_hangover)
+            self._hangover_timer.arm(
+                self._ensure_loop(), self._hangover_s(), self._on_hangover
+            )
         else:
             self._state = "idle"
         return handle
@@ -1006,7 +1037,9 @@ class OutputController:
         self._priming_timer.cancel()
         if self._player_running():
             self._state = "draining"
-            self._hangover_timer.arm(self._ensure_loop(), self._hangover_s(), self._on_hangover)
+            self._hangover_timer.arm(
+                self._ensure_loop(), self._hangover_s(), self._on_hangover
+            )
         else:
             self._hangover_timer.cancel()
             self._state = "idle"
@@ -1113,7 +1146,9 @@ class OutputController:
 
     def _arm_barge_flush(self, now: float) -> None:
         due = self._barge_reference() + Config.LIVE_BARGE_FLUSH_MS / 1000.0
-        self._barge_flush_timer.arm(self._ensure_loop(), due - now, self._on_barge_flush_timer)
+        self._barge_flush_timer.arm(
+            self._ensure_loop(), due - now, self._on_barge_flush_timer
+        )
 
     def _on_barge_flush_timer(self) -> None:
         if self._closed or not self._ducked:
@@ -1142,7 +1177,9 @@ class OutputController:
         self._priming_timer.cancel()
         if self._player_running():
             self._state = "draining"
-            self._hangover_timer.arm(self._ensure_loop(), self._hangover_s(), self._on_hangover)
+            self._hangover_timer.arm(
+                self._ensure_loop(), self._hangover_s(), self._on_hangover
+            )
         else:
             self._state = "idle"
 
@@ -1179,7 +1216,9 @@ class OutputController:
         else:
             pcm, audio_format = await load_audio_file(cue_path)
         if audio_format.sample_width != 2:
-            raise AudioProcessingError(f"Cue {cue_path} is not 16-bit PCM: {audio_format}")
+            raise AudioProcessingError(
+                f"Cue {cue_path} is not 16-bit PCM: {audio_format}"
+            )
         return await asyncio.to_thread(_to_output_format, pcm, audio_format)
 
     async def _load_cue(self, cue_name: str, cue_path: Path) -> bytes:
@@ -1254,7 +1293,9 @@ class OutputController:
         try:
             pcm = await self._load_cue(cue_name, cue_path)
         except Exception as exc:
-            logger.error("Audio cue %r could not be loaded: %s", cue_name, exc, exc_info=True)
+            logger.error(
+                "Audio cue %r could not be loaded: %s", cue_name, exc, exc_info=True
+            )
             return
         if self._closed:
             return
@@ -1278,4 +1319,3 @@ def create_output_port(guild: discord.Guild, backend: str | None = None) -> Outp
 
         return AudioPlaybackManager(guild)
     raise ValueError(f"Unknown audio output backend: {name!r}")
-

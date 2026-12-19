@@ -56,7 +56,8 @@ class GeminiRealtimeConnection(BaseConnectionHandler):
             **self.live_connect_config_params
         )
         logger.info(
-            "Attempting to connect to Gemini Live API with model: %s...", self.model_name
+            "Attempting to connect to Gemini Live API with model: %s...",
+            self.model_name,
         )
         was_ready = False
 
