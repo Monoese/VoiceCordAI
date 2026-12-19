@@ -15,6 +15,7 @@ from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
 from src.exceptions import SessionError, StateTransitionError
+from tests.support.providers import spec, specs
 
 
 @pytest.mark.asyncio
@@ -58,22 +59,19 @@ class TestVoiceCogInitialization:
         return bot
 
     @pytest.fixture
-    def ai_service_factories(self):
-        """Create mock AI service factories."""
-        return {
-            "openai": ("OpenAIServiceManager", {"api_key": "test_key"}),
-            "gemini": ("GeminiServiceManager", {"api_key": "test_key"}),
-        }
+    def provider_specs(self):
+        """Create provider specs with fake factories."""
+        return specs(spec("openai", factory=MagicMock()), spec("gemini", factory=MagicMock()))
 
     @pytest.fixture
-    def voice_cog(self, mock_bot, ai_service_factories):
+    def voice_cog(self, mock_bot, provider_specs):
         """Create a VoiceCog instance for testing."""
-        return VoiceCog(mock_bot, ai_service_factories)
+        return VoiceCog(mock_bot, provider_specs)
 
-    def test_initialization(self, voice_cog, mock_bot, ai_service_factories):
+    def test_initialization(self, voice_cog, mock_bot, provider_specs):
         """Test that VoiceCog initializes correctly."""
         assert voice_cog.bot == mock_bot
-        assert voice_cog.ai_service_factories == ai_service_factories
+        assert voice_cog.provider_specs == provider_specs
         assert voice_cog._sessions == {}
         assert len(voice_cog._session_locks) == 0
 
@@ -123,12 +121,12 @@ class TestVoiceCogSessionManagement:
         return bot
 
     @pytest.fixture
-    def ai_service_factories(self):
-        return {"openai": ("OpenAIServiceManager", {"api_key": "test_key"})}
+    def provider_specs(self):
+        return specs(spec("openai", factory=MagicMock()))
 
     @pytest.fixture
-    def voice_cog(self, mock_bot, ai_service_factories):
-        return VoiceCog(mock_bot, ai_service_factories)
+    def voice_cog(self, mock_bot, provider_specs):
+        return VoiceCog(mock_bot, provider_specs)
 
     @pytest.fixture
     def mock_guild(self):
@@ -152,7 +150,7 @@ class TestVoiceCogSessionManagement:
         mock_guild_session_class.assert_called_once_with(
             guild=mock_guild,
             bot=voice_cog.bot,
-            ai_service_factories=voice_cog.ai_service_factories,
+            provider_specs=voice_cog.provider_specs,
         )
 
     def test_get_or_create_session_returns_existing(self, voice_cog, mock_guild):
@@ -178,12 +176,12 @@ class TestVoiceCogCommands:
         return bot
 
     @pytest.fixture
-    def ai_service_factories(self):
-        return {"openai": ("OpenAIServiceManager", {"api_key": "test_key"})}
+    def provider_specs(self):
+        return specs(spec("openai", factory=MagicMock()))
 
     @pytest.fixture
-    def voice_cog(self, mock_bot, ai_service_factories):
-        return VoiceCog(mock_bot, ai_service_factories)
+    def voice_cog(self, mock_bot, provider_specs):
+        return VoiceCog(mock_bot, provider_specs)
 
     @pytest.fixture
     def mock_ctx(self):
@@ -388,12 +386,12 @@ class TestVoiceCogEventHandlers:
         return bot
 
     @pytest.fixture
-    def ai_service_factories(self):
-        return {"openai": ("OpenAIServiceManager", {"api_key": "test_key"})}
+    def provider_specs(self):
+        return specs(spec("openai", factory=MagicMock()))
 
     @pytest.fixture
-    def voice_cog(self, mock_bot, ai_service_factories):
-        return VoiceCog(mock_bot, ai_service_factories)
+    def voice_cog(self, mock_bot, provider_specs):
+        return VoiceCog(mock_bot, provider_specs)
 
     @pytest.fixture
     def mock_member(self, mock_bot):
@@ -612,12 +610,12 @@ class TestVoiceCogConcurrency:
         return bot
 
     @pytest.fixture
-    def ai_service_factories(self):
-        return {"openai": ("OpenAIServiceManager", {"api_key": "test_key"})}
+    def provider_specs(self):
+        return specs(spec("openai", factory=MagicMock()))
 
     @pytest.fixture
-    def voice_cog(self, mock_bot, ai_service_factories):
-        return VoiceCog(mock_bot, ai_service_factories)
+    def voice_cog(self, mock_bot, provider_specs):
+        return VoiceCog(mock_bot, provider_specs)
 
     @pytest.fixture
     def mock_ctx(self):
@@ -704,7 +702,7 @@ class TestVoiceCogAutoLeave:
         bot = AsyncMock(spec=commands.Bot)
         bot.user = MagicMock()
         bot.user.id = self.BOT_ID
-        return VoiceCog(bot, {"openai": ("Manager", {})})
+        return VoiceCog(bot, specs(spec("openai", factory=MagicMock())))
 
     @pytest.fixture
     def guild(self):

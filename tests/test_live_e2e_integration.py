@@ -34,6 +34,7 @@ from tests.support.sessions import (
     make_guild_and_channel as _make_guild_and_channel,
     wait_until as _wait_until,
 )
+from tests.support.providers import spec
 
 
 def _make_discord_pcm_frame(sample_value: int = 3000) -> bytes:
@@ -79,8 +80,8 @@ async def test_live_e2e_ptt_audio_output_hangup_and_local_continuity(monkeypatch
             "websocket_connection_options": {"proxy": None, "close_timeout": 1},
             "safety_hmac_key": b"e2e-hmac-secret",
         }
-        factories = {"openai-live": (OpenAILiveProvider, live_config)}
-        session = GuildSession(guild=guild, bot=bot, ai_service_factories=factories)
+        factories = {"openai-live": spec("openai-live", OpenAILiveProvider, live_config)}
+        session = GuildSession(guild=guild, bot=bot, provider_specs=factories)
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
         session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
         session.voice_connection.is_connected = MagicMock(return_value=True)
@@ -207,7 +208,7 @@ async def test_live_e2e_consent_revoke_fences_and_wipes_memory(monkeypatch):
         session = GuildSession(
             guild=guild,
             bot=bot,
-            ai_service_factories={"openai-live": (OpenAILiveProvider, live_config)},
+            provider_specs={"openai-live": spec("openai-live", OpenAILiveProvider, live_config)},
         )
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
         session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
@@ -327,10 +328,10 @@ async def test_turn_to_live_switch_rebuilds_status_message_and_revokes_prior_con
             "safety_hmac_key": b"e2e-hmac-secret",
         }
         factories = {
-            "openai": (_StubTurnManager, {}),
-            "openai-live": (OpenAILiveProvider, live_config),
+            "openai": spec("openai", factory=_StubTurnManager),
+            "openai-live": spec("openai-live", OpenAILiveProvider, live_config),
         }
-        session = GuildSession(guild=guild, bot=bot, ai_service_factories=factories)
+        session = GuildSession(guild=guild, bot=bot, provider_specs=factories)
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
         session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
         session.voice_connection.is_connected = MagicMock(return_value=True)
@@ -370,7 +371,7 @@ async def test_turn_to_live_switch_rebuilds_status_message_and_revokes_prior_con
 @pytest.mark.asyncio
 async def test_voice_cog_hangup_command_routes_to_session():
     bot = MagicMock()
-    cog = VoiceCog(bot=bot, ai_service_factories={})
+    cog = VoiceCog(bot=bot, provider_specs={})
     ctx = MagicMock()
     ctx.guild = SimpleNamespace(id=1234)
     ctx.send = AsyncMock()
@@ -440,9 +441,9 @@ async def test_b1_turn_to_live_and_back_stops_existing_voice_reader(monkeypatch)
         session = GuildSession(
             guild=guild,
             bot=bot,
-            ai_service_factories={
-                "openai": (_StubTurnManager, {}),
-                "openai-live": (OpenAILiveProvider, live_config),
+            provider_specs={
+                "openai": spec("openai", factory=_StubTurnManager),
+                "openai-live": spec("openai-live", OpenAILiveProvider, live_config),
             },
         )
         # Use REAL VoiceConnectionManager.start_listening / stop_listening with vc enforcing Already receiving audio.
@@ -510,7 +511,7 @@ async def test_b2_voice_reconnect_a_none_a_restores_live_capture_and_memory(monk
         session = GuildSession(
             guild=guild,
             bot=bot,
-            ai_service_factories={"openai-live": (OpenAILiveProvider, live_config)},
+            provider_specs={"openai-live": spec("openai-live", OpenAILiveProvider, live_config)},
         )
         session.voice_connection._owned_client = vc
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
@@ -612,9 +613,9 @@ async def test_b3_consent_reaction_during_disclosure_switch_gap_rejected(monkeyp
         session = GuildSession(
             guild=guild,
             bot=bot,
-            ai_service_factories={
-                "openai": (_StubTurnManager, {}),
-                "openai-live": (OpenAILiveProvider, live_config),
+            provider_specs={
+                "openai": spec("openai", factory=_StubTurnManager),
+                "openai-live": spec("openai-live", OpenAILiveProvider, live_config),
             },
         )
         session.voice_connection._owned_client = vc
@@ -682,7 +683,7 @@ async def test_b4_and_nb1_handoff_state_sync_and_duplicate_ptt_add(monkeypatch):
         session = GuildSession(
             guild=guild,
             bot=bot,
-            ai_service_factories={"openai-live": (OpenAILiveProvider, live_config)},
+            provider_specs={"openai-live": spec("openai-live", OpenAILiveProvider, live_config)},
         )
         session.voice_connection._owned_client = vc
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
@@ -938,8 +939,8 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
             "log_provider_content": False,
             "base_url": server.base_url,
         }
-        factories = {"gemini-live": (GeminiLiveProvider, gemini_live_config)}
-        session = GuildSession(guild=guild, bot=bot, ai_service_factories=factories)
+        factories = {"gemini-live": spec("gemini-live", GeminiLiveProvider, gemini_live_config)}
+        session = GuildSession(guild=guild, bot=bot, provider_specs=factories)
         session.voice_connection._owned_client = vc
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
         session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
@@ -1145,9 +1146,9 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
         session = GuildSession(
             guild=guild,
             bot=bot,
-            ai_service_factories={
-                "openai-live": (OpenAILiveProvider, openai_cfg),
-                "gemini-live": (GeminiLiveProvider, gemini_cfg),
+            provider_specs={
+                "openai-live": spec("openai-live", OpenAILiveProvider, openai_cfg),
+                "gemini-live": spec("gemini-live", GeminiLiveProvider, gemini_cfg),
             },
         )
         session.voice_connection._owned_client = vc
@@ -1223,14 +1224,14 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
 
 
 def test_main_registers_gemini_live_and_validates_lazily(monkeypatch):
-    """main.ai_service_factories includes gemini-live; OpenAI-only startup does not fail when GEMINI_API_KEY is unset."""
+    """main.provider_specs includes gemini-live; OpenAI-only startup does not fail when GEMINI_API_KEY is unset."""
     import main as main_module
     from src.exceptions import ConfigurationError
 
-    assert "gemini-live" in main_module.ai_service_factories
-    factory_cls, factory_cfg = main_module.ai_service_factories["gemini-live"]
-    assert factory_cls is GeminiLiveProvider
-    assert factory_cfg["model"] == Config.GEMINI_LIVE_MODEL
+    assert "gemini-live" in main_module.provider_specs
+    gemini_live = main_module.provider_specs["gemini-live"]
+    assert gemini_live.factory is GeminiLiveProvider
+    assert gemini_live.build_config()["model"] == Config.GEMINI_LIVE_MODEL
 
     monkeypatch.setattr(Config, "GEMINI_API_KEY", None)
     cfg = get_gemini_live_service_config()
@@ -1272,9 +1273,9 @@ async def test_degraded_live_vendor_switch_still_revokes_consent_and_advances_ep
         session = GuildSession(
             guild=guild,
             bot=bot,
-            ai_service_factories={
-                "openai-live": (OpenAILiveProvider, openai_cfg),
-                "gemini-live": (GeminiLiveProvider, gemini_cfg),
+            provider_specs={
+                "openai-live": spec("openai-live", OpenAILiveProvider, openai_cfg),
+                "gemini-live": spec("gemini-live", GeminiLiveProvider, gemini_cfg),
             },
         )
         session.voice_connection._owned_client = vc
@@ -1322,7 +1323,7 @@ def test_live_default_provider_initializes_pcm_output_directly_and_shows_live_pt
     session = GuildSession(
         guild=guild,
         bot=bot,
-        ai_service_factories={"openai-live": (OpenAILiveProvider, {"api_key": "x"})},
+        provider_specs={"openai-live": spec("openai-live", OpenAILiveProvider, {"api_key": "x"})},
     )
     assert isinstance(session.audio_playback_manager, OutputController)
 

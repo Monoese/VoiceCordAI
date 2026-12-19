@@ -14,6 +14,7 @@ import pytest
 from discord.ext import commands
 
 import main
+from src.ai_services import registry
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.state import BotState
 from src.config import config as config_module
@@ -25,6 +26,7 @@ from src.config.config import (
 )
 from src.exceptions import AIAuthenticationError, ConfigurationError
 from src.utils import logger
+from tests.support.providers import spec, specs
 
 
 def run_python(code, cwd, **env):
@@ -264,7 +266,7 @@ async def test_main_configures_logging_before_startup(monkeypatch, caplog):
     configure.assert_called_once_with()
     bot.add_cog.assert_awaited_once()
     bot.start.assert_awaited_once_with(Config.DISCORD_TOKEN)
-    assert "AI service factories registered" in caplog.text
+    assert "AI providers registered" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -390,11 +392,12 @@ def test_startup_warnings_for_missing_default_key(monkeypatch):
     monkeypatch.setattr(Config, "LIVE_START_TIMEOUT_S", 5)
     monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 5000)
     monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
-    warning, = Config.startup_warnings()
+    warning, = registry.startup_warnings()
     assert "OPENAI_API_KEY" in warning and "gemini, gemini-live" in warning
     assert "x" not in warning
+    assert Config.startup_warnings() == []
     monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", True)
-    assert "LIVE_PREROLL_MAX_MS" in Config.startup_warnings()[1]
+    assert "LIVE_PREROLL_MAX_MS" in registry.startup_warnings()[1]
 
 
 @pytest.mark.asyncio
@@ -404,7 +407,7 @@ async def test_coordinator_config_error_names_env_var_without_secret(monkeypatch
     monkeypatch.setattr(Config, "OPENAI_API_KEY", None)
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "secret-gem")
     factory = Mock(side_effect=AIAuthenticationError("API key is missing."))
-    coordinator = AIServiceCoordinator(BotState(), Mock(), {"openai": (factory, {})}, 1)
+    coordinator = AIServiceCoordinator(BotState(), Mock(), specs(spec("openai", factory), spec("gemini")), 1)
     ctx = AsyncMock()
     if initial:
         assert not await coordinator.ensure_connected(ctx, AsyncMock(), AsyncMock())
@@ -515,7 +518,6 @@ def test_chunk_sizes_are_derived_from_formats():
 
 def test_explicit_session_limits_have_defaults():
     assert Config.VAD_NO_SPEECH_TIMEOUT_MS == 8000
-    assert Config.MIN_OPENAI_TURN_DURATION_MS == 100
     assert Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD == 10
     assert Config.MAX_WAKE_WORD_DETECTORS_GLOBAL == 25
     assert isinstance(Config.LOG_PROVIDER_CONTENT, bool)
@@ -525,7 +527,6 @@ def test_explicit_session_limits_have_defaults():
     "name",
     [
         "VAD_NO_SPEECH_TIMEOUT_MS",
-        "MIN_OPENAI_TURN_DURATION_MS",
         "MAX_WAKE_WORD_DETECTORS_PER_GUILD",
         "MAX_WAKE_WORD_DETECTORS_GLOBAL",
     ],

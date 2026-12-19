@@ -8,8 +8,8 @@ import pytest
 from aiohttp import web
 
 from src.config.config import Config
-from src.utils import model_catalog
-from src.utils.model_catalog import check_configured_models, find_newer_model
+from src.ai_services import model_catalog
+from src.ai_services.model_catalog import check_configured_models, find_newer_model
 
 
 @pytest.mark.parametrize(
@@ -59,7 +59,7 @@ async def catalog_server(handler):
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
         base = f"http://127.0.0.1:{runner.addresses[0][1]}"
-        yield {"openai_base_url": base + "/v1", "gemini_base_url": base + "/v1beta"}
+        yield {"base_urls": {"OpenAI": base + "/v1", "Gemini": base + "/v1beta"}}
     finally:
         await runner.cleanup()
 
@@ -71,10 +71,8 @@ def configured(monkeypatch):
     monkeypatch.setattr(Config, "LIVE_MODEL", "gpt-live-1.1")
     monkeypatch.setattr(Config, "LIVE_BACKEND_MODEL", "gpt-6-luna")
     monkeypatch.setattr(Config, "GEMINI_LIVE_MODEL", "gemini-live-duplex-1")
-    monkeypatch.setattr(
-        model_catalog, "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-2.1-mini"
-    )
-    monkeypatch.setattr(model_catalog, "GEMINI_REALTIME_MODEL_NAME", "gemini-live-1")
+    monkeypatch.setattr(Config, "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-2.1-mini")
+    monkeypatch.setattr(Config, "GEMINI_REALTIME_MODEL_NAME", "gemini-live-1")
 
 
 @pytest.mark.asyncio

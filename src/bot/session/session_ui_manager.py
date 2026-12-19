@@ -5,11 +5,12 @@ UI Manager module for handling GuildSession UI components.
 import asyncio
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Literal
 
 import discord
 
+from src.ai_services.registry import ProviderSpec
 from src.bot.session.live_window import LiveWindowState, LiveWindowStatus
 from src.config.config import Config
 from src.bot.state import BotState, BotStateEnum, StateEvent
@@ -42,8 +43,17 @@ class SessionUIManager:
     # Which transport put the card in CONNECTION_ERROR; None means unknown.
     connection_issue: ConnectionIssue | None = None
 
-    def __init__(self, guild: discord.Guild, bot_state: BotState):
+    def __init__(
+        self,
+        guild: discord.Guild,
+        bot_state: BotState,
+        *,
+        spec_lookup: Callable[[], ProviderSpec | None] = lambda: None,
+        provider_names: Callable[[], Iterable[str]] = lambda: (),
+    ):
         self.guild = guild
+        self._spec_lookup = spec_lookup
+        self._provider_names = provider_names
         self.guild_id = guild.id
         self.bot_state = bot_state
         self.standby_message: discord.Message | None = None
@@ -149,11 +159,8 @@ class SessionUIManager:
         elif state == BotStateEnum.LIVE_CLOSING:
             state_info = "🟠 Closing Live window..."
 
-        provider_label = (
-            "Google Gemini"
-            if self.bot_state.active_ai_provider_name.startswith("gemini")
-            else "OpenAI"
-        )
+        spec = self._spec_lookup()
+        provider_label = spec.vendor_label if spec is not None else "the AI provider"
         disclosure_lines = ""
         if self.disclosure_version == "live.v1":
             disclosure_lines = (
@@ -162,16 +169,10 @@ class SessionUIManager:
                 f"Use `{Config.COMMAND_PREFIX}hangup` to end early.\n"
             )
         elif self.disclosure_version == "live_stored.v1":
-            if provider_label == "OpenAI":
-                retention = (
-                    "**OpenAI retains session audio & transcripts (~30 days, non-deletable via API)** "
-                    "for server-side fork continuity"
-                )
-            else:
-                retention = (
-                    "**Google Gemini retains session audio & transcripts** "
-                    "for server-side resumption continuity"
-                )
+            retention = (spec.stored_retention_notice if spec is not None else None) or (
+                f"**{provider_label} may retain session audio & transcripts** "
+                "for server-side continuity"
+            )
             disclosure_lines = (
                 f"- **Live Privacy (`live_stored.v1`)**: Full-duplex audio streams to {provider_label} while a window is open, "
                 f"and {retention}. "
@@ -277,10 +278,12 @@ class SessionUIManager:
 
         status_content = self._get_status_content()
 
+        names = ", ".join(self._provider_names())
+        examples = f" (e.g., {names})" if names else ""
         shared_content = (
             f"---\n"
             f"### 🤖 AI Provider: `{self.bot_state.active_ai_provider_name.upper()}`\n"
-            f"Use `{Config.COMMAND_PREFIX}set <name>` (e.g., openai, openai-live, gemini, gemini-live) to switch."
+            f"Use `{Config.COMMAND_PREFIX}set <name>`{examples} to switch."
         )
 
         budget = 2000 - len(status_content) - len(shared_content) - 1

@@ -15,7 +15,7 @@ import secrets
 from collections import deque
 from dataclasses import dataclass
 from typing import ClassVar
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import discord
 from discord.ext import commands
@@ -26,6 +26,7 @@ from src.ai_services.interface import (
     TurnSendResult,
     is_live_provider,
 )
+from src.ai_services.registry import ProviderSpec
 from src.audio.ingress import VoiceIngress
 from src.audio.output import OutputController, create_output_port
 from src.audio.owner_pump import OwnerStreamPump
@@ -90,6 +91,7 @@ class TurnSubmission:
     channel_id: int | None
     owner_key: object
     provider_name: str | None = None
+    min_turn_ms: int | None = None
 
 
 def _sink_has_detector(sink: object, user_id: int) -> bool:
@@ -123,7 +125,7 @@ class GuildSession:
         self,
         guild: discord.Guild,
         bot: commands.Bot,
-        ai_service_factories: dict[str, tuple],
+        provider_specs: Mapping[str, ProviderSpec],
     ):
         """
         Initializes a new session for a specific guild.
@@ -131,7 +133,7 @@ class GuildSession:
         Args:
             guild: The Discord guild this session belongs to.
             bot: The Discord bot instance.
-            ai_service_factories: A dictionary of factories for creating AI service managers.
+            provider_specs: Registered providers by name (see src.ai_services.registry).
         """
         self.guild = guild
         self.bot = bot
@@ -183,15 +185,13 @@ class GuildSession:
         self._audio_processor = UnifiedAudioProcessor()
 
         self.bot_state = BotState()
-        self.ui_manager = SessionUIManager(self.guild, self.bot_state)
-        self.ui_manager.on_control_lost = self._on_ui_control_lost
-        default_factory = ai_service_factories.get(Config.AI_SERVICE_PROVIDER)
-        default_caps = (
-            getattr(default_factory[0], "capabilities", None)
-            if default_factory is not None
-            else None
+        self.ui_manager = SessionUIManager(
+            self.guild, self.bot_state, spec_lookup=lambda: self.ai_coordinator.active_spec,
+            provider_names=lambda: self.ai_coordinator.provider_specs.keys(),
         )
-        default_is_live = "live_window" in getattr(default_caps, "modes", ())
+        self.ui_manager.on_control_lost = self._on_ui_control_lost
+        default_spec = provider_specs.get(Config.AI_SERVICE_PROVIDER)
+        default_is_live = default_spec is not None and default_spec.mode == "live"
         if Config.AUDIO_OUTPUT_BACKEND == "pcm" or default_is_live:
             self.audio_playback_manager = create_output_port(self.guild, backend="pcm")
         else:
@@ -202,7 +202,7 @@ class GuildSession:
         self.ai_coordinator = AIServiceCoordinator(
             bot_state=self.bot_state,
             audio_playback_manager=self.audio_playback_manager,
-            ai_service_factories=ai_service_factories,
+            provider_specs=provider_specs,
             guild_id=self.guild.id,
         )
         self.ai_coordinator.on_turn_error = self._on_turn_error
@@ -685,11 +685,10 @@ class GuildSession:
         if last is not None and now - last < 10.0:
             return
 
-        provider = self.bot_state.active_ai_provider_name
-        is_gemini = provider.startswith("gemini")
-        vendor = "Google Gemini" if is_gemini else "OpenAI"
-        key_env = "GEMINI_API_KEY" if is_gemini else "OPENAI_API_KEY"
-        model_env = "GEMINI_LIVE_MODEL" if is_gemini else "LIVE_MODEL"
+        spec = self.ai_coordinator.active_spec
+        vendor = spec.vendor_label if spec else "the AI provider"
+        key_env = f"`{spec.key_env}`" if spec else "the provider API key"
+        model_env = f"`{spec.model_env}`" if spec else "the model setting"
 
         text: str | None = None
         if notice.kind == "open_failed":
@@ -702,8 +701,8 @@ class GuildSession:
                 ref,
             )
             reasons = {
-                "auth": f"the {vendor} API key was rejected; check `{key_env}`",
-                "not_found": f"the Live model wasn't found; check `{model_env}`",
+                "auth": f"{vendor} rejected the API key; check {key_env}",
+                "not_found": f"the Live model wasn't found; check {model_env}",
                 "rate_limited": f"{vendor} is rate-limiting or the account is out of quota",
                 "timeout": f"connecting to {vendor} timed out",
                 "config": "Live settings are incomplete; check the bot log",
@@ -1459,6 +1458,7 @@ class GuildSession:
 
     def _freeze_submission(self) -> TurnSubmission:
         state = self.bot_state
+        spec = self.ai_coordinator.active_spec
         return TurnSubmission(
             session_id=state.current_session_id,
             user_id=state.authority_user_id,
@@ -1471,6 +1471,7 @@ class GuildSession:
             channel_id=getattr(self.voice_connection.current_channel(), "id", None),
             owner_key=object(),
             provider_name=state.active_ai_provider_name,
+            min_turn_ms=spec.min_turn_ms if spec is not None else None,
         )
 
     async def _finish_recording_locked(
@@ -1683,7 +1684,8 @@ class GuildSession:
         safe_code = code if isinstance(code, str) and _SAFE_CODE.fullmatch(code) else "error"
         self._clear_turn_phase()
         if safe_code == "insufficient_quota":
-            detail = "the OpenAI account is out of quota"
+            spec = self.ai_coordinator.active_spec
+            detail = f"the {spec.vendor_label if spec else 'provider'} account is out of quota"
         elif safe_code == "rate_limit_exceeded":
             detail = "the provider is rate-limiting requests; wait a moment"
         else:
@@ -1805,13 +1807,11 @@ class GuildSession:
 
     @staticmethod
     def _too_short_for_provider(sub: TurnSubmission, audio: bytes) -> bool:
-        """Turn providers reject or mis-handle sub-100 ms activities; drop locally."""
-        if sub.provider_name not in ("openai", "gemini") or sub.processing_format is None:
+        """Turn providers reject or mis-handle very short activities; drop locally."""
+        if sub.min_turn_ms is None or sub.processing_format is None:
             return False
         sample_rate, channels = sub.processing_format
-        min_ms = Config.MIN_OPENAI_TURN_DURATION_MS
-        min_bytes = sample_rate * channels * Config.SAMPLE_WIDTH * min_ms // 1000
-        return len(audio) < min_bytes
+        return len(audio) < sample_rate * channels * Config.SAMPLE_WIDTH * sub.min_turn_ms // 1000
 
     # --- Session setup ---
 
@@ -1991,8 +1991,8 @@ class GuildSession:
         """Stage a candidate off-lock and promote only into the same idle voice session."""
         provider_name = provider_name.lower()
         coord = self.ai_coordinator
-        if provider_name not in coord.ai_service_factories:
-            valid = ", ".join(coord.ai_service_factories)
+        if provider_name not in coord.provider_specs:
+            valid = ", ".join(coord.provider_specs)
             await ctx.send(f"Invalid provider name '{provider_name}'. Valid options are: {valid}.")
             return
 

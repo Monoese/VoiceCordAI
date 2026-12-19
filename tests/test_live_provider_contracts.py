@@ -26,6 +26,8 @@ from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
 from src.exceptions import ConfigurationError
+from src.ai_services.registry import validate_selected_provider
+from tests.support.providers import spec
 
 
 LIVE_CAPABILITIES = ProviderCapabilities(
@@ -173,7 +175,7 @@ async def test_coordinator_supports_non_persistent_live_provider():
     coord = AIServiceCoordinator(
         bot_state=state,
         audio_playback_manager=output,
-        ai_service_factories={"openai-live": (factory, {"model": "gpt-live-1.1"})},
+        provider_specs={"openai-live": spec("openai-live", factory, {"model": "gpt-live-1.1"})},
         guild_id=123,
     )
     ctx = MagicMock()
@@ -222,7 +224,7 @@ async def test_coordinator_live_provider_validation_failure_cleans_up():
     coord = AIServiceCoordinator(
         bot_state=state,
         audio_playback_manager=output,
-        ai_service_factories={"openai-live": (bad_factory, {})},
+        provider_specs={"openai-live": spec("openai-live", factory=bad_factory)},
         guild_id=123,
     )
     ctx = MagicMock()
@@ -250,7 +252,7 @@ async def test_guild_session_set_provider_blocks_live_busy_and_promotes_live_pro
     session = GuildSession(
         guild=guild,
         bot=bot,
-        ai_service_factories={"openai-live": (live_factory, {})},
+        provider_specs={"openai-live": spec("openai-live", factory=live_factory)},
     )
     session.voice_ok = True
     session.voice_connection.is_connected = MagicMock(return_value=True)
@@ -282,18 +284,18 @@ def test_validate_live_provider_lazy_rules(monkeypatch):
     monkeypatch.setattr(Config, "OPENAI_API_KEY", "sk-test")
     monkeypatch.setattr(Config, "LIVE_ENABLE_WEB_SEARCH", True)
     monkeypatch.setattr(Config, "LIVE_BACKEND_MODEL", "gpt-6-luna")
-    Config.validate_live_provider()
+    validate_selected_provider("openai-live")
 
     monkeypatch.setattr(Config, "LIVE_BACKEND_MODEL", "")
     with pytest.raises(ConfigurationError, match="LIVE_BACKEND_MODEL"):
-        Config.validate_live_provider()
+        validate_selected_provider("openai-live")
 
     monkeypatch.setattr(Config, "LIVE_ENABLE_WEB_SEARCH", False)
-    Config.validate_live_provider()
+    validate_selected_provider("openai-live")
 
     monkeypatch.setattr(Config, "OPENAI_API_KEY", "")
     with pytest.raises(ConfigurationError, match="OPENAI_API_KEY"):
-        Config.validate_live_provider()
+        validate_selected_provider("openai-live")
 
 
 def test_window_close_result_dataclass_frozen():

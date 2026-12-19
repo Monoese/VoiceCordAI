@@ -123,15 +123,6 @@ class Config:
     The `validate` method ensures that critical configurations are present.
     """
 
-    # Supported AI service providers
-    PROVIDER_KEY_ENV = {
-        "openai": "OPENAI_API_KEY",
-        "openai-live": "OPENAI_API_KEY",
-        "gemini": "GEMINI_API_KEY",
-        "gemini-live": "GEMINI_API_KEY",
-    }
-    SUPPORTED_AI_PROVIDERS: frozenset[str] = frozenset(PROVIDER_KEY_ENV)
-
     BASE_DIR: Path = _BASE_DIR
 
     # --- Core Bot Settings ---
@@ -300,8 +291,6 @@ class Config:
         os.getenv("GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", "1") == "1"
     )
 
-    # Minimum turn duration for all turn providers.
-    MIN_OPENAI_TURN_DURATION_MS: int = 100
     TURN_REPLY_WAIT_S: float = 30.0
 
     # Each openWakeWord detector holds several ONNX sessions; bound the total.
@@ -329,27 +318,9 @@ class Config:
     GEMINI_API_KEY: str | None = os.getenv("GEMINI_API_KEY")
 
     @classmethod
-    def provider_key_env(cls, name: str) -> str | None:
-        return cls.PROVIDER_KEY_ENV.get(name)
-
-    @classmethod
-    def usable_providers(cls) -> list[str]:
-        return [
-            name for name, key in cls.PROVIDER_KEY_ENV.items()
-            if (getattr(cls, key) or "").strip()
-        ]
-
-    @classmethod
     def startup_warnings(cls) -> list[str]:
+        """Provider-independent warnings; provider key warnings live in the registry."""
         warnings = []
-        provider = cls.AI_SERVICE_PROVIDER
-        usable = cls.usable_providers()
-        if provider not in usable:
-            warnings.append(
-                f"AI_SERVICE_PROVIDER={provider} needs {cls.provider_key_env(provider)}, "
-                f"which is not set. {cls.COMMAND_PREFIX}connect will fail. "
-                f"Usable providers: {', '.join(usable) or 'none'}."
-            )
         budget_ms = cls.LIVE_START_TIMEOUT_S * 1000
         timeout_settings = "LIVE_START_TIMEOUT_S"
         if cls.LIVE_STORE_SESSIONS:
@@ -393,16 +364,8 @@ class Config:
                 f"LIVE_CONTEXT_SCOPE must be 'user' or 'channel', got {cls.LIVE_CONTEXT_SCOPE!r}."
             )
 
-        # Validate that AI_SERVICE_PROVIDER has a recognized value
-        if cls.AI_SERVICE_PROVIDER not in cls.SUPPORTED_AI_PROVIDERS:
-            raise ConfigurationError(
-                f"Unsupported AI_SERVICE_PROVIDER: '{cls.AI_SERVICE_PROVIDER}'. "
-                f"Must be one of: {', '.join(sorted(cls.SUPPORTED_AI_PROVIDERS))}"
-            )
-        if cls.AI_SERVICE_PROVIDER == "openai-live":
-            cls.validate_live_provider()
-        elif cls.AI_SERVICE_PROVIDER == "gemini-live":
-            cls.validate_gemini_live_provider()
+        # AI_SERVICE_PROVIDER is validated by src.ai_services.registry
+        # (validate_selected_provider), which main.py runs at import time.
 
         # Validate logging configuration
         if not isinstance(cls.LOG_MAX_SIZE, int):
@@ -432,7 +395,6 @@ class Config:
             )
         for name in (
             "VAD_NO_SPEECH_TIMEOUT_MS",
-            "MIN_OPENAI_TURN_DURATION_MS",
             "MAX_WAKE_WORD_DETECTORS_PER_GUILD",
             "MAX_WAKE_WORD_DETECTORS_GLOBAL",
         ):
@@ -442,33 +404,6 @@ class Config:
             raise ConfigurationError(
                 "MAX_WAKE_WORD_DETECTORS_PER_GUILD must not exceed "
                 "MAX_WAKE_WORD_DETECTORS_GLOBAL."
-            )
-
-    @classmethod
-    def validate_live_provider(cls) -> None:
-        """Validate OpenAI Live settings lazily when openai-live is selected."""
-        if not cls.OPENAI_API_KEY:
-            raise ConfigurationError(
-                "OPENAI_API_KEY is required for openai-live. See .env.example."
-            )
-        if cls.LIVE_ENABLE_WEB_SEARCH and not cls.LIVE_BACKEND_MODEL:
-            raise ConfigurationError(
-                "LIVE_BACKEND_MODEL is required when LIVE_ENABLE_WEB_SEARCH=1. "
-                "Set LIVE_BACKEND_MODEL (e.g. gpt-6-luna) or set LIVE_ENABLE_WEB_SEARCH=0. "
-                "See .env.example."
-            )
-
-
-    @classmethod
-    def validate_gemini_live_provider(cls) -> None:
-        """Validate Gemini Live Duplex settings lazily when gemini-live is selected."""
-        if not cls.GEMINI_API_KEY:
-            raise ConfigurationError(
-                "GEMINI_API_KEY is required for gemini-live. See .env.example."
-            )
-        if not cls.GEMINI_LIVE_MODEL:
-            raise ConfigurationError(
-                "GEMINI_LIVE_MODEL must not be empty. See .env.example."
             )
 
 

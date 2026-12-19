@@ -6,6 +6,7 @@ from typing import Any
 
 from src.ai_services.events import ContinuityPlan, ProviderCapabilities
 from src.config.config import Config
+from src.exceptions import ConfigurationError
 
 
 GEMINI_LIVE_CAPABILITIES = ProviderCapabilities(
@@ -38,6 +39,18 @@ def get_gemini_live_service_config() -> dict[str, Any]:
         "api_version": API_VERSION,
         "base_url": getattr(Config, "GEMINI_LIVE_BASE_URL", None),
     }
+
+
+def validate_gemini_live_service_config() -> None:
+    """Offline checks for gemini-live, run when it is the selected provider."""
+    if not Config.GEMINI_API_KEY:
+        raise ConfigurationError(
+            "GEMINI_API_KEY is required for gemini-live. See .env.example."
+        )
+    if not Config.GEMINI_LIVE_MODEL:
+        raise ConfigurationError(
+            "GEMINI_LIVE_MODEL must not be empty. See .env.example."
+        )
 
 
 def build_gemini_live_tools(service_config: dict[str, Any]) -> list[dict[str, Any]]:

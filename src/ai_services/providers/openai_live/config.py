@@ -7,6 +7,7 @@ from typing import Any
 
 from src.ai_services.events import ProviderCapabilities
 from src.config.config import Config
+from src.exceptions import ConfigurationError
 
 
 OPENAI_LIVE_CAPABILITIES = ProviderCapabilities(
@@ -47,6 +48,20 @@ def get_openai_live_service_config() -> dict[str, Any]:
         "safety_key_version": getattr(Config, "LIVE_SAFETY_KEY_VERSION", 1),
         "acknowledgement_delay_ms": getattr(Config, "LIVE_ACKNOWLEDGEMENT_DELAY_MS", 0),
     }
+
+
+def validate_openai_live_service_config() -> None:
+    """Offline checks for openai-live, run when it is the selected provider."""
+    if not Config.OPENAI_API_KEY:
+        raise ConfigurationError(
+            "OPENAI_API_KEY is required for openai-live. See .env.example."
+        )
+    if Config.LIVE_ENABLE_WEB_SEARCH and not Config.LIVE_BACKEND_MODEL:
+        raise ConfigurationError(
+            "LIVE_BACKEND_MODEL is required when LIVE_ENABLE_WEB_SEARCH=1. "
+            "Set LIVE_BACKEND_MODEL (e.g. gpt-6-luna) or set LIVE_ENABLE_WEB_SEARCH=0. "
+            "See .env.example."
+        )
 
 
 def build_delegation_param(service_config: dict[str, Any]) -> dict[str, Any] | None:

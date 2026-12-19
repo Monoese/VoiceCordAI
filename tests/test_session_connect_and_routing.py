@@ -9,16 +9,17 @@ import pytest
 
 from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotStateEnum
+from tests.support.providers import spec, specs
 from tests.support.sessions import make_turn_session
 
 
 @pytest.mark.asyncio
 async def test_set_provider_unknown_name_lists_every_valid_provider():
-    factories = {
-        "openai": (MagicMock(), {}),
-        "gemini": (MagicMock(), {}),
-        "openai-live": (MagicMock(), {}),
-    }
+    factories = specs(
+        spec("openai", factory=MagicMock()),
+        spec("gemini", factory=MagicMock()),
+        spec("openai-live", factory=MagicMock()),
+    )
     guild = SimpleNamespace(id=1, voice_client=None)
     session = GuildSession(guild, MagicMock(), factories)
     ctx = SimpleNamespace(send=AsyncMock())

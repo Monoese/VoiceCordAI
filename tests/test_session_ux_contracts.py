@@ -30,6 +30,7 @@ from tests.support.sessions import (
     make_turn_session as live,
     wait_until,
 )
+from tests.support.providers import spec
 
 
 @pytest.mark.asyncio
@@ -165,7 +166,7 @@ async def test_set_provider_cancel_reason_is_reported():
             return self._connected
 
     session = await live(mgr1)
-    session.ai_coordinator.ai_service_factories["gemini"] = (_SlowCandidate, {})
+    session.ai_coordinator.provider_specs["gemini"] = spec("gemini", factory=_SlowCandidate)
     ctx = MagicMock()
     ctx.send = AsyncMock()
 
@@ -241,9 +242,9 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
         session = GuildSession(
             guild=guild,
             bot=bot,
-            ai_service_factories={
-                "openai": (_StubTurnManager, {}),
-                "openai-live": (OpenAILiveProvider, live_cfg),
+            provider_specs={
+                "openai": spec("openai", factory=_StubTurnManager),
+                "openai-live": spec("openai-live", OpenAILiveProvider, live_cfg),
             },
         )
         session.voice_connection._owned_client = vc
@@ -315,7 +316,7 @@ async def test_bulk_consent_clear_closes_history_tainted_ptt_window(monkeypatch)
         session = GuildSession(
             guild=guild,
             bot=bot,
-            ai_service_factories={"openai-live": (OpenAILiveProvider, live_cfg)},
+            provider_specs={"openai-live": spec("openai-live", OpenAILiveProvider, live_cfg)},
         )
         session.voice_connection._owned_client = vc
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
@@ -425,6 +426,7 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
     mgr = provider()
     session = await live(mgr)
+    session.ai_coordinator.provider_specs["openai-live"] = spec("openai-live")
     await session.bot_state.set_active_ai_provider_name("openai-live")
 
     # Self-busy suppressed
@@ -504,7 +506,7 @@ async def test_initialize_session_permission_preflight_and_create_failure():
         return_value=SimpleNamespace(connect=True, speak=True)
     )
     bot = MagicMock(user=SimpleNamespace(id=9999))
-    session = GuildSession(guild=guild, bot=bot, ai_service_factories={})
+    session = GuildSession(guild=guild, bot=bot, provider_specs={})
     session.ai_coordinator.ensure_connected = AsyncMock(return_value=True)
     ctx = MagicMock(guild=guild, channel=text_channel, author=member, send=AsyncMock())
 
@@ -554,7 +556,7 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
         session = GuildSession(
             guild=guild,
             bot=bot,
-            ai_service_factories={"openai-live": (OpenAILiveProvider, live_cfg)},
+            provider_specs={"openai-live": spec("openai-live", OpenAILiveProvider, live_cfg)},
         )
         session.voice_connection._owned_client = vc
         session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
