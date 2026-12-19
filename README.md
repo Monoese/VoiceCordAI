@@ -1,171 +1,166 @@
-# VoiceCordAI - Voice Chat Bot in Discord
+# VoiceCordAI
 
 ![CI](https://github.com/Monoese/VoiceCordAI/actions/workflows/ci.yml/badge.svg)
 
-VoiceCordAI lets you talk to an AI out loud in a Discord voice channel, like a voice assistant that joins your call.
+A self-hosted Discord voice bot that brings OpenAI and Google Gemini voice models into your Discord voice channel, so everyone in the call can hear the conversation.
 
-Voice chat with ChatGPT or Gemini normally happens inside their own apps, one person at a time. This bot brings it into Discord, so everyone in the same call can ask it something and hear the answer.
+## Voice Modes
 
-## How It Works
+Switch modes anytime while idle with `/set <provider>`, or set the startup default with `AI_SERVICE_PROVIDER` in `.env`:
 
-1. You type `/connect`. The bot joins your voice channel and posts a status message.
-2. You talk to the AI in one of two ways:
-   - **Push-to-talk (🎙️):**
-     - *Turn mode (`openai`, `gemini`):* add 🎙️ to record, speak, then **remove 🎙️** to send your turn and hear the reply.
-     - *Live full-duplex mode (`openai-live`, `gemini-live`):* add 🎙️ to open a Live call and **keep 🎙️ on** while talking back and forth (you can interrupt mid-reply); remove 🎙️ or send `/hangup` to end the call.
-   - **Wake word ("Alexa"):** opt in once with 👂, then say "Alexa". In turn mode the bot records until you pause; in Live mode it opens a full-duplex call that auto-hangs up after 30 s idle.
-3. The bot starts in `openai-live` mode (`gpt-live-1.2`) by default. Set `AI_SERVICE_PROVIDER` in `.env` to `openai`, `gemini`, or `gemini-live` to start in another mode. In standby, use `/set <provider>` to switch between all four modes for the current session.
+| Mode (`AI_SERVICE_PROVIDER`) | Style | Default Model | Web Search | Notes |
+| --- | --- | --- | --- | --- |
+| **`openai-live`** *(default)* | Full-duplex Live | `gpt-live-1.2` + `gpt-6-luna` | Yes (`web_search`) | Natural barge-in, background reasoning delegation, `$0` idle standby |
+| **`gemini-live`** | Full-duplex Live | `gemini-live-duplex-1` | Yes (`google_search`) | Natural barge-in, Google Search grounding, `$0` idle standby *(experimental SDK API)* |
+| **`gemini`** | Turn-based | `gemini-live-1` | Yes (`google_search`) | Record one turn, pause/release to send |
+| **`openai`** | Turn-based | `gpt-realtime-2.1-mini` | No | Record one turn, pause/release to send |
 
-## Getting Started
+---
 
-You can run the bot on your own computer or on a server/VM.
+## Quick Start
 
-### 1. Prerequisites
+### 1. Install prerequisites
 
-- **[uv](https://docs.astral.sh/uv/)** (manages Python 3.13, virtual environment, and locked dependencies automatically via `pyproject.toml` + `uv.lock` + `.python-version`)
-- **FFmpeg** (and `libopus` for Discord voice):
-  - **Windows**: `winget install -e --id Gyan.FFmpeg`
-  - **macOS**: `brew install ffmpeg opus` (Homebrew `libopus.dylib` paths are auto-discovered at startup—no `DYLD_FALLBACK_LIBRARY_PATH` needed)
-  - **Debian/Ubuntu**: `sudo apt-get install ffmpeg` (pulls `libopus0`)
+- **[uv](https://docs.astral.sh/uv/)** (automatically manages Python 3.13 and locked dependencies)
+- **FFmpeg & `libopus`** (skip if using Docker):
+  - **macOS:** `brew install ffmpeg opus` *(Homebrew `libopus` is auto-discovered at startup)*
+  - **Debian / Ubuntu:** `sudo apt-get install ffmpeg` *(includes `libopus0`)*
+  - **Windows:** `winget install -e --id Gyan.FFmpeg`
 
-You will also need a Discord bot and at least one AI API key.
+<details>
+<summary><strong>Discord Bot Setup (step-by-step)</strong></summary>
 
-#### Setting Up API Keys and Discord Bot
+1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications).
+2. **Installation tab:** set **Install Link** to **None**.
+3. **Bot tab:**
+   - Click **Reset Token** and save your `DISCORD_TOKEN`.
+   - Disable **Public Bot** so strangers cannot invite your bot.
+   - Enable **Message Content Intent** (required to read prefix commands).
+4. **OAuth2 → URL Generator:** select scope `bot` (`Guild Install`) and permissions:
+   `View Channels`, `Send Messages`, `Add Reactions`, `Read Message History`, `Connect`, `Speak`.
+5. Open the generated URL to invite the bot to your server.
 
-1.  **Discord Bot Token:**
-    - Go to the [Discord Developer Portal](https://discord.com/developers/applications) and create a "New Application".
-    - Go to the "Installation" tab and set the "Install Link" to "None". This ensures you will use a custom-generated invite URL with the correct permissions.
-    - Navigate to the "Bot" tab, in "Token" section, click "Reset Token" to obtain a private token and keep it secured.
-    - Within "Bot" tab, disable the "Public Bot" option. This is a crucial security step to prevent others from inviting your bot to their servers.
-    - Again, within "Bot" tab, enable "Message Content Intent". The bot reads commands from normal chat messages, so it needs this.
-    - **Invite the bot to your server:**
-      - Go to the "OAuth2" tab and go to the "OAuth2 URL Generator" section.
-      - Select `bot` as the scope and ensure `Guild Install` is the selected integration type.
-      - In the "Bot Permissions" section, grant the following permissions:
-        - `View Channels`
-        - `Send Messages`
-        - `Add Reactions`
-        - `Read Message History` (needed to keep and reconcile the control reactions on the status message)
-        - `Connect`
-        - `Speak`
-      - Make sure you have sufficient permission to invite bot to the server you want to use the bot within.
-      - Copy the generated URL and paste it into your browser to add the bot to your server.
+</details>
 
-2.  **OpenAI API Key:**
-    - Obtain your key from the [OpenAI API keys](https://platform.openai.com/api-keys) page.
+### 2. Configure `.env`
 
-3.  **Google Gemini API Key:**
-    - Obtain your key from [Google AI Studio](https://aistudio.google.com/app/apikey).
+```bash
+git clone https://github.com/Monoese/VoiceCordAI
+cd VoiceCordAI
+uv sync --no-dev
+```
 
-### 2. Installation and Configuration
+Create `.env` in the repo root (see [`.env.example`](.env.example) for all options):
 
-1.  **Clone the repository**
-    ```bash
-    git clone https://github.com/Monoese/VoiceCordAI
-    cd VoiceCordAI
-    ```
+```env
+DISCORD_TOKEN=your_discord_token
+OPENAI_API_KEY=your_openai_api_key
+# GEMINI_API_KEY=your_gemini_api_key
+```
 
-2.  **Install Python 3.13 and locked dependencies with `uv`**
-    ```bash
-    uv sync --no-dev
-    ```
-    *For development (pytest, ruff, pip-audit): run `uv sync`.*
+> **Using Gemini only?** Set `GEMINI_API_KEY=...` and `AI_SERVICE_PROVIDER=gemini-live` (or `gemini`) in `.env`.
 
-3.  **Configure API keys**
-    - Create a file named `.env` in the project's root directory (see `.env.example` for all options).
-    - Add your credentials to it like this:
-      ```
-      DISCORD_TOKEN=your_discord_token
-      OPENAI_API_KEY=your_openai_api_key
-      GEMINI_API_KEY=your_gemini_api_key
-      ```
-    You only need the key for the selected provider. A missing key triggers a startup warning and blocks `/connect` or `/set` for that provider. If you only have a Gemini key, set `AI_SERVICE_PROVIDER=gemini` or `AI_SERVICE_PROVIDER=gemini-live`.
-
-    The default models are `OPENAI_REALTIME_MODEL_NAME=gpt-realtime-2.1-mini`, `GEMINI_REALTIME_MODEL_NAME=gemini-live-1`, `LIVE_MODEL=gpt-live-1.2`, and `GEMINI_LIVE_MODEL=gemini-live-duplex-1`. Override them in `.env`.
-
-    With `CHECK_LATEST_MODELS=1` (default), startup requests the model catalog in the background from each vendor with a configured key. The bot logs missing models and newer versions in the same family and tier. It never changes your model selection. Set `CHECK_LATEST_MODELS=0` to skip these requests.
-
-### 3. Running the Bot
+### 3. Run
 
 ```bash
 uv run python main.py
 ```
 
-**Or run it with Docker** (no local Python, `uv`, or FFmpeg needed):
+Or run with **Docker** (no local Python, `uv`, or FFmpeg needed):
 
 ```bash
 docker build -t voicecordai .
 docker run --env-file .env voicecordai
 ```
 
-## Usage
+---
 
-### Bot Commands
+## How to Use
 
-Type commands as normal chat messages. The prefix is `/` by default and can be changed with `COMMAND_PREFIX` in `.env`. Prefix commands do not appear in Discord's slash-command menu. The bot ignores unknown commands.
+### Commands
 
-| Command | Description | Example |
-|---|---|---|
-| `/connect` | Joins your voice channel and enters standby mode. | `/connect` |
-| `/disconnect` | Leaves the voice channel and resets the bot. | `/disconnect` |
-| `/set` | Switches the AI provider (`openai`, `openai-live`, `gemini`, or `gemini-live`) while idle and connected to voice. Calling `/set <current>` while unhealthy reconnects the current provider. | `/set gemini-live` |
-| `/hangup` | Ends the current Live conversation window (`openai-live` or `gemini-live`) early while staying connected in voice standby. | `/hangup` |
+> **Prefix commands, not Discord slash commands:** send `/connect` as a normal chat message. It will **not** appear in Discord's `/` autocomplete menu. (Change the prefix with `COMMAND_PREFIX` in `.env`; unknown commands are ignored.)
 
-### Voice Controls
+| Command | What it does |
+| --- | --- |
+| `/connect` | Joins your voice channel and posts the status card in standby (`$0` idle in Live modes). |
+| `/disconnect` | Leaves the voice channel and ends the session. |
+| `/set <provider>` | Switches between `openai-live`, `gemini-live`, `gemini`, `openai` while idle. Calling `/set <current>` reconnects an unhealthy provider. |
+| `/hangup` | Ends the current Live call early while staying in voice standby. |
 
-After using `/connect`, the bot posts a status message. Use reactions on that message to control it. There are two ways to start a recording:
+### Voice Controls (Reactions on the Status Card)
 
-1.  **Push-to-Talk (🎙️):**
-    - **Turn mode (`openai`, `gemini`):** Add 🎙️ to start recording; **remove 🎙️** to stop and send your audio to the AI.
-    - **Live mode (`openai-live`, `gemini-live`):** Add 🎙️ to open a full-duplex Live call and **keep 🎙️ on** while talking and listening; remove 🎙️ (or send `/hangup`) when you want to hang up.
+| Action | In Live mode (`openai-live`, `gemini-live`) | In Turn mode (`openai`, `gemini`) |
+| --- | --- | --- |
+| **🎙️ Push-to-Talk** | Add 🎙️ to open a call and **keep it on** while conversing (interrupt anytime). Remove 🎙️ or send `/hangup` to end. | Add 🎙️ to record; **remove 🎙️** to send your turn and hear the reply. |
+| **👂 + say `"Alexa"`** | Add 👂 once to opt in, then say `"Alexa"`. Auto-hangs up after 30 s of silence (`$0` while idle). | Add 👂 once, say `"Alexa"`, speak; auto-sends when you pause. |
 
-2.  **Wake Word:**
-    - Opt in with 👂, then say the wake word ("Alexa").
-    - In turn mode, the bot detects when you stop speaking and sends your turn (recordings with no speech are discarded without uploading). In Live mode, it opens an on-demand full-duplex call that automatically hangs up after `LIVE_WINDOW_IDLE_SECONDS` (default 30 s) of silence.
-    - To use a custom wake word, set `WAKE_WORD_MODEL_PATH` in `.env` to an [openWakeWord](https://github.com/dscripka/openWakeWord)-compatible `.onnx` file. Relative paths start at the project root. An empty or omitted path uses `assets/wakeword_models/alexa_v0.1.onnx`.
-    - The bot enforces `MAX_WAKE_WORD_DETECTORS_PER_GUILD=10` and `MAX_WAKE_WORD_DETECTORS_GLOBAL=25` by default. Both settings accept integers from 1 to 1000. The per-guild cap cannot exceed the global cap.
+**Good to know in Live mode:**
+- **One speaker at a time (soft handoff):** a Live call serves one speaker at a time so background voices don't hijack it. If another user says `"Alexa"` or clicks 🎙️, the bot notifies them and hands off automatically after ~8 s of quiet (or immediately on `/hangup`).
+- **Standby costs `$0`:** Live sessions open on demand and auto-close after `LIVE_WINDOW_IDLE_SECONDS` (default 30 s; hard cap 15 min).
+- **Lit 🎙️ after auto-hangup:** Discord does not let the bot remove your reaction without `Manage Messages`. If a Live call auto-closed or ended via `/hangup`, **remove and re-add 🎙️** to start the next call.
 
-**Other Controls & Safety Boundaries:**
-- **Add 👂 Reaction:** Give consent for the wake word to listen for your voice while you are in the bot's voice channel. You must grant consent to use the wake word feature.
-- **Remove 👂 Reaction:** Revoke consent. This takes effect immediately: wake-word detection for you stops, any wake-word recording of you is discarded, and an audio turn of yours that has not finished uploading is stopped before it is completed (a provider connection that already received part of it is reset so it is never answered). If your last turn was already sent, the reply to it is cancelled.
-  - *Consent boundary:* audio that already reached the AI provider before you revoked cannot be recalled from the provider; revocation guarantees that nothing more is sent and that no reply to that turn is played. Push-to-talk is an explicit action and is not affected by the 👂 reaction.
-- **Clearing / deleting controls:** Clearing the reactions on the status message revokes everyone's consent and stops a push-to-talk recording; the bot then re-adds its reactions. Deleting the status message (or its channel/thread) ends the session immediately.
-- **Moving voice channels:** Moving the bot to a different voice channel ends the session immediately so pending audio and conversation context are never carried into another room. Temporary Discord voice reconnects back to the same channel recover automatically.
-- **Live Full-Duplex Window Modes (`openai-live` & `gemini-live`):** Opens an on-demand full-duplex conversation window when triggered by wake word or 🎙️ push-to-talk, and auto-hangs up after `LIVE_WINDOW_IDLE_SECONDS` (default 30 s) so idle standby costs $0.
-  - **`openai-live`** uses `gpt-live-1.2` with background `responses` delegation + `web_search` (`LIVE_BACKEND_MODEL`, defaulting to `gpt-6-luna`). Set `LIVE_SPEECH_EAGERNESS` to `low`, `medium`, or `high`, or leave it empty for the server default (`medium`).
-  - **`gemini-live`** uses Google's `gemini-live-duplex-1` via the Gemini Live Interactions API with built-in `google_search` grounding (`GEMINI_LIVE_VOICE`, defaulting to `Kore`, and server-driven `output.interrupted` barge-in).
-  - By default (`LIVE_STORE_SESSIONS=0`), continuity is kept only in local memory (no server-side audio storage); setting `LIVE_STORE_SESSIONS=1` opts into provider session storage for server-side continuity and updates the channel disclosure notice. Switching between turn mode and Live mode — or between `openai-live` and `gemini-live` — revokes prior consent, clears local memory, and posts a fresh status message.
+---
 
-### Live call settings
+## Privacy, Access Control & Safety
 
-Both Live providers use `SYSTEM_INSTRUCTION` for short, conversational spoken replies by default. Set your own prompt in `.env`, or use `SYSTEM_INSTRUCTION=` to disable it. A ready cue plays when the call opens if audio output is idle. Set `LIVE_READY_CUE=0` to disable it.
+- **Opt-in consent (👂):** wake-word listening is off per user until they add 👂. Removing 👂 immediately stops listening, fences any in-flight audio/window, and wipes that user's local continuity memory.
+- **No server audio storage by default:** `LIVE_STORE_SESSIONS=0` keeps short-term continuity in local RAM only. Switching between Turn and Live — or between OpenAI and Gemini Live — revokes prior consent, clears memory, and posts a fresh status card (re-add 👂 on the new card).
+- **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — everyone else is ignored silently (removing an existing reaction always works).
+- **Fail-closed boundaries:** clearing status reactions revokes consent/PTT; deleting the status message or moving the bot to another voice channel ends the session immediately.
 
-`LIVE_START_TIMEOUT_S=5` allows five seconds for a fresh session to open (maximum 15 seconds). The default `LIVE_PREROLL_MAX_MS=4000` buffers only four seconds of early speech, so a slow start can drop the first words. To cover the full startup timeout, set the buffer to at least 5000 ms for the default timeout. With `LIVE_STORE_SESSIONS=1`, add `LIVE_FORK_TIMEOUT_MS` (1500 ms by default) for a possible retry. The buffer is capped at 10000 ms.
+---
+
+## Configuration
+
+Common settings in `.env` (boolean flags accept `1/0`, `true/false`, `yes/no`, `on/off`):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AI_SERVICE_PROVIDER` | `openai-live` | Startup mode (`openai-live`, `gemini-live`, `gemini`, `openai`) |
+| `ALLOWED_ROLE_IDS` / `ALLOWED_USER_IDS` | *(empty = open)* | Comma-separated Discord role or user IDs allowed to control/use the bot |
+| `LIVE_MODEL` / `LIVE_VOICE` | `gpt-live-1.2` / `marin` | OpenAI Live model and voice (`LIVE_SPEECH_EAGERNESS`: `low`/`medium`/`high`) |
+| `GEMINI_LIVE_MODEL` / `GEMINI_LIVE_VOICE` | `gemini-live-duplex-1` / `Kore` | Gemini Live model and voice |
+| `SYSTEM_INSTRUCTION` | *(short spoken prompt)* | Spoken reply style for Live modes (set empty `SYSTEM_INSTRUCTION=` to disable) |
+| `COMMAND_PREFIX` | `/` | Prefix for chat commands |
+
+<details>
+<summary><strong>Advanced Configuration (budgets, wake word, privacy, catalog checks)</strong></summary>
+
+See [`.env.example`](.env.example) for the complete annotated list, including:
+- **Live budgets & cues:** `LIVE_WINDOW_IDLE_SECONDS=30`, `LIVE_WINDOW_MAX_SECONDS=900`, `LIVE_READY_CUE=1`, `LIVE_START_TIMEOUT_S=5`, `LIVE_PREROLL_MAX_MS=4000`, `LIVE_STORE_SESSIONS=0`, `LIVE_CONTEXT_SCOPE=user`
+- **Wake word:** `WAKE_WORD_MODEL_PATH` (custom openWakeWord `.onnx`, relative to repo root), `MAX_WAKE_WORD_DETECTORS_PER_GUILD=10`, `MAX_WAKE_WORD_DETECTORS_GLOBAL=25`
+- **Model catalog advisory:** `CHECK_LATEST_MODELS=1` checks vendor `/models` in the background at startup and logs advice only (never auto-switches; set `0` to disable)
+- **Turn models & timeouts:** `OPENAI_REALTIME_MODEL_NAME`, `GEMINI_REALTIME_MODEL_NAME`, `GEMINI_ENABLE_GOOGLE_SEARCH`, `MAX_RECORDING_SECONDS=120`
+
+</details>
+
+---
+
+## Troubleshooting
+
+- **Bot ignores `/connect`:** verify **Message Content Intent** is enabled in the Discord Developer Portal, check `COMMAND_PREFIX`, and check `ALLOWED_ROLE_IDS` / `ALLOWED_USER_IDS` (unauthorized users are ignored silently).
+- **No sound / `libopus` / FFmpeg errors:** install FFmpeg and `opus` (`brew install ffmpeg opus` on macOS) and ensure they are on `PATH`, or use Docker.
+- **"API key is missing" with Gemini only:** set `AI_SERVICE_PROVIDER=gemini-live` (or `gemini`) in `.env` and restart.
+- **Reactions do nothing:** verify the bot has `Add Reactions` and `Read Message History` in that channel. If 🎙️ stayed lit after a Live call ended, remove and re-add it.
+- **Wake word stopped working after `/set`:** cross-mode / cross-vendor switches post a new status card and reset consent — add 👂 on the new card.
+
+---
 
 ## Development
 
 ```bash
 uv sync
 uv run --no-sync ruff check --no-cache .
+uv run --no-sync ruff format --check --no-cache .
+uv run --no-sync pyright
 uv run --no-sync pytest -p no:cacheprovider -q
 ```
 
-The test suite is fully offline. `tests/conftest.py` disables `.env` loading and supplies a dummy `DISCORD_TOKEN`, and `ResourceWarning`s fail the run. To fuzz the session coordinator harder, set `VCAI_FUZZ_SEEDS` (default 8), for example `VCAI_FUZZ_SEEDS=2000`.
+All tests run offline (`tests/conftest.py` disables `.env` loading and treats `ResourceWarning` as an error). For deeper session concurrency fuzzing, run `VCAI_FUZZ_SEEDS=2000 uv run --no-sync pytest -p no:cacheprovider -q tests/test_session_interleaving_fuzz.py`.
 
-## Troubleshooting
+## Acknowledgments & License
 
-- **The bot ignores your commands:** check that "Message Content Intent" is enabled in the Discord Developer Portal and that you're using the right prefix.
-- **No sound, Opus, or audio errors:** make sure FFmpeg (and on macOS, `brew install opus`) is installed and on your `PATH` (not needed with Docker).
-- **"API key is missing" or connect fails when you only have a Gemini key:** set `AI_SERVICE_PROVIDER=gemini` in `.env` and restart the bot. `/set gemini` only works inside an active session, which `/connect` cannot start while the default provider (`openai-live`) has no key.
-- **Reactions do nothing:** make sure the bot has `Add Reactions` and `Read Message History` in that channel.
-
-## Acknowledgments
-
-- [OpenAI](https://openai.com/) and [Google Gemini](https://ai.google.dev/)
-- [discord.py](https://github.com/Rapptz/discord.py) and [discord-ext-voice-recv](https://github.com/imayhaveborkedit/discord-ext-voice-recv)
-- [openWakeWord](https://github.com/dscripka/openWakeWord)
-
-## License & Third-Party Notices
-
+- Built with [OpenAI](https://openai.com/), [Google Gemini](https://ai.google.dev/), [discord.py](https://github.com/Rapptz/discord.py), [discord-ext-voice-recv](https://github.com/imayhaveborkedit/discord-ext-voice-recv), and [openWakeWord](https://github.com/dscripka/openWakeWord).
 - **Original source code:** MIT License — see [LICENSE.md](LICENSE.md).
-- **Bundled & runtime models:** `assets/wakeword_models/alexa_v0.1.onnx` is redistributed unmodified from openWakeWord under **CC BY-NC-SA 4.0** (**NonCommercial**). **Commercial deployments must replace this wake-word model** (or use push-to-talk only). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices and checksums.
+- **Bundled wake-word model:** `assets/wakeword_models/alexa_v0.1.onnx` is redistributed unmodified from openWakeWord under **CC BY-NC-SA 4.0** (**NonCommercial**). **Commercial deployments must replace this wake-word model** (or use push-to-talk only). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full notices and checksums.
