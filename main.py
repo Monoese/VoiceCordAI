@@ -27,8 +27,7 @@ from src.utils.logger import configure_logging, get_logger
 logger = get_logger(__name__)
 
 # --- Set up AI Service Communication Layer ---
-# Fail fast (on `python main.py` and `import main`) on an unknown provider or
-# one whose required settings are missing.
+# Validate provider structure at import. Missing keys are reported at startup and connection.
 registry.validate_selected_provider(Config.AI_SERVICE_PROVIDER)
 # Provider specs build fresh settings from Config each time a manager is created.
 provider_specs = PROVIDERS

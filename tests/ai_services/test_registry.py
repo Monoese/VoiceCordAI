@@ -143,25 +143,21 @@ def test_validate_selected_provider_rejects_unknown_name():
     )
 
 
-def test_validate_selected_provider_requires_live_keys(monkeypatch):
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_missing_key_warns_at_startup_and_blocks_live_readiness(monkeypatch, provider):
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", provider)
     monkeypatch.setattr(Config, "OPENAI_API_KEY", None)
     monkeypatch.setattr(Config, "GEMINI_API_KEY", None)
-    validate_selected_provider("openai")  # Turn providers fail at /connect, not startup
-    validate_selected_provider("gemini")
-    with pytest.raises(ConfigurationError) as info:
-        validate_selected_provider("openai-live")
-    assert (
-        info.value.message
-        == "OPENAI_API_KEY is required for openai-live. See .env.example."
-    )
-    with pytest.raises(ConfigurationError) as info:
-        validate_selected_provider("gemini-live")
-    assert (
-        info.value.message
-        == "GEMINI_API_KEY is required for gemini-live. See .env.example."
-    )
+    validate_selected_provider(provider)
+    selected = PROVIDERS[provider]
+    assert selected.key_env in registry.startup_warnings()[0]
+    if selected.mode == "live":
+        with pytest.raises(ConfigurationError, match=selected.key_env):
+            selected.create(Mock()).validate_ready()
 
-    monkeypatch.setattr(Config, "GEMINI_API_KEY", "g")
+
+def test_invalid_live_model_fails_at_startup_even_without_key(monkeypatch):
+    monkeypatch.setattr(Config, "GEMINI_API_KEY", None)
     monkeypatch.setattr(Config, "GEMINI_LIVE_MODEL", "")
     with pytest.raises(ConfigurationError, match="GEMINI_LIVE_MODEL must not be empty"):
         validate_selected_provider("gemini-live")

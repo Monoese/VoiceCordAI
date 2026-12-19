@@ -66,11 +66,7 @@ class GeminiLiveSettings:
 
     def validate(self) -> None:
         """Offline checks run at startup when gemini-live is the selected provider."""
-        if not self.api_key:
-            raise ConfigurationError(
-                "GEMINI_API_KEY is required for gemini-live. See .env.example."
-            )
-        if not self.model:
+        if not self.model.strip():
             raise ConfigurationError(
                 "GEMINI_LIVE_MODEL must not be empty. See .env.example."
             )
