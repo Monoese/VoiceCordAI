@@ -74,13 +74,20 @@ ignore = ["E501"]
 
 [tool.pyright]
 include = [
+  "main.py",
   "src/core",
-  "src/bot/session",
+  "src/config",
+  "src/exceptions.py",
+  "src/utils",
+  "src/bot",
+  "src/ai_services",
   "src/audio/contracts.py",
-  "src/ai_services/interface.py",
-  "src/ai_services/events.py",
-  "src/ai_services/registry.py",
-  "src/ai_services/live_uplink.py",
+  "src/audio/dave_adapter.py",
+  "src/audio/ingress.py",
+  "src/audio/output.py",
+  "src/audio/owner_pump.py",
+  "src/audio/wakeword.py",
+  "src/audio/wakeword_model.py",
 ]
 pythonVersion = "3.13"
 typeCheckingMode = "basic"

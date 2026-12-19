@@ -7,19 +7,21 @@ here snapshots environment-backed values at import.
 
 import copy
 from dataclasses import dataclass, field
-from typing import Any, Self
+from typing import Any, Final, Self
+
+from openai.types.realtime import RealtimeSessionCreateRequestParam
 
 from src.config.config import Config
 
 # Audio format parameters for OpenAI Realtime PCM streams (24 kHz mono, 16-bit PCM).
-OPENAI_AUDIO_SAMPLE_RATE: int = 24000
+OPENAI_AUDIO_SAMPLE_RATE: Final = 24000
 OPENAI_AUDIO_CHANNELS: int = 1
 # 1 second of 24 kHz mono 16-bit PCM keeps each append frame well below WebSocket limits.
 OPENAI_MAX_AUDIO_CHUNK_BYTES: int = OPENAI_AUDIO_SAMPLE_RATE * Config.SAMPLE_WIDTH
 
 # Default GA Realtime session.update payload for manual push-to-talk turn control.
 # A template: settings take a deep copy, so never mutate it.
-OPENAI_SERVICE_INITIAL_SESSION_DATA: dict[str, Any] = {
+OPENAI_SERVICE_INITIAL_SESSION_DATA: RealtimeSessionCreateRequestParam = {
     "type": "realtime",
     "output_modalities": ["audio"],
     "audio": {
@@ -45,7 +47,7 @@ OPENAI_SERVICE_RESPONSE_CREATION_DATA: dict[str, Any] = {
 }
 
 
-def _default_session_data() -> dict[str, Any]:
+def _default_session_data() -> RealtimeSessionCreateRequestParam:
     return copy.deepcopy(OPENAI_SERVICE_INITIAL_SESSION_DATA)
 
 
@@ -62,7 +64,7 @@ class OpenAIRealtimeSettings:
     connection_timeout: float
     session_setup_timeout: float
     request_timeout: float
-    initial_session_data: dict[str, Any] = field(default_factory=_default_session_data)
+    initial_session_data: RealtimeSessionCreateRequestParam = field(default_factory=_default_session_data)
     response_creation_data: dict[str, Any] = field(default_factory=_default_response_data)
     processing_audio_format: tuple[int, int] = (OPENAI_AUDIO_SAMPLE_RATE, OPENAI_AUDIO_CHANNELS)
     response_audio_format: tuple[int, int] = (OPENAI_AUDIO_SAMPLE_RATE, OPENAI_AUDIO_CHANNELS)

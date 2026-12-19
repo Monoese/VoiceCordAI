@@ -11,10 +11,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from openai import AsyncOpenAI
+from openai.types.realtime import RealtimeSessionCreateRequestParam
 from openai.resources.realtime.realtime import (
     AsyncRealtimeConnection as OpenAIConnectionObject,
 )
@@ -51,7 +52,7 @@ def _format_error(event: Any) -> str:
 
 
 def validate_session_updated(
-    session_obj: Any, expected_session_data: dict[str, Any]
+    session_obj: Any, expected_session_data: Mapping[str, Any]
 ) -> None:
     """Validate required GA manual push-to-talk semantics in `session.updated`.
 
@@ -133,7 +134,7 @@ class OpenAIRealtimeConnection(BaseConnectionHandler):
         self,
         client: AsyncOpenAI,
         model_name: str,
-        initial_session_data: dict[str, Any] | None = None,
+        initial_session_data: RealtimeSessionCreateRequestParam | None = None,
         *,
         setup_timeout: float,
         on_socket_reset: Callable[[], Awaitable[None]] | None = None,
@@ -141,7 +142,7 @@ class OpenAIRealtimeConnection(BaseConnectionHandler):
         super().__init__()
         self.client: AsyncOpenAI = client
         self.model_name: str = model_name
-        self._initial_session_data: dict[str, Any] = (
+        self._initial_session_data: RealtimeSessionCreateRequestParam = (
             OPENAI_SERVICE_INITIAL_SESSION_DATA
             if initial_session_data is None
             else initial_session_data

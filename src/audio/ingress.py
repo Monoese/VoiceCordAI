@@ -278,9 +278,9 @@ class VoiceIngress(voice_recv.AudioSink):
                 self.reader_epoch,
                 bytes(data.pcm),
             )
-            if send_owner:
+            if send_owner and owner is not None:
                 owner.pending.append(frame)
-            if send_scan:
+            if send_scan and scan is not None:
                 scan.serial += 1
                 if len(scan.pending) == scan.pending.maxlen:
                     scan.dropped += 1

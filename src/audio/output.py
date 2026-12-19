@@ -936,7 +936,7 @@ class OutputController:
         self._reset_barge()
         self._priming_timer.cancel()
         token = next(self._token_counter)
-        handle = PlaybackStreamHandle(stream_id, token, tuple(response_format), profile)
+        handle = PlaybackStreamHandle(stream_id, token, (rate, channels), profile)
         audio_format = AudioFormat(rate, channels, Config.SAMPLE_WIDTH)
         bytes_per_s = rate * channels * Config.SAMPLE_WIDTH
         if profile is OutputProfile.LIVE:

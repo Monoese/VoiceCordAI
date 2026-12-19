@@ -59,7 +59,7 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
         )
         self._request_timeout: float = float(service_config.request_timeout)
         self._response_creation_data: dict[str, Any] = service_config.response_creation_data
-        initial_session_data: dict[str, Any] = service_config.initial_session_data
+        initial_session_data = service_config.initial_session_data
 
         self._event_handler_adapter: OpenAIEventHandlerAdapter = (
             OpenAIEventHandlerAdapter(

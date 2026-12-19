@@ -584,7 +584,7 @@ class TestVoiceCogEventHandlers:
         mock_session.is_closed = False
         mock_session.interaction_handler.handle_raw_message_delete.return_value = True
         voice_cog._sessions[789] = mock_session
-        channel = AsyncMock()
+        channel = AsyncMock(spec=discord.TextChannel)
         voice_cog.bot.get_channel = MagicMock(return_value=channel)
 
         await voice_cog.on_raw_message_delete(self._payload())

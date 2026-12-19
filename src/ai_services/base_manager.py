@@ -43,6 +43,8 @@ class ConnectionHandler(Protocol):
 
     def is_quarantine_reconnecting(self) -> bool: ...
 
+    async def wait_for_quarantine_reconnect(self) -> bool: ...
+
 
 class BaseRealtimeManager(IRealtimeAIServiceManager):
     """
@@ -203,9 +205,9 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
         """Waits for a deliberate socket quarantine reconnect to become ready."""
         if self.is_connected():
             return True
-        handler = getattr(self, "_connection_handler", None)
-        wait_fn = getattr(handler, "wait_for_quarantine_reconnect", None)
-        if not callable(wait_fn):
+        try:
+            wait_fn = self._connection_handler.wait_for_quarantine_reconnect
+        except AttributeError:
             return False
         budget = min(
             float(self._service_config.connection_timeout), 10.0

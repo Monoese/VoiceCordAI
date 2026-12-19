@@ -13,9 +13,9 @@ prevents conflicting operations from occurring simultaneously.
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import discord
 
@@ -68,7 +68,7 @@ class BotState:
         self._consent = consent if consent is not None else ConsentRegistry()
         self._snapshot = RecordingSnapshot(BotStateEnum.IDLE, 0)
         self._active_ai_provider_name = Config.AI_SERVICE_PROVIDER
-        self._listeners: list[Callable[[StateEvent], Awaitable[None]]] = []
+        self._listeners: list[Callable[[StateEvent], Coroutine[Any, Any, None]]] = []
         self._listener_tasks: set[asyncio.Task] = set()
 
     @property
@@ -120,7 +120,7 @@ class BotState:
         return token is not None and self.get_consent_token(user_id) == token
 
     def subscribe_to_state_changes(
-        self, callback: Callable[[StateEvent], Awaitable[None]]
+        self, callback: Callable[[StateEvent], Coroutine[Any, Any, None]]
     ) -> None:
         self._listeners.append(callback)
 

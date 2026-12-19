@@ -7,10 +7,11 @@ import base64
 import math
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, TypeGuard, cast
 
 from openai.resources.live.forks import AsyncForksConnection, AsyncForksConnectionManager
 from openai.resources.live.live import AsyncLiveConnection, AsyncLiveConnectionManager
+from openai.types.live import ForkSessionConfigParam, SessionConfigParam
 from websockets.exceptions import ConnectionClosed
 
 from src.ai_services.events import (
@@ -37,11 +38,11 @@ from .config import OPENAI_LIVE_CAPABILITIES, OpenAILiveSettings
 logger = get_logger(__name__)
 
 
-def _identifier(value: Any) -> bool:
+def _identifier(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _number(value: Any) -> bool:
+def _number(value: Any) -> TypeGuard[int | float]:
     return type(value) in (int, float) and 0 <= value < math.inf
 
 
@@ -134,7 +135,11 @@ class OpenAILiveWindowSession:
             return
         upgrade.result()
         assert self._conn is not None
-        await self._conn.session.start(session=params)
+        # The provider builds the matching payload when it selects the socket.
+        if isinstance(self._conn, AsyncForksConnection):
+            await self._conn.session.start(session=cast(ForkSessionConfigParam, params))
+        else:
+            await self._conn.session.start(session=cast(SessionConfigParam, params))
         while not self._started:
             event = await self._receive()
             kind = getattr(event, "type", None)
@@ -152,8 +157,8 @@ class OpenAILiveWindowSession:
                     self._started = True
                     self._uplink.mark_started()
                     self._started_at = time.monotonic()
-                    if isinstance(getattr(session, "store", None), bool):
-                        self._stored = session.store
+                    if isinstance(stored := getattr(session, "store", None), bool):
+                        self._stored = stored
                     logger.info(
                         "OpenAI Live window=%s.%s started session=%s model=%s store=%s.",
                         self.window_epoch,
@@ -417,7 +422,7 @@ class OpenAILiveWindowSession:
         if not _identifier(kind) or not isinstance(response, dict):
             return False
         response_id = (
-            response.get("id") or payload.get("response_id") or self._pending.get(delegation)
+            response.get("id") or payload.get("response_id") or (self._pending.get(delegation) if delegation is not None else None)
         )
         if response_id is not None and not _identifier(response_id):
             return False
@@ -426,7 +431,8 @@ class OpenAILiveWindowSession:
                 (key for key, val in self._pending.items() if val == response_id), None
             )
         if kind in ("response.completed", "response.failed", "response.incomplete", "error"):
-            self._pending.pop(delegation, None)
+            if delegation is not None:
+                self._pending.pop(delegation, None)
             status = kind.removeprefix("response.")
             logger.info(
                 "OpenAI Live window=%s.%s delegation finished id=%s status=%s.",

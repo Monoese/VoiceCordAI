@@ -111,6 +111,7 @@ async def main() -> None:
             if Config.CHECK_LATEST_MODELS:
                 catalog_task = asyncio.create_task(check_configured_models())
             try:
+                assert Config.DISCORD_TOKEN is not None  # Checked by Config.validate().
                 await bot.start(Config.DISCORD_TOKEN)
             finally:
                 if catalog_task is not None:
