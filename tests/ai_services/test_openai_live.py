@@ -4,7 +4,6 @@ import asyncio
 import inspect
 import time
 from typing import get_args
-from unittest.mock import Mock
 
 import openai
 import pytest
@@ -15,7 +14,6 @@ from openai.types import live
 from pydantic import TypeAdapter
 
 from src.ai_services.events import (
-    AttemptCancelSignal,
     ContinuityMessage,
     ContinuityPlan,
     DelegationFinishedEvent,
@@ -25,28 +23,25 @@ from src.ai_services.events import (
     UsageUpdatedEvent,
     WindowClosedEvent,
     WindowHealthEvent,
-    WindowOwner,
     WindowStartedEvent,
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession, is_live_provider
 from src.ai_services.providers.openai_live import (
     LiveWindowOpenCancelledError,
     OpenAILiveProvider,
-    get_openai_live_service_config,
 )
 from src.ai_services.providers.openai_live.config import (
     build_delegation_param,
     compute_config_fingerprint,
     compute_safety_identifier,
 )
-from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
+from src.audio.contracts import OutputProfile, PlaybackStreamHandle
 from src.exceptions import ConfigurationError
 from tests.ai_services.fake_live_server import FakeLiveWSServer
+from tests.support.live_windows import FRESH_PLAN, OWNER, Window
 
 
-OWNER = WindowOwner(321, 123456789, "owner", "ptt", 10, 1, "v1")
 FRESH = "/v1/live/sessions"
-FRESH_PLAN = ContinuityPlan("fresh")
 FORK = FRESH + "/prior/fork"
 FORK_PLAN = ContinuityPlan(
     "fork",
@@ -69,67 +64,6 @@ DELEGATION = {
     "acknowledgement_delay_ms": 123,
 }
 OUTPUT = {"type": "session.output_audio.delta", "delta": "AQI="}
-
-
-class Window:
-    def __init__(self, server):
-        self.server = server
-        self.config = dict(
-            get_openai_live_service_config(),
-            api_key="local-only",
-            websocket_base_url=server.base_url,
-            websocket_connection_options={"proxy": None, "close_timeout": 1},
-            safety_hmac_key=b"test-secret",
-            model="gpt-live-1.1",
-            speech_eagerness="",
-            voice="marin",
-            backend_model="gpt-6-luna",
-            backend_reasoning_effort="low",
-            instructions="Be helpful",
-            acknowledgement_delay_ms=123,
-            enable_web_search=True,
-            log_provider_content=False,
-            close_timeout_s=1,
-        )
-        self.output = Mock(spec=OutputPort)
-        self.output.begin.side_effect = lambda stream, fmt, profile: PlaybackStreamHandle(
-            stream, 1, fmt, profile
-        )
-        self.events = []
-        self.changed = asyncio.Event()
-        self.signal = AttemptCancelSignal()
-        self.provider = None
-
-    def emit(self, event):
-        self.events.append(event)
-        self.changed.set()
-
-    def of_type(self, cls):
-        return [event for event in self.events if isinstance(event, cls)]
-
-    async def wait_for(self, cls, count=1):
-        async with asyncio.timeout(3):
-            while len(self.of_type(cls)) < count:
-                self.changed.clear()
-                await self.changed.wait()
-        return self.of_type(cls)[count - 1]
-
-    async def open(self, plan=FRESH_PLAN, ready=None):
-        if self.provider is None:
-            self.provider = OpenAILiveProvider(self.output, self.config)
-        return await self.provider.open_window(
-            window_epoch=45,
-            continuity=plan,
-            output=self.output,
-            events=self.emit,
-            owner=OWNER,
-            cancel_signal=self.signal,
-            on_ready_check=ready,
-        )
-
-    @property
-    def types(self):
-        return [frame["type"] for frame in self.server.frames]
 
 
 @pytest_asyncio.fixture

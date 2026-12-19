@@ -47,7 +47,7 @@ VoiceCordAI is a Python 3.13 (`>=3.13,<3.14`) Discord voice bot managed by `uv` 
 3. **Never Block the Audio Receive Thread or Event Loop**: `VoiceIngress.write()` and `PcmOutputSource.read()` must stay lock-light and O(1) without I/O, resampling, or model loading. Never load ONNX wake-word models on the event loop.
 4. **Lock & Background-Task Discipline**: Keep network I/O outside `GuildSession._action_lock`. Do not register long-lived pollers (such as `_turn_phase_task`) in `GuildSession._background_tasks`, which tests `asyncio.gather()`.
 5. **Pinned Voice & Wake-Word Dependencies**: `discord.py==2.7.1`, `discord-ext-voice-recv==0.5.2a179`, `davey==0.1.7`, `PyNaCl==1.5.0`, and `openwakeword==0.4.0` are intentionally pinned for Python 3.13 + DAVE + Linux ONNX compatibility. Do not casually bump them without verifying DAVE and Linux CI.
-6. **Offline-Only Automated Tests**: Tests must never make real network calls to Discord, OpenAI, or Google. Use loopback fakes (`tests/ai_services/fake_live_server.py`, `fake_gemini_live_server.py`) and stub env vars. Note that a local `.env` may exist; tests that depend on `Config` defaults must `monkeypatch` `Config` explicitly.
+6. **Offline-Only Automated Tests**: Tests must never make real network calls to Discord, OpenAI, or Google. Use loopback fakes (`tests/ai_services/fake_live_server.py`, `fake_gemini_live_server.py`) and stub env vars. `tests/conftest.py` sets `PYTHON_DOTENV_DISABLED=1` and a dummy `DISCORD_TOKEN` before `src.config` is imported, and restores `Config` after every test; still `monkeypatch` `Config` rather than assigning to it. `ResourceWarning` and unraisable-exception warnings are errors.
 
 ## Agent Drift Guards
 
@@ -58,7 +58,8 @@ VoiceCordAI is a Python 3.13 (`>=3.13,<3.14`) Discord voice bot managed by `uv` 
 5. In `src/bot/**` and `src/ai_services/**`, log `type(exc).__name__` (+ a ref id), never exception text, `repr(exc)`, `logger.exception` or `exc_info=`.
 6. Read environment variables only in `src/config/`.
 7. Legacy Turn audio stack (`sinks.py`, `playback.py`, `processing.py`) is maintenance-only: bug fixes, no features.
-8. Tests: shared helpers live in `tests/support/`; never import from another `test_*.py`; name files by behaviour.
+8. Tests: shared helpers live in `tests/support/`; never import from another `test_*.py`; name files by behaviour (no `test_phaseN_*` / `test_waveN_*`). Only `tests/support/probe.py` may reach into `GuildSession` internals for the invariant kill tests and interleaving fuzz (`tests/test_session_invariants.py`, `tests/audio/test_ingress_owner_consent.py`, `tests/test_session_interleaving_fuzz.py`); settle a session with `await session.wait_quiescent()`.
+9. `tests/architecture/test_structure.py` holds ratchets (`GuildSession` size/method count, tests private-access count, cross-test imports, phase-named files). Lower a ratchet constant when you shrink the metric; never raise one to make a change pass.
 
 ## Protected (load-bearing) code: do not "simplify"
 
@@ -72,9 +73,12 @@ providers report `type(exc).__name__` · `dave_adapter.py` seam · loopback fake
 # Lint (matches GitHub Actions CI)
 uv run --no-sync ruff check --no-cache .
 
-# Full offline test suite (superset of CI env; never reads .env)
+# Full offline test suite (same env as CI; conftest also disables .env)
 PYTHON_DOTENV_DISABLED=1 PYTHONDONTWRITEBYTECODE=1 DISCORD_TOKEN=test OPENAI_API_KEY=test GEMINI_API_KEY=test \
   uv run --no-sync pytest -p no:cacheprovider -q
+
+# Deep session fuzz (default 8 seeds)
+VCAI_FUZZ_SEEDS=2000 uv run --no-sync pytest -p no:cacheprovider -q tests/test_session_interleaving_fuzz.py
 
 # Credential-free import smoke check
 PYTHON_DOTENV_DISABLED=1 PYTHONDONTWRITEBYTECODE=1 DISCORD_TOKEN=test uv run --no-sync python -c "import main"

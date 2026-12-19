@@ -55,6 +55,19 @@ def _new_stream_queue() -> _StreamQueue:
     return _StreamQueue(maxsize=Config.AUDIO_PLAYBACK_QUEUE_SIZE)
 
 
+def _close_process_pipes(process: object) -> None:
+    """Close any Popen stdio pipes left open by discord.py's FFmpegAudio.cleanup()."""
+    if process is None:
+        return
+    for attr in ("stdout", "stdin", "stderr"):
+        pipe = getattr(process, attr, None)
+        if pipe is not None and getattr(pipe, "closed", True) is False:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+
 class _TrackedAudioSource(discord.AudioSource):
     """Wraps an AudioSource to count 20 ms PCM frames actually read by Discord.
 
@@ -106,9 +119,11 @@ class _TrackedAudioSource(discord.AudioSource):
             if self._closed:
                 return
             self._closed = True
+        process = self._process
         try:
             self._source.cleanup()
         finally:
+            _close_process_pipes(process)
             if self._pipe_reader is not None:
                 try:
                     self._pipe_reader.close()

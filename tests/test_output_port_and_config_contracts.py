@@ -1,4 +1,4 @@
-"""Phase 0 & Phase 1a contracts: OutputPort inversion, frozen audio types, telemetry, and config."""
+"""OutputPort inversion, frozen audio contracts, telemetry, and configuration parsing tests."""
 
 from __future__ import annotations
 

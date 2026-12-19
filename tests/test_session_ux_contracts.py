@@ -1,4 +1,4 @@
-"""Regression tests for the Consensus UX Polish Pack (C4-C9)."""
+"""Session UX contracts: status cards, notices, connect ordering, and gateway reconcile."""
 
 from __future__ import annotations
 
@@ -22,14 +22,14 @@ from src.bot.session.live_window import (
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.ai_services.fake_live_server import FakeLiveWSServer
-from tests.test_live_e2e_integration import _make_guild_and_channel, _wait_until
-from tests.test_wave12_contracts import drain, live, provider
-
-
-async def _flush_background_notices(session: GuildSession) -> None:
-    tasks = list(session._background_tasks)
-    if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
+from tests.support.sessions import (
+    drain_turns as drain,
+    fake_turn_provider as provider,
+    flush_background,
+    make_guild_and_channel,
+    make_turn_session as live,
+    wait_until,
+)
 
 
 @pytest.mark.asyncio
@@ -41,14 +41,14 @@ async def test_empty_ptt_release_posts_throttled_notice():
 
     await session.handle_pushtotalk_reaction(1, True)
     await session.handle_pushtotalk_reaction(1, False)
-    await _flush_background_notices(session)
+    await flush_background(session)
     assert session.send_notice.await_count == 1
     assert "didn't receive any audio" in session.send_notice.call_args[0][0]
 
     # Second empty PTT within 30 s is throttled.
     await session.handle_pushtotalk_reaction(1, True)
     await session.handle_pushtotalk_reaction(1, False)
-    await _flush_background_notices(session)
+    await flush_background(session)
     assert session.send_notice.await_count == 1
 
     # Wake-word empty recording stays quiet.
@@ -56,7 +56,7 @@ async def test_empty_ptt_release_posts_throttled_notice():
     await session.on_wake_word_detected(SimpleNamespace(id=2, name="Bob"), token)
     sid = session.bot_state.current_session_id
     await session.on_vad_speech_end(sid, speech_detected=True)
-    await _flush_background_notices(session)
+    await flush_background(session)
     assert session.send_notice.await_count == 1
     await session.cleanup()
 
@@ -112,7 +112,7 @@ async def test_turn_phase_overlay_sending_thinking_then_cleared(monkeypatch):
 
     # Playback starting clears the thinking overlay automatically.
     session.voice_connection.is_playing = MagicMock(return_value=True)
-    await _wait_until(lambda: session.ui_manager.turn_phase is None, limit_s=2.0)
+    await wait_until(lambda: session.ui_manager.turn_phase is None, limit_s=2.0)
     assert "Listening for wake word" in session.ui_manager.get_message_content()
     await session.cleanup()
 
@@ -125,12 +125,12 @@ async def test_turn_error_callback_notifies_with_safe_code_only():
 
     session.ai_coordinator.on_turn_error("insufficient_quota")
     session.ai_coordinator.on_turn_error("insufficient_quota")
-    await _flush_background_notices(session)
+    await flush_background(session)
     assert session.send_notice.await_count == 1
     assert "out of quota" in session.send_notice.call_args[0][0]
 
     session.ai_coordinator.on_turn_error("bad code with spaces <@1>")
-    await _flush_background_notices(session)
+    await flush_background(session)
     assert session.send_notice.await_count == 2
     last_msg = session.send_notice.call_args[0][0]
     assert "<@1>" not in last_msg
@@ -191,7 +191,7 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
     monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
 
-    guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
+    guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
     bot = MagicMock()
     bot.user = SimpleNamespace(id=9999)
 
@@ -286,7 +286,7 @@ async def test_bulk_consent_clear_closes_history_tainted_ptt_window(monkeypatch)
     monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
     monkeypatch.setattr(Config, "LIVE_CONTEXT_SCOPE", "channel")
 
-    guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
+    guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
     bot = MagicMock(user=SimpleNamespace(id=9999))
     bob = SimpleNamespace(
         id=2002,
@@ -359,7 +359,7 @@ async def test_bulk_consent_clear_closes_history_tainted_ptt_window(monkeypatch)
             )
             # Alice opens a Live window via PTT — because scope="channel", her window carries Bob's history!
             await session.handle_pushtotalk_reaction(member.id, True, member)
-            await _wait_until(
+            await wait_until(
                 lambda: session._live_runtime is not None
                 and session._live_runtime.state is LiveWindowState.ACTIVE
             )
@@ -368,7 +368,7 @@ async def test_bulk_consent_clear_closes_history_tainted_ptt_window(monkeypatch)
 
             # Clearing the 👂 reaction group revokes Bob's grant -> MUST quarantine-close Alice's PTT window!
             await session.handle_reactions_cleared("consent")
-            await _wait_until(
+            await wait_until(
                 lambda: session._live_runtime is not None
                 and session._live_runtime.state is LiveWindowState.STANDBY
             )
@@ -429,13 +429,13 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
 
     # Self-busy suppressed
     await session._on_live_busy(BusyNotice(1, 1))
-    await _flush_background_notices(session)
+    await flush_background(session)
     assert session.send_notice.await_count == 0
 
     # Other-busy throttled and explains ~8s quiet handoff
     await session._on_live_busy(BusyNotice(2, 1))
     await session._on_live_busy(BusyNotice(2, 1))
-    await _flush_background_notices(session)
+    await flush_background(session)
     assert session.send_notice.await_count == 1
     busy_text = session.send_notice.call_args[0][0]
     assert "frees up after" in busy_text
@@ -444,7 +444,7 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     # open_failed deduped per epoch and names OPENAI_API_KEY + ref
     await session._on_live_health(LiveHealthNotice(3, "open_failed", "auth", user_id=1))
     await session._on_live_health(LiveHealthNotice(3, "open_failed", "auth", user_id=1))
-    await _flush_background_notices(session)
+    await flush_background(session)
     assert session.send_notice.await_count == 2
     err_text = session.send_notice.call_args[0][0]
     assert "OPENAI_API_KEY" in err_text
@@ -455,7 +455,7 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     await session._on_live_health(
         LiveHealthNotice(4, "error", "raw secret message with spaces")
     )
-    await _flush_background_notices(session)
+    await flush_background(session)
     assert session.send_notice.await_count == 3
     assert "raw secret" not in session.send_notice.call_args[0][0]
 
@@ -463,11 +463,12 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", True)
     session._notice_at.clear()
     await session._on_live_health(LiveHealthNotice(5, "error", "some_code"))
-    await _flush_background_notices(session)
+    await flush_background(session)
     assert "some_code" not in session.send_notice.call_args[0][0]
 
     # Wake-opened Live call + PTT add explains /hangup
     fake_rt = MagicMock()
+    fake_rt.wait_idle = AsyncMock()
     fake_rt.on_ptt_added = MagicMock(return_value="already_owner")
     fake_rt.status = LiveWindowStatus(
         state=LiveWindowState.ACTIVE,
@@ -483,7 +484,7 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     )
     session._live_runtime = fake_rt
     await session.handle_pushtotalk_reaction(1, True, SimpleNamespace(id=1, display_name="Alice"))
-    await _flush_background_notices(session)
+    await flush_background(session)
     assert "hangup" in session.send_notice.call_args[0][0].lower()
     session._live_runtime = None
     await session.cleanup()
@@ -492,7 +493,7 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
 @pytest.mark.asyncio
 async def test_initialize_session_permission_preflight_and_create_failure():
     """#29: missing permissions fail before AI connect; ui_manager.create failure posts clear hint."""
-    guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
+    guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
     guild.me = SimpleNamespace(id=9999)
     text_channel.permissions_for = MagicMock(
         return_value=SimpleNamespace(
@@ -536,7 +537,7 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
     monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
     monkeypatch.setattr(Config, "LIVE_READY_CUE", True)
 
-    guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
+    guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
     bot = MagicMock(user=SimpleNamespace(id=9999))
 
     async with FakeLiveWSServer() as server:
@@ -587,11 +588,11 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
 
             # PTT open plays cached ready cue once and renders PTT Live trigger copy.
             await session.handle_pushtotalk_reaction(member.id, True, member)
-            await _wait_until(
+            await wait_until(
                 lambda: session._live_runtime is not None
                 and session._live_runtime.state is LiveWindowState.ACTIVE
             )
-            await _wait_until(
+            await wait_until(
                 lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
             )
             assert session._live_cued_epoch == 1

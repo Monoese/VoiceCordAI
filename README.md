@@ -146,9 +146,11 @@ Both Live providers use `SYSTEM_INSTRUCTION` for short, conversational spoken re
 
 ```bash
 uv sync
-uv run ruff check .
-DISCORD_TOKEN=test uv run pytest
+uv run --no-sync ruff check --no-cache .
+uv run --no-sync pytest -p no:cacheprovider -q
 ```
+
+The test suite is fully offline. `tests/conftest.py` disables `.env` loading and supplies a dummy `DISCORD_TOKEN`, and `ResourceWarning`s fail the run. To fuzz the session coordinator harder, set `VCAI_FUZZ_SEEDS` (default 8), for example `VCAI_FUZZ_SEEDS=2000`.
 
 ## Troubleshooting
 

@@ -243,6 +243,26 @@ class GuildSession:
         """Join the owned teardown. Cancelling the caller never interrupts it."""
         await asyncio.shield(self.start_cleanup())
 
+    async def wait_quiescent(self) -> None:
+        """Wait until no session-owned notice/turn/control/Live-callback task is pending.
+
+        Excludes the recording timer (sleeps MAX_RECORDING_SECONDS) and the turn-phase
+        watcher (a poller), so it never waits on a live recording or an idle reply.
+        """
+        while True:
+            pending = {
+                *self._background_tasks,
+                *(task for _sub, task in self._turn_tasks.values()),
+                *self._control_tasks,
+            }
+            pending.discard(self._recording_timer)
+            pending = {t for t in pending if not t.done()}
+            if not pending:
+                break
+            await asyncio.gather(*pending, return_exceptions=True)
+        if self._live_runtime is not None:
+            await self._live_runtime.wait_idle()
+
     async def _run_cleanup(self) -> None:
         logger.info(f"Cleaning up session for guild {self.guild.id}")
         tasks: tuple[asyncio.Task, ...] = ()
@@ -291,6 +311,7 @@ class GuildSession:
                     logger.exception(
                         "Session cleanup failed for guild %s", self.guild.id
                     )
+            self._consent_registry.revoke_all_sync()
         logger.info(f"Session for guild {self.guild.id} cleaned up.")
 
     async def send_notice(self, text: str) -> None:
