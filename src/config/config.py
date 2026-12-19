@@ -281,7 +281,7 @@ class Config:
         "LIVE_HANDOFF_IDLE_S", "8", max_value=120.0
     )
     LIVE_PREROLL_MAX_MS: int = parse_positive_int_env(
-        "LIVE_PREROLL_MAX_MS", "4000", max_value=10000
+        "LIVE_PREROLL_MAX_MS", "5000", max_value=10000
     )
     LIVE_FORK_TIMEOUT_MS: int = parse_positive_int_env(
         "LIVE_FORK_TIMEOUT_MS", "1500", max_value=15000
@@ -396,6 +396,15 @@ class Config:
         if not cls.DISCORD_TOKEN:
             raise ConfigurationError(
                 "DISCORD_TOKEN environment variable not set or empty."
+            )
+
+        if not cls.COMMAND_PREFIX.strip():
+            raise ConfigurationError("COMMAND_PREFIX must not be blank.")
+        if cls.REACTION_GRANT_CONSENT.replace(
+            "\ufe0f", ""
+        ) == cls.REACTION_TRIGGER_PTT.replace("\ufe0f", ""):
+            raise ConfigurationError(
+                "REACTION_GRANT_CONSENT and REACTION_TRIGGER_PTT must be distinct."
             )
 
         if cls.AUDIO_OUTPUT_BACKEND not in ("ffmpeg", "pcm"):

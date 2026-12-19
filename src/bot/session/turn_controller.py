@@ -2,8 +2,9 @@
 
 import asyncio
 import logging
+import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 import discord
@@ -64,6 +65,14 @@ class TurnSubmission:
     min_turn_ms: int | None = None
 
 
+@dataclass(eq=False)
+class _DetectorReservation:
+    sink: ManualControlSink
+    token: int
+    retired: threading.Event = field(default_factory=threading.Event)
+    removal: asyncio.Task[None] | None = None
+
+
 class TurnController:
     """Own the legacy reader, active recording and in-flight turns."""
 
@@ -77,6 +86,7 @@ class TurnController:
         self.audio_sink: ManualControlSink | None = None
         self.recording_timer: asyncio.Task | None = None
         self._detector_loads = asyncio.Semaphore(2)
+        self._reservations: dict[int, _DetectorReservation] = {}
         # Turn bookkeeping: latest-turn-wins and per-grant consent revocation.
         self.tasks: dict[int, tuple[TurnSubmission, asyncio.Task]] = {}
         self.uploading: set[int] = set()
@@ -94,7 +104,9 @@ class TurnController:
         # event loop); residency is granted per in-channel consented user.
         if self._flags.closed:
             return False
+        self._flags.reader_epoch += 1
         sink = ManualControlSink(
+            reader_epoch=self._flags.reader_epoch,
             bot_state=self._deps.bot_state,
             initial_consented_users=set(),
             on_wake_word_detected=self.on_wake_word_detected,
@@ -139,8 +151,10 @@ class TurnController:
                 exc=exc,
                 level=logging.ERROR,
             )
-        self.budget.release_all(self._deps.guild.id)
+        self.release_detector_reservations()
+        self._flags.reader_epoch += 1
         new_sink = ManualControlSink(
+            reader_epoch=self._flags.reader_epoch,
             bot_state=self._deps.bot_state,
             initial_consented_users=set(),
             on_wake_word_detected=self.on_wake_word_detected,
@@ -165,7 +179,26 @@ class TurnController:
             return False
         return True
 
+    def release_detector_reservations(self) -> None:
+        """Invalidate pending installs before retiring a reader or disclosure."""
+        for reservation in self._reservations.values():
+            reservation.retired.set()
+        self._reservations.clear()
+        self.budget.release_all(self._deps.guild.id)
+
+    def _release_detector(
+        self, user_id: int, reservation: _DetectorReservation
+    ) -> None:
+        if self._reservations.get(user_id) is reservation:
+            reservation.retired.set()
+            del self._reservations[user_id]
+            self.budget.release(self._deps.guild.id, user_id)
+
     async def ensure_detector(self, user_id: int) -> None:
+        previous = self._reservations.get(user_id)
+        if previous is not None and previous.removal is not None:
+            # A rapid re-grant must not miss its load while removal finishes.
+            await asyncio.shield(previous.removal)
         sink = self.audio_sink
         token = self._deps.bot_state.get_consent_token(user_id)
         if (
@@ -184,15 +217,25 @@ class TurnController:
                 user_id,
             )
             return
+        reservation = _DetectorReservation(sink, token)
+        self._reservations[user_id] = reservation
         loaded = False
         try:
             async with self._detector_loads:
                 if (
-                    self.audio_sink is sink
+                    not reservation.retired.is_set()
                     and self._deps.bot_state.is_consent_token_valid(user_id, token)
                 ):
-                    await asyncio.to_thread(sink.add_user, user_id, token)
-                    loaded = sink.has_user(user_id)
+                    await asyncio.to_thread(
+                        sink.add_user, user_id, token, retired=reservation.retired
+                    )
+                    loaded = sink.has_user(user_id, expected_token=token)
+        except asyncio.CancelledError:
+            # to_thread can still publish. Retire first, then schedule a
+            # token-checked removal in case publication won the race.
+            if self._reservations.get(user_id) is reservation:
+                self.evict_detector(user_id)
+            raise
         except Exception as exc:
             log_unexpected(
                 logger,
@@ -201,10 +244,13 @@ class TurnController:
                 exc=exc,
                 level=logging.ERROR,
             )
-        finally:
-            if not loaded:
-                self.budget.release(self._deps.guild.id, user_id)
+        if (
+            self._reservations.get(user_id) is not reservation
+            or reservation.retired.is_set()
+        ):
+            return
         if not loaded:
+            self._release_detector(user_id, reservation)
             if self._deps.bot_state.is_consent_token_valid(user_id, token):
                 await self._deps.notices.detector_failed_notice()
             return
@@ -215,18 +261,44 @@ class TurnController:
             or not self._deps.bot_state.is_consent_token_valid(user_id, token)
             or not in_voice_channel(self._deps.voice, user_id, None)
         ):
-            # Revoked, left or torn down while loading: never keep it resident.
-            await self.evict_detector(user_id, sink)
+            await self.evict_detector(user_id)
 
-    async def evict_detector(
-        self, user_id: int, sink: ManualControlSink | None = None
+    async def evict_all_detectors(self) -> None:
+        """A disclosure change keeps the reader, never its old detectors."""
+        self.release_detector_reservations()
+        if self.audio_sink is not None:
+            await asyncio.to_thread(self.audio_sink.clear_all_users)
+
+    def evict_detector(self, user_id: int) -> asyncio.Future:
+        """Capture the exact reservation synchronously, before any lock wait."""
+        reservation = self._reservations.get(user_id)
+        if reservation is None:
+            return asyncio.gather()
+        if reservation.removal is None:
+            reservation.retired.set()
+            reservation.removal = self._deps.tasks.spawn(
+                self._remove_detector(user_id, reservation)
+            )
+        return asyncio.shield(reservation.removal)
+
+    async def _remove_detector(
+        self, user_id: int, reservation: _DetectorReservation
     ) -> None:
-        sink = sink or self.audio_sink
         try:
-            if sink is not None:
-                await asyncio.to_thread(sink.remove_user, user_id)
+            await asyncio.to_thread(
+                reservation.sink.remove_user, user_id, expected_token=reservation.token
+            )
+        except Exception as exc:
+            log_unexpected(
+                logger,
+                "Detector eviction failed in guild %s",
+                self._deps.guild.id,
+                exc=exc,
+            )
+            if self._reservations.get(user_id) is reservation:
+                self._deps.on_ui_control_lost()
         finally:
-            self.budget.release(self._deps.guild.id, user_id)
+            self._release_detector(user_id, reservation)
 
     async def handle_pushtotalk_reaction(
         self,
@@ -346,6 +418,7 @@ class TurnController:
             user_name=member_display_name(self._deps.guild, user_id, member),
         )
         if self.audio_sink:
+            self.audio_sink.start_recording(self._deps.bot_state.current_session_id)
             self.audio_sink.enable_vad(method == RecordingMethod.WakeWord)
         self._start_recording_timer()
         if method == RecordingMethod.WakeWord:
@@ -748,6 +821,7 @@ class TurnController:
 
     async def reset_locked(self) -> None:
         assert self._deps.lock.locked(), "reset_locked requires _action_lock"
+        self.release_detector_reservations()
         for step in (
             lambda: self.discard_recording_locked(BotStateEnum.IDLE),
             self._deps.bot_state.reset_to_idle,

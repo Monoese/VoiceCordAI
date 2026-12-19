@@ -6,6 +6,7 @@ AudioSource frame-level playback tracking, and offline wake-word model inference
 from __future__ import annotations
 
 import asyncio
+from tests.support.ingress import write_turn
 import os
 import shutil
 from unittest.mock import AsyncMock, MagicMock
@@ -718,7 +719,7 @@ class TestQuarantineReconnectIntegration:
 
         # User 1 records and releases PTT -> starts uploading chunk 1 on sock1.
         await session.handle_pushtotalk_reaction(101, added=True, member=user1)
-        session.turns.audio_sink.write(user1, frame1)
+        write_turn(session.turns.audio_sink, user1, frame1)
         await session.handle_pushtotalk_reaction(101, added=False, member=user1)
         await asyncio.wait_for(first_append_started.wait(), timeout=1.0)
 
@@ -733,7 +734,7 @@ class TestQuarantineReconnectIntegration:
         assert BotStateEnum.CONNECTION_ERROR not in seen_states
 
         # User 2 writes audio and releases PTT BEFORE sock2 finishes reconnecting.
-        session.turns.audio_sink.write(user2, frame2)
+        write_turn(session.turns.audio_sink, user2, frame2)
         await session.handle_pushtotalk_reaction(202, added=False, member=user2)
         assert session.bot_state.current_state == BotStateEnum.STANDBY
 
@@ -828,7 +829,7 @@ class TestQuarantineReconnectIntegration:
         user1 = MagicMock(id=101, name="User1")
         await session.on_wake_word_detected(user1, token)
         sid = session.bot_state.current_session_id
-        session.turns.audio_sink.write(user1, MagicMock(pcm=b"\x01" * 3840))
+        write_turn(session.turns.audio_sink, user1, MagicMock(pcm=b"\x01" * 3840))
         await session.on_vad_speech_end(sid)
         await asyncio.wait_for(first_append_started.wait(), timeout=1.0)
 
@@ -844,7 +845,7 @@ class TestQuarantineReconnectIntegration:
 
         # Follow-up PTT turn succeeds on replacement socket sock2.
         await session.handle_pushtotalk_reaction(101, added=True, member=user1)
-        session.turns.audio_sink.write(user1, MagicMock(pcm=b"\x02" * 3840))
+        write_turn(session.turns.audio_sink, user1, MagicMock(pcm=b"\x02" * 3840))
         await session.handle_pushtotalk_reaction(101, added=False, member=user1)
         await asyncio.wait_for(session.wait_quiescent(), timeout=2.0)
 

@@ -21,7 +21,7 @@ from src.audio.processing import DISCORD_FORMAT, OPENAI_FORMAT, RealtimeAudioPro
 from src.audio.wakeword import WakeWordPool
 from src.core.consent import ConsentRegistry
 from src.config.config import Config
-from tests.support.ingress import identity, pcm, rtp, write
+from tests.support.ingress import identity, pcm, rtp, write, write_turn
 
 
 @pytest.fixture
@@ -606,7 +606,7 @@ async def test_offline_onnx_replay_matches_legacy_sink(monkeypatch, sink):
     pool = WakeWordPool(sink, Mock())
     try:
         for frame in frames:
-            legacy.write(user, SimpleNamespace(pcm=frame))
+            write_turn(legacy, user, SimpleNamespace(pcm=frame))
         assert len(results) == 6
         grant = sink.registry.grant(1)
         assert pool.add_user(1, grant.token)

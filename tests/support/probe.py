@@ -112,28 +112,39 @@ def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
     class _FastManualSink:
         def __init__(self, **_kwargs: Any) -> None:
             self._closed = False
-            self._detectors: set[int] = set()
+            self._detectors: dict[int, int | None] = {}
 
-        def start_recording(self, *_args: Any, **_kwargs: Any) -> None:
+        def start_recording(self, session_id: int) -> None:
             pass
 
-        def stop_and_get_audio(self, *_args: Any, **_kwargs: Any) -> bytes:
+        def enable_vad(self, enabled: bool) -> None:
+            pass
+
+        def stop_and_get_audio(self, session_id: int | None = None) -> bytes:
             return PCM
 
-        def abort_recording(self, *_args: Any, **_kwargs: Any) -> None:
+        def abort_recording(self, session_id: int | None = None) -> None:
             pass
 
-        def add_user(self, user_id: int, _token: int | None = None) -> bool:
-            if self._closed:
+        def add_user(
+            self, user_id: int, token: int | None = None, *, retired=None
+        ) -> bool:
+            if self._closed or (retired is not None and retired.is_set()):
                 return False
-            self._detectors.add(user_id)
+            self._detectors[user_id] = token
             return True
 
-        def has_user(self, user_id):
-            return user_id in self._detectors
+        def has_user(self, user_id, expected_token=None):
+            return user_id in self._detectors and (
+                expected_token is None or self._detectors[user_id] == expected_token
+            )
 
-        def remove_user(self, user_id: int) -> None:
-            self._detectors.discard(user_id)
+        def remove_user(self, user_id: int, expected_token=None) -> None:
+            if expected_token is None or self._detectors.get(user_id) == expected_token:
+                self._detectors.pop(user_id, None)
+
+        def clear_all_users(self) -> None:
+            self._detectors.clear()
 
         def cleanup(self) -> None:
             self._closed = True
@@ -149,6 +160,9 @@ def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
                 return False
             self._users.add(user_id)
             return True
+
+        def has_user(self, user_id: int) -> bool:
+            return user_id in self._users
 
         def remove_user(self, user_id: int) -> None:
             self._users.discard(user_id)

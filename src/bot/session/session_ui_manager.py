@@ -169,7 +169,7 @@ class SessionUIManager:
 
         spec = self._spec_lookup()
         provider_label = spec.vendor_label if spec is not None else "the AI provider"
-        disclosure_lines = ""
+        disclosure_lines = f"- **Turn Privacy (`turn.v1`)**: Recorded turns are sent to {provider_label} when triggered.\n"
         if self.disclosure_version == "live.v1":
             disclosure_lines = (
                 f"- **Live Privacy (`live.v1`)**: Full-duplex audio streams to {provider_label} while a window is open "

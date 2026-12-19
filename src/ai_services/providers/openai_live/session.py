@@ -159,11 +159,27 @@ class OpenAILiveWindowSession:
                     and (expires is None or (_number(expires) and expires < 2**63))
                 ):
                     self.session_id = session_id
+                    stored = getattr(session, "store", None)
+                    if stored is True and not self._stored:
+                        # A remote id is enough to settle billing, never to activate.
+                        logger.warning(
+                            "OpenAI Live contradicted storage OFF; refusing activation."
+                        )
+                        # The quarantine close cancels the opening signal, so report
+                        # the refusal before settlement suppresses open-failure notices.
+                        self._events(
+                            WindowHealthEvent(*self._epochs, "open_failed", "storage")
+                        )
+                        raise AIConnectionError("Live storage setting contradicted")
+                    if isinstance(stored, bool):
+                        self._stored = stored
+                    else:
+                        logger.info(
+                            "OpenAI Live omitted store; using requested setting."
+                        )
                     self._started = True
                     self._uplink.mark_started()
                     self._started_at = time.monotonic()
-                    if isinstance(stored := getattr(session, "store", None), bool):
-                        self._stored = stored
                     logger.info(
                         "OpenAI Live window=%s.%s started session=%s model=%s store=%s.",
                         self.window_epoch,
@@ -526,7 +542,7 @@ class OpenAILiveWindowSession:
         if self._writer is not None:
             self._writer.cancel()
             await asyncio.gather(self._writer, return_exceptions=True)
-        if self._started and self._reader is None:
+        if self.session_id is not None and self._reader is None:
             # Revoked after session.start. Read the final acknowledgement with
             # both audio gates still closed and without ever starting a writer.
             self._reader = asyncio.create_task(self._read())

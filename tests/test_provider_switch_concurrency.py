@@ -1,16 +1,26 @@
 """`/set` is serialized per session and never rebuilds capture after teardown began."""
 
 import asyncio
+import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
+import pytest_asyncio
 
 from src.ai_services.interface import LiveProviderBase
 from tests.support.fakes import FakeTurnManager
 from src.bot.session import live_controller, turn_controller
 from src.bot.state import BotStateEnum
-from tests.support.sessions import drain_turns, fake_turn_provider, make_turn_session
+from src.audio import sinks, wakeword
+from src.bot.session.context import GLOBAL_DETECTORS
+from tests.support.sessions import (
+    drain_turns,
+    fake_turn_provider,
+    make_turn_session,
+    make_guild_and_channel,
+    wait_until,
+)
 from tests.support.providers import spec
 
 IN_PROGRESS = "A provider switch is already in progress"
@@ -123,6 +133,8 @@ async def test_second_set_during_candidate_staging_is_rejected():
     mgr1 = fake_turn_provider()
     session = await make_turn_session(mgr1)
     entered, release = asyncio.Event(), asyncio.Event()
+    session.ai_coordinator.provider_specs["openai"] = spec("openai")
+    session.ui_manager.finish_disclosure_rebuild = AsyncMock(return_value=True)
     candidate = GatedTurnCandidate(entered, release)
     factory_b = MagicMock(return_value=FakeLive())
     session.ai_coordinator.provider_specs.update(
@@ -142,7 +154,8 @@ async def test_second_set_during_candidate_staging_is_rejected():
     release.set()
     await asyncio.wait_for(first, 1.0)
     assert session.ai_coordinator.active_ai_service_manager is candidate
-    assert _replies(ctx1) == ["AI provider switched to 'GEMINI'."]
+    assert "Privacy terms changed" in _replies(ctx1)[0]
+    session.ui_manager.finish_disclosure_rebuild.assert_awaited_once()
     assert session.switcher.switch_ticket is None
     await session.cleanup()
 
@@ -155,6 +168,7 @@ async def test_ticket_released_on_every_exit(case):
     mgr1 = fake_turn_provider()
     session = await make_turn_session(mgr1)
     factories = session.ai_coordinator.provider_specs
+    session.ui_manager.finish_disclosure_rebuild = AsyncMock(return_value=True)
     factories["openai"] = spec("openai", factory=lambda **_kw: fake_turn_provider())
     target = "gemini"
     if case == "invalid_name":
@@ -189,7 +203,8 @@ async def test_ticket_released_on_every_exit(case):
     follow_up = _ctx()
     await asyncio.wait_for(session.set_provider(follow_up, "gemini-ok"), 1.0)
     assert session.ai_coordinator.active_ai_service_manager is good
-    assert _replies(follow_up) == ["AI provider switched to 'GEMINI-OK'."]
+    assert "Privacy terms changed" in _replies(follow_up)[0]
+    session.ui_manager.finish_disclosure_rebuild.assert_awaited_once()
     assert session.switcher.switch_ticket is None
     await session.cleanup()
 
@@ -206,6 +221,8 @@ async def test_cancel_during_old_provider_dispose_does_not_wedge_later_switches(
 
     mgr1.disconnect = AsyncMock(side_effect=parked_disconnect)
     factories = session.ai_coordinator.provider_specs
+    factories["openai"] = spec("openai")
+    session.ui_manager.finish_disclosure_rebuild = AsyncMock(return_value=True)
     candidate, good = fake_turn_provider(), fake_turn_provider()
     factories["gemini"] = spec("gemini", factory=lambda **_kw: candidate)
     factories["gemini-ok"] = spec(
@@ -218,12 +235,322 @@ async def test_cancel_during_old_provider_dispose_does_not_wedge_later_switches(
     with pytest.raises(asyncio.CancelledError):
         await switch
     assert session.ai_coordinator.active_ai_service_manager is candidate
+    blocked = _ctx()
+    await session.set_provider(blocked, "gemini-ok")
+    assert IN_PROGRESS in _replies(blocked)[0]
+    release.set()
+    await asyncio.wait_for(session.wait_quiescent(), 1)
+    session.ui_manager.finish_disclosure_rebuild.assert_awaited_once()
+    await session.handle_consent_reaction(1, True)
+    token = session.bot_state.get_consent_token(1)
+    assert token is not None
 
     follow_up = _ctx()
     await asyncio.wait_for(session.set_provider(follow_up, "gemini-ok"), 1.0)
     assert _replies(follow_up) == ["AI provider switched to 'GEMINI-OK'."]
+    assert session.bot_state.get_consent_token(1) == token
+    session.ui_manager.finish_disclosure_rebuild.assert_awaited_once()
     assert session.ai_coordinator.active_ai_service_manager is good
     await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_cross_vendor_turn_switch_rebuilds_card_and_releases_detector():
+    session = await make_turn_session()
+    session.ai_coordinator.provider_specs.update(
+        {
+            "openai": spec("openai"),
+            "gemini": spec("gemini", factory=lambda **_: fake_turn_provider()),
+        }
+    )
+    _, _, channel, _, _ = make_guild_and_channel()
+    assert await session.ui_manager.create(channel)
+    old = session.ui_manager.standby_message
+    assert "sent to OpenAI" in old.content
+    sink = session.turns.audio_sink
+    await session.handle_consent_reaction(1, True)
+    first_token = session.bot_state.get_consent_token(1)
+    assert first_token is not None and 1 in session.budget.resident
+    memory = session.conversation_memory
+    key = memory.key_for(session.guild.id, user_id=1, channel_id=7)
+    memory.record_transcript_delta(key, "user", "private")
+    ctx = _ctx()
+
+    await session.set_provider(ctx, "gemini")
+    assert "Privacy terms changed" in _replies(ctx)[0]
+    assert not session.consent_registry.snapshot.grants and not memory
+    old.delete.assert_awaited_once()
+    new = session.ui_manager.standby_message
+    assert new is not old and "Turn Privacy" in new.content
+    assert "sent to Google Gemini" in new.content
+    assert session.turns.audio_sink is sink
+    sink.clear_all_users.assert_called_once_with()
+    assert not session.budget.resident and (session.guild.id, 1) not in GLOBAL_DETECTORS
+
+    await session.handle_consent_reaction(1, True)
+    token = session.bot_state.get_consent_token(1)
+    assert token is not None and token != first_token
+    assert sink.add_user.call_count == 2 and 1 in session.budget.resident
+    sink.add_user.assert_called_with(1, token, retired=ANY)
+    await session.cleanup()
+
+
+@pytest_asyncio.fixture
+async def detector_session(monkeypatch):
+    """Exercise real sink publication/removal locks with a cheap local model."""
+    session = await make_turn_session()
+    session.ai_coordinator.provider_specs.update(
+        {
+            "openai": spec("openai"),
+            "gemini": spec("gemini", factory=lambda **_: fake_turn_provider()),
+        }
+    )
+    monkeypatch.setattr(sinks, "Model", MagicMock())
+    monkeypatch.setattr(sinks, "snapshot_wake_word_model", lambda _: None)
+    session.voice_connection.start_listening = MagicMock(return_value=True)
+    assert await session.turns.initialize_sink()
+    try:
+        yield session
+    finally:
+        await session.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["reader", "vendor"])
+async def test_late_turn_loader_cannot_evict_replacement(detector_session, change):
+    session = detector_session
+    entered, release = threading.Event(), threading.Event()
+    old_sink = session.turns.audio_sink
+
+    def slow_first_load(**kwargs):
+        if not entered.is_set():
+            entered.set()
+            release.wait(5)
+        return MagicMock()
+
+    sinks.Model.side_effect = slow_first_load
+    prior = asyncio.create_task(session.handle_consent_reaction(1, True))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        first_token = session.bot_state.get_consent_token(1)
+        if change == "reader":
+            async with session.deps.lock:
+                assert session.turns.restart_reader_locked()
+            await session.deps.restore_detectors()
+            assert session.turns.audio_sink is not old_sink
+            assert session.bot_state.get_consent_token(1) == first_token
+        else:
+            await session.set_provider(_ctx(), "gemini")
+            await session.handle_consent_reaction(1, True)
+            assert session.turns.audio_sink is old_sink
+            assert session.bot_state.get_consent_token(1) != first_token
+        sink = session.turns.audio_sink
+        token = session.bot_state.get_consent_token(1)
+        assert token is not None and sink.has_user(1, token)
+        assert not prior.done()
+        release.set()
+        await prior
+        assert sink.has_user(1, token)
+        assert session.budget.resident == {1}
+        assert (session.guild.id, 1) in GLOBAL_DETECTORS
+        assert not session.notices.send_notice.called
+
+        if change == "reader":
+            # Bulk eviction must clear even an actual detector missing from the ledger.
+            extra = await session.bot_state.grant_consent(2)
+            assert await asyncio.to_thread(sink.add_user, 2, extra)
+            assert 2 not in session.budget.resident
+            await session.set_provider(_ctx(), "gemini")
+            assert not session.consent_registry.snapshot.grants
+            assert sink.detector_count() == 0
+            assert (
+                not session.budget.resident
+                and (session.guild.id, 1) not in GLOBAL_DETECTORS
+            )
+            await session.handle_consent_reaction(1, True)
+            new_token = session.bot_state.get_consent_token(1)
+            assert new_token is not None and new_token != first_token
+            assert sink.has_user(1, new_token)
+    finally:
+        release.set()
+        await prior
+
+
+@pytest.mark.asyncio
+async def test_stale_removal_cannot_delete_regrant_after_turn_switch(
+    detector_session, monkeypatch
+):
+    session = detector_session
+    sink = session.turns.audio_sink
+    await session.handle_consent_reaction(1, True)
+    first = session.bot_state.get_consent_token(1)
+    assert first is not None and sink.has_user(1, first)
+    entered, release = threading.Event(), threading.Event()
+    remove = sink.remove_user
+
+    def delayed_remove(uid, expected_token=None):
+        entered.set()
+        release.wait(5)
+        remove(uid, expected_token=expected_token)
+
+    monkeypatch.setattr(sink, "remove_user", delayed_remove)
+    prior = asyncio.create_task(session.handle_consent_reaction(1, False))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert not session.consent_registry.snapshot.grants
+        await session.set_provider(_ctx(), "gemini")
+        assert session.turns.audio_sink is sink and not sink.has_user(1)
+        await session.handle_consent_reaction(1, True)
+        new = session.bot_state.get_consent_token(1)
+        assert new is not None and new != first and sink.has_user(1, new)
+        assert not prior.done()
+        release.set()
+        await prior
+        assert sink.has_user(1, new) and not sink.has_user(1, first)
+        assert session.budget.resident == {1}
+        assert (session.guild.id, 1) in GLOBAL_DETECTORS
+    finally:
+        release.set()
+        await prior
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("published", [False, True])
+async def test_cancelled_turn_load_cannot_leave_untracked_detector(
+    detector_session, monkeypatch, published
+):
+    session = detector_session
+    sink = session.turns.audio_sink
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    add = sink.add_user
+
+    def pause(**kwargs):
+        entered.set()
+        release.wait(5)
+        return MagicMock()
+
+    def tracked_add(*args, **kwargs):
+        try:
+            result = add(*args, **kwargs)
+            if published:
+                pause()
+            return result
+        finally:
+            finished.set()
+
+    if not published:
+        sinks.Model.side_effect = pause
+    monkeypatch.setattr(sink, "add_user", tracked_add)
+    load = asyncio.create_task(session.handle_consent_reaction(1, True))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert sink.has_user(1) is published
+        load.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await load
+        await session.wait_quiescent()
+        assert not session.budget.resident and not finished.is_set()
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 2)
+        assert not sink.has_user(1) and (session.guild.id, 1) not in GLOBAL_DETECTORS
+        await session.turns.ensure_detector(1)
+        assert sink.has_user(1) and 1 in session.budget.resident
+    finally:
+        release.set()
+        await asyncio.gather(load, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_at", ["dispose", "rebuild", "dispose_then_cleanup"])
+async def test_cancel_after_live_promotion_finishes_capture_and_disclosure(cancel_at):
+    old = fake_turn_provider()
+    session = await make_turn_session(old)
+    session.voice_connection.start_listening = MagicMock(return_value=True)
+    session.voice_connection.stop_listening = MagicMock()
+    session.live.ensure_pcm_output_for_live = AsyncMock()
+    candidate = FakeLive()
+    session.ai_coordinator.provider_specs.update(
+        {
+            "openai": spec("openai"),
+            "openai-live": spec("openai-live", factory=lambda **_: candidate),
+        }
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(*_):
+        entered.set()
+        await release.wait()
+        return True
+
+    if cancel_at != "rebuild":
+        old.disconnect = AsyncMock(side_effect=pause)
+    session.ui_manager.finish_disclosure_rebuild = AsyncMock(
+        side_effect=pause if cancel_at == "rebuild" else None, return_value=True
+    )
+    switch = asyncio.create_task(session.set_provider(_ctx(), "openai-live"))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert session.ai_coordinator.active_ai_service_manager is candidate
+        switch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await switch
+        assert session.flags.switching_provider
+        if cancel_at == "dispose_then_cleanup":
+            cleanup = session.start_cleanup()
+            await asyncio.sleep(0)
+            assert not cleanup.done()
+            release.set()
+            await asyncio.wait_for(cleanup, 1)
+            old.aclose.assert_awaited_once()
+            assert candidate.closed
+            assert session.switcher.switch_ticket is None
+            assert not session.task_registry.control
+            session.voice_connection.start_listening.assert_not_called()
+            return
+        waiter = asyncio.create_task(session.wait_quiescent())
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        release.set()
+        await asyncio.wait_for(session.wait_quiescent(), 1)
+        assert session.turns.audio_sink is None
+        assert session.live.runtime.provider is candidate
+        assert session.live.ingress is not None
+        session.ui_manager.finish_disclosure_rebuild.assert_awaited_once()
+        old.aclose.assert_awaited_once()
+        assert not session.flags.switching_provider
+        assert session.switcher.switch_ticket is None
+    finally:
+        release.set()
+        await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_live_worker_load_failure_releases_budget_and_allows_retry(monkeypatch):
+    session = await make_turn_session()
+    session.voice_connection.start_listening = MagicMock(return_value=True)
+    session.voice_connection.stop_listening = MagicMock()
+    session.live.ensure_pcm_output_for_live = AsyncMock()
+    model = MagicMock(side_effect=[RuntimeError("load failed"), MagicMock()])
+    monkeypatch.setattr(wakeword, "Model", model)
+    monkeypatch.setattr(wakeword, "snapshot_wake_word_model", lambda _: None)
+    assert await session.live.start_live_mode(FakeLive())
+    pool = session.live.wake_pool
+    try:
+        await session.handle_consent_reaction(1, True)
+        await wait_until(lambda: session.notices.send_notice.await_count == 1)
+        assert not pool.has_user(1)
+        assert 1 not in session.budget.resident
+        assert (session.guild.id, 1) not in GLOBAL_DETECTORS
+        session.live.ensure_detector(1)
+        await wait_until(lambda: model.call_count == 2)
+        assert pool.has_user(1) and 1 in session.budget.resident
+        assert (session.guild.id, 1) in GLOBAL_DETECTORS
+    finally:
+        await session.cleanup()
+        await asyncio.to_thread(pool.join, 1)
 
 
 @pytest.mark.asyncio

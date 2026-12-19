@@ -667,6 +667,43 @@ async def test_consent_revoke_during_active_fences_session_and_wipes_memory():
 
 
 @pytest.mark.asyncio
+async def test_channel_new_owner_revocation_wipes_unsettled_transcript_synchronously():
+    h = await make_harness(scope="channel")
+    await h.open_active(ALICE)
+    h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "Alice", None, None))
+    h.rt.hangup()
+    await h.settle()
+    key = h.memory.key_for(GUILD, user_id=ALICE, channel_id=CHANNEL)
+    await h.open_active(BOB)
+    h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "Bob", None, None))
+    entry = h.memory.entry(key)
+    assert entry.settled and set(entry.participant_tokens) == {ALICE}
+    assert entry.open_segment is not None
+
+    h.consent.revoke_sync(BOB)
+    assert h.memory.entry(key) is None
+    await h.settle()
+    assert h.memory.entry(key) is None
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tick_expires_idle_history_but_preserves_reused_active_entry():
+    h = await make_harness(settings=dataclasses.replace(SETTINGS, context_ttl_s=5))
+    for uid in (ALICE, BOB):
+        await h.open_active(uid)
+        h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "keep", None, None))
+        h.rt.hangup()
+        await h.settle()
+    await h.open_active(BOB)
+    h.clock.advance(6)
+    h.rt.tick()
+    assert h.memory.entry(h.memory.key_for(GUILD, user_id=ALICE)) is None
+    assert h.memory.entry(h.memory.key_for(GUILD, user_id=BOB)).messages
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_stored_session_forks_after_clean_close():
     h = await make_harness(disclosure="live_stored.v1", store=True)
     session = await h.open_active(ALICE)
@@ -876,6 +913,26 @@ async def test_busy_rejection_and_soft_handoff_at_runtime():
     h.provider.resolve_all()
     await h.settle()
     assert h.rt.state is S.ACTIVE and h.rt.window_epoch == 2
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notify", [True, False])
+async def test_departed_handoff_requester_never_opens_even_if_leave_event_lags(notify):
+    present = {ALICE, BOB}
+    h = await make_harness(is_member_present=present.__contains__)
+    await h.open_active(ALICE)
+    bob = h.consent.grant(BOB)
+    h.clock.advance(SETTINGS.handoff_idle_s)
+    h.rt.tick()
+    assert h.rt.on_wake_word_detected(BOB, bob.token) == "handoff"
+    present.remove(BOB)
+    if notify:
+        h.rt.on_member_left(BOB)
+        assert h.rt.policy.pending_handoff is None
+    await h.settle()
+    assert h.rt.state is S.STANDBY
+    assert len(h.provider.calls) == len(h.pump.activations) == 1
     await h.rt.shutdown()
 
 
@@ -1205,21 +1262,30 @@ async def test_shutdown_during_opening_cancels_attempt():
 
 
 @pytest.mark.asyncio
-async def test_background_ticker_drives_idle_close():
+@pytest.mark.parametrize("expire_before_shutdown", [True, False])
+async def test_background_ticker_drives_idle_close(expire_before_shutdown):
     h = await make_harness()
     h.rt._tick_interval_s = 0.0  # Ticks on every loop pass; no wall-clock waits.
     session = await h.open_active(ALICE)
-    assert h.rt._ticker is not None and not h.rt._ticker.done()
+    ticker = h.rt._ticker
+    assert ticker is not None and not ticker.done()
+    h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "expire", None, None))
     h.clock.advance(SETTINGS.idle_timeout_s)
     for _ in range(10):
         await asyncio.sleep(0)
     await h.settle()
     assert session.close_calls == [("idle", False)]
     assert h.rt.state is S.STANDBY
-    for _ in range(3):
-        await asyncio.sleep(0)
-    assert h.rt._ticker.done()  # The ticker parks itself in STANDBY.
+    assert len(h.memory) == 1
+    assert not ticker.done()
+    if expire_before_shutdown:
+        h.clock.advance(SETTINGS.context_ttl_s + 1)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert not h.memory
+        assert ticker.done()  # Park only once standby history is empty.
     await h.rt.shutdown()
+    assert ticker.done()
 
 
 @pytest.mark.asyncio

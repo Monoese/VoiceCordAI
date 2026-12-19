@@ -105,7 +105,7 @@ docker run --env-file .env voicecordai
 ## Privacy, Access Control & Safety
 
 - **Opt-in consent (👂):** wake-word listening is off per user until they add 👂. Removing 👂 immediately stops listening, fences any in-flight audio/window, and wipes that user's local continuity memory.
-- **No server audio storage by default:** `LIVE_STORE_SESSIONS=0` keeps short-term continuity in local RAM only. Switching between Turn and Live — or between OpenAI and Gemini Live — revokes prior consent, clears memory, and posts a fresh status card (re-add 👂 on the new card).
+- **No server audio storage by default:** `LIVE_STORE_SESSIONS=0` keeps short-term continuity in local RAM only. Switching between Turn and Live, or between OpenAI and Gemini in either mode, revokes prior consent, clears memory, and posts a fresh status card (re-add 👂 on the new card).
 - **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — everyone else is ignored silently (removing an existing reaction always works).
 - **Fail-closed boundaries:** clearing status reactions revokes consent/PTT; deleting the status message or moving the bot to another voice channel ends the session immediately.
 
@@ -128,7 +128,7 @@ Common settings in `.env` (boolean flags accept `1/0`, `true/false`, `yes/no`, `
 <summary><strong>Advanced Configuration (budgets, wake word, privacy, catalog checks)</strong></summary>
 
 See [`.env.example`](.env.example) for the complete annotated list, including:
-- **Live budgets & cues:** `LIVE_WINDOW_IDLE_SECONDS=30`, `LIVE_WINDOW_MAX_SECONDS=900`, `LIVE_READY_CUE=1`, `LIVE_START_TIMEOUT_S=5`, `LIVE_PREROLL_MAX_MS=4000`, `LIVE_STORE_SESSIONS=0`, `LIVE_CONTEXT_SCOPE=user`
+- **Live budgets & cues:** `LIVE_WINDOW_IDLE_SECONDS=30`, `LIVE_WINDOW_MAX_SECONDS=900`, `LIVE_READY_CUE=1`, `LIVE_START_TIMEOUT_S=5`, `LIVE_PREROLL_MAX_MS=5000`, `LIVE_STORE_SESSIONS=0`, `LIVE_CONTEXT_SCOPE=user`
 - **Wake word:** `WAKE_WORD_MODEL_PATH` (custom openWakeWord `.onnx`, relative to repo root), `MAX_WAKE_WORD_DETECTORS_PER_GUILD=10`, `MAX_WAKE_WORD_DETECTORS_GLOBAL=25`
 - **Model catalog advisory:** `CHECK_LATEST_MODELS=1` checks vendor `/models` in the background at startup and logs advice only (never auto-switches; set `0` to disable)
 - **Turn models & timeouts:** `OPENAI_REALTIME_MODEL_NAME`, `GEMINI_REALTIME_MODEL_NAME`, `GEMINI_ENABLE_GOOGLE_SEARCH`, `MAX_RECORDING_SECONDS=120`

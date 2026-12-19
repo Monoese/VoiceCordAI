@@ -221,7 +221,9 @@ class WindowClosedEvent:
 class WindowHealthEvent:
     window_epoch: int
     socket_epoch: int
-    kind: Literal["output_overrun", "eof_without_closed", "error", "unknown_event"]
+    kind: Literal[
+        "output_overrun", "eof_without_closed", "error", "unknown_event", "open_failed"
+    ]
     detail: str = ""
 
 

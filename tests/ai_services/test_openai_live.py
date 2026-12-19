@@ -36,7 +36,7 @@ from src.ai_services.providers.openai_live.config import (
     compute_safety_identifier,
 )
 from src.audio.contracts import OutputProfile, PlaybackStreamHandle
-from src.exceptions import ConfigurationError
+from src.exceptions import AIConnectionError, ConfigurationError
 from tests.ai_services.fake_live_server import FakeLiveWSServer
 from tests.support.live_windows import FRESH_PLAN, OWNER, Window
 from dataclasses import replace
@@ -79,6 +79,33 @@ async def window():
             server.allow_upgrade.set()
             if window.provider is not None:
                 await window.provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_storage_contradiction_quarantines_before_activation(window):
+    window.server.echo_store = True
+    with pytest.raises(AIConnectionError, match="storage"):
+        await window.open()
+    assert not window.of_type(WindowStartedEvent)
+    (notice,) = window.of_type(WindowHealthEvent)
+    assert (notice.kind, notice.detail) == ("open_failed", "storage")
+    (closed,) = window.of_type(WindowClosedEvent)
+    assert closed.result.quarantined and closed.result.finalized
+    assert closed.result.session_id == "sess_1"
+    assert window.types == ["session.start", "session.close"]
+
+
+@pytest.mark.asyncio
+async def test_omitted_store_preserves_requested_off(window):
+    window.server.echo_store = None
+    session = await window.open()
+    (started,) = window.of_type(WindowStartedEvent)
+    assert not started.stored
+    assert session.push(bytes(960))
+    await window.server.wait_frames(2)
+    assert window.types[-1] == "session.input_audio.append"
+    result = await session.close("idle")
+    assert result.finalized and not result.stored
 
 
 def test_sdk_drift_guard():

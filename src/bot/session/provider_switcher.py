@@ -1,11 +1,15 @@
 """Provider selection, staged promotion and capture handoff."""
 
+from __future__ import annotations
+
+import asyncio
 from typing import Protocol
 
 import discord
 from discord.ext import commands
 
 from src.ai_services.interface import (
+    IRealtimeAIServiceManager,
     LiveProviderBase,
     is_live_provider,
 )
@@ -44,6 +48,12 @@ class ProviderSwitcher:
         # Reserved for the whole of one `/set` (staging through Phase 2), so a
         # concurrent `/set` is refused instead of racing the first one.
         self._switch_ticket: object | None = None
+        self._handoff: asyncio.Task[tuple[bool, bool] | None] | None = None
+
+    async def wait_for_handoff(self) -> None:
+        """Cleanup joins any committed switch before tearing down capture."""
+        if self._handoff is not None:
+            await asyncio.gather(asyncio.shield(self._handoff), return_exceptions=True)
 
     @property
     def switch_ticket(self) -> object | None:
@@ -175,11 +185,11 @@ class ProviderSwitcher:
                     else:
                         was_live = self._live.runtime is not None
                         had_capture = was_live or self._turns.audio_sink is not None
+                        previous = coord.active_spec
                         vendor_changed = (
-                            is_live_provider(coord.active_ai_service_manager)
-                            and is_live_provider(candidate)
-                            and self._deps.bot_state.active_ai_provider_name
-                            != provider_name
+                            previous is None
+                            or previous.vendor_label
+                            != coord.provider_specs[provider_name].vendor_label
                         )
                         disclosure_changed = (
                             new_version != self._deps.consent.disclosure_version
@@ -204,7 +214,23 @@ class ProviderSwitcher:
                         self._flags.switching_provider = True
                         await self._deps.reconcile_under_lock()
             finally:
-                if dispose is not None:
+                if promoted:
+                    # Transfer ticket and disposal ownership before the first off-lock
+                    # await. Cancelling /set must not interrupt a committed handoff.
+                    handoff = asyncio.create_task(
+                        self._finish_handoff(
+                            candidate,
+                            dispose,
+                            was_live=was_live,
+                            had_capture=had_capture,
+                            disclosure_changed=disclosure_changed,
+                            old_status_msg=old_status_msg,
+                            rebuild_channel=rebuild_channel,
+                        )
+                    )
+                    self._handoff = handoff
+                    self._deps.tasks.track_control(handoff)
+                elif dispose is not None:
                     await coord.dispose_manager(dispose)
             if not promoted:
                 if cancel_reason is not None and not self._flags.closed:
@@ -213,46 +239,11 @@ class ProviderSwitcher:
                         f"Try `{Config.COMMAND_PREFIX}set {provider_name}` again."
                     )
                 return
-            capture_ok = True
-            rebuild_ok = True
-            try:
-                # Teardown may start during any await below: `start_cleanup()`
-                # sets `flags.closed` synchronously, so every object is built only
-                # right after a `flags.closed` checkpoint and cleanup tears it down.
-                if was_live:
-                    await self._live.teardown_live_mode()
-                if self._flags.closed:
-                    return
-                if is_live_provider(candidate) and had_capture:
-                    capture_ok = await self._live.start_live_mode(candidate)
-                    if self._flags.closed:
-                        # Idempotent; cleanup may already have passed its teardown.
-                        await self._live.teardown_live_mode()
-                        return
-                    if capture_ok and not disclosure_changed:
-                        await self._deps.restore_detectors()
-                elif was_live and not is_live_provider(candidate):
-                    self._deps.voice.stop_listening()
-                    capture_ok = await self._turns.initialize_sink()
-                    if self._flags.closed:
-                        sink, self._turns.audio_sink = self._turns.audio_sink, None
-                        if sink is not None:
-                            sink.cleanup()
-                        return
-                if disclosure_changed:
-                    rebuild_ok = await self._deps.ui.finish_disclosure_rebuild(
-                        old_status_msg, rebuild_channel
-                    )
-                if self._flags.closed:
-                    return
-                async with self._deps.lock:
-                    if not capture_ok:
-                        self._flags.reader_ok = False
-                    await self._deps.reconcile_under_lock()
-            finally:
-                self._flags.switching_provider = False
+            result = await asyncio.shield(handoff)
+            if result is None:
+                return
+            capture_ok, rebuild_ok = result
             if not rebuild_ok:
-                self._deps.on_ui_control_lost()
                 await ctx.send(
                     "Failed to update the status message for the new provider. Ending session."
                 )
@@ -274,8 +265,81 @@ class ProviderSwitcher:
             else:
                 await ctx.send(f"AI provider switched to '{provider_name.upper()}'.")
         finally:
-            if (
-                self._switch_ticket is ticket
-            ):  # Also covers cancellation during dispose.
+            if self._switch_ticket is ticket and self._handoff is None:
                 self._switch_ticket = None
-                self._flags.switching_provider = False
+
+    async def _finish_handoff(
+        self,
+        candidate: IRealtimeAIServiceManager | LiveProviderBase,
+        dispose: IRealtimeAIServiceManager | LiveProviderBase | None,
+        *,
+        was_live: bool,
+        had_capture: bool,
+        disclosure_changed: bool,
+        old_status_msg: discord.Message | None,
+        rebuild_channel: discord.abc.MessageableChannel | None,
+    ) -> tuple[bool, bool] | None:
+        capture_ok = rebuild_ok = True
+        try:
+            try:
+                if (
+                    disclosure_changed
+                    and not was_live
+                    and not is_live_provider(candidate)
+                ):
+                    await self._turns.evict_all_detectors()
+            finally:
+                await self._deps.coordinator.dispose_manager(dispose)
+            # Teardown may start during any await below: `start_cleanup()`
+            # sets `flags.closed` synchronously, so every object is built only
+            # right after a `flags.closed` checkpoint and cleanup tears it down.
+            if was_live:
+                await self._live.teardown_live_mode()
+            if self._flags.closed:
+                return None
+            if is_live_provider(candidate) and had_capture:
+                capture_ok = await self._live.start_live_mode(candidate)
+                if self._flags.closed:
+                    # Idempotent; cleanup may already have passed its teardown.
+                    await self._live.teardown_live_mode()
+                    return None
+                if capture_ok and not disclosure_changed:
+                    await self._deps.restore_detectors()
+            elif was_live and not is_live_provider(candidate):
+                self._deps.voice.stop_listening()
+                capture_ok = await self._turns.initialize_sink()
+                if self._flags.closed:
+                    sink, self._turns.audio_sink = self._turns.audio_sink, None
+                    if sink is not None:
+                        sink.cleanup()
+                    return None
+            if disclosure_changed:
+                rebuild_ok = await self._deps.ui.finish_disclosure_rebuild(
+                    old_status_msg, rebuild_channel
+                )
+            if self._flags.closed:
+                return None
+            async with self._deps.lock:
+                if not capture_ok:
+                    self._flags.reader_ok = False
+                await self._deps.reconcile_under_lock()
+            if not rebuild_ok:
+                self._deps.on_ui_control_lost()
+            return capture_ok, rebuild_ok
+        except asyncio.CancelledError:
+            # Cancellation from inside a dependency, not the shielded command.
+            self._deps.on_ui_control_lost()
+            raise
+        except Exception as exc:
+            log_unexpected(
+                logger,
+                "Provider handoff failed in guild %s",
+                self._deps.guild.id,
+                exc=exc,
+            )
+            self._deps.on_ui_control_lost()
+            return None
+        finally:
+            self._flags.switching_provider = False
+            self._switch_ticket = None
+            self._handoff = None

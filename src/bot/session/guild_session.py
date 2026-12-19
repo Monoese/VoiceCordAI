@@ -153,7 +153,7 @@ class GuildSession:
         if self._cleanup_task is None:
             self.flags.closed = True
             self.consent_registry.revoke_all_sync()
-            self.budget.release_all(self.guild.id)
+            self.turns.release_detector_reservations()
             self._cleanup_task = asyncio.create_task(self._run_cleanup())
         return self._cleanup_task
 
@@ -173,7 +173,7 @@ class GuildSession:
             pending.discard(self.turns.recording_timer)
             if pending := {t for t in pending if not t.done()}:
                 live_idle = False
-                await asyncio.gather(*pending, return_exceptions=True)
+                await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
             elif live_idle or self.live.runtime is None:
                 return
             else:  # Live callbacks may spawn session tasks while we wait; re-check after.
@@ -192,6 +192,7 @@ class GuildSession:
                 await self.turns.reset_locked()
         finally:
             # Always release external resources, even if the locked part failed.
+            await self.switcher.wait_for_handoff()
             await self.turns.stop_phase_watcher()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
@@ -402,8 +403,9 @@ class GuildSession:
         ticket = object()
         if added:
             self._pending_grants[user_id] = ticket
+            evictions = ()
         else:
-            self._revoke_sync(user_id)
+            evictions = self._evict_detectors(self._revoke_sync(user_id))
         async with self._action_lock:
             if self.flags.closed or self.flags.control_lost:
                 return
@@ -422,7 +424,7 @@ class GuildSession:
         if added:
             await self._ensure_detector(user_id)
         else:
-            await self._evict_detector(user_id)
+            await asyncio.gather(*evictions)
 
     async def handle_reactions_cleared(self, kind: str | None) -> None:
         if self.flags.closed or self.flags.control_lost:
@@ -430,6 +432,7 @@ class GuildSession:
         users: set[int] = set()
         if kind in (None, "consent"):
             users = self._revoke_sync(wake_only=kind == "consent")
+        evictions = self._evict_detectors(users)
         async with self._action_lock:
             if self.flags.closed or self.flags.control_lost:
                 return
@@ -443,8 +446,7 @@ class GuildSession:
                         self.live.runtime.on_ptt_removed(uid)
                         self.consent_registry.revoke_ptt_permit_sync(uid)
             self.ui_manager.schedule_update()
-        for user_id in users:
-            await self._evict_detector(user_id)
+        await asyncio.gather(*evictions)
         await self.ui_manager.restore_reactions()
 
     async def handle_status_message_deleted(self) -> bool:
@@ -459,9 +461,9 @@ class GuildSession:
 
     async def _fail_closed_after_uncertain_reset(self) -> bool:
         """Discard every grant, permit and PTT recording we could not verify."""
-        # Read before the fence: `_revoke_sync()` empties the snapshot.
         permit_uids = tuple(self.consent_registry.snapshot.permits)
         revoked = self._revoke_sync()
+        evictions = self._evict_detectors(revoked)
         ptt_cancelled = False
         async with self._action_lock:
             if self.flags.closed or self.flags.control_lost:
@@ -479,8 +481,7 @@ class GuildSession:
                     self.live.runtime.on_ptt_removed(uid)
             if revoked or ptt_cancelled or permit_uids:
                 self.ui_manager.schedule_update()
-        for uid in revoked:
-            await self._evict_detector(uid)
+        await asyncio.gather(*evictions)
         if revoked or ptt_cancelled or permit_uids:
             await self.notices.gateway_reset(bool(revoked), ptt_cancelled)
         return True
@@ -532,6 +533,7 @@ class GuildSession:
         revoked = self.bot_state.get_consented_user_ids() - live_consent
         for uid in revoked:
             self._revoke_sync(uid)
+        evictions = self._evict_detectors(revoked)
 
         async with self._action_lock:
             if self.flags.closed or self.flags.control_lost:
@@ -552,8 +554,7 @@ class GuildSession:
             if revoked:
                 self.ui_manager.schedule_update()
 
-        for uid in revoked:
-            await self._evict_detector(uid)
+        await asyncio.gather(*evictions)
         return True
 
     async def _ensure_detector(self, user_id: int) -> None:
@@ -563,11 +564,12 @@ class GuildSession:
         else:
             await self.turns.ensure_detector(user_id)
 
-    async def _evict_detector(self, user_id: int) -> None:
-        if self.live.wake_pool is not None:
-            self.live.evict_detector(user_id)
-        else:
-            await self.turns.evict_detector(user_id)
+    def _evict_detectors(self, users: set[int]) -> tuple[asyncio.Future, ...]:
+        if self.live.wake_pool is None:
+            return tuple(self.turns.evict_detector(uid) for uid in users)
+        for uid in users:
+            self.live.evict_detector(uid)
+        return ()
 
     async def handle_pushtotalk_reaction(
         self,
@@ -607,25 +609,17 @@ class GuildSession:
             return
         if before.channel != bot_channel:
             return
+        evictions = self._evict_detectors({member.id})
         async with self._action_lock:
-            runtime = self.live.runtime
             if (
                 self.bot_state.current_state == BotStateEnum.RECORDING
                 and self.bot_state.authority_user_id == member.id
             ):
-                logger.info(
-                    "User %s left the voice channel while recording; discarding the recording.",
-                    member.id,
-                )
+                logger.info("Discarding recording: user %s left voice.", member.id)
                 await self.turns.discard_recording_locked(BotStateEnum.STANDBY)
-            elif runtime is not None and runtime.status.owner_user_id == member.id:
-                logger.info(
-                    "User %s left the voice channel during Live window; ending window.",
-                    member.id,
-                )
-                runtime.hangup("voice_lost")
-        if member.id in self.budget.resident:
-            await self._evict_detector(member.id)
+            else:
+                self.live.on_member_left(member.id)
+        await asyncio.gather(*evictions)
 
     async def initialize_session(self, ctx: commands.Context) -> bool:
         """Recheck the channel after AI connect. The caller cleans up partial resources."""

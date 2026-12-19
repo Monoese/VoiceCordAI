@@ -433,13 +433,17 @@ class ConversationMemory:
             if entry is not None:
                 entry.last_session_id = None
 
-    def evict_expired(self, *, now: float, ttl_s: float) -> int:
-        """Drop every settled entry older than `ttl_s`. Returns the eviction count."""
+    def evict_expired(
+        self, *, now: float, ttl_s: float, exclude_key: ScopeKey | None = None
+    ) -> int:
+        """Expire idle entries, skipping history currently reused by an open window."""
         with self._lock:
             doomed = [
                 key
                 for key, entry in self._entries.items()
-                if entry.settled and now - entry.updated_at > ttl_s
+                if key != exclude_key
+                and entry.settled
+                and now - entry.updated_at > ttl_s
             ]
             for key in doomed:
                 del self._entries[key]
