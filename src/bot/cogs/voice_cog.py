@@ -16,8 +16,10 @@ import discord
 from discord.ext import commands
 
 from src.ai_services.registry import ProviderSpec
+from src.bot.session.context import current_access_policy
 from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
+from src.core.access import Action
 from src.exceptions import SessionError, StateTransitionError
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -518,6 +520,36 @@ class VoiceCog(commands.Cog):
         )
 
     @commands.Cog.listener()
+    async def on_member_update(
+        self, before: discord.Member, after: discord.Member
+    ) -> None:
+        """Revoke wake consent and PTT when a role change removes voice access.
+
+        Discord sends member updates only with the privileged Server Members
+        intent. Without it, a removed role still blocks new grants at the next
+        reaction, but existing grants last until removed or the session ends.
+        """
+        policy = current_access_policy()
+        if (
+            after.guild.id not in self._sessions
+            or not policy.is_restricted
+            or not policy.is_allowed(before, Action.INTERACT)
+            or policy.is_allowed(after, Action.INTERACT)
+        ):
+            return
+        logger.info(
+            "User %s lost voice access in guild %s; revoking consent and PTT.",
+            after.id,
+            after.guild.id,
+        )
+
+        async def revoke(session: GuildSession) -> None:
+            await session.handle_consent_reaction(after.id, False)
+            await session.handle_pushtotalk_reaction(after.id, False, after)
+
+        await self._dispatch_to_session(after.guild.id, revoke)
+
+    @commands.Cog.listener()
     async def on_raw_reaction_clear(
         self, payload: discord.RawReactionClearEvent
     ) -> None:
@@ -612,6 +644,14 @@ class VoiceCog(commands.Cog):
 
     # --- Commands ---
 
+    async def cog_check(self, ctx: commands.Context) -> bool:
+        """Only allow-listed roles or users may control the bot."""
+        author = ctx.author
+        member = author if isinstance(author, discord.Member) else None
+        return current_access_policy().is_allowed(
+            member, Action.CONTROL, user_id=author.id
+        )
+
     async def cog_command_error(
         self, ctx: commands.Context, error: commands.CommandError
     ) -> None:
@@ -629,6 +669,13 @@ class VoiceCog(commands.Cog):
             )
         elif isinstance(error, commands.NoPrivateMessage):
             await ctx.send("This command can only be used in a server.")
+        elif isinstance(error, commands.CheckFailure):
+            # Users outside the access policy get no reply at all.
+            logger.debug(
+                "Ignoring command %s from user %s: access check failed.",
+                getattr(ctx.command, "qualified_name", "?"),
+                ctx.author.id,
+            )
         else:
             log_unexpected(
                 logger,

@@ -20,6 +20,7 @@ VoiceCordAI is a Python 3.13 (`>=3.13,<3.14`) Discord voice bot managed by `uv` 
 - `src/exceptions.py` — Application exception hierarchy (e.g. `ConfigurationError`).
 - `src/core/` — Layer-0 domain types shared by audio and bot (imports only `src.exceptions`):
   - `consent.py` — Thread-safe `ConsentRegistry` (wake grants + PTT permits + monotonic consent epoch), the single consent ledger.
+  - `access.py` — Frozen `AccessPolicy` (role/user allow-lists from `ALLOWED_ROLE_IDS` / `ALLOWED_USER_IDS`, open when both are empty) and `Action` (`CONTROL` commands, `INTERACT` consent/PTT/capture). Bot code reads it at check time via `context.current_access_policy()`. Removals are never gated.
   - `recording.py` — `BotStateEnum`, `RecordingMethod`, `RecordingSnapshot`, and the `RecordingStateView` protocol the legacy sink reads.
 - `src/bot/`
   - `cogs/voice_cog.py` — Prefix commands (`commands.command`: `/connect`, `/disconnect`, `/set`, `/hangup` with the default prefix) and voice-state/gateway listeners.

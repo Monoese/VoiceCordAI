@@ -262,9 +262,7 @@ class GuildSession:
             await self._reconcile_locked()
 
     async def handle_voice_connection_update(
-        self,
-        before_channel_id: int | None,
-        after_channel_id: int | None,
+        self, before_channel_id: int | None, after_channel_id: int | None
     ) -> bool:
         """Fail closed on moves away from the origin channel. Return True to end the session."""
         origin = self.origin_channel_id
@@ -393,7 +391,9 @@ class GuildSession:
         self.turns.revoke_sync(user_id, all_turns=all_turns)
         return users
 
-    async def handle_consent_reaction(self, user_id: int, added: bool) -> None:
+    async def handle_consent_reaction(
+        self, user_id: int, added: bool, member: discord.Member | None = None
+    ) -> None:
         """A queued grant cannot revive consent after a later remove or clear."""
         flags = self.flags
         if flags.closed or flags.control_lost or (added and flags.switching_provider):
@@ -409,7 +409,7 @@ class GuildSession:
                 return
             if added:
                 if (
-                    self.flags.switching_provider
+                    context.add_denied(self.flags, self.guild, user_id, member)
                     or self.ui_manager.message_epoch != msg_epoch
                     or self._pending_grants.get(user_id) is not ticket
                 ):
@@ -575,7 +575,7 @@ class GuildSession:
         added: bool,
         member: discord.Member | discord.User | None = None,
     ) -> None:
-        if added and self.flags.switching_provider:
+        if added and context.add_denied(self.flags, self.guild, user_id, member):
             return
         if self.live.runtime is not None:
             self.live.handle_pushtotalk_reaction(user_id, added, member)
