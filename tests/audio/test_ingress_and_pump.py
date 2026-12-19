@@ -1,7 +1,6 @@
 """Reader, wake and owner acceptance tests. Drive clock slots without sleeps."""
 
 import asyncio
-import struct
 import threading
 import time
 from collections import deque
@@ -13,10 +12,8 @@ import numpy as np
 import pytest
 from discord.ext.voice_recv import router
 from discord.ext.voice_recv.buffer import HeapJitterBuffer
-from discord.ext.voice_recv.rtp import RTPPacket
 
 from src.audio import wakeword
-from src.audio.contracts import CaptureIdentity
 from src.audio.dave_adapter import PacketArrivals, install_dave_receive_adapter
 from src.audio.ingress import PREROLL_FRAMES, VoiceIngress
 from src.audio.owner_pump import CoalescedAsyncQueue, OwnerStreamPump
@@ -24,45 +21,7 @@ from src.audio.processing import DISCORD_FORMAT, OPENAI_FORMAT, RealtimeAudioPro
 from src.audio.wakeword import WakeWordPool
 from src.bot.session.consent import ConsentRegistry
 from src.config.config import Config
-
-
-def rtp(seq, ts=None, ssrc=7):
-    ts = ts if ts is not None else seq * 960
-    packet = RTPPacket(
-        struct.pack(">BBHII", 128, 120, seq & 65535, ts & 0xFFFFFFFF, ssrc)
-    )
-    packet.decrypted_data = b"opus"
-    return packet
-
-
-def pcm(value):
-    return struct.pack("<h", value) * 1920
-
-
-def write(sink, seq, *, uid=1, ssrc=7, ts=None, at=None, value=None):
-    packet = rtp(seq, ts, ssrc)
-    sink.arrivals.record(packet, uid, time.monotonic() if at is None else at)
-    sink.write(
-        SimpleNamespace(id=uid),
-        SimpleNamespace(
-            packet=packet,
-            pcm=pcm(value if value is not None else seq * 100),
-        ),
-    )
-
-
-def identity(sink, grant, seq=0):
-    return CaptureIdentity(
-        10,
-        20,
-        sink.reader_epoch,
-        grant.user_id,
-        grant.source,
-        grant.token,
-        grant.disclosure_epoch,
-        grant.granted_at,
-        seq,
-    )
+from tests.support.ingress import identity, pcm, rtp, write
 
 
 @pytest.fixture

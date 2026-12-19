@@ -1,4 +1,4 @@
-"""Fault-injected contracts across the provider, coordinator and Discord session."""
+"""Session safety contracts: fault-injected consent, teardown, and turn-lifecycle tests."""
 
 import asyncio
 import base64
@@ -27,8 +27,13 @@ from src.audio.playback import AudioPlaybackManager
 from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotStateEnum, RecordingMethod
 from src.exceptions import AIConnectionError, ConfigurationError
+from tests.support.sessions import (
+    PCM,
+    drain_turns as drain,
+    fake_turn_provider as provider,
+    make_turn_session as live,
+)
 
-PCM = bytes(9600)  # 200 ms, 24 kHz mono
 MARKER = "PRIVATE_UTTERANCE"
 
 
@@ -274,37 +279,6 @@ async def test_replacement_waits_for_new_socket_even_on_close_error(exit_mode):
     await socket.disconnect()
 
 
-def provider():
-    return SimpleNamespace(
-        is_connected=lambda: True,
-        processing_audio_format=(24000, 1),
-        connect=AsyncMock(return_value=True),
-        disconnect=AsyncMock(),
-        cancel_ongoing_response=AsyncMock(return_value=True),
-        suppress_callbacks=MagicMock(),
-        suppress_owner=MagicMock(return_value=None),
-        send_audio_turn=AsyncMock(return_value=TurnSendResult.SENT),
-    )
-
-
-async def live(manager=None):
-    guild = SimpleNamespace(id=1, voice_client=None)
-    session = GuildSession(guild, MagicMock(), {})
-    session.voice_connection.is_connected = MagicMock(return_value=True)
-    session.voice_connection.current_channel = MagicMock(
-        return_value=SimpleNamespace(id=7, voice_states={1: None})
-    )
-    session.voice_connection.stop_playback = MagicMock()
-    session.ai_coordinator.active_ai_service_manager = manager or provider()
-    session._audio_processor.convert = AsyncMock(return_value=PCM)
-    session.send_notice = AsyncMock()
-    session._audio_sink = MagicMock()
-    session._audio_sink.stop_and_get_audio.return_value = PCM
-    await session.bot_state.set_state(BotStateEnum.STANDBY)
-    await session.bot_state.set_active_ai_provider_name("openai")
-    return session
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["remove", "clear", "delete"])
 async def test_stalled_switch_and_revoke_fence_during_create(operation):
@@ -464,22 +438,6 @@ from src.bot.session.voice_connection_manager import (  # noqa: E402
 )
 from src.bot.state import BotState  # noqa: E402
 from src.config.config import Config  # noqa: E402
-
-
-@pytest.fixture(autouse=True)
-def _fresh_detector_budget():
-    GuildSession._global_detectors.clear()
-    yield
-    GuildSession._global_detectors.clear()
-
-
-async def drain(session):
-    while session._turn_tasks or session._control_tasks:
-        await asyncio.gather(
-            *(t for _, t in session._turn_tasks.values()),
-            *session._control_tasks,
-            return_exceptions=True,
-        )
 
 
 @pytest.mark.asyncio

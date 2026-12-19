@@ -1,4 +1,4 @@
-"""Phase 3a contract tests: LiveProvider split, Live BotStates, and coordinator support."""
+"""LiveProvider interface contracts, Live BotStates, and coordinator support."""
 
 from __future__ import annotations
 

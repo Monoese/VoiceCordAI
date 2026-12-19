@@ -75,17 +75,19 @@ class TestStateTransitionValidator:
                 BotStateEnum.IDLE, BotStateEnum.CONNECTION_ERROR
             )
 
-    def test_invalid_transitions_from_standby(self):
-        """Test invalid transitions from STANDBY state."""
-        # No other invalid transitions besides what's already invalid
-        pass
-
     def test_invalid_transitions_from_recording(self):
         """Test invalid transitions from RECORDING state."""
-        # RECORDING has no invalid targets besides itself; IDLE cannot start recording.
-        with pytest.raises(StateTransitionError) as exc_info:
-            StateTransitionValidator.validate(BotStateEnum.IDLE, BotStateEnum.RECORDING)
-        assert "Invalid state transition from idle to recording" in str(exc_info.value)
+        for target in (
+            BotStateEnum.LIVE_OPENING,
+            BotStateEnum.LIVE_ACTIVE,
+            BotStateEnum.LIVE_CLOSING,
+        ):
+            with pytest.raises(StateTransitionError) as exc_info:
+                StateTransitionValidator.validate(BotStateEnum.RECORDING, target)
+            assert (
+                f"Invalid state transition from recording to {target.value}"
+                in str(exc_info.value)
+            )
 
     def test_invalid_transitions_from_connection_error(self):
         """Test invalid transitions from CONNECTION_ERROR state."""

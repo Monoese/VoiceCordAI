@@ -1,8 +1,4 @@
-"""Shared builders for offline ``GuildSession`` tests.
-
-Copied from ``tests/test_wave12_contracts.py`` (``provider``/``live``/``drain``)
-and ``tests/test_ux_polish_contracts.py`` (``_flush_background_notices``).
-"""
+"""Shared builders for offline ``GuildSession`` tests."""
 
 import asyncio
 from types import SimpleNamespace
@@ -46,16 +42,102 @@ async def make_turn_session(manager=None):
     return session
 
 
-async def drain_turns(session):
-    while session._turn_tasks or session._control_tasks:
-        await asyncio.gather(
-            *(t for _, t in session._turn_tasks.values()),
-            *session._control_tasks,
-            return_exceptions=True,
-        )
+async def drain_turns(session: GuildSession) -> None:
+    await session.wait_quiescent()
 
 
-async def flush_background(session) -> None:
-    tasks = list(session._background_tasks)
-    if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
+async def flush_background(session: GuildSession) -> None:
+    await session.wait_quiescent()
+
+
+def make_guild_and_channel(
+    guild_id: int = 5001, channel_id: int = 7001, user_id: int = 42
+):
+    guild = MagicMock()
+    guild.id = guild_id
+    guild.name = "LiveTestGuild"
+    member = MagicMock()
+    member.id = user_id
+    member.display_name = "Alice"
+    member.name = "Alice"
+    voice_channel = MagicMock()
+    voice_channel.id = channel_id
+    voice_channel.voice_states = {user_id: MagicMock()}
+    member.voice = SimpleNamespace(channel=voice_channel)
+    guild.get_member = MagicMock(
+        side_effect=lambda uid: member if uid == user_id else None
+    )
+
+    vc = MagicMock()
+    vc.is_connected.return_value = True
+    vc.channel = voice_channel
+    vc.is_playing.return_value = False
+    vc.is_paused.return_value = False
+    vc.source = None
+
+    def _play(source, after=None):
+        vc.source = source
+        vc.is_playing.return_value = True
+        vc.is_paused.return_value = False
+        vc._after = after
+
+    def _pause():
+        vc.is_playing.return_value = False
+        vc.is_paused.return_value = True
+
+    def _resume():
+        vc.is_playing.return_value = True
+        vc.is_paused.return_value = False
+
+    def _stop():
+        vc.is_playing.return_value = False
+        vc.is_paused.return_value = False
+        vc.source = None
+
+    listening = {"on": False}
+
+    def _listen(sink, after=None):
+        if listening["on"]:
+            import discord as _discord
+
+            raise _discord.ClientException("Already receiving audio.")
+        listening["on"] = True
+
+    def _stop_listening():
+        listening["on"] = False
+
+    vc.play = MagicMock(side_effect=_play)
+    vc.pause = MagicMock(side_effect=_pause)
+    vc.resume = MagicMock(side_effect=_resume)
+    vc.stop = MagicMock(side_effect=_stop)
+    vc.is_listening = MagicMock(side_effect=lambda: listening["on"])
+    vc.stop_listening = MagicMock(side_effect=_stop_listening)
+    vc.listen = MagicMock(side_effect=_listen)
+    guild.voice_client = vc
+
+    text_channel = MagicMock()
+    text_channel.id = 8001
+    text_channel.parent_id = None
+    msg_counter = [100]
+
+    async def _send(content: str):
+        msg_counter[0] += 1
+        msg = MagicMock()
+        msg.id = msg_counter[0]
+        msg.content = content
+        msg.channel = text_channel
+        msg.add_reaction = AsyncMock()
+        msg.edit = AsyncMock()
+        msg.delete = AsyncMock()
+        return msg
+
+    text_channel.send = AsyncMock(side_effect=_send)
+    return guild, voice_channel, text_channel, member, vc
+
+
+async def wait_until(predicate, *, limit_s: float = 4.0) -> None:
+    deadline = asyncio.get_running_loop().time() + limit_s
+    while not predicate():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("Timed out waiting for condition")
+        await asyncio.sleep(0.02)

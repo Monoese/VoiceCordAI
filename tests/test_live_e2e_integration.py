@@ -30,6 +30,10 @@ from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
 from tests.ai_services.fake_live_server import FakeLiveWSServer
+from tests.support.sessions import (
+    make_guild_and_channel as _make_guild_and_channel,
+    wait_until as _wait_until,
+)
 
 
 def _make_discord_pcm_frame(sample_value: int = 3000) -> bytes:
@@ -47,95 +51,6 @@ def _make_fake_packet(seq: int, rtp_ts: int, ssrc: int = 777) -> SimpleNamespace
         pcm=_make_discord_pcm_frame(),
         packet=SimpleNamespace(ssrc=ssrc, timestamp=rtp_ts, sequence=seq),
     )
-
-
-def _make_guild_and_channel(guild_id: int = 5001, channel_id: int = 7001, user_id: int = 42):
-    guild = MagicMock()
-    guild.id = guild_id
-    guild.name = "LiveTestGuild"
-    member = MagicMock()
-    member.id = user_id
-    member.display_name = "Alice"
-    member.name = "Alice"
-    voice_channel = MagicMock()
-    voice_channel.id = channel_id
-    voice_channel.voice_states = {user_id: MagicMock()}
-    member.voice = SimpleNamespace(channel=voice_channel)
-    guild.get_member = MagicMock(side_effect=lambda uid: member if uid == user_id else None)
-
-    vc = MagicMock()
-    vc.is_connected.return_value = True
-    vc.channel = voice_channel
-    vc.is_playing.return_value = False
-    vc.is_paused.return_value = False
-    vc.source = None
-
-    def _play(source, after=None):
-        vc.source = source
-        vc.is_playing.return_value = True
-        vc.is_paused.return_value = False
-        vc._after = after
-
-    def _pause():
-        vc.is_playing.return_value = False
-        vc.is_paused.return_value = True
-
-    def _resume():
-        vc.is_playing.return_value = True
-        vc.is_paused.return_value = False
-
-    def _stop():
-        vc.is_playing.return_value = False
-        vc.is_paused.return_value = False
-        vc.source = None
-
-    listening = {"on": False}
-
-    def _listen(sink, after=None):
-        if listening["on"]:
-            import discord as _discord
-
-            raise _discord.ClientException("Already receiving audio.")
-        listening["on"] = True
-
-    def _stop_listening():
-        listening["on"] = False
-
-    vc.play = MagicMock(side_effect=_play)
-    vc.pause = MagicMock(side_effect=_pause)
-    vc.resume = MagicMock(side_effect=_resume)
-    vc.stop = MagicMock(side_effect=_stop)
-    vc.is_listening = MagicMock(side_effect=lambda: listening["on"])
-    vc.stop_listening = MagicMock(side_effect=_stop_listening)
-    vc.listen = MagicMock(side_effect=_listen)
-    guild.voice_client = vc
-
-    text_channel = MagicMock()
-    text_channel.id = 8001
-    text_channel.parent_id = None
-    msg_counter = [100]
-
-    async def _send(content: str):
-        msg_counter[0] += 1
-        msg = MagicMock()
-        msg.id = msg_counter[0]
-        msg.content = content
-        msg.channel = text_channel
-        msg.add_reaction = AsyncMock()
-        msg.edit = AsyncMock()
-        msg.delete = AsyncMock()
-        return msg
-
-    text_channel.send = AsyncMock(side_effect=_send)
-    return guild, voice_channel, text_channel, member, vc
-
-
-async def _wait_until(predicate, *, limit_s: float = 4.0) -> None:
-    deadline = asyncio.get_running_loop().time() + limit_s
-    while not predicate():
-        if asyncio.get_running_loop().time() > deadline:
-            raise AssertionError("Timed out waiting for condition")
-        await asyncio.sleep(0.02)
 
 
 @pytest.mark.asyncio
@@ -825,17 +740,17 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
     """Regressions for Codex cross-model findings B1 (revoked history/descendant), B2 (foreign-thread signal), B4 (4s/10s pre-roll), B5 (hangup cancels handoff), NB1 (fresh output snapshot at admission)."""
     import threading
 
-    from tests.ai_services.test_openai_live import Window as LiveTestWindow
-    from tests.test_live_window import (
+    from src.bot.session.live_window import LiveWindowSettings
+    from tests.support.live_harness import (
         ALICE,
         BOB,
         CHANNEL,
         GUILD,
         S,
-        LiveWindowSettings,
         chunk,
         make_harness,
     )
+    from tests.support.live_windows import Window as LiveTestWindow
 
     async def _seed_alice(h, server):
         g = h.consent.grant(ALICE)

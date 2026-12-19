@@ -12,6 +12,7 @@ import discord
 from discord.ext import commands
 
 from src.bot.cogs.voice_cog import VoiceCog
+from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
 from src.exceptions import SessionError, StateTransitionError
 
@@ -628,17 +629,29 @@ class TestVoiceCogConcurrency:
     @pytest.mark.asyncio
     async def test_concurrent_connect_commands(self, voice_cog, mock_ctx):
         """Test that concurrent connect commands are properly serialized."""
-        # Start both tasks directly (they will use the lock properly)
-        task1 = asyncio.create_task(voice_cog._handle_connect_command(mock_ctx))
-        task2 = asyncio.create_task(voice_cog._handle_connect_command(mock_ctx))
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        init_calls = 0
 
-        # Wait for both to complete
-        await asyncio.gather(task1, task2)
+        async def _gated_init(self, ctx):
+            nonlocal init_calls
+            init_calls += 1
+            entered.set()
+            await release.wait()
+            return True
 
-        # Since both tasks hit the lock, one should create a session and the other should get "already connected"
-        # However, since we're not mocking session creation, both might fail to create actual sessions
-        # The test verifies concurrency control exists, not the specific outcome
-        assert len(voice_cog._session_locks) > 0  # Locks were created
+        with patch.object(GuildSession, "initialize_session", _gated_init):
+            task1 = asyncio.create_task(voice_cog._handle_connect_command(mock_ctx))
+            await asyncio.wait_for(entered.wait(), timeout=1.0)
+            task2 = asyncio.create_task(voice_cog._handle_connect_command(mock_ctx))
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.gather(task1, task2)
+
+        assert init_calls == 1
+        assert list(voice_cog._sessions.keys()) == [789]
+        mock_ctx.send.assert_awaited_once()
+        assert "already in a session" in mock_ctx.send.await_args.args[0]
 
     @pytest.mark.asyncio
     async def test_concurrent_disconnect_commands(self, voice_cog, mock_ctx):
@@ -657,9 +670,10 @@ class TestVoiceCogConcurrency:
         # Wait for both to complete
         await asyncio.gather(task1, task2)
 
-        # Only one cleanup should occur, other should send "not in session" message
+        # Only one cleanup should occur; the second caller gets the exact "not in session" notice.
         assert mock_session.cleanup.call_count == 1
-        assert mock_ctx.send.call_count >= 1
+        sent = [call.args[0] for call in mock_ctx.send.await_args_list]
+        assert sent == ["The bot is not currently in a session in this server."]
 
 
 class TestVoiceCogSetupFunction:
