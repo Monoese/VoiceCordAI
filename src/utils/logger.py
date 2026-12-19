@@ -112,7 +112,9 @@ def _configure_handlers(root: logging.Logger) -> None:
 
     path = Config.BASE_DIR / Config.LOG_FILE if Config.LOG_FILE else None
     file_handler = owned.get("file")
-    if file_handler is not None and file_handler.baseFilename != str(path):
+    if file_handler is not None and (
+        not isinstance(file_handler, logging.FileHandler) or file_handler.baseFilename != str(path)
+    ):
         root.removeHandler(file_handler)
         file_handler.close()
         file_handler = None

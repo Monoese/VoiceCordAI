@@ -22,7 +22,15 @@ from openai.types.realtime import (
     RealtimeServerEvent,
 )
 
-from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
+from src.audio.contracts import (
+    OutputProfile,
+    PlaybackStreamHandle,
+    SupportsStreamClear,
+    SupportsStreamTiming,
+    SupportsPlayedMs,
+    TurnOutput,
+    is_sync_output_port,
+)
 from src.audio.processing import decode_base64_to_pcm_async
 from src.config.config import Config
 from src.utils.logger import get_logger
@@ -63,10 +71,6 @@ def _get_field(obj: Any, key: str, default: Any = None) -> Any:
     return getattr(obj, key, default)
 
 
-def _is_sync_output_port(port: Any) -> bool:
-    return isinstance(port, OutputPort) and callable(getattr(type(port), "begin", None))
-
-
 class OpenAIEventHandlerAdapter:
     """
     Handles and processes GA events received from the OpenAI Realtime API.
@@ -74,11 +78,11 @@ class OpenAIEventHandlerAdapter:
 
     def __init__(
         self,
-        audio_playback_manager: OutputPort,
+        audio_playback_manager: TurnOutput,
         response_audio_format: tuple[int, int],
     ):
         """Initializes the OpenAIEventHandlerAdapter."""
-        self.audio_playback_manager: OutputPort = audio_playback_manager
+        self.audio_playback_manager: TurnOutput = audio_playback_manager
         self.response_audio_format: tuple[int, int] = response_audio_format
 
         self.owner_key: object = None
@@ -205,10 +209,10 @@ class OpenAIEventHandlerAdapter:
         self, stream_id: str, handle: PlaybackStreamHandle | None = None
     ) -> int | None:
         """Clears queued chunks and stops local playback, returning AudioSource-tracked ms."""
-        if _is_sync_output_port(self.audio_playback_manager):
+        if is_sync_output_port(self.audio_playback_manager):
             return self.audio_playback_manager.flush(handle)
-        clear_fn = getattr(self.audio_playback_manager, "clear_stream_playback", None)
-        if callable(clear_fn):
+        if isinstance(self.audio_playback_manager, SupportsStreamClear):
+            clear_fn = self.audio_playback_manager.clear_stream_playback
             if handle is not None:
                 return await clear_fn(stream_id, handle=handle)
             return await clear_fn(stream_id)
@@ -220,11 +224,10 @@ class OpenAIEventHandlerAdapter:
             await self.audio_playback_manager.end_audio_stream(
                 stream_id_override=stream_id
             )
-        get_ms = getattr(self.audio_playback_manager, "get_played_ms", None) or getattr(
-            self.audio_playback_manager, "get_stream_played_ms", None
-        )
-        if callable(get_ms):
-            return get_ms(stream_id)
+        if isinstance(self.audio_playback_manager, SupportsPlayedMs):
+            return self.audio_playback_manager.get_played_ms(stream_id)
+        if isinstance(self.audio_playback_manager, SupportsStreamTiming):
+            return self.audio_playback_manager.get_stream_played_ms(stream_id)
         return None
 
     def suppress_owner(self, owner_key: object = None) -> CancelSnapshot | None:
@@ -279,14 +282,10 @@ class OpenAIEventHandlerAdapter:
 
         played_ms: int | None = None
         if stream_id:
-            if _is_sync_output_port(self.audio_playback_manager):
+            if is_sync_output_port(self.audio_playback_manager):
                 played_ms = self.audio_playback_manager.get_played_ms(stream_id)
-            else:
-                get_ms = getattr(
-                    self.audio_playback_manager, "get_stream_played_ms", None
-                )
-                if callable(get_ms):
-                    played_ms = get_ms(stream_id)
+            elif isinstance(self.audio_playback_manager, SupportsStreamTiming):
+                played_ms = self.audio_playback_manager.get_stream_played_ms(stream_id)
 
         return CancelSnapshot(
             had_in_flight=had_in_flight,
@@ -510,7 +509,7 @@ class OpenAIEventHandlerAdapter:
             logger.info(
                 "OpenAIEventHandlerAdapter: Starting new audio stream '%s' for response.output_audio.delta.", self._active_response_stream_id
             )
-            if _is_sync_output_port(self.audio_playback_manager):
+            if is_sync_output_port(self.audio_playback_manager):
                 started = self.audio_playback_manager.begin(
                     self._active_response_stream_id,
                     self.response_audio_format,
@@ -542,13 +541,9 @@ class OpenAIEventHandlerAdapter:
         self._last_playback_received_bytes = self._active_received_bytes
 
         try:
-            if (
-                _is_sync_output_port(self.audio_playback_manager)
-                and self._active_response_handle is not None
-            ):
-                self.audio_playback_manager.enqueue(
-                    self._active_response_handle, decoded_audio
-                )
+            if is_sync_output_port(self.audio_playback_manager):
+                if self._active_response_handle is not None:
+                    self.audio_playback_manager.enqueue(self._active_response_handle, decoded_audio)
             elif self._active_response_handle is not None:
                 await self.audio_playback_manager.add_audio_chunk(
                     decoded_audio, handle=self._active_response_handle
@@ -591,8 +586,9 @@ class OpenAIEventHandlerAdapter:
             handle = self._active_response_handle
             self._active_response_stream_id = None
             self._active_response_handle = None
-            if _is_sync_output_port(self.audio_playback_manager) and handle is not None:
-                self.audio_playback_manager.end_stream(handle)
+            if is_sync_output_port(self.audio_playback_manager):
+                if handle is not None:
+                    self.audio_playback_manager.end_stream(handle)
             elif handle is not None:
                 await self.audio_playback_manager.end_audio_stream(
                     stream_id_override=event_stream_id, handle=handle
@@ -659,11 +655,9 @@ class OpenAIEventHandlerAdapter:
             pass
 
         if stream_to_end:
-            if (
-                _is_sync_output_port(self.audio_playback_manager)
-                and handle_to_end is not None
-            ):
-                self.audio_playback_manager.end_stream(handle_to_end)
+            if is_sync_output_port(self.audio_playback_manager):
+                if handle_to_end is not None:
+                    self.audio_playback_manager.end_stream(handle_to_end)
             elif handle_to_end is not None:
                 await self.audio_playback_manager.end_audio_stream(
                     stream_id_override=stream_to_end, handle=handle_to_end

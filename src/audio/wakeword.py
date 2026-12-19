@@ -265,7 +265,9 @@ class WakeWordPool:
             return frame, False
         samples = np.frombuffer(bytes(detector.window), dtype="<i2")
         detector.window.clear()
+        assert detector.model is not None  # Loaded by _step on this worker.
         prediction = detector.model.predict(samples)
+        assert isinstance(prediction, dict)  # timing=False returns predictions only.
         hit = (
             prediction.get(Config.WAKE_WORD_MODEL_PATH.stem, 0)
             > Config.WAKE_WORD_THRESHOLD

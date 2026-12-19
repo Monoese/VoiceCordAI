@@ -225,6 +225,8 @@ def install_dave_receive_adapter() -> None:
         if (
             isinstance(arrivals, PacketArrivals)
             and isinstance(user_id, int)
+            and voice_client is not None
+            and mapping is not None
             and mapping is voice_client._ssrc_to_id
             and mapping.get(packet.ssrc) == user_id
         ):
@@ -232,5 +234,5 @@ def install_dave_receive_adapter() -> None:
         original_feed_rtp(self, packet)
 
     setattr(wrapped_feed_rtp, _WRAPPER_SENTINEL, True)
-    voice_recv_router.PacketRouter.feed_rtp = wrapped_feed_rtp  # type: ignore[method-assign]
+    voice_recv_router.PacketRouter.feed_rtp = wrapped_feed_rtp
     logger.info("Installed in-repo Discord DAVE inbound receive adapter.")

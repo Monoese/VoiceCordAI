@@ -4,9 +4,10 @@ import asyncio
 import os
 from collections.abc import Callable
 from itertools import count
-from typing import Any
+from typing import Any, cast
 
 from openai import AsyncOpenAI
+from openai.types.websocket_connection_options import WebSocketConnectionOptions
 
 from src.ai_services.interface import LiveProviderBase
 from src.ai_services.events import (
@@ -14,6 +15,7 @@ from src.ai_services.events import (
     ContinuityPlan,
     ControlEvent,
     ControlEventSink,
+    ProviderCapabilities,
     WindowCloseResult,
     WindowOwner,
 )
@@ -43,9 +45,9 @@ class LiveWindowOpenCancelledError(AIConnectionError):
 
 
 class OpenAILiveProvider(LiveProviderBase):
-    capabilities = OPENAI_LIVE_CAPABILITIES
-    processing_audio_format = capabilities.input_format
-    response_audio_format = capabilities.output_format
+    capabilities: ProviderCapabilities = OPENAI_LIVE_CAPABILITIES
+    processing_audio_format: tuple[int, int] = capabilities.input_format
+    response_audio_format: tuple[int, int] = capabilities.output_format
 
     def __init__(
         self, audio_playback_manager: OutputPort, service_config: OpenAILiveSettings
@@ -170,7 +172,7 @@ class OpenAILiveProvider(LiveProviderBase):
     ) -> OpenAILiveWindowSession:
         assert self._client is not None
         live = self._client.live
-        options = dict(self._config.websocket_connection_options)
+        options = cast(WebSocketConnectionOptions, dict(self._config.websocket_connection_options))
         fork_id = plan.fork_session_id if plan.mode == "fork" else None
         while True:
             params = self._start_params(owner, plan, bool(fork_id))

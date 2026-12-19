@@ -6,6 +6,7 @@ from itertools import count
 from typing import Any
 
 from google import genai
+from google.genai.types import HttpOptionsDict
 
 from src.ai_services.interface import LiveProviderBase
 from src.ai_services.events import (
@@ -13,6 +14,7 @@ from src.ai_services.events import (
     ContinuityPlan,
     ControlEvent,
     ControlEventSink,
+    ProviderCapabilities,
     WindowCloseResult,
     WindowOwner,
 )
@@ -38,9 +40,9 @@ class GeminiLiveOpenCancelledError(AIConnectionError):
 
 
 class GeminiLiveProvider(LiveProviderBase):
-    capabilities = GEMINI_LIVE_CAPABILITIES
-    processing_audio_format = capabilities.input_format
-    response_audio_format = capabilities.output_format
+    capabilities: ProviderCapabilities = GEMINI_LIVE_CAPABILITIES
+    processing_audio_format: tuple[int, int] = capabilities.input_format
+    response_audio_format: tuple[int, int] = capabilities.output_format
 
     def __init__(
         self, audio_playback_manager: OutputPort, service_config: GeminiLiveSettings
@@ -79,7 +81,7 @@ class GeminiLiveProvider(LiveProviderBase):
             raise AIConnectionError("Gemini Live provider shut down")
         if self._client is None:
             # A retry of a billable POST could create a second interaction.
-            options = {"api_version": self._config.api_version, "retry_options": {"attempts": 1}}
+            options: HttpOptionsDict = {"api_version": self._config.api_version, "retry_options": {"attempts": 1}}
             if base_url := self._config.base_url:
                 options["base_url"] = base_url
             self._client = genai.Client(api_key=self._config.api_key, http_options=options)

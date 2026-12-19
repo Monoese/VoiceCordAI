@@ -12,14 +12,17 @@ Processes synthetic turn events from the Gemini Live API stream:
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-
-from typing import Any
 
 from google.genai import types
 
-from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
+from src.audio.contracts import (
+    OutputProfile,
+    PlaybackStreamHandle,
+    SupportsStreamClear,
+    TurnOutput,
+    is_sync_output_port,
+)
 from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -51,19 +54,15 @@ class TurnEndEvent:
 GeminiRealtimeEvent = TurnStartEvent | TurnMessageEvent | TurnEndEvent
 
 
-def _is_sync_output_port(port: Any) -> bool:
-    return isinstance(port, OutputPort) and callable(getattr(type(port), "begin", None))
-
-
 class GeminiEventHandlerAdapter:
     """Handles synthetic turn events synthesized from the Gemini Live API stream."""
 
     def __init__(
         self,
-        audio_playback_manager: OutputPort,
+        audio_playback_manager: TurnOutput,
         response_audio_format: tuple[int, int],
     ):
-        self.audio_playback_manager: OutputPort = audio_playback_manager
+        self.audio_playback_manager: TurnOutput = audio_playback_manager
         self.response_audio_format: tuple[int, int] = response_audio_format
 
         self.owner_key: object = None
@@ -79,14 +78,6 @@ class GeminiEventHandlerAdapter:
         self._turn_interrupted: bool = False
         self._turn_in_flight: bool = False
         self._suppress_next_unstarted_turn: bool = False
-
-        self.EVENT_HANDLERS: dict[
-            type, Callable[[GeminiRealtimeEvent], Awaitable[None]]
-        ] = {
-            TurnStartEvent: self._handle_turn_start,
-            TurnMessageEvent: self._handle_turn_message,
-            TurnEndEvent: self._handle_turn_end,
-        }
 
     # --- Interruption & Lifecycle Helpers ---
 
@@ -106,11 +97,11 @@ class GeminiEventHandlerAdapter:
     ) -> None:
         """Clears queued/active playback for `turn_id` without stopping future turns."""
         resolved_handle = handle or self._pending_clear_handles.pop(turn_id, None)
-        if _is_sync_output_port(self.audio_playback_manager):
+        if is_sync_output_port(self.audio_playback_manager):
             self.audio_playback_manager.flush(resolved_handle)
             return
-        clear_fn = getattr(self.audio_playback_manager, "clear_stream_playback", None)
-        if callable(clear_fn):
+        if isinstance(self.audio_playback_manager, SupportsStreamClear):
+            clear_fn = self.audio_playback_manager.clear_stream_playback
             if resolved_handle is not None:
                 await clear_fn(turn_id, handle=resolved_handle)
             else:
@@ -197,21 +188,24 @@ class GeminiEventHandlerAdapter:
 
     async def dispatch_event(self, event: GeminiRealtimeEvent) -> None:
         """Dispatches a synthetic Gemini event to its handler."""
-        handler = self.EVENT_HANDLERS.get(type(event))
-        if handler:
-            try:
-                await handler(event)
-            except Exception as exc:
-                log_unexpected(
-                    logger,
-                    "Error in handler for Gemini event type %s",
-                    type(event).__name__,
-                    exc=exc,
-                    level=logging.ERROR,
+        try:
+            if type(event) is TurnStartEvent:
+                await self._handle_turn_start(event)
+            elif type(event) is TurnMessageEvent:
+                await self._handle_turn_message(event)
+            elif type(event) is TurnEndEvent:
+                await self._handle_turn_end(event)
+            else:
+                logger.warning(
+                    "No handler found for Gemini event type: %s", type(event).__name__
                 )
-        else:
-            logger.warning(
-                "No handler found for Gemini event type: %s", type(event).__name__
+        except Exception as exc:
+            log_unexpected(
+                logger,
+                "Error in handler for Gemini event type %s",
+                type(event).__name__,
+                exc=exc,
+                level=logging.ERROR,
             )
 
     async def _handle_turn_start(self, event: TurnStartEvent) -> None:
@@ -276,7 +270,7 @@ class GeminiEventHandlerAdapter:
                         self._active_stream_handle = None
                         self._last_playback_turn_id = turn_id
                         self._last_playback_handle = None
-                        if _is_sync_output_port(self.audio_playback_manager):
+                        if is_sync_output_port(self.audio_playback_manager):
                             started = self.audio_playback_manager.begin(
                                 turn_id,
                                 self.response_audio_format,
@@ -303,13 +297,9 @@ class GeminiEventHandlerAdapter:
                         return
 
                     try:
-                        if (
-                            _is_sync_output_port(self.audio_playback_manager)
-                            and self._active_stream_handle is not None
-                        ):
-                            self.audio_playback_manager.enqueue(
-                                self._active_stream_handle, audio_data
-                            )
+                        if is_sync_output_port(self.audio_playback_manager):
+                            if self._active_stream_handle is not None:
+                                self.audio_playback_manager.enqueue(self._active_stream_handle, audio_data)
                         elif self._active_stream_handle is not None:
                             await self.audio_playback_manager.add_audio_chunk(
                                 audio_data, handle=self._active_stream_handle
@@ -348,11 +338,9 @@ class GeminiEventHandlerAdapter:
                 )
                 handle_to_end = self._active_stream_handle
                 self._turn_closed = True
-                if (
-                    _is_sync_output_port(self.audio_playback_manager)
-                    and handle_to_end is not None
-                ):
-                    self.audio_playback_manager.end_stream(handle_to_end)
+                if is_sync_output_port(self.audio_playback_manager):
+                    if handle_to_end is not None:
+                        self.audio_playback_manager.end_stream(handle_to_end)
                 elif handle_to_end is not None:
                     await self.audio_playback_manager.end_audio_stream(
                         stream_id_override=event.turn_id, handle=handle_to_end

@@ -116,9 +116,10 @@ class GeminiLiveWindowSession:
             if self._log_content:
                 raise
             raise AIConnectionError(f"Gemini Live create failed ({type(exc).__name__})") from None
-        self.session_id = interaction.id
-        if not self.session_id:
+        interaction_id = _field(interaction, "id")
+        if not isinstance(interaction_id, str) or not interaction_id:
             raise AIConnectionError("Gemini Live create returned no interaction ID")
+        self.session_id = interaction_id
         if signal.cancelled:
             return
 

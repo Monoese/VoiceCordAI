@@ -233,14 +233,17 @@ class VoiceCog(commands.Cog):
             )
             return
         prefix = Config.COMMAND_PREFIX
-        async with self._session_lock(ctx.guild.id):
-            if ctx.guild.id in self._sessions:
+        guild = ctx.guild
+        if guild is None:
+            return
+        async with self._session_lock(guild.id):
+            if guild.id in self._sessions:
                 await ctx.send(
                     f"I'm already in a session in this server. Use `{prefix}disconnect` to end it first."
                 )
                 return
 
-            session = self._get_or_create_session(ctx.guild)
+            session = self._get_or_create_session(guild)
             success = False
             try:
                 try:
@@ -249,7 +252,7 @@ class VoiceCog(commands.Cog):
                     log_unexpected(
                         logger,
                         "Caught unrecoverable state error in guild %s during connect",
-                        ctx.guild.id,
+                        guild.id,
                         exc=e,
                         level=logging.CRITICAL,
                     )
@@ -261,7 +264,7 @@ class VoiceCog(commands.Cog):
                     log_unexpected(
                         logger,
                         "Unexpected error during connect in guild %s",
-                        ctx.guild.id,
+                        guild.id,
                         exc=exc,
                         level=logging.ERROR,
                     )
@@ -272,9 +275,9 @@ class VoiceCog(commands.Cog):
                 # Any failure, a send error or cancellation rolls the session back.
                 if not success or session.is_closed is True:
                     logger.warning(
-                        "Connection process failed for guild %s. Cleaning up session.", ctx.guild.id
+                        "Connection process failed for guild %s. Cleaning up session.", guild.id
                     )
-                    await self._end_session(ctx.guild.id, session, "connect failed")
+                    await self._end_session(guild.id, session, "connect failed")
 
     # --- Voice state ---
 
@@ -292,12 +295,13 @@ class VoiceCog(commands.Cog):
         recording leaves. For the bot itself, only channel changes (moved,
         disconnected, connected) are forwarded; mute/deafen changes are ignored.
         """
-        if not member.guild:
+        bot_user = self.bot.user
+        if not member.guild or bot_user is None:
             return
 
         session = self._sessions.get(member.guild.id)
 
-        if member.id != self.bot.user.id:
+        if member.id != bot_user.id:
             if session:
                 await session.handle_member_voice_update(member, before, after)
                 self._update_empty_channel_timer(member.guild)
@@ -535,7 +539,7 @@ class VoiceCog(commands.Cog):
                 return
             await self._end_session(guild_id, session, "status message deleted")
         channel = self.bot.get_channel(channel_id)
-        if channel is not None:
+        if isinstance(channel, discord.abc.Messageable):
             try:
                 await channel.send(
                     "The session's status message was deleted, so the session has ended. "
@@ -650,7 +654,10 @@ class VoiceCog(commands.Cog):
             ctx: The command context.
             provider_name: The name of the AI provider to switch to.
         """
-        session = self._sessions.get(ctx.guild.id)
+        guild = ctx.guild
+        if guild is None:
+            return
+        session = self._sessions.get(guild.id)
         if not session or session.is_closed is True:
             await ctx.send(
                 "The bot is not currently in a session. "
@@ -664,24 +671,27 @@ class VoiceCog(commands.Cog):
             log_unexpected(
                 logger,
                 "Caught unrecoverable state error in guild %s during set provider",
-                ctx.guild.id,
+                guild.id,
                 exc=e,
                 level=logging.CRITICAL,
             )
             await ctx.send(
                 "An unexpected internal error occurred. The session will now terminate."
             )
-            async with self._session_lock(ctx.guild.id):
-                if self._sessions.get(ctx.guild.id) is session:
+            async with self._session_lock(guild.id):
+                if self._sessions.get(guild.id) is session:
                     await self._end_session(
-                        ctx.guild.id, session, "state error during set"
+                        guild.id, session, "state error during set"
                     )
 
     @commands.command(name="hangup")
     @commands.guild_only()
     async def hangup_command(self, ctx: commands.Context) -> None:
         """Ends the current Live conversation window while staying in voice standby."""
-        session = self._sessions.get(ctx.guild.id)
+        guild = ctx.guild
+        if guild is None:
+            return
+        session = self._sessions.get(guild.id)
         if not session or session.is_closed is True:
             await ctx.send(
                 "The bot is not currently in a session. "
@@ -703,14 +713,17 @@ class VoiceCog(commands.Cog):
         Args:
             ctx: The command context.
         """
-        async with self._session_lock(ctx.guild.id):
-            session = self._sessions.get(ctx.guild.id)
+        guild = ctx.guild
+        if guild is None:
+            return
+        async with self._session_lock(guild.id):
+            session = self._sessions.get(guild.id)
             if not session:
                 await ctx.send("The bot is not currently in a session in this server.")
                 return
             # Joins the session's single owned teardown; a cancelled command
             # still waits for it instead of orphaning resources.
-            error = await self._end_session(ctx.guild.id, session, "disconnect command")
+            error = await self._end_session(guild.id, session, "disconnect command")
         if isinstance(error, StateTransitionError):
             await ctx.send(
                 "An unexpected internal error occurred during cleanup. "
