@@ -10,10 +10,12 @@ bot to support concurrent voice sessions across multiple guilds.
 import asyncio
 import logging
 from collections import defaultdict
+from collections.abc import Mapping
 
 import discord
 from discord.ext import commands
 
+from src.ai_services.registry import ProviderSpec
 from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
 from src.exceptions import SessionError, StateTransitionError
@@ -42,7 +44,7 @@ class VoiceCog(commands.Cog):
     def __init__(
         self,
         bot: commands.Bot,
-        ai_service_factories: dict[str, tuple],
+        provider_specs: Mapping[str, ProviderSpec],
         voice_preflight_error: str | None = None,
     ):
         """
@@ -50,11 +52,11 @@ class VoiceCog(commands.Cog):
 
         Args:
             bot: The Discord bot instance.
-            ai_service_factories: A dictionary of factories for creating AI service managers.
+            provider_specs: Registered providers by name (see src.ai_services.registry).
             voice_preflight_error: The voice component that failed its startup check.
         """
         self.bot = bot
-        self.ai_service_factories = ai_service_factories
+        self.provider_specs = provider_specs
         self.voice_preflight_error = voice_preflight_error
         self._sessions: dict[int, GuildSession] = {}
         self._session_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -78,7 +80,7 @@ class VoiceCog(commands.Cog):
             session = GuildSession(
                 guild=guild,
                 bot=self.bot,
-                ai_service_factories=self.ai_service_factories,
+                provider_specs=self.provider_specs,
             )
             session.on_session_lost = (
                 lambda reason, gid=guild.id, s=session: self._request_end(gid, s, reason)
@@ -591,7 +593,7 @@ class VoiceCog(commands.Cog):
             usage = f"{prefix}{command} {signature}".strip()
             hint = ""
             if command == "set":
-                hint = f" Valid providers: {', '.join(self.ai_service_factories)}."
+                hint = f" Valid providers: {', '.join(self.provider_specs)}."
             await ctx.send(
                 f"Missing required argument `{error.param.name}`. Usage: `{usage}`.{hint}"
             )
@@ -720,6 +722,6 @@ async def setup(bot: commands.Bot) -> None:
         bot: The bot instance.
     """
     raise NotImplementedError(
-        "VoiceCog requires dependencies (ai_service_factories) and cannot be loaded as a standard extension. "
+        "VoiceCog requires dependencies (provider_specs) and cannot be loaded as a standard extension. "
         "Instantiate and add it manually in your main script."
     )

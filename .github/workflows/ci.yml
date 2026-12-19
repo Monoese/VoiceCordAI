@@ -74,7 +74,7 @@ jobs:
           model = Model(**_build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH)))
           prediction = model.predict(np.zeros(Config.WAKE_WORD_CHUNK_SIZE // 2, dtype=np.int16))
           assert Config.WAKE_WORD_MODEL_PATH.stem in prediction
-          print('Offline smoke check passed:', list(main.ai_service_factories.keys()), prediction)
+          print('Offline smoke check passed:', list(main.provider_specs), prediction)
           "
 
   docker:

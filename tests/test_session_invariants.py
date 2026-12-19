@@ -18,6 +18,7 @@ from src.config.config import Config
 from tests.support import probe
 from tests.support.live_harness import FakeProvider
 from tests.support.sessions import make_turn_session
+from tests.support.providers import spec
 
 
 def _reaction_with_users(emoji: str, user_ids: list[int]):
@@ -119,9 +120,8 @@ async def test_switch_rebuild_failure_fails_closed():
         assert 1 in consent.snapshot.grants
 
         candidate = FakeProvider(consent)
-        session.ai_coordinator.ai_service_factories["openai-live"] = (
-            lambda **_: candidate,
-            {},
+        session.ai_coordinator.provider_specs["openai-live"] = spec(
+            "openai-live", factory=lambda **_: candidate
         )
         session.voice_connection.start_listening = MagicMock(return_value=True)
         session.ui_manager.finish_disclosure_rebuild = AsyncMock(return_value=False)

@@ -358,3 +358,82 @@ def test_privacy_gate_detects_violations():
 
 def test_privacy_gate_allows_sanctioned_forms():
     assert _privacy_violations(_PRIVACY_GOOD_SOURCE) == []
+
+
+# --- Provider identity lives in the registry (ProviderSpec) -----------------------
+
+PROVIDER_LITERAL = re.compile(r"(?<![\w./-])(openai|gemini)(-live)?(?![\w.-])")
+PROVIDER_LITERAL_EXEMPT_DIRS = ("src/ai_services/", "src/config/")
+PROVIDER_LITERAL_ALLOWLIST = {
+    # THIRD_PARTY_LOGGERS names library loggers ("openai"), not provider identity.
+    "src/utils/logger.py",
+}
+
+
+def _docstring_nodes(tree: ast.AST) -> set[int]:
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+                found.add(id(body[0].value))
+    return found
+
+
+def _provider_literals(source: str) -> list[tuple[int, str]]:
+    tree = ast.parse(source)
+    docstrings = _docstring_nodes(tree)
+    return sorted(
+        (node.lineno, node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in docstrings
+        and PROVIDER_LITERAL.search(node.value)
+    )
+
+
+def _provider_literal_sources() -> list[Path]:
+    return sorted(
+        p
+        for p in (ROOT / "src").rglob("*.py")
+        if "__pycache__" not in p.parts
+        and not _rel(p).startswith(PROVIDER_LITERAL_EXEMPT_DIRS)
+    )
+
+
+def test_no_provider_name_literals_outside_ai_services_and_config():
+    offenders = [
+        f"{_rel(path)}:{line} {value!r}"
+        for path in _provider_literal_sources()
+        if _rel(path) not in PROVIDER_LITERAL_ALLOWLIST
+        for line, value in _provider_literals(path.read_text(encoding="utf-8"))
+    ]
+    assert not offenders, (
+        "Provider names belong to src/ai_services/registry.py; read ProviderSpec "
+        "fields (vendor_label, key_env, mode, ...) instead:\n" + "\n".join(offenders)
+    )
+
+
+def test_provider_literal_allowlist_entries_still_match():
+    stale = {
+        rel
+        for rel in PROVIDER_LITERAL_ALLOWLIST
+        if not _provider_literals((ROOT / rel).read_text(encoding="utf-8"))
+    }
+    assert not stale, f"Remove stale PROVIDER_LITERAL_ALLOWLIST entries: {sorted(stale)}"
+
+
+def test_provider_literal_ban_detects_branches():
+    source = '''
+"""Docstrings may mention openai and gemini-live."""
+def f(name):
+    if name.startswith("gemini"):
+        return "openai-live"
+    return ["gpt-realtime", "src/openai.py", "x openai y", "OpenAI", "gemini_api"]
+'''
+    assert [value for _, value in _provider_literals(source)] == [
+        "gemini",
+        "openai-live",
+        "x openai y",
+    ]

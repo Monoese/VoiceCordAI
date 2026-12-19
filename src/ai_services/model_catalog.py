@@ -2,13 +2,11 @@
 
 import asyncio
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 import httpx2 as httpx
 
-from src.ai_services.providers.gemini.config import GEMINI_REALTIME_MODEL_NAME
-from src.ai_services.providers.openai.config import OPENAI_REALTIME_MODEL_NAME
-from src.config.config import Config
+from src.ai_services.registry import PROVIDERS, ProviderSpec, catalog_groups
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -101,33 +99,24 @@ async def _check_provider(
 async def check_configured_models(
     *,
     timeout_s: float = 5.0,
-    openai_base_url: str | None = None,
-    gemini_base_url: str | None = None,
+    base_urls: Mapping[str, str] | None = None,
+    specs: Mapping[str, ProviderSpec] = PROVIDERS,
 ) -> None:
-    """Check each configured vendor independently, using credentials only in headers."""
-    checks = []
-    if Config.OPENAI_API_KEY:
-        checks.append(
+    """Check each configured vendor catalog once, using credentials only in headers.
+
+    `base_urls` overrides a catalog's base URL, keyed by its vendor label
+    (``"OpenAI"``, ``"Gemini"``).
+    """
+    overrides = base_urls or {}
+    await asyncio.gather(
+        *(
             _check_provider(
-                "OpenAI",
-                openai_base_url or "https://api.openai.com/v1",
-                {"Authorization": f"Bearer {Config.OPENAI_API_KEY}"},
-                (
-                    Config.LIVE_MODEL,
-                    OPENAI_REALTIME_MODEL_NAME,
-                    Config.LIVE_BACKEND_MODEL,
-                ),
+                endpoint.vendor_label,
+                overrides.get(endpoint.vendor_label) or endpoint.base_url,
+                endpoint.auth_headers(api_key),
+                models,
                 timeout_s,
             )
+            for endpoint, api_key, models in catalog_groups(specs)
         )
-    if Config.GEMINI_API_KEY:
-        checks.append(
-            _check_provider(
-                "Gemini",
-                gemini_base_url or "https://generativelanguage.googleapis.com/v1beta",
-                {"x-goog-api-key": Config.GEMINI_API_KEY},
-                (Config.GEMINI_LIVE_MODEL, GEMINI_REALTIME_MODEL_NAME),
-                timeout_s,
-            )
-        )
-    await asyncio.gather(*checks)
+    )

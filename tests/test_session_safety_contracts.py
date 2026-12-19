@@ -28,6 +28,7 @@ from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotStateEnum, RecordingMethod
 from src.config import config as config_module
 from src.exceptions import AIConnectionError, ConfigurationError
+from tests.support.providers import spec
 from tests.support.sessions import (
     PCM,
     drain_turns as drain,
@@ -294,7 +295,7 @@ async def test_stalled_switch_and_revoke_fence_during_create(operation):
         return True
 
     manager.connect = connect
-    session.ai_coordinator.ai_service_factories["gemini"] = (lambda **kw: manager, {})
+    session.ai_coordinator.provider_specs["gemini"] = spec("gemini", factory=lambda **kw: manager)
     token = await session.bot_state.grant_consent(1)
     session._active_grant_token = token
     await session.bot_state.start_recording(user_id=1, method=RecordingMethod.WakeWord)
@@ -352,7 +353,7 @@ async def test_queued_grant_does_not_resurrect_after_remove():
 async def test_switch_mid_upload_frozen_owner(result):
     old, new = provider(), provider()
     session = await live(old)
-    session.ai_coordinator.ai_service_factories["gemini"] = (lambda **kw: new, {})
+    session.ai_coordinator.provider_specs["gemini"] = spec("gemini", factory=lambda **kw: new)
     entered, resume = asyncio.Event(), asyncio.Event()
 
     async def delayed(*args, **kwargs):
@@ -407,7 +408,7 @@ async def test_offline_switch_and_same_provider_recovery(caplog):
     ctx = AsyncMock()
     new = provider()
     factory = MagicMock(return_value=new)
-    session.ai_coordinator.ai_service_factories["openai"] = (factory, {})
+    session.ai_coordinator.provider_specs["openai"] = spec("openai", factory=factory)
     await session.bot_state.enter_connection_error_state()
     session.voice_connection.is_connected.return_value = False
     await session.set_provider(ctx, "openai")
@@ -611,6 +612,7 @@ async def test_turn_short_turn_dropped_locally(provider_name, size, sent, caplog
     """X12 + UX polish: sub-100 ms turns never reach OpenAI or Gemini commits; 200 ms turns do."""
     manager = provider()
     session = await live(manager)
+    session.ai_coordinator.provider_specs[provider_name] = spec(provider_name)
     await session.bot_state.set_active_ai_provider_name(provider_name)
     session._audio_processor.convert = AsyncMock(return_value=bytes(size))
     await session.handle_pushtotalk_reaction(1, True)
@@ -1221,7 +1223,7 @@ async def test_disconnect_does_not_wait_behind_slow_set_provider_staging():
         return True
 
     new.connect = slow_connect
-    cog = VoiceCog(MagicMock(), {"gemini": (lambda **_: new, {})})
+    cog = VoiceCog(MagicMock(), {"gemini": spec("gemini", factory=lambda **_: new)})
     ctx = MagicMock()
     ctx.guild.id = 123
     ctx.guild.name = "G"

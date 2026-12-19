@@ -15,7 +15,7 @@ VoiceCordAI is a Python 3.13 (`>=3.13,<3.14`) Discord voice bot managed by `uv` 
 
 ## Repository Layout
 
-- `main.py` — Entry point, voice/Opus preflight, provider registration, background model advisory check, SIGTERM teardown.
+- `main.py` — Entry point, import-time `AI_SERVICE_PROVIDER` fail-fast (`registry.validate_selected_provider`), `provider_specs = PROVIDERS`, voice/Opus preflight, background model advisory check, SIGTERM teardown.
 - `src/config/config.py` — Centralized env-backed configuration (`Config`), validation, and startup warnings.
 - `src/exceptions.py` — Application exception hierarchy (e.g. `ConfigurationError`).
 - `src/bot/`
@@ -30,14 +30,14 @@ VoiceCordAI is a Python 3.13 (`>=3.13,<3.14`) Discord voice bot managed by `uv` 
   - `session/interaction_handler.py` — Raw-gateway reaction routing (consent, PTT) into `GuildSession`.
   - `session/ai_service_coordinator.py` — Active provider lifecycle, health, and `/set` candidate staging.
   - `session/voice_connection_manager.py` — Discord voice connection, `libopus` loading, DAVE patch wiring.
-- `src/ai_services/` — `interface.py` (`IRealtimeAIServiceManager` ABC), `events.py` (Live data models, capabilities, epoch-tagged events), `base_manager.py` / `base_connection.py` (Turn manager and connection bases), and `providers/<name>/` (each with its own `config.py`).
+- `src/ai_services/` — `registry.py` (`ProviderSpec` per provider plus `PROVIDERS`: labels, key/model env names, factory, settings builder, validation, `min_turn_ms`, catalog endpoint, retention copy; the single source of provider identity, and `src/config/` must never import it), `interface.py` (`IRealtimeAIServiceManager` ABC), `events.py` (Live data models, capabilities, epoch-tagged events), `base_manager.py` / `base_connection.py` (Turn manager and connection bases), `model_catalog.py` (best-effort startup catalog advisory, **on by default** via `CHECK_LATEST_MODELS=1`; one outbound `/models` call per catalog endpoint with a usable key; uses `httpx2`), and `providers/<name>/` (each with its own `config.py`).
 - `src/audio/` — Decoupled audio pipelines:
   - `contracts.py` — Zero-dependency shared audio contracts.
   - `dave_adapter.py` — Isolation seam over `discord-ext-voice-recv` + `davey` DAVE E2EE decryption.
   - `ingress.py`, `wakeword.py`, `owner_pump.py` — Non-blocking Live capture (RTP arrival guard -> 20 ms owner clock pump / per-user openWakeWord pool).
   - `output.py` — Persistent in-process `PcmOutputSource` & `OutputController` (zero-FFmpeg Live playback, exact sample-counted `played_ms`, barge-in duck/flush).
   - `sinks.py`, `playback.py`, `processing.py` — Legacy Turn-mode capture, FFmpeg playback, and resampling.
-- `src/utils/` — `logger.py` (logging setup and third-party logger levels), `safe_log.py` (`log_unexpected()`, the only sanctioned unexpected-exception logger for bot/provider code), `model_catalog.py` (best-effort startup catalog advisory, **on by default** via `CHECK_LATEST_MODELS=1`; one outbound `/models` call per configured vendor). There is no model downloader.
+- `src/utils/` — `logger.py` (logging setup and third-party logger levels), `safe_log.py` (`log_unexpected()`, the only sanctioned unexpected-exception logger for bot/provider code). There is no model downloader.
 - `tests/` — Deterministic offline unit, contract, fuzz, and loopback WebSocket integration tests (no live vendor calls). Shared helpers live in `tests/support/`.
 
 ## Non-Negotiable Invariants
@@ -54,7 +54,7 @@ VoiceCordAI is a Python 3.13 (`>=3.13,<3.14`) Discord voice bot managed by `uv` 
 1. Don't grow `GuildSession`; put new behaviour in a cohesive collaborator under `src/bot/session/`.
 2. `*_locked` means the caller holds `GuildSession._action_lock`. Never call one without it.
 3. No `getattr(obj, "method", None)` probes on types defined in `src/`; declare the method on the Protocol/ABC.
-4. Never branch on provider-name strings outside `src/ai_services/` and `src/config/`.
+4. Never branch on provider-name strings outside `src/ai_services/` and `src/config/`; read `ProviderSpec` fields via `AIServiceCoordinator.active_spec` / `provider_specs` (AST-gated in `tests/architecture/test_structure.py`).
 5. In `src/bot/**` and `src/ai_services/**`, log unexpected exceptions with `log_unexpected(..., exc=exc)` (type name + ref id), never exception text, `repr(exc)`, `logger.exception` or `exc_info=` (invariant 2; AST-gated).
 6. Read environment variables only in `src/config/` (enforced by Ruff `TID251`).
 7. Legacy Turn audio stack (`sinks.py`, `playback.py`, `processing.py`) is maintenance-only: bug fixes, no features.

@@ -2,7 +2,7 @@
 Main entry point for the Discord bot application.
 
 This module initializes all the necessary components for the bot to function:
-- Real-time AI service communication via a factory pattern
+- Real-time AI service communication via the ProviderSpec registry
 - Discord bot setup with appropriate intents and command prefix
 
 The bot is configured to use the VoiceCog, which manages all voice-related commands
@@ -15,35 +15,23 @@ import signal
 import discord
 from discord.ext import commands
 
-from src.ai_services.providers.gemini.config import GEMINI_SERVICE_CONFIG
-from src.ai_services.providers.gemini.manager import GeminiRealtimeManager
-from src.ai_services.providers.gemini_live import (
-    GeminiLiveProvider,
-    get_gemini_live_service_config,
-)
-from src.ai_services.providers.openai.config import OPENAI_SERVICE_CONFIG
-from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
-from src.ai_services.providers.openai_live import (
-    OpenAILiveProvider,
-    get_openai_live_service_config,
-)
+from src.ai_services import registry
+from src.ai_services.model_catalog import check_configured_models
+from src.ai_services.registry import PROVIDERS
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.voice_connection_manager import verify_opus_available
 from src.audio.dave_adapter import verify_dave_receive_environment
 from src.config.config import Config
 from src.utils.logger import configure_logging, get_logger
-from src.utils.model_catalog import check_configured_models
 
 logger = get_logger(__name__)
 
 # --- Set up AI Service Communication Layer ---
-# Instead of instances, we create a factory registry.
-ai_service_factories: dict[str, tuple] = {
-    "openai": (OpenAIRealtimeManager, OPENAI_SERVICE_CONFIG),
-    "openai-live": (OpenAILiveProvider, get_openai_live_service_config()),
-    "gemini": (GeminiRealtimeManager, GEMINI_SERVICE_CONFIG),
-    "gemini-live": (GeminiLiveProvider, get_gemini_live_service_config()),
-}
+# Fail fast (on `python main.py` and `import main`) on an unknown provider or
+# one whose required settings are missing.
+registry.validate_selected_provider(Config.AI_SERVICE_PROVIDER)
+# Provider specs build fresh settings from Config each time a manager is created.
+provider_specs = PROVIDERS
 
 
 # --- Configure Discord Bot ---
@@ -78,9 +66,9 @@ async def main() -> None:
     The function uses an async context manager to ensure proper cleanup when the bot stops.
     """
     configure_logging()
-    for warning in Config.startup_warnings():
+    for warning in registry.startup_warnings():
         logger.warning(warning)
-    logger.info("AI service factories registered for: %s", list(ai_service_factories))
+    logger.info("AI providers registered: %s", list(provider_specs))
     voice_preflight_error = None
     try:
         verify_dave_receive_environment()
@@ -115,7 +103,7 @@ async def main() -> None:
             await bot.add_cog(
                 VoiceCog(
                     bot=bot,
-                    ai_service_factories=ai_service_factories,
+                    provider_specs=provider_specs,
                     voice_preflight_error=voice_preflight_error,
                 )
             )

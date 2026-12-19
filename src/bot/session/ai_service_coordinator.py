@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 
 from discord.ext import commands
 
@@ -21,6 +21,7 @@ from src.ai_services.interface import (
     TurnSendResult,
     is_live_provider,
 )
+from src.ai_services.registry import ProviderSpec, usable_provider_names
 from src.audio.contracts import OutputPort
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
@@ -41,12 +42,12 @@ class AIServiceCoordinator:
         self,
         bot_state: BotState,
         audio_playback_manager: OutputPort,
-        ai_service_factories: dict[str, tuple],
+        provider_specs: Mapping[str, ProviderSpec],
         guild_id: int,
     ):
         self.bot_state = bot_state
         self.audio_playback_manager = audio_playback_manager
-        self.ai_service_factories = ai_service_factories
+        self.provider_specs = provider_specs
         self.guild_id = guild_id
         self.on_turn_error: Callable[[str], None] | None = None
         self.active_ai_service_manager: (
@@ -120,6 +121,11 @@ class AIServiceCoordinator:
                     exc=exc,
                     level=logging.ERROR,
                 )
+
+    @property
+    def active_spec(self) -> ProviderSpec | None:
+        """The spec of the provider named in `BotState`, if it is registered."""
+        return self.provider_specs.get(self.bot_state.active_ai_provider_name)
 
     @property
     def is_live_mode(self) -> bool:
@@ -316,19 +322,21 @@ class AIServiceCoordinator:
         exc: ConfigurationError | AIAuthenticationError | AIModelError,
         initial: bool,
     ) -> str:
-        key_env = Config.provider_key_env(provider_name)
-        _, service_config = self.ai_service_factories[provider_name]
-        if isinstance(exc, AIAuthenticationError) or (
-            isinstance(exc, ConfigurationError) and not (service_config.get("api_key") or "").strip()
+        spec = self.provider_specs.get(provider_name)
+        if spec is not None and (
+            isinstance(exc, AIAuthenticationError)
+            or (isinstance(exc, ConfigurationError) and not spec.is_usable())
         ):
-            problem = f"Check `{key_env}` in `.env` for `{provider_name}`."
-        elif isinstance(exc, AIModelError):
-            model_env = f"{provider_name.upper()}_REALTIME_MODEL_NAME"
-            problem = f"Check `{model_env}` in `.env` for `{provider_name}`."
+            problem = f"Check `{spec.key_env}` in `.env` for `{provider_name}`."
+        elif spec is not None and isinstance(exc, AIModelError):
+            problem = f"Check `{spec.model_env}` in `.env` for `{provider_name}`."
         else:
             problem = exc.message
 
-        alternative = next((p for p in Config.usable_providers() if p != provider_name), None)
+        alternative = next(
+            (p for p in usable_provider_names(self.provider_specs) if p != provider_name),
+            None,
+        )
         if alternative:
             if initial:
                 problem += f" Or set `AI_SERVICE_PROVIDER={alternative}` in `.env` and restart."
@@ -371,10 +379,8 @@ class AIServiceCoordinator:
     ) -> bool:
         """Creates and sets the AI service manager instance."""
         try:
-            manager_class, service_config = self.ai_service_factories[provider_name]
-            manager_instance = manager_class(
-                audio_playback_manager=self.audio_playback_manager,
-                service_config=service_config,
+            manager_instance = self.provider_specs[provider_name].create(
+                self.audio_playback_manager
             )
             self.active_ai_service_manager = manager_instance
             await self.bot_state.set_active_ai_provider_name(provider_name)
@@ -410,10 +416,8 @@ class AIServiceCoordinator:
             return None
 
         try:
-            factory, config = self.ai_service_factories[provider_name]
-            candidate = factory(
-                audio_playback_manager=self.audio_playback_manager,
-                service_config=config,
+            candidate = self.provider_specs[provider_name].create(
+                self.audio_playback_manager
             )
         except Exception as exc:
             await self._report_failure(ctx, "configuration", provider_name=provider_name, exc=exc)

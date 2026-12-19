@@ -30,6 +30,7 @@ from src.config.config import Config
 from src.exceptions import StateTransitionError
 from tests.support import probe
 from tests.support.live_harness import FakeClock, FakeProvider, chunk
+from tests.support.providers import spec, specs
 from tests.support.sessions import PCM, fake_turn_provider
 
 SEEDS = int(os.environ.get("VCAI_FUZZ_SEEDS", "8"))
@@ -139,12 +140,12 @@ async def _run_fuzz_seed(
         live_providers.append(p)
         return p
 
-    factories: dict[str, tuple] = {
-        "openai": (lambda **_: _make_gated_turn_provider("openai"), {}),
-        "gemini": (lambda **_: _make_gated_turn_provider("gemini"), {}),
-    }
+    factories = specs(
+        spec("openai", factory=lambda **_: _make_gated_turn_provider("openai")),
+        spec("gemini", factory=lambda **_: _make_gated_turn_provider("gemini")),
+    )
     if mode == "live":
-        factories["openai-live"] = (lambda **_: _make_live_provider(), {})
+        factories["openai-live"] = spec("openai-live", factory=lambda **_: _make_live_provider())
 
     session = GuildSession(guild, bot, factories)
     consent = probe.consent(session)

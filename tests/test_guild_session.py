@@ -23,6 +23,7 @@ from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState
 from src.config.config import Config
 from src.bot.state import BotStateEnum, RecordingMethod
+from tests.support.providers import spec, specs
 
 
 class TestGuildSessionRecordingLimits:
@@ -42,7 +43,7 @@ class TestGuildSessionRecordingLimits:
             InteractionHandler=MagicMock(),
             UnifiedAudioProcessor=MagicMock(),
         ):
-            session = GuildSession(guild, bot, {"openai": ("Manager", {})})
+            session = GuildSession(guild, bot, specs(spec("openai", factory=MagicMock())))
         session.voice_connection = AsyncMock(spec=VoiceConnectionManager)
         session.ai_coordinator = AsyncMock(spec=AIServiceCoordinator)
         session._audio_sink = MagicMock()
@@ -117,14 +118,15 @@ class TestGuildSessionRecordingLimits:
 
 @pytest_asyncio.fixture
 async def live_session(monkeypatch):
-    # These tests use tiny marker payloads; the 100 ms guard has its own tests.
-    monkeypatch.setattr(Config, "MIN_OPENAI_TURN_DURATION_MS", 0, raising=False)
     guild = SimpleNamespace(id=55, voice_client=None)
     session = GuildSession(guild, MagicMock(), {})
     session.voice_connection = MagicMock(spec=VoiceConnectionManager)
     session.voice_connection.current_channel.return_value = SimpleNamespace(id=7, voice_states={1: None, 2: None})
     session.audio_playback_manager = MagicMock(spec=AudioPlaybackManager)
     session.ai_coordinator = MagicMock(spec=AIServiceCoordinator)
+    # No active spec, so no minimum turn length: these tests use tiny marker
+    # payloads; the 100 ms guard has its own tests.
+    session.ai_coordinator.active_spec = None
     session.ai_coordinator.active_ai_service_manager = MagicMock()
     session.ai_coordinator.get_processing_audio_format.return_value = (24000, 1)
     session._audio_processor.convert = AsyncMock(side_effect=lambda **kw: kw["audio_data"])
