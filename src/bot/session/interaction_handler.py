@@ -11,6 +11,7 @@ from collections.abc import Iterable
 import discord
 from discord.ext import commands
 
+from src.bot.session.context import may_interact
 from src.config.config import Config
 from src.utils.logger import get_logger
 
@@ -83,10 +84,24 @@ class InteractionHandler:
         if self._is_bot(payload.user_id):
             return
         kind = reaction_kind(payload.emoji)
+        if kind is None:
+            return
+        member = getattr(payload, "member", None) if added else None
+        # Removals are never gated: revoking consent or PTT must always work.
+        if added and not may_interact(
+            self.guild_session.guild, payload.user_id, member
+        ):
+            logger.debug(
+                "Ignoring %s reaction from a user outside the access policy in guild %s.",
+                kind,
+                self.guild_id,
+            )
+            return
         if kind == "consent":
-            await self.guild_session.handle_consent_reaction(payload.user_id, added)
-        elif kind == "ptt":
-            member = getattr(payload, "member", None) if added else None
+            await self.guild_session.handle_consent_reaction(
+                payload.user_id, added, member=member
+            )
+        else:
             await self.guild_session.handle_pushtotalk_reaction(
                 payload.user_id, added, member=member
             )

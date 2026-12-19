@@ -48,6 +48,9 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError) 
     if isinstance(error, commands.CommandNotFound):
         logger.debug("Ignoring unknown command: %s", getattr(ctx, "invoked_with", "?"))
         return
+    if isinstance(error, commands.CheckFailure):
+        logger.debug("Ignoring command that failed its checks: %s", ctx.command)
+        return
     cmd, cog = ctx.command, ctx.cog
     if (cmd and cmd.has_error_handler()) or (cog and cog.has_error_handler()):
         return
@@ -68,6 +71,11 @@ async def main() -> None:
     for warning in registry.startup_warnings():
         logger.warning(warning)
     logger.info("AI providers registered: %s", list(provider_specs))
+    if Config.ALLOWED_ROLE_IDS and not intents.members:
+        logger.info(
+            "ALLOWED_ROLE_IDS is set without the Server Members intent: a role removed "
+            "mid-session blocks new grants, but existing ones last until removed or the session ends."
+        )
     voice_preflight_error = None
     try:
         verify_dave_receive_environment()

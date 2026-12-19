@@ -93,6 +93,27 @@ def parse_positive_int_env(
     return value
 
 
+def parse_id_set_env(name: str) -> frozenset[int]:
+    """Parse comma-separated positive Discord IDs. Unset or blank means empty.
+
+    Whitespace around each ID is ignored. Empty items (``"1,,2"`` or a trailing
+    comma) are rejected so a typo cannot silently drop an ID from an allow-list.
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return frozenset()
+    ids: set[int] = set()
+    for item in raw.split(","):
+        token = item.strip()
+        if not (token.isascii() and token.isdigit()) or int(token) <= 0:
+            raise ConfigurationError(
+                f"{name} must be a comma-separated list of positive integer "
+                f"Discord IDs; invalid entry {token!r}."
+            )
+        ids.add(int(token))
+    return frozenset(ids)
+
+
 # Backward-compatible private alias.
 _parse_positive_float_env = parse_positive_float_env
 
@@ -156,6 +177,12 @@ class Config:
     # --- UI/UX Settings ---
     REACTION_GRANT_CONSENT: str = os.getenv("REACTION_GRANT_CONSENT", "👂")
     REACTION_TRIGGER_PTT: str = os.getenv("REACTION_TRIGGER_PTT", "🎙️")
+
+    # --- Access Control ---
+    # Comma-separated Discord role and user IDs allowed to run commands and to
+    # interact by voice. Both empty (the default) leaves the bot open to everyone.
+    ALLOWED_ROLE_IDS: frozenset[int] = parse_id_set_env("ALLOWED_ROLE_IDS")
+    ALLOWED_USER_IDS: frozenset[int] = parse_id_set_env("ALLOWED_USER_IDS")
 
     # --- Audio Cue Paths ---
     AUDIO_CUE_START_RECORDING: Path = BASE_DIR / "assets/audio_cues/start_recording.mp3"
