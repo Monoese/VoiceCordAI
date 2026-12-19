@@ -20,7 +20,12 @@ from src.audio.processing import (
     UnifiedAudioProcessor,
 )
 from src.audio.sinks import ManualControlSink
-from src.bot.session.context import DetectorBudget, SessionDeps, SessionFlags, in_voice_channel
+from src.bot.session.context import (
+    DetectorBudget,
+    SessionDeps,
+    SessionFlags,
+    in_voice_channel,
+)
 from src.bot.session.notices import SAFE_CODE, member_display_name
 from src.bot.state import BotStateEnum, RecordingMethod
 from src.config.config import Config
@@ -62,7 +67,9 @@ class TurnSubmission:
 class TurnController:
     """Own the legacy reader, active recording and in-flight turns."""
 
-    def __init__(self, deps: SessionDeps, flags: SessionFlags, budget: DetectorBudget) -> None:
+    def __init__(
+        self, deps: SessionDeps, flags: SessionFlags, budget: DetectorBudget
+    ) -> None:
         self._deps = deps
         self._flags = flags
         self.budget = budget
@@ -95,7 +102,9 @@ class TurnController:
         )
         self.audio_sink = sink
         try:
-            listening = self._deps.voice.start_listening(sink, self._deps.on_reader_stopped)
+            listening = self._deps.voice.start_listening(
+                sink, self._deps.on_reader_stopped
+            )
         except Exception as exc:
             logger.error(
                 "Voice reader raised on start in guild %s (%s).",
@@ -178,7 +187,10 @@ class TurnController:
         loaded = False
         try:
             async with self._detector_loads:
-                if self.audio_sink is sink and self._deps.bot_state.is_consent_token_valid(user_id, token):
+                if (
+                    self.audio_sink is sink
+                    and self._deps.bot_state.is_consent_token_valid(user_id, token)
+                ):
                     await asyncio.to_thread(sink.add_user, user_id, token)
                     loaded = sink.has_user(user_id)
         except Exception as exc:
@@ -206,7 +218,9 @@ class TurnController:
             # Revoked, left or torn down while loading: never keep it resident.
             await self.evict_detector(user_id, sink)
 
-    async def evict_detector(self, user_id: int, sink: ManualControlSink | None = None) -> None:
+    async def evict_detector(
+        self, user_id: int, sink: ManualControlSink | None = None
+    ) -> None:
         sink = sink or self.audio_sink
         try:
             if sink is not None:
@@ -224,9 +238,14 @@ class TurnController:
             if self._flags.closed:
                 return
             if added:
-                if self._flags.switching_provider or self._deps.coordinator.is_live_mode is True:
+                if (
+                    self._flags.switching_provider
+                    or self._deps.coordinator.is_live_mode is True
+                ):
                     return
-                await self._start_recording_locked(user_id, member, RecordingMethod.PushToTalk)
+                await self._start_recording_locked(
+                    user_id, member, RecordingMethod.PushToTalk
+                )
             elif (
                 self._deps.bot_state.current_state == BotStateEnum.RECORDING
                 and self._deps.bot_state.recording_method == RecordingMethod.PushToTalk
@@ -242,13 +261,21 @@ class TurnController:
         self, user: discord.Member | discord.User, grant_token: int | None = None
     ) -> None:
         """Sink callback. Starts a wake-word recording only under the live grant."""
-        logger.info("Wake word event for user %s in guild %s", user.id, self._deps.guild.id)
+        logger.info(
+            "Wake word event for user %s in guild %s", user.id, self._deps.guild.id
+        )
         async with self._deps.lock:
-            if self._flags.closed or not self._deps.bot_state.is_consent_token_valid(user.id, grant_token):
+            if self._flags.closed or not self._deps.bot_state.is_consent_token_valid(
+                user.id, grant_token
+            ):
                 return
-            await self._start_recording_locked(user.id, user, RecordingMethod.WakeWord, grant_token)
+            await self._start_recording_locked(
+                user.id, user, RecordingMethod.WakeWord, grant_token
+            )
 
-    async def on_vad_speech_end(self, session_id: int, speech_detected: bool = True) -> None:
+    async def on_vad_speech_end(
+        self, session_id: int, speech_detected: bool = True
+    ) -> None:
         """Sink callback: VAD ended `session_id`. Drains only that exact session.
 
         A wake-word recording in which VAD never heard speech is discarded.
@@ -276,7 +303,9 @@ class TurnController:
         control task ordered ahead of the next turn's first write on the same socket.
         """
         coordinator = self._deps.coordinator
-        self._deps.tasks.track_control(coordinator.cancel_for_manager(coordinator.active_ai_service_manager))
+        self._deps.tasks.track_control(
+            coordinator.cancel_for_manager(coordinator.active_ai_service_manager)
+        )
         self._deps.voice.stop_playback()
 
     async def _start_recording_locked(
@@ -300,7 +329,9 @@ class TurnController:
             or not in_voice_channel(self._deps.voice, user_id, member)
             or (
                 method == RecordingMethod.WakeWord
-                and not self._deps.bot_state.is_consent_token_valid(user_id, grant_token)
+                and not self._deps.bot_state.is_consent_token_valid(
+                    user_id, grant_token
+                )
             )
         ):
             return
@@ -321,7 +352,9 @@ class TurnController:
             await self._deps.voice.audio_playback_manager.play_cue("start_recording")
 
     async def abort_wake_recording_locked(self, user_id: int) -> None:
-        assert self._deps.lock.locked(), "abort_wake_recording_locked requires _action_lock"
+        assert self._deps.lock.locked(), (
+            "abort_wake_recording_locked requires _action_lock"
+        )
         if (
             self._deps.bot_state.current_state == BotStateEnum.RECORDING
             and self._deps.bot_state.recording_method == RecordingMethod.WakeWord
@@ -364,9 +397,14 @@ class TurnController:
         Every way a recording can end (PTT release, VAD, time limit, speaker leaving,
         consent revoke, AI/voice loss, channel move, cleanup) goes through here.
         """
-        assert self._deps.lock.locked(), "_finish_recording_locked requires _action_lock"
+        assert self._deps.lock.locked(), (
+            "_finish_recording_locked requires _action_lock"
+        )
         state = self._deps.bot_state
-        if state.current_state != BotStateEnum.RECORDING or state.current_session_id != expected_session_id:
+        if (
+            state.current_state != BotStateEnum.RECORDING
+            or state.current_session_id != expected_session_id
+        ):
             return
         self._cancel_recording_timer()
         if state.recording_method == RecordingMethod.WakeWord:
@@ -376,7 +414,9 @@ class TurnController:
                 and isinstance(uid, int)
                 and state.is_consent_token_valid(uid, self.active_grant_token)
             )
-        send_audio = send_audio and not self._flags.closed and not self._flags.control_lost
+        send_audio = (
+            send_audio and not self._flags.closed and not self._flags.control_lost
+        )
         submission = self.freeze_submission() if send_audio else None
         if self.audio_sink:
             if send_audio:
@@ -386,7 +426,9 @@ class TurnController:
                 if audio:
                     self.handle_finished_recording(audio, submission)
                 elif method == RecordingMethod.PushToTalk:
-                    self._deps.notices.throttled_notice(("empty_ptt", uid), _EMPTY_PTT_TEXT, 30.0)
+                    self._deps.notices.throttled_notice(
+                        ("empty_ptt", uid), _EMPTY_PTT_TEXT, 30.0
+                    )
             else:
                 self.audio_sink.abort_recording(expected_session_id)
         self.active_grant_token = None
@@ -396,9 +438,13 @@ class TurnController:
             await state.set_state(target_state)
 
     async def discard_recording_locked(self, target_state: BotStateEnum) -> None:
-        assert self._deps.lock.locked(), "discard_recording_locked requires _action_lock"
+        assert self._deps.lock.locked(), (
+            "discard_recording_locked requires _action_lock"
+        )
         await self._finish_recording_locked(
-            self._deps.bot_state.current_session_id, send_audio=False, target_state=target_state
+            self._deps.bot_state.current_session_id,
+            send_audio=False,
+            target_state=target_state,
         )
 
     def _start_recording_timer(self) -> None:
@@ -438,7 +484,9 @@ class TurnController:
                     f"Remove and re-add {Config.REACTION_TRIGGER_PTT} to record again."
                 )
             else:
-                self._deps.notices.spawn_notice(f"Recording hit the {limit_s}s limit and was sent.")
+                self._deps.notices.spawn_notice(
+                    f"Recording hit the {limit_s}s limit and was sent."
+                )
 
     def _turn_aborted(self, submission: TurnSubmission) -> bool:
         """True once `submission` must not (or no longer) reach the provider."""
@@ -449,14 +497,17 @@ class TurnController:
             or submission.session_id != self._deps.bot_state.current_session_id
             or submission.provider_epoch != self._flags.provider_epoch
             or submission.voice_epoch != self._flags.voice_epoch
-            or submission.channel_id != getattr(self._deps.voice.current_channel(), "id", None)
+            or submission.channel_id
+            != getattr(self._deps.voice.current_channel(), "id", None)
         ):
             return True
         if self._deps.coordinator.active_ai_service_manager is not submission.manager:
             return True
         return submission.method == RecordingMethod.WakeWord and (
             not isinstance(submission.user_id, int)
-            or not self._deps.bot_state.is_consent_token_valid(submission.user_id, submission.grant_token)
+            or not self._deps.bot_state.is_consent_token_valid(
+                submission.user_id, submission.grant_token
+            )
         )
 
     def abort_turns(
@@ -529,9 +580,15 @@ class TurnController:
                 self.turn_phase_task = None
 
     def on_turn_error(self, code: str) -> None:
-        if self._flags.closed or self._flags.control_lost or self._deps.coordinator.is_live_mode:
+        if (
+            self._flags.closed
+            or self._flags.control_lost
+            or self._deps.coordinator.is_live_mode
+        ):
             return
-        safe_code = code if isinstance(code, str) and SAFE_CODE.fullmatch(code) else "error"
+        safe_code = (
+            code if isinstance(code, str) and SAFE_CODE.fullmatch(code) else "error"
+        )
         self.clear_turn_phase()
         if safe_code == "insufficient_quota":
             spec = self._deps.coordinator.active_spec
@@ -546,7 +603,9 @@ class TurnController:
             15.0,
         )
 
-    def handle_finished_recording(self, audio_data: bytes, submission: TurnSubmission | None = None) -> None:
+    def handle_finished_recording(
+        self, audio_data: bytes, submission: TurnSubmission | None = None
+    ) -> None:
         """
         Creates a background task to process finished recording audio.
 
@@ -559,7 +618,9 @@ class TurnController:
             submission = self.freeze_submission()
         self._set_turn_phase(submission.session_id, "sending")
         logger.info("Creating audio processing task for %s bytes.", len(audio_data))
-        task = self._deps.tasks.spawn(self.process_manual_audio_task(audio_data, submission))
+        task = self._deps.tasks.spawn(
+            self.process_manual_audio_task(audio_data, submission)
+        )
         session_id = submission.session_id
         self.tasks[session_id] = (submission, task)
 
@@ -601,13 +662,16 @@ class TurnController:
                 )
                 if (
                     self._turn_aborted(sub)
-                    or self._deps.coordinator.get_processing_audio_format() != sub.processing_format
+                    or self._deps.coordinator.get_processing_audio_format()
+                    != sub.processing_format
                 ):
                     return
                 if self._too_short_for_provider(sub, processed_audio):
                     logger.info("Turn %s too short; dropped locally.", sub.session_id)
                     self.clear_turn_phase(sub.session_id)
-                    await self._deps.notices.send_notice("That was too short to send. Please try again.")
+                    await self._deps.notices.send_notice(
+                        "That was too short to send. Please try again."
+                    )
                     return
                 self.uploading.add(sub.session_id)
                 result = await self._deps.coordinator.send_audio_turn(
@@ -620,7 +684,9 @@ class TurnController:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("Turn %s failed (%s)", sub.session_id, type(exc).__name__)
+                logger.warning(
+                    "Turn %s failed (%s)", sub.session_id, type(exc).__name__
+                )
 
             async with self._deps.lock:
                 if self._turn_aborted(sub):
@@ -631,15 +697,22 @@ class TurnController:
                 if result is TurnSendResult.SENT:
                     self.last_sent_turn = sub
                     self._set_turn_phase(sub.session_id, "thinking")
-                    if self.turn_phase_task is not None and not self.turn_phase_task.done():
+                    if (
+                        self.turn_phase_task is not None
+                        and not self.turn_phase_task.done()
+                    ):
                         self.turn_phase_task.cancel()
-                    self.turn_phase_task = asyncio.create_task(self._watch_first_audio(sub.session_id))
+                    self.turn_phase_task = asyncio.create_task(
+                        self._watch_first_audio(sub.session_id)
+                    )
                     phase_handed_off = True
                 else:
                     self.clear_turn_phase(sub.session_id)
                 await self._deps.reconcile_under_lock()
             if result is TurnSendResult.FAILED:
-                await self._deps.notices.send_notice("I couldn't process that recording. Please try again.")
+                await self._deps.notices.send_notice(
+                    "I couldn't process that recording. Please try again."
+                )
         finally:
             if not phase_handed_off:
                 self.clear_turn_phase(sub.session_id)
@@ -650,14 +723,18 @@ class TurnController:
         if sub.min_turn_ms is None or sub.processing_format is None:
             return False
         sample_rate, channels = sub.processing_format
-        return len(audio) < sample_rate * channels * Config.SAMPLE_WIDTH * sub.min_turn_ms // 1000
+        return (
+            len(audio)
+            < sample_rate * channels * Config.SAMPLE_WIDTH * sub.min_turn_ms // 1000
+        )
 
     def revoke_sync(self, user_id: int | None, *, all_turns: bool) -> None:
         """Abort matching uploads and suppress replies before the next await."""
 
         def matches(sub: TurnSubmission) -> bool:
             return all_turns or (
-                sub.method == RecordingMethod.WakeWord and (user_id is None or sub.user_id == user_id)
+                sub.method == RecordingMethod.WakeWord
+                and (user_id is None or sub.user_id == user_id)
             )
 
         self.abort_turns(matches)

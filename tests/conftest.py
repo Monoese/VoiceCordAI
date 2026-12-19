@@ -2,7 +2,9 @@
 
 import os
 
-os.environ.setdefault("PYTHON_DOTENV_DISABLED", "1")  # must run before src.config is imported
+os.environ.setdefault(
+    "PYTHON_DOTENV_DISABLED", "1"
+)  # must run before src.config is imported
 os.environ.setdefault("DISCORD_TOKEN", "test")
 
 import pytest  # noqa: E402

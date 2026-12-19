@@ -69,7 +69,10 @@ class AIServiceCoordinator:
                 await on_disconnect(manager)
 
         def forward(code: str) -> None:
-            if self.active_ai_service_manager is manager and self.on_turn_error is not None:
+            if (
+                self.active_ai_service_manager is manager
+                and self.on_turn_error is not None
+            ):
                 self.on_turn_error(code)
 
         manager.set_turn_error_listener(forward)
@@ -177,7 +180,9 @@ class AIServiceCoordinator:
             )
             return TurnSendResult.ABORTED
         if not active or isinstance(active, LiveProviderBase):
-            logger.error("Cannot send audio for guild %s: Not connected.", self.guild_id)
+            logger.error(
+                "Cannot send audio for guild %s: Not connected.", self.guild_id
+            )
             return TurnSendResult.FAILED
         if not active.is_connected():
             if should_abort is not None and should_abort():
@@ -198,7 +203,10 @@ class AIServiceCoordinator:
             and active.processing_audio_format != expected_format
         ):
             logger.warning(
-                "Aborting audio turn for guild %s: provider audio format changed from %s to %s.", self.guild_id, expected_format, active.processing_audio_format
+                "Aborting audio turn for guild %s: provider audio format changed from %s to %s.",
+                self.guild_id,
+                expected_format,
+                active.processing_audio_format,
             )
             return TurnSendResult.FAILED
 
@@ -229,7 +237,8 @@ class AIServiceCoordinator:
             )
         else:
             logger.info(
-                "Successfully sent audio and requested response from AI service for guild %s.", self.guild_id
+                "Successfully sent audio and requested response from AI service for guild %s.",
+                self.guild_id,
             )
         return result
 
@@ -240,7 +249,9 @@ class AIServiceCoordinator:
         if manager is not None:
             provider_name = self.bot_state.active_ai_provider_name
             logger.info(
-                "Shutting down AI provider '%s' for guild %s", provider_name, self.guild_id
+                "Shutting down AI provider '%s' for guild %s",
+                provider_name,
+                self.guild_id,
             )
             await self.dispose_manager(manager, provider_label=provider_name)
 
@@ -266,7 +277,11 @@ class AIServiceCoordinator:
                     return True
                 except Exception as exc:
                     await self._report_failure(
-                        ctx, "configuration", provider_name=provider_name, exc=exc, initial=True
+                        ctx,
+                        "configuration",
+                        provider_name=provider_name,
+                        exc=exc,
+                        initial=True,
                     )
                     await self.dispose_manager(
                         manager, provider_label=self.bot_state.active_ai_provider_name
@@ -285,7 +300,11 @@ class AIServiceCoordinator:
             except Exception as exc:
                 failure = exc
             await self._report_failure(
-                ctx, "connection", provider_name=provider_name, exc=failure, initial=True
+                ctx,
+                "connection",
+                provider_name=provider_name,
+                exc=failure,
+                initial=True,
             )
             await self.dispose_manager(manager, provider_label=provider_name)
             self.active_ai_service_manager = None
@@ -293,7 +312,9 @@ class AIServiceCoordinator:
         return True
 
     async def promote_candidate_provider(
-        self, provider_name: str, candidate: IRealtimeAIServiceManager | LiveProviderBase
+        self,
+        provider_name: str,
+        candidate: IRealtimeAIServiceManager | LiveProviderBase,
     ) -> IRealtimeAIServiceManager | LiveProviderBase | None:
         """Publish a ready candidate without doing network I/O under the session lock."""
         old = self.active_ai_service_manager
@@ -321,7 +342,11 @@ class AIServiceCoordinator:
             problem = exc.message
 
         alternative = next(
-            (p for p in usable_provider_names(self.provider_specs) if p != provider_name),
+            (
+                p
+                for p in usable_provider_names(self.provider_specs)
+                if p != provider_name
+            ),
             None,
         )
         if alternative:
@@ -344,7 +369,12 @@ class AIServiceCoordinator:
         if isinstance(exc, _SAFE_CONFIG_ERRORS):
             logger.error(
                 "AI %s failed guild=%s provider=%s ref=%s: %s: %s",
-                category, self.guild_id, provider_name, reference, type(exc).__name__, exc.message,
+                category,
+                self.guild_id,
+                provider_name,
+                reference,
+                type(exc).__name__,
+                exc.message,
             )
             problem = self._config_error_text(provider_name, exc, initial)
             await ctx.send(f"{problem} (ref `{reference}`)")
@@ -352,11 +382,16 @@ class AIServiceCoordinator:
         # Provider exceptions may contain credentials or user content.
         logger.error(
             "AI %s failed guild=%s provider=%s ref=%s error_type=%s",
-            category, self.guild_id, provider_name, reference,
+            category,
+            self.guild_id,
+            provider_name,
+            reference,
             type(exc).__name__ if exc is not None else "none",
         )
         if category == "connection":
-            problem = f"Couldn't connect to `{provider_name}`. Check the network and API key."
+            problem = (
+                f"Couldn't connect to `{provider_name}`. Check the network and API key."
+            )
         else:
             problem = f"AI {category} failed for `{provider_name}`."
         await ctx.send(f"{problem} Reference {reference}.")
@@ -372,7 +407,9 @@ class AIServiceCoordinator:
             self.active_ai_service_manager = manager_instance
             await self.bot_state.set_active_ai_provider_name(provider_name)
             logger.info(
-                "Successfully created AI manager for '%s' in guild %s.", provider_name, self.guild_id
+                "Successfully created AI manager for '%s' in guild %s.",
+                provider_name,
+                self.guild_id,
             )
             return True
         except Exception as exc:
@@ -407,7 +444,9 @@ class AIServiceCoordinator:
                 self.audio_playback_manager
             )
         except Exception as exc:
-            await self._report_failure(ctx, "configuration", provider_name=provider_name, exc=exc)
+            await self._report_failure(
+                ctx, "configuration", provider_name=provider_name, exc=exc
+            )
             return None
 
         if is_live_provider(candidate):
@@ -416,7 +455,9 @@ class AIServiceCoordinator:
                 return candidate
             except Exception as exc:
                 await self.dispose_manager(candidate, provider_name)
-                await self._report_failure(ctx, "configuration", provider_name=provider_name, exc=exc)
+                await self._report_failure(
+                    ctx, "configuration", provider_name=provider_name, exc=exc
+                )
                 return None
 
         guarded_connect, guarded_disconnect = self._guard_callbacks(
@@ -434,5 +475,7 @@ class AIServiceCoordinator:
         except Exception as exc:
             failure = exc
         await self.dispose_manager(candidate, provider_name)
-        await self._report_failure(ctx, "connection", provider_name=provider_name, exc=failure)
+        await self._report_failure(
+            ctx, "connection", provider_name=provider_name, exc=failure
+        )
         return None

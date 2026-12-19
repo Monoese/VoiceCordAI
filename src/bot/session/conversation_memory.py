@@ -157,7 +157,10 @@ class LiveContinuityEntry:
                 None
                 if segment is None
                 else _OpenSegment(
-                    segment.role, list(segment.parts), segment.size, segment.last_delta_at
+                    segment.role,
+                    list(segment.parts),
+                    segment.size,
+                    segment.last_delta_at,
                 )
             ),
         )

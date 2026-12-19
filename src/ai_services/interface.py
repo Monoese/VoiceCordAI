@@ -89,8 +89,12 @@ class IRealtimeAIServiceManager(ABC):
         """
         self._audio_playback_manager: OutputPort = audio_playback_manager
         self._service_config: TurnProviderSettings = service_config
-        self._processing_audio_format: tuple[int, int] = service_config.processing_audio_format
-        self._response_audio_format: tuple[int, int] = service_config.response_audio_format
+        self._processing_audio_format: tuple[int, int] = (
+            service_config.processing_audio_format
+        )
+        self._response_audio_format: tuple[int, int] = (
+            service_config.response_audio_format
+        )
 
     @property
     def processing_audio_format(self) -> tuple[int, int]:

@@ -308,7 +308,9 @@ class TestProviderSwitchingAndMidConversionSafety:
             session.ai_coordinator.active_ai_service_manager = gemini_mgr
             return b"\x01\x02" * 500
 
-        session.turns.audio_processor.convert = AsyncMock(side_effect=convert_and_switch)
+        session.turns.audio_processor.convert = AsyncMock(
+            side_effect=convert_and_switch
+        )
 
         await session.turns.process_manual_audio_task(b"\x00\x01" * 1000)
 
@@ -411,7 +413,9 @@ async def test_switch_with_stale_callback_and_same_provider():
     await session.bot_state.set_state(BotStateEnum.STANDBY)
     await session.bot_state.enter_connection_error_state()
     ctx = AsyncMock()
-    _, stale = coord._guard_callbacks(old, session.deps.on_ai_connect, session.deps.on_ai_disconnect)
+    _, stale = coord._guard_callbacks(
+        old, session.deps.on_ai_connect, session.deps.on_ai_disconnect
+    )
     async with session.deps.lock:
         switch = asyncio.create_task(session.set_provider(ctx, "gemini"))
         await asyncio.sleep(0)
@@ -428,6 +432,7 @@ async def test_switch_with_stale_callback_and_same_provider():
 @pytest.mark.asyncio
 async def test_disconnect_during_candidate_connect():
     from src.bot.cogs.voice_cog import VoiceCog
+
     old, new = FakeProviderManager(initially_connected=True), FakeProviderManager()
     factories = {"gemini": spec("gemini", factory=lambda **_: new)}
     ctx = MagicMock()
@@ -440,11 +445,13 @@ async def test_disconnect_during_candidate_connect():
     await session.bot_state.set_active_ai_provider_name("openai")
     await session.bot_state.set_state(BotStateEnum.STANDBY)
     started, release = asyncio.Event(), asyncio.Event()
+
     async def connect(**kwargs):
         started.set()
         await release.wait()
         new._connected = True
         return True
+
     new.connect = connect
     switch = asyncio.create_task(cog.set_provider_command.callback(cog, ctx, "gemini"))
     await asyncio.wait_for(started.wait(), 1)
@@ -478,10 +485,18 @@ async def test_teardown_closes_provider_client_after_disconnect():
 @pytest.mark.asyncio
 async def test_set_rejected_while_recording():
     new = FakeProviderManager()
-    session = GuildSession(MagicMock(id=1), MagicMock(), {"gemini": spec("gemini", factory=lambda **_: new)})
-    session.ai_coordinator.active_ai_service_manager = FakeProviderManager(initially_connected=True)
+    session = GuildSession(
+        MagicMock(id=1),
+        MagicMock(),
+        {"gemini": spec("gemini", factory=lambda **_: new)},
+    )
+    session.ai_coordinator.active_ai_service_manager = FakeProviderManager(
+        initially_connected=True
+    )
     await session.bot_state.set_state(BotStateEnum.STANDBY)
-    await session.bot_state.start_recording(user_id=5, method=RecordingMethod.PushToTalk)
+    await session.bot_state.start_recording(
+        user_id=5, method=RecordingMethod.PushToTalk
+    )
     ctx = AsyncMock()
 
     await session.set_provider(ctx, "gemini")
@@ -575,7 +590,9 @@ class _FakeOpenAISocket:
 
 class TestQuarantineReconnectIntegration:
     @pytest.mark.asyncio
-    async def test_quarantine_suppresses_disconnect_and_fires_if_replacement_fails(self):
+    async def test_quarantine_suppresses_disconnect_and_fires_if_replacement_fails(
+        self,
+    ):
         events: list[str] = []
         second_ready = asyncio.Event()
 
@@ -639,7 +656,9 @@ class TestQuarantineReconnectIntegration:
         guild.id = 777
         guild.voice_client = None
         bot = MagicMock()
-        voice_channel = MagicMock(id=99, voice_states={101: MagicMock(), 202: MagicMock()})
+        voice_channel = MagicMock(
+            id=99, voice_states={101: MagicMock(), 202: MagicMock()}
+        )
 
         config = OpenAIRealtimeSettings(
             api_key="test-key",
@@ -658,7 +677,9 @@ class TestQuarantineReconnectIntegration:
             mgr._openai_client.close = AsyncMock()
             return mgr
 
-        session = GuildSession(guild, bot, {"openai": spec("openai", make_manager, config)})
+        session = GuildSession(
+            guild, bot, {"openai": spec("openai", make_manager, config)}
+        )
         session.voice_connection.is_connected = MagicMock(return_value=True)
         session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
         session.voice_connection.stop_playback = MagicMock()
@@ -769,7 +790,9 @@ class TestQuarantineReconnectIntegration:
             mgr._openai_client.close = AsyncMock()
             return mgr
 
-        session = GuildSession(guild, MagicMock(), {"openai": spec("openai", make_manager, config)})
+        session = GuildSession(
+            guild, MagicMock(), {"openai": spec("openai", make_manager, config)}
+        )
         session.voice_connection.is_connected = MagicMock(return_value=True)
         session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
         session.voice_connection.stop_playback = MagicMock()

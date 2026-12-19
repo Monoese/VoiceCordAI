@@ -150,12 +150,18 @@ async def test_fresh_audio_transcript_usage_and_concurrent_close(window):
     ]
     server.allow_started.set()
     session = await opening
-    assert isinstance(window.provider, LiveProvider) and is_live_provider(window.provider)
+    assert isinstance(window.provider, LiveProvider) and is_live_provider(
+        window.provider
+    )
     assert isinstance(session, LiveWindowSession)
     (started,) = window.events
     assert isinstance(started, WindowStartedEvent)
     assert started.expires_at_mono == pytest.approx(time.monotonic() + 600, abs=2)
-    assert (started.window_epoch, started.socket_epoch, started.session_id) == (45, 1, "sess_1")
+    assert (started.window_epoch, started.socket_epoch, started.session_id) == (
+        45,
+        1,
+        "sess_1",
+    )
     assert session.push(b"\x00\x01")
     await server.wait_frames(2)
     assert server.frames[1] == {"type": "session.input_audio.append", "audio": "AAE="}
@@ -170,7 +176,9 @@ async def test_fresh_audio_transcript_usage_and_concurrent_close(window):
         )
         await server.send(OUTPUT)
     for seconds in (1, 3.5):
-        await server.send({"type": "session.usage.updated", "usage": {"seconds": seconds}})
+        await server.send(
+            {"type": "session.usage.updated", "usage": {"seconds": seconds}}
+        )
     await window.wait_for(UsageUpdatedEvent, 2)
     assert window.of_type(TranscriptDeltaEvent) == [
         TranscriptDeltaEvent(45, 1, "user", "hello", 1, 42),
@@ -178,15 +186,23 @@ async def test_fresh_audio_transcript_usage_and_concurrent_close(window):
     ]
     assert [event.seconds for event in window.of_type(UsageUpdatedEvent)] == [1, 3.5]
     handle = PlaybackStreamHandle("live-45-1", 1, (24000, 1), OutputProfile.LIVE)
-    window.output.begin.assert_called_once_with("live-45-1", (24000, 1), profile=OutputProfile.LIVE)
+    window.output.begin.assert_called_once_with(
+        "live-45-1", (24000, 1), profile=OutputProfile.LIVE
+    )
     assert [call.args for call in window.output.enqueue.call_args_list] == [
         (handle, b"\x01\x02")
     ] * 2
-    first, second = await asyncio.gather(session.close("idle"), session.close("user_hangup"))
+    first, second = await asyncio.gather(
+        session.close("idle"), session.close("user_hangup")
+    )
     assert first is second is await session.close("idle")
     assert first.finalized and first.server_reason == "close_requested"
     assert first.usage_seconds == 7.25 and not first.stored
-    assert window.types == ["session.start", "session.input_audio.append", "session.close"]
+    assert window.types == [
+        "session.start",
+        "session.input_audio.append",
+        "session.close",
+    ]
     assert window.of_type(WindowClosedEvent) == [WindowClosedEvent(45, 1, first)]
 
 
@@ -209,16 +225,25 @@ async def test_unknown_and_malformed_frames_are_not_sdk_class_matches(window):
         {"type": "session.input_transcript.delta"},
         {"type": "session.usage.updated", "usage": {"seconds": "bad"}},
         {"type": "session.delegation.created", "delegation": None},
-        {"type": "response.event", "event": {"type": "response.output_item.done", "item": {}}},
+        {
+            "type": "response.event",
+            "event": {"type": "response.output_item.done", "item": {}},
+        },
         {"type": "session.closed", "session": None},
     ):
         await server.send(event)
     await server.send(OUTPUT)
-    await server.send({"type": "error", "error": {"code": "bad", "message": "private transcript"}})
+    await server.send(
+        {"type": "error", "error": {"code": "bad", "message": "private transcript"}}
+    )
     await window.wait_for(WindowHealthEvent, 11)
-    assert [e.kind for e in window.of_type(WindowHealthEvent)] == ["unknown_event"] * 10 + ["error"]
+    assert [e.kind for e in window.of_type(WindowHealthEvent)] == [
+        "unknown_event"
+    ] * 10 + ["error"]
     assert "private transcript" not in repr(window.events)
-    assert len(window.of_type(WindowStartedEvent)) == window.output.enqueue.call_count == 1
+    assert (
+        len(window.of_type(WindowStartedEvent)) == window.output.enqueue.call_count == 1
+    )
     assert (await session.close("idle")).finalized
 
 
@@ -295,11 +320,19 @@ async def test_fork_and_single_fallback_without_reconnect(window, failure, monke
     if failure not in (400, 404):
         assert server.frames[0] == {
             "type": "session.start",
-            "session": {"audio": {"format": AUDIO_FORMAT}, "delegation": DELEGATION, "store": True},
+            "session": {
+                "audio": {"format": AUDIO_FORMAT},
+                "delegation": DELEGATION,
+                "store": True,
+            },
         }
     if failure:
         assert server.frames[-1]["session"]["input"] == [
-            {"role": role, "type": "message", "content": [{"type": kind, "text": value}]}
+            {
+                "role": role,
+                "type": "message",
+                "content": [{"type": kind, "text": value}],
+            }
             for role, kind, value in (
                 ("developer", "input_text", "be brief"),
                 ("user", "input_text", "hello"),
@@ -319,7 +352,9 @@ async def test_cancelled_fork_cannot_fall_back(window):
     opening = asyncio.create_task(window.open(FORK_PLAN))
     await asyncio.wait_for(server.start_received.wait(), 3)
     window.signal.cancel("user_hangup")
-    await server.send({"type": "error", "error": {"message": "rejected", "code": "bad"}})
+    await server.send(
+        {"type": "error", "error": {"message": "rejected", "code": "bad"}}
+    )
     with pytest.raises(LiveWindowOpenCancelledError) as caught:
         await opening
     assert not caught.value.result.finalized and server.paths == [FORK]
@@ -371,7 +406,10 @@ async def test_shutdown_suppresses_callbacks_and_releases_opening_socket(window)
     with pytest.raises(LiveWindowOpenCancelledError) as caught:
         await opening
     await shutdown
-    assert caught.value.result.finalized and caught.value.result.local_reason == "disconnect"
+    assert (
+        caught.value.result.finalized
+        and caught.value.result.local_reason == "disconnect"
+    )
     assert not window.events
     assert window.types == ["session.start", "session.close"]
     assert window.provider._client.is_closed()
@@ -435,7 +473,9 @@ async def test_delegation_tool_and_instructions(window):
             }
         )
         finished = await window.wait_for(DelegationFinishedEvent, i)
-        assert finished == DelegationFinishedEvent(45, 1, delegation, response, status, "done")
+        assert finished == DelegationFinishedEvent(
+            45, 1, delegation, response, status, "done"
+        )
         assert window.of_type(DelegationStartedEvent)[-1] == DelegationStartedEvent(
             45, 1, delegation, response, "responses", 40
         )
@@ -444,10 +484,18 @@ async def test_delegation_tool_and_instructions(window):
     assert server.frames[1:] == [
         {
             "type": "response.item.create",
-            "item": {"type": "function_call_output", "call_id": "tool", "output": "sunny"},
+            "item": {
+                "type": "function_call_output",
+                "call_id": "tool",
+                "output": "sunny",
+            },
         },
         {"type": "response.create"},
-        {"type": "session.instructions.append", "content": "new context", "delegation_id": None},
+        {
+            "type": "session.instructions.append",
+            "content": "new context",
+            "delegation_id": None,
+        },
     ]
 
 
@@ -470,7 +518,9 @@ async def test_client_delegation_gets_immediate_explanation(window):
         "delegation_id": "d",
         "content": "Web search and external tools are unavailable in this mode.",
     }
-    assert (await window.wait_for(DelegationFinishedEvent)).status == "unsupported_client_target"
+    assert (
+        await window.wait_for(DelegationFinishedEvent)
+    ).status == "unsupported_client_target"
 
 
 @pytest.mark.asyncio
@@ -505,9 +555,13 @@ async def test_eof_settles_once_without_reconnecting(window):
     assert (await session.close("idle")) is closed.result
     assert closed.result.usage_seconds == 2
     assert not closed.result.finalized and closed.result.server_reason is None
-    assert window.of_type(WindowHealthEvent) == [WindowHealthEvent(45, 1, "eof_without_closed")]
+    assert window.of_type(WindowHealthEvent) == [
+        WindowHealthEvent(45, 1, "eof_without_closed")
+    ]
     assert server.paths == [FRESH] and not session.push(b"late")
-    window.output.end_stream.assert_called_once_with(window.output.enqueue.call_args.args[0])
+    window.output.end_stream.assert_called_once_with(
+        window.output.enqueue.call_args.args[0]
+    )
 
 
 @pytest.mark.asyncio
@@ -567,13 +621,20 @@ async def test_settings_and_validation(window):
         ("tools", ({"type": "file_search"},)),
         ("safety_key_version", 2),
     ):
-        assert fingerprint != compute_config_fingerprint(replace(config, **{key: value}))
-    for key, expected in (("api_key", "OPENAI_API_KEY"), ("backend_model", "LIVE_BACKEND_MODEL")):
+        assert fingerprint != compute_config_fingerprint(
+            replace(config, **{key: value})
+        )
+    for key, expected in (
+        ("api_key", "OPENAI_API_KEY"),
+        ("backend_model", "LIVE_BACKEND_MODEL"),
+    ):
         invalid = OpenAILiveProvider(window.output, replace(config, **{key: " "}))
         with pytest.raises(ConfigurationError, match=expected):
             invalid.validate_ready()
     disabled = replace(config, enable_web_search=False, backend_model="")
     assert build_delegation_param(disabled) is None
     OpenAILiveProvider(window.output, disabled).validate_ready()
-    assert compute_safety_identifier(1, 23, b"k") != compute_safety_identifier(12, 3, b"k")
+    assert compute_safety_identifier(1, 23, b"k") != compute_safety_identifier(
+        12, 3, b"k"
+    )
     await provider.aclose()

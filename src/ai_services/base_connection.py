@@ -258,14 +258,16 @@ class BaseConnectionHandler(ABC):
                     logger.error("%s: Disconnect callback failed.", class_name)
 
             logger.info(
-                "Waiting %.1f seconds before next connection attempt.", self._retry_delay
+                "Waiting %.1f seconds before next connection attempt.",
+                self._retry_delay,
             )
             try:
                 await asyncio.wait_for(
                     self._shutdown_signal.wait(), timeout=self._retry_delay
                 )
                 logger.info(
-                    "%s: Shutdown signal received while waiting to retry. Exiting loop.", class_name
+                    "%s: Shutdown signal received while waiting to retry. Exiting loop.",
+                    class_name,
                 )
                 break
             except TimeoutError:

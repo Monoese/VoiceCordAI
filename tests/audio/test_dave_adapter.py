@@ -66,10 +66,13 @@ class TestDAVEVersionGuardAndInstall:
     def test_verify_dave_receive_environment_rejects_davey_0_2(self):
         bad_versions = dict(EXPECTED_DAVE_PACKAGE_VERSIONS)
         bad_versions["davey"] = "0.2.0"
-        with patch(
-            "src.audio.dave_adapter.importlib.metadata.version",
-            side_effect=lambda name: bad_versions[name],
-        ), pytest.raises(RuntimeError, match=r"davey==0\.2\.0"):
+        with (
+            patch(
+                "src.audio.dave_adapter.importlib.metadata.version",
+                side_effect=lambda name: bad_versions[name],
+            ),
+            pytest.raises(RuntimeError, match=r"davey==0\.2\.0"),
+        ):
             verify_dave_receive_environment()
 
     def test_install_dave_receive_adapter_is_idempotent_and_gates_feed_rtp(self):

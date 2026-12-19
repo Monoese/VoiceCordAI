@@ -6,7 +6,11 @@ import pytest
 import discord
 from discord.ext import voice_recv
 
-from src.audio.playback import AudioPlaybackManager, _PlaybackStream, _TrackedAudioSource
+from src.audio.playback import (
+    AudioPlaybackManager,
+    _PlaybackStream,
+    _TrackedAudioSource,
+)
 from src.config.config import Config
 
 
@@ -36,7 +40,9 @@ def connected_client(mock_guild):
 
 
 @pytest.mark.asyncio
-async def test_old_feeder_cannot_consume_new_stream_audio_or_eos(audio_playback_manager):
+async def test_old_feeder_cannot_consume_new_stream_audio_or_eos(
+    audio_playback_manager,
+):
     pm = audio_playback_manager
     with patch("src.audio.playback.FFmpegPCMAudio") as ffmpeg:
         await pm.start_new_audio_stream("old", (24000, 1))
@@ -109,7 +115,9 @@ async def test_stop_during_monitor_cleanup_exits_manager(audio_playback_manager)
 
 
 @pytest.mark.asyncio
-async def test_manager_recovers_after_prepare_failure(audio_playback_manager, connected_client):
+async def test_manager_recovers_after_prepare_failure(
+    audio_playback_manager, connected_client
+):
     pm = audio_playback_manager
     failed = asyncio.Event()
     played = asyncio.Event()
@@ -120,7 +128,11 @@ async def test_manager_recovers_after_prepare_failure(audio_playback_manager, co
             failed.set()
             raise OSError("cannot create pipe")
         return _PlaybackStream(
-            stream_id, MagicMock(), -1, write_fd_claimed=True, queue=pm._stream_queues[stream_id]
+            stream_id,
+            MagicMock(),
+            -1,
+            write_fd_claimed=True,
+            queue=pm._stream_queues[stream_id],
         )
 
     with patch.object(pm, "_prepare_new_playback_stream", side_effect=prepare):
@@ -138,12 +150,16 @@ async def test_manager_recovers_after_prepare_failure(audio_playback_manager, co
 
 
 @pytest.mark.asyncio
-async def test_cancel_before_monitor_runs_closes_resources(audio_playback_manager, connected_client):
+async def test_cancel_before_monitor_runs_closes_resources(
+    audio_playback_manager, connected_client
+):
     pm = audio_playback_manager
     reader, writer = os.pipe()
     stream = _PlaybackStream("early", MagicMock(), writer)
     pm._active_playback_stream = stream
-    pm._monitor_task = asyncio.create_task(pm._monitor_playback(stream, connected_client))
+    pm._monitor_task = asyncio.create_task(
+        pm._monitor_playback(stream, connected_client)
+    )
     try:
         await pm._stop_monitor_task()
         connected_client.play.assert_not_called()
@@ -158,7 +174,9 @@ async def test_cancel_before_monitor_runs_closes_resources(audio_playback_manage
 
 
 @pytest.mark.asyncio
-async def test_after_callback_completes_playback(audio_playback_manager, connected_client):
+async def test_after_callback_completes_playback(
+    audio_playback_manager, connected_client
+):
     pm = audio_playback_manager
     stream = _PlaybackStream("playing", MagicMock(), -1, write_fd_claimed=True)
     connected_client.is_playing.return_value = True
@@ -351,7 +369,9 @@ async def test_play_cue_skips_disconnected_voice_client_and_generates_unique_ids
     disconnected_vc.is_connected.return_value = False
     mock_guild.voice_client = disconnected_vc
 
-    with patch("src.audio.playback.load_audio_file", new_callable=AsyncMock) as mock_load:
+    with patch(
+        "src.audio.playback.load_audio_file", new_callable=AsyncMock
+    ) as mock_load:
         await audio_playback_manager.play_cue("start_recording")
         mock_load.assert_not_called()
 
@@ -361,7 +381,9 @@ async def test_play_cue_skips_disconnected_voice_client_and_generates_unique_ids
     fake_fmt = MagicMock(sample_rate=48000, channels=2)
 
     with (
-        patch.object(Config, "AUDIO_CUE_START_RECORDING", MagicMock(exists=lambda: True)),
+        patch.object(
+            Config, "AUDIO_CUE_START_RECORDING", MagicMock(exists=lambda: True)
+        ),
         patch(
             "src.audio.playback.load_audio_file",
             new_callable=AsyncMock,
@@ -398,7 +420,9 @@ def _drain(queue):
 
 
 @pytest.mark.asyncio
-async def test_handle_rejects_stale_stream_even_when_id_is_reused(audio_playback_manager):
+async def test_handle_rejects_stale_stream_even_when_id_is_reused(
+    audio_playback_manager,
+):
     pm = audio_playback_manager
     old = await pm.start_new_audio_stream("resp", (24000, 1))
     new = await pm.start_new_audio_stream("resp", (24000, 1))
@@ -433,7 +457,11 @@ async def test_stream_id_targets_only_that_stream(audio_playback_manager):
     pm = audio_playback_manager
     first = await pm.start_new_audio_stream("first", (24000, 1))
     pm._active_playback_stream = _PlaybackStream(
-        "first", MagicMock(), -1, write_fd_claimed=True, queue=pm._stream_queues["first"]
+        "first",
+        MagicMock(),
+        -1,
+        write_fd_claimed=True,
+        queue=pm._stream_queues["first"],
     )
     await pm.start_new_audio_stream("second", (48000, 2))
 
@@ -475,7 +503,9 @@ async def test_prepare_uses_each_streams_own_format(audio_playback_manager):
 
 
 @pytest.mark.asyncio
-async def test_byte_budget_overflow_is_sticky_and_warns_once(mock_guild, monkeypatch, caplog):
+async def test_byte_budget_overflow_is_sticky_and_warns_once(
+    mock_guild, monkeypatch, caplog
+):
     # 0.01 s of 24 kHz mono s16 = 480 bytes of budget.
     monkeypatch.setattr(Config, "AUDIO_PLAYBACK_MAX_BUFFERED_SECONDS", 0.01)
     pm = AudioPlaybackManager(mock_guild)
@@ -505,7 +535,9 @@ async def test_overflow_preserves_prefix_with_real_feeder(mock_guild, monkeypatc
         await pm.add_audio_chunk(chunk, handle=handle)
     await pm.end_audio_stream(handle=handle)
     reader, writer = os.pipe()
-    stream = _PlaybackStream("prefix", MagicMock(), writer, queue=pm._stream_queues["prefix"])
+    stream = _PlaybackStream(
+        "prefix", MagicMock(), writer, queue=pm._stream_queues["prefix"]
+    )
     async with asyncio.timeout(1):
         await pm._feed_audio_to_pipe(stream)
     with os.fdopen(reader, "rb") as read_fp:
@@ -535,7 +567,9 @@ async def test_interrupt_kills_ffmpeg_before_joining_blocked_feeder(
     await pm.add_audio_chunk(b"\x00" * (8 << 20), handle=handle)
     connected_client.is_playing.return_value = True
     pm._active_playback_stream = stream
-    pm._monitor_task = asyncio.create_task(pm._monitor_playback(stream, connected_client))
+    pm._monitor_task = asyncio.create_task(
+        pm._monitor_playback(stream, connected_client)
+    )
     for _ in range(200):  # Until the feeder has taken the chunk (<= 2 s).
         if stream.feeder_task is not None and stream.queue.empty():
             break
@@ -556,7 +590,9 @@ async def test_interrupt_kills_ffmpeg_before_joining_blocked_feeder(
 
 
 @pytest.mark.asyncio
-async def test_normal_eos_drain_cleans_up_after_feeder(audio_playback_manager, connected_client):
+async def test_normal_eos_drain_cleans_up_after_feeder(
+    audio_playback_manager, connected_client
+):
     pm = audio_playback_manager
     order = []
     raw = MagicMock()
@@ -697,7 +733,9 @@ async def test_prewarm_failure_is_logged_and_retried(
         assert load.await_count == 2
 
 
-def test_prewarm_missing_cue_is_a_logged_noop(audio_playback_manager, monkeypatch, tmp_path):
+def test_prewarm_missing_cue_is_a_logged_noop(
+    audio_playback_manager, monkeypatch, tmp_path
+):
     monkeypatch.setattr(Config, "AUDIO_CUE_START_RECORDING", tmp_path / "missing.mp3")
     audio_playback_manager.prewarm_cue()
     audio_playback_manager.prewarm_cue("unknown")
@@ -711,7 +749,10 @@ async def test_is_playing_cue_tracks_active_and_pending_streams(audio_playback_m
     await pm.start_new_audio_stream("cue_start_recording_1", (48000, 2))
     assert pm.is_playing_cue()  # Pending cue.
     pm._active_playback_stream = _PlaybackStream(
-        "cue_start_recording_1", MagicMock(), -1, write_fd_claimed=True,
+        "cue_start_recording_1",
+        MagicMock(),
+        -1,
+        write_fd_claimed=True,
         queue=pm._stream_queues["cue_start_recording_1"],
     )
     await pm.start_new_audio_stream("resp-1", (24000, 1))

@@ -156,7 +156,9 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
             return True
         except TimeoutError:
             logger.warning(
-                "%s: Failed to establish connection within %ss timeout.", manager_name, timeout
+                "%s: Failed to establish connection within %ss timeout.",
+                manager_name,
+                timeout,
             )
             await self.disconnect()
             return False
@@ -209,9 +211,7 @@ class BaseRealtimeManager(IRealtimeAIServiceManager):
             wait_fn = self._connection_handler.wait_for_quarantine_reconnect
         except AttributeError:
             return False
-        budget = min(
-            float(self._service_config.connection_timeout), 10.0
-        )
+        budget = min(float(self._service_config.connection_timeout), 10.0)
         try:
             async with asyncio.timeout(budget):
                 return await wait_fn()

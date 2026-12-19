@@ -62,7 +62,9 @@ class TestVoiceCogInitialization:
     @pytest.fixture
     def provider_specs(self):
         """Create provider specs with fake factories."""
-        return specs(spec("openai", factory=MagicMock()), spec("gemini", factory=MagicMock()))
+        return specs(
+            spec("openai", factory=MagicMock()), spec("gemini", factory=MagicMock())
+        )
 
     @pytest.fixture
     def voice_cog(self, mock_bot, provider_specs):
@@ -489,7 +491,9 @@ class TestVoiceCogEventHandlers:
 
         await voice_cog.on_voice_state_update(mock_member, before, after)
 
-        mock_session.handle_voice_connection_update.assert_called_once_with(None, after.channel.id)
+        mock_session.handle_voice_connection_update.assert_called_once_with(
+            None, after.channel.id
+        )
 
     @pytest.mark.asyncio
     async def test_on_voice_state_update_with_session_disconnect(
@@ -506,7 +510,9 @@ class TestVoiceCogEventHandlers:
 
         await voice_cog.on_voice_state_update(mock_member, before, after)
 
-        mock_session.handle_voice_connection_update.assert_called_once_with(before.channel.id, None)
+        mock_session.handle_voice_connection_update.assert_called_once_with(
+            before.channel.id, None
+        )
 
     @staticmethod
     def _payload(guild_id=789, user_id=1, emoji="👂", member=None):
@@ -575,8 +581,12 @@ class TestVoiceCogEventHandlers:
         await voice_cog.on_raw_reaction_clear(payload)
         await voice_cog.on_raw_reaction_clear_emoji(payload)
 
-        mock_session.interaction_handler.handle_raw_reaction_clear.assert_awaited_once_with(payload)
-        mock_session.interaction_handler.handle_raw_reaction_clear_emoji.assert_awaited_once_with(payload)
+        mock_session.interaction_handler.handle_raw_reaction_clear.assert_awaited_once_with(
+            payload
+        )
+        mock_session.interaction_handler.handle_raw_reaction_clear_emoji.assert_awaited_once_with(
+            payload
+        )
 
     @pytest.mark.asyncio
     async def test_status_message_delete_ends_session(self, voice_cog):
@@ -589,7 +599,9 @@ class TestVoiceCogEventHandlers:
 
         await voice_cog.on_raw_message_delete(self._payload())
 
-        mock_session.interaction_handler.handle_raw_message_delete.assert_awaited_once_with(789, {55})
+        mock_session.interaction_handler.handle_raw_message_delete.assert_awaited_once_with(
+            789, {55}
+        )
         mock_session.cleanup.assert_awaited_once()
         assert 789 not in voice_cog._sessions
         channel.send.assert_awaited_once()
@@ -603,11 +615,15 @@ class TestVoiceCogEventHandlers:
         bulk = MagicMock(guild_id=789, channel_id=66, message_ids={1, 2})
 
         await voice_cog.on_raw_bulk_message_delete(bulk)
-        mock_session.interaction_handler.handle_raw_message_delete.assert_awaited_once_with(789, {1, 2})
+        mock_session.interaction_handler.handle_raw_message_delete.assert_awaited_once_with(
+            789, {1, 2}
+        )
 
         mock_session.is_closed = True
         await voice_cog.on_raw_message_delete(self._payload())
-        assert mock_session.interaction_handler.handle_raw_message_delete.await_count == 1
+        assert (
+            mock_session.interaction_handler.handle_raw_message_delete.await_count == 1
+        )
         mock_session.cleanup.assert_not_called()
         assert 789 in voice_cog._sessions
 
@@ -803,16 +819,17 @@ class TestVoiceCogAutoLeave:
         assert self.GUILD_ID in voice_cog._empty_channel_timers
         voice_cog._cancel_empty_channel_timer(self.GUILD_ID)
 
-
     @pytest.mark.asyncio
     async def test_cleanup_survives_member_join(self, voice_cog, guild):
         session = AsyncMock()
         voice_cog._sessions[guild.id] = session
         self._set_channel(guild)
         started, release = asyncio.Event(), asyncio.Event()
+
         async def cleanup():
             started.set()
             await release.wait()
+
         session.cleanup.side_effect = cleanup
         with patch.object(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0):
             voice_cog._update_empty_channel_timer(guild)
@@ -849,7 +866,9 @@ class TestVoiceCogAutoLeave:
         ctx = AsyncMock()
         ctx.command = MagicMock(qualified_name="set", signature="<provider_name>")
         with patch.object(Config, "COMMAND_PREFIX", "!"):
-            await voice_cog.cog_command_error(ctx, commands.MissingRequiredArgument(MagicMock()))
+            await voice_cog.cog_command_error(
+                ctx, commands.MissingRequiredArgument(MagicMock())
+            )
             assert "!set" in ctx.send.await_args.args[0]
             await voice_cog.cog_command_error(ctx, commands.NoPrivateMessage())
             assert "server" in ctx.send.await_args.args[0]

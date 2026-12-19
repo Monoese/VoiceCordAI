@@ -30,29 +30,82 @@ from tests.support.providers import spec, specs
 @pytest.mark.parametrize(
     "provider, name, mode, vendor, key_env, model_env, factory, min_turn_ms, catalog_vendor",
     [
-        (OPENAI, "openai", "turn", "OpenAI", "OPENAI_API_KEY", "OPENAI_REALTIME_MODEL_NAME",
-         OpenAIRealtimeManager, 100, "OpenAI"),
-        (OPENAI_LIVE, "openai-live", "live", "OpenAI", "OPENAI_API_KEY", "LIVE_MODEL",
-         OpenAILiveProvider, None, "OpenAI"),
-        (GEMINI, "gemini", "turn", "Google Gemini", "GEMINI_API_KEY", "GEMINI_REALTIME_MODEL_NAME",
-         GeminiRealtimeManager, 100, "Gemini"),
-        (GEMINI_LIVE, "gemini-live", "live", "Google Gemini", "GEMINI_API_KEY", "GEMINI_LIVE_MODEL",
-         GeminiLiveProvider, None, "Gemini"),
+        (
+            OPENAI,
+            "openai",
+            "turn",
+            "OpenAI",
+            "OPENAI_API_KEY",
+            "OPENAI_REALTIME_MODEL_NAME",
+            OpenAIRealtimeManager,
+            100,
+            "OpenAI",
+        ),
+        (
+            OPENAI_LIVE,
+            "openai-live",
+            "live",
+            "OpenAI",
+            "OPENAI_API_KEY",
+            "LIVE_MODEL",
+            OpenAILiveProvider,
+            None,
+            "OpenAI",
+        ),
+        (
+            GEMINI,
+            "gemini",
+            "turn",
+            "Google Gemini",
+            "GEMINI_API_KEY",
+            "GEMINI_REALTIME_MODEL_NAME",
+            GeminiRealtimeManager,
+            100,
+            "Gemini",
+        ),
+        (
+            GEMINI_LIVE,
+            "gemini-live",
+            "live",
+            "Google Gemini",
+            "GEMINI_API_KEY",
+            "GEMINI_LIVE_MODEL",
+            GeminiLiveProvider,
+            None,
+            "Gemini",
+        ),
     ],
 )
 def test_spec_metadata(
-    provider, name, mode, vendor, key_env, model_env, factory, min_turn_ms, catalog_vendor
+    provider,
+    name,
+    mode,
+    vendor,
+    key_env,
+    model_env,
+    factory,
+    min_turn_ms,
+    catalog_vendor,
 ):
-    assert provider.name == name and PROVIDERS[name] is provider and get_spec(name) is provider
+    assert (
+        provider.name == name
+        and PROVIDERS[name] is provider
+        and get_spec(name) is provider
+    )
     assert provider.mode == mode
     assert provider.vendor_label == vendor
     assert provider.key_env == key_env
     assert provider.model_env == model_env
     assert provider.factory is factory
     assert provider.min_turn_ms == min_turn_ms
-    assert provider.catalog is not None and provider.catalog.vendor_label == catalog_vendor
+    assert (
+        provider.catalog is not None and provider.catalog.vendor_label == catalog_vendor
+    )
     if mode == "live":
-        assert provider.stored_retention_notice and vendor in provider.stored_retention_notice
+        assert (
+            provider.stored_retention_notice
+            and vendor in provider.stored_retention_notice
+        )
     else:
         assert provider.stored_retention_notice is None
 
@@ -73,7 +126,9 @@ def test_registry_order_and_immutability():
         (None, None, []),
     ],
 )
-def test_usable_provider_names_follow_registry_order(monkeypatch, openai_key, gemini_key, expected):
+def test_usable_provider_names_follow_registry_order(
+    monkeypatch, openai_key, gemini_key, expected
+):
     monkeypatch.setattr(Config, "OPENAI_API_KEY", openai_key)
     monkeypatch.setattr(Config, "GEMINI_API_KEY", gemini_key)
     assert usable_provider_names() == expected
@@ -95,10 +150,16 @@ def test_validate_selected_provider_requires_live_keys(monkeypatch):
     validate_selected_provider("gemini")
     with pytest.raises(ConfigurationError) as info:
         validate_selected_provider("openai-live")
-    assert info.value.message == "OPENAI_API_KEY is required for openai-live. See .env.example."
+    assert (
+        info.value.message
+        == "OPENAI_API_KEY is required for openai-live. See .env.example."
+    )
     with pytest.raises(ConfigurationError) as info:
         validate_selected_provider("gemini-live")
-    assert info.value.message == "GEMINI_API_KEY is required for gemini-live. See .env.example."
+    assert (
+        info.value.message
+        == "GEMINI_API_KEY is required for gemini-live. See .env.example."
+    )
 
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "g")
     monkeypatch.setattr(Config, "GEMINI_LIVE_MODEL", "")
@@ -112,7 +173,9 @@ def test_startup_warnings_never_contain_key_values(monkeypatch):
     monkeypatch.setattr(Config, "GEMINI_API_KEY", None)
     monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 1)
     warnings = registry.startup_warnings()
-    assert warnings[0].startswith("AI_SERVICE_PROVIDER=gemini-live needs GEMINI_API_KEY")
+    assert warnings[0].startswith(
+        "AI_SERVICE_PROVIDER=gemini-live needs GEMINI_API_KEY"
+    )
     assert "Usable providers: openai, openai-live." in warnings[0]
     assert "LIVE_PREROLL_MAX_MS" in warnings[1]
     assert not any("SECRET" in warning for warning in warnings)
@@ -180,11 +243,21 @@ def test_catalog_groups_one_call_per_vendor_with_usable_keys(monkeypatch):
 @pytest.mark.parametrize(
     "provider, key_attr, patch_target",
     [
-        (OPENAI, "OPENAI_API_KEY", "src.ai_services.providers.openai.manager.AsyncOpenAI"),
-        (GEMINI, "GEMINI_API_KEY", "src.ai_services.providers.gemini.manager.genai.Client"),
+        (
+            OPENAI,
+            "OPENAI_API_KEY",
+            "src.ai_services.providers.openai.manager.AsyncOpenAI",
+        ),
+        (
+            GEMINI,
+            "GEMINI_API_KEY",
+            "src.ai_services.providers.gemini.manager.genai.Client",
+        ),
     ],
 )
-def test_turn_spec_create_sees_config_changes(monkeypatch, provider, key_attr, patch_target):
+def test_turn_spec_create_sees_config_changes(
+    monkeypatch, provider, key_attr, patch_target
+):
     """Regression: Turn settings were once frozen into a dict at import time."""
     monkeypatch.setattr(Config, key_attr, "new")
     with patch(patch_target) as client:

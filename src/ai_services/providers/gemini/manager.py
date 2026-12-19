@@ -49,7 +49,9 @@ class GeminiRealtimeManager(BaseRealtimeManager):
         self._turn_lock = asyncio.Lock()
         self._controls: set[asyncio.Task[bool]] = set()
 
-        self._live_connect_config_params: dict[str, Any] = service_config.live_connect_config
+        self._live_connect_config_params: dict[str, Any] = (
+            service_config.live_connect_config
+        )
         api_version: str = service_config.api_version
         setup_timeout = min(
             float(service_config.session_setup_timeout),
@@ -62,7 +64,9 @@ class GeminiRealtimeManager(BaseRealtimeManager):
             http_options=types.HttpOptions(api_version=api_version),
         )
         logger.info(
-            "Gemini client initialized with API version '%s' and model '%s'.", api_version, self._model_name
+            "Gemini client initialized with API version '%s' and model '%s'.",
+            api_version,
+            self._model_name,
         )
 
         self._event_handler_adapter: GeminiEventHandlerAdapter = (
@@ -198,10 +202,7 @@ class GeminiRealtimeManager(BaseRealtimeManager):
                     and self._connection_handler.get_active_session() is session
                 ):
                     self.suppress_owner(owner_key)
-                    if (
-                        self.is_connected()
-                        or self._connection_handler.planned_rotation
-                    ):
+                    if self.is_connected() or self._connection_handler.planned_rotation:
                         self._connection_handler.request_reconnect()
 
     async def _clear_playback(self, stream_id: str) -> bool:

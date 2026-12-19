@@ -22,7 +22,8 @@ pytestmark = pytest.mark.asyncio
 def voice(monkeypatch):
     monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
     monkeypatch.setattr(
-        "src.bot.session.voice_connection_manager.install_dave_receive_adapter", lambda: None
+        "src.bot.session.voice_connection_manager.install_dave_receive_adapter",
+        lambda: None,
     )
     output = MagicMock(stop=AsyncMock())
     guild = SimpleNamespace(voice_client=None)
@@ -105,13 +106,17 @@ async def test_reconnect_rechecks_abort_identity_and_format(scenario, expected):
         b"pcm", fmt, manager=manager, should_abort=lambda: aborted
     )
     assert result is expected
-    assert manager.wait_for_quarantine_reconnect.await_count == (scenario != "abort_before")
+    assert manager.wait_for_quarantine_reconnect.await_count == (
+        scenario != "abort_before"
+    )
     assert manager.send_audio_turn.await_count == (expected is TurnSendResult.SENT)
     if scenario == "switch":
         coord.active_ai_service_manager.send_audio_turn.assert_not_awaited()
 
 
-async def test_shutdown_detaches_and_closes_despite_disconnect_failure(monkeypatch, caplog):
+async def test_shutdown_detaches_and_closes_despite_disconnect_failure(
+    monkeypatch, caplog
+):
     monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
     coord = AIServiceCoordinator(BotState(), MagicMock(), {}, 1)
     manager = FakeTurnManager()

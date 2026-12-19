@@ -14,8 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
 GS = ROOT / "src/bot/session/guild_session.py"
 
-GS_MAX_LOC = 673
-GS_MAX_METHODS = 43
+GS_MAX_LOC = 671
+GS_MAX_METHODS = 42
 TESTS_PRIVATE_MAX = 500
 SESSION_GETATTR_MAX = 35
 
@@ -73,11 +73,15 @@ def _imported_test_modules(tree: ast.AST) -> list[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if TEST_MODULE_IMPORT.match(alias.name) or alias.name.startswith("test_"):
+                if TEST_MODULE_IMPORT.match(alias.name) or alias.name.startswith(
+                    "test_"
+                ):
                     found.append(alias.name)
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             module = node.module
-            if TEST_MODULE_IMPORT.match(module) or module.split(".")[0].startswith("test_"):
+            if TEST_MODULE_IMPORT.match(module) or module.split(".")[0].startswith(
+                "test_"
+            ):
                 found.append(module)
             elif module == "tests" or module.startswith("tests."):
                 found.extend(
@@ -92,7 +96,9 @@ def test_no_cross_test_module_imports():
     offenders = [
         f"{_rel(path)}: {module}"
         for path in _test_sources()
-        for module in _imported_test_modules(ast.parse(path.read_text(encoding="utf-8")))
+        for module in _imported_test_modules(
+            ast.parse(path.read_text(encoding="utf-8"))
+        )
     ]
     assert not offenders, (
         "Test modules must not import other test_*.py modules; move shared helpers "
@@ -102,7 +108,9 @@ def test_no_cross_test_module_imports():
 
 def test_no_phase_named_test_files():
     offenders = [_rel(p) for p in _test_sources() if PHASE_NAMED.match(p.name)]
-    assert not offenders, f"Name test files by behaviour, not by phase/wave: {offenders}"
+    assert not offenders, (
+        f"Name test files by behaviour, not by phase/wave: {offenders}"
+    )
 
 
 def _private_accesses(tree: ast.AST) -> int:
@@ -145,7 +153,16 @@ PRIVACY_SCOPE = ("src/bot", "src/ai_services")
 # any entry needs a one-line justification comment.
 PRIVACY_ALLOWLIST: set[tuple[str, str]] = set()
 
-_LOG_METHODS = {"debug", "info", "warning", "warn", "error", "critical", "log", "exception"}
+_LOG_METHODS = {
+    "debug",
+    "info",
+    "warning",
+    "warn",
+    "error",
+    "critical",
+    "log",
+    "exception",
+}
 _TEXT_BUILTINS = {"repr", "str", "format"}
 
 
@@ -163,7 +180,9 @@ def _is_exception_annotation(node: ast.AST | None) -> bool:
     elif isinstance(node, ast.Attribute):
         name = node.attr
     elif isinstance(node, ast.BinOp):  # `X | None`
-        return _is_exception_annotation(node.left) or _is_exception_annotation(node.right)
+        return _is_exception_annotation(node.left) or _is_exception_annotation(
+            node.right
+        )
     elif isinstance(node, ast.Subscript):  # `Optional[X]`
         return _is_exception_annotation(node.slice)
     else:
@@ -204,8 +223,16 @@ class _PrivacyChecker(ast.NodeVisitor):
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         args = node.args
-        params = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
-        tainted = {p.arg for p in params if p and _is_exception_annotation(p.annotation)}
+        params = [
+            *args.posonlyargs,
+            *args.args,
+            *args.kwonlyargs,
+            args.vararg,
+            args.kwarg,
+        ]
+        tainted = {
+            p.arg for p in params if p and _is_exception_annotation(p.annotation)
+        }
         for sub in ast.walk(node):
             if isinstance(sub, ast.NamedExpr) and _is_exception_call(sub.value):
                 tainted.add(sub.target.id)
@@ -229,7 +256,11 @@ class _PrivacyChecker(ast.NodeVisitor):
         func = node.func
         if any(kw.arg == "exc_info" for kw in node.keywords):
             self._report(node, "exc_info=")
-        if isinstance(func, ast.Attribute) and func.attr == "exception" and _is_logger(func.value):
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "exception"
+            and _is_logger(func.value)
+        ):
             self._report(node, "logger.exception()")
         if isinstance(func, ast.Name) and func.id in _TEXT_BUILTINS:
             if node.args and self._is_exc(node.args[0]):
@@ -250,8 +281,12 @@ class _PrivacyChecker(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
-        if isinstance(node.op, ast.Mod) and isinstance(node.left, (ast.Constant, ast.JoinedStr)):
-            right = node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]
+        if isinstance(node.op, ast.Mod) and isinstance(
+            node.left, (ast.Constant, ast.JoinedStr)
+        ):
+            right = (
+                node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]
+            )
             if any(self._is_exc(value) for value in right):
                 self._report(node, "% formatting of exc")
         self.generic_visit(node)
@@ -280,7 +315,9 @@ def test_privacy_logging_gate():
     offenders = [
         violation
         for path in _privacy_sources()
-        for violation in _privacy_violations(path.read_text(encoding="utf-8"), _rel(path))
+        for violation in _privacy_violations(
+            path.read_text(encoding="utf-8"), _rel(path)
+        )
     ]
     assert not offenders, (
         "Never log exception text in src/bot/** or src/ai_services/**; use "
@@ -305,7 +342,7 @@ def _all_privacy_hits(path: Path) -> list[tuple[str, int, str]]:
     return checker.violations
 
 
-_PRIVACY_BAD_SOURCE = '''
+_PRIVACY_BAD_SOURCE = """
 import logging
 logger = logging.getLogger(__name__)
 
@@ -333,9 +370,9 @@ def f(task, fut):
 class C:
     def report(self, exc: ValueError | None):
         self._logger.error("x %s", exc)            # 15 exception passed to logger
-'''
+"""
 
-_PRIVACY_GOOD_SOURCE = '''
+_PRIVACY_GOOD_SOURCE = """
 import logging
 from src.utils.safe_log import log_unexpected
 logger = logging.getLogger(__name__)
@@ -352,7 +389,7 @@ def f(task):
         logger.error("task failed")
     e = "not an exception"
     logger.info("%s", e)
-'''
+"""
 
 
 def test_privacy_gate_detects_violations():
@@ -389,9 +426,15 @@ PROVIDER_LITERAL_ALLOWLIST = {
 def _docstring_nodes(tree: ast.AST) -> set[int]:
     found = set()
     for node in ast.walk(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(
+            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
             body = node.body
-            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+            ):
                 found.add(id(body[0].value))
     return found
 
@@ -437,7 +480,9 @@ def test_provider_literal_allowlist_entries_still_match():
         for rel in PROVIDER_LITERAL_ALLOWLIST
         if not _provider_literals((ROOT / rel).read_text(encoding="utf-8"))
     }
-    assert not stale, f"Remove stale PROVIDER_LITERAL_ALLOWLIST entries: {sorted(stale)}"
+    assert not stale, (
+        f"Remove stale PROVIDER_LITERAL_ALLOWLIST entries: {sorted(stale)}"
+    )
 
 
 def test_provider_literal_ban_detects_branches():
@@ -494,7 +539,9 @@ def _src_imports(source: str, module: str, is_package: bool) -> list[tuple[int, 
     found: list[tuple[int, str]] = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
-            found.extend((node.lineno, a.name) for a in node.names if a.name.startswith("src."))
+            found.extend(
+                (node.lineno, a.name) for a in node.names if a.name.startswith("src.")
+            )
         elif isinstance(node, ast.ImportFrom):
             if node.level:
                 base = module.split(".")
@@ -511,7 +558,9 @@ def _src_imports(source: str, module: str, is_package: bool) -> list[tuple[int, 
     return found
 
 
-def _layering_violations(source: str, module: str, is_package: bool = False) -> list[str]:
+def _layering_violations(
+    source: str, module: str, is_package: bool = False
+) -> list[str]:
     own = _package(module)
     if own is None:
         return []
@@ -527,7 +576,9 @@ def _layering_violations(source: str, module: str, is_package: bool = False) -> 
                 f"(layer {LAYERS[target_pkg]})"
             )
         elif allowed_only is not None and target_pkg not in allowed_only:
-            violations.append(f"{module}:{line} may import only {sorted(allowed_only)}: {target}")
+            violations.append(
+                f"{module}:{line} may import only {sorted(allowed_only)}: {target}"
+            )
     return violations
 
 
@@ -537,7 +588,9 @@ def test_layering():
         for path in sorted(SRC.rglob("*.py"))
         if "__pycache__" not in path.parts
         for violation in _layering_violations(
-            path.read_text(encoding="utf-8"), _module_name(path), path.name == "__init__.py"
+            path.read_text(encoding="utf-8"),
+            _module_name(path),
+            path.name == "__init__.py",
         )
     ]
     assert not offenders, (
@@ -557,7 +610,9 @@ def test_layering_detects_violations():
     )
     assert len(_layering_violations(source, "src.audio.sinks")) == 3
     assert _layering_violations("from ..bot import state\n", "src.audio.sinks")
-    assert _layering_violations("from src.utils.logger import x\n", "src.core.recording")
+    assert _layering_violations(
+        "from src.utils.logger import x\n", "src.core.recording"
+    )
     assert _layering_violations("from src.utils.logger import x\n", "src.config.config")
     assert _layering_violations("from src.audio import x\n", "src.utils.logger")
     assert not _layering_violations("from .state_validator import V\n", "src.bot.state")
@@ -570,7 +625,11 @@ SESSION_DIR = ROOT / "src/bot/session"
 
 def _asserts_lock_held(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     body = func.body
-    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+    ):
         body = body[1:]
     if not body or not isinstance(body[0], ast.Assert):
         return False
@@ -617,4 +676,7 @@ class S:
     def c_locked(self):
         assert self.ready
 '''
-    assert [name for _, name in _unasserted_locked_methods(source)] == ["b_locked", "c_locked"]
+    assert [name for _, name in _unasserted_locked_methods(source)] == [
+        "b_locked",
+        "c_locked",
+    ]

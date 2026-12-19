@@ -78,8 +78,8 @@ class Window:
             fork_timeout_ms=1500,
         )
         self.output = Mock(spec=OutputPort)
-        self.output.begin.side_effect = lambda stream, fmt, profile: PlaybackStreamHandle(
-            stream, self.output.begin.call_count, fmt, profile
+        self.output.begin.side_effect = lambda stream, fmt, profile: (
+            PlaybackStreamHandle(stream, self.output.begin.call_count, fmt, profile)
         )
         self.signal = AttemptCancelSignal()
         self.events = []
@@ -184,7 +184,9 @@ async def test_config_and_readiness(window):
     provider.validate_ready()
     fingerprint = provider.config_fingerprint()
     assert len(fingerprint) == 64
-    assert fingerprint == compute_config_fingerprint(replace(config, api_key="different"))
+    assert fingerprint == compute_config_fingerprint(
+        replace(config, api_key="different")
+    )
     for key, value in [
         ("voice", "Aoede"),
         ("model", "another"),
@@ -192,13 +194,22 @@ async def test_config_and_readiness(window):
         ("enable_google_search", False),
         ("tools", ({"type": "code_execution"},)),
     ]:
-        assert fingerprint != compute_config_fingerprint(replace(config, **{key: value}))
+        assert fingerprint != compute_config_fingerprint(
+            replace(config, **{key: value})
+        )
     extra = ({"type": "code_execution"},)
-    assert build_gemini_live_tools(replace(config, tools=extra)) == [{"type": "google_search"}, *extra]
-    assert build_gemini_live_tools(replace(config, enable_google_search=False, tools=extra)) == [*extra]
+    assert build_gemini_live_tools(replace(config, tools=extra)) == [
+        {"type": "google_search"},
+        *extra,
+    ]
+    assert build_gemini_live_tools(
+        replace(config, enable_google_search=False, tools=extra)
+    ) == [*extra]
     for key in ("model", "api_key"):
         with pytest.raises(ConfigurationError):
-            GeminiLiveProvider(window.output, replace(config, **{key: " "})).validate_ready()
+            GeminiLiveProvider(
+                window.output, replace(config, **{key: " "})
+            ).validate_ready()
     await provider.aclose()
 
 
@@ -218,7 +229,10 @@ async def test_duplex(window):
             "tools": [{"type": "google_search"}],
             "system_instruction": "Be helpful",
             "generation_config": {
-                "audio_config": {"input_stream": "audio/pcm;rate=16000", "vad_mode": "auto"},
+                "audio_config": {
+                    "input_stream": "audio/pcm;rate=16000",
+                    "vad_mode": "auto",
+                },
                 "speech_config": [{"voice": "Kore"}],
             },
             "response_format": {
@@ -242,7 +256,11 @@ async def test_duplex(window):
         {"event_type": "output.audio.start", "stream_id": "a"},
         APPEND,
         {"event_type": "output.audio.stop", "stream_id": "a"},
-        {"event_type": "output.transcript.start", "transcript_id": "t", "source": "user"},
+        {
+            "event_type": "output.transcript.start",
+            "transcript_id": "t",
+            "source": "user",
+        },
         {
             "event_type": "output.transcript.delta",
             "transcript_id": "t",
@@ -256,7 +274,11 @@ async def test_duplex(window):
             "transcription_type": "final",
         },
         {"event_type": "output.transcript.stop", "transcript_id": "t"},
-        {"event_type": "output.transcript.delta", "transcript_id": "t", "text": "hello"},
+        {
+            "event_type": "output.transcript.delta",
+            "transcript_id": "t",
+            "text": "hello",
+        },
         {
             "event_type": "step.start",
             "index": 2,
@@ -266,7 +288,11 @@ async def test_duplex(window):
                 "arguments": {"queries": ["weather"]},
             },
         },
-        {"event_type": "step.stop", "index": 2, "step_usage": {"total_audio_seconds": 3}},
+        {
+            "event_type": "step.stop",
+            "index": 2,
+            "step_usage": {"total_audio_seconds": 3},
+        },
     ]:
         await server.send(event)
     assert await window.wait_for(UsageUpdatedEvent) == UsageUpdatedEvent(45, 1, 3)
@@ -305,8 +331,16 @@ async def test_interrupted_and_inline_audio(window):
         {"event_type": "output.interrupted"},
         APPEND,  # A delayed frame from the interrupted stream.
         {"event_type": "output.audio.start", "stream_id": "b"},
-        {"event_type": "step.delta", "index": 1, "delta": {"type": "text", "text": "ignored"}},
-        {"event_type": "step.delta", "index": 2, "delta": {"type": "audio", "data": "AwQ="}},
+        {
+            "event_type": "step.delta",
+            "index": 1,
+            "delta": {"type": "text", "text": "ignored"},
+        },
+        {
+            "event_type": "step.delta",
+            "index": 2,
+            "delta": {"type": "audio", "data": "AwQ="},
+        },
         {"event_type": "output.audio.stop", "stream_id": "b"},
         {"event_type": "output.transcript.delta", "text": "done"},
     ]:
@@ -325,7 +359,9 @@ async def test_interrupted_and_inline_audio(window):
     await session.close("idle")
 
 
-@pytest.mark.parametrize("stage", ["before", "creating", "connecting", "ready", "task_cancel"])
+@pytest.mark.parametrize(
+    "stage", ["before", "creating", "connecting", "ready", "task_cancel"]
+)
 async def test_open_cancellation(window, stage):
     server = window.server
     if stage == "before":
@@ -346,7 +382,11 @@ async def test_open_cancellation(window, stage):
     if stage == "connecting":
         await server.wait_for("interaction.connect")
         window.signal.cancel(quarantine=True)
-    expected = asyncio.CancelledError if stage == "task_cancel" else GeminiLiveOpenCancelledError
+    expected = (
+        asyncio.CancelledError
+        if stage == "task_cancel"
+        else GeminiLiveOpenCancelledError
+    )
     with pytest.raises(expected) as exc:
         await asyncio.wait_for(opening, 3)
     (closed,) = window.of_type(WindowClosedEvent)
@@ -390,7 +430,9 @@ async def test_continuity(window, failure):
             "interaction.cancel",
             "interaction.connect",
         ]
-    assert len(window.of_type(WindowStartedEvent)) == 1 and not window.of_type(WindowClosedEvent)
+    assert len(window.of_type(WindowStartedEvent)) == 1 and not window.of_type(
+        WindowClosedEvent
+    )
     result = await session.close("idle")
     assert result.stored == (failure != "no_store") and result.finalized
 
@@ -401,7 +443,9 @@ async def test_preroll_then_steady_state(window):
     for chunk in chunks:
         assert session.push(chunk)
     await window.server.wait_for(AUDIO, len(chunks))
-    assert [base64.b64decode(frame["data"]) for frame in window.server.of_type(AUDIO)] == chunks
+    assert [
+        base64.b64decode(frame["data"]) for frame in window.server.of_type(AUDIO)
+    ] == chunks
     assert all(session.push(b"ab") for _ in range(64))
     assert not session.push(b"cd")
     await session.close("idle")
@@ -412,14 +456,18 @@ async def test_thread_safe_gate(window):
     server = window.server
     loop_thread = threading.get_ident()
     threads = []
-    window.output.flush.side_effect = lambda handle: threads.append(threading.get_ident())
+    window.output.flush.side_effect = lambda handle: threads.append(
+        threading.get_ident()
+    )
     await server.send(APPEND)
     await server.send({"event_type": "output.transcript.delta", "text": "first"})
     await window.wait_for(TranscriptDeltaEvent)
 
     # Join before yielding so the writer cannot drain the queued chunk.
     assert session.push(b"ab")
-    thread = threading.Thread(target=session.gate_close_sync, kwargs={"quarantine": True})
+    thread = threading.Thread(
+        target=session.gate_close_sync, kwargs={"quarantine": True}
+    )
     thread.start()
     thread.join(timeout=1)
     assert not thread.is_alive() and not session.push(b"cd")
@@ -433,7 +481,10 @@ async def test_thread_safe_gate(window):
     window.output.flush.assert_called_once_with(window.output.enqueue.call_args.args[0])
     result = await session.close("consent_revoked")
     assert result.quarantined and not result.finalized
-    assert [f["event_type"] for f in server.frames] == ["interaction.connect", "interaction.cancel"]
+    assert [f["event_type"] for f in server.frames] == [
+        "interaction.connect",
+        "interaction.cancel",
+    ]
 
 
 async def test_function_context_health_and_expiry(window):
@@ -470,11 +521,15 @@ async def test_function_context_health_and_expiry(window):
         "event_type": "input",
         "content": [{"type": "text", "text": "context"}],
     }
-    await server.send({"event_type": "error", "error": {"code": "bad", "message": "sensitive"}})
+    await server.send(
+        {"event_type": "error", "error": {"code": "bad", "message": "sensitive"}}
+    )
     await server.send({"event_type": "future.event"})
     await server.send({"event_type": "interaction.requires_reconnection"})
     result = (await window.wait_for(WindowClosedEvent)).result
-    assert result.local_reason == "expired" and result.finalized and not result.quarantined
+    assert (
+        result.local_reason == "expired" and result.finalized and not result.quarantined
+    )
     assert window.of_type(WindowHealthEvent) == [
         WindowHealthEvent(45, 1, "error", "bad"),
         WindowHealthEvent(45, 1, "unknown_event", "future.event"),
@@ -537,18 +592,24 @@ async def test_missing_acknowledgement_aborts_billed_interaction(window):
     assert window.server.connections[0].closed
 
 
-@pytest.mark.parametrize("kind", ["interaction.cancelled", "interaction.canceled", "eof"])
+@pytest.mark.parametrize(
+    "kind", ["interaction.cancelled", "interaction.canceled", "eof"]
+)
 async def test_remote_abort(window, kind):
     session = await window.open()
     if kind == "eof":
         await window.server.drop()
     else:
-        await window.server.send({"event_type": kind, "usage": {"total_audio_seconds": 4}})
+        await window.server.send(
+            {"event_type": kind, "usage": {"total_audio_seconds": 4}}
+        )
     result = (await window.wait_for(WindowClosedEvent)).result
     assert not result.finalized and result is await session.close("idle")
     assert len(window.of_type(WindowClosedEvent)) == 1
     if kind == "eof":
-        assert window.of_type(WindowHealthEvent) == [WindowHealthEvent(45, 1, "eof_without_closed")]
+        assert window.of_type(WindowHealthEvent) == [
+            WindowHealthEvent(45, 1, "eof_without_closed")
+        ]
         assert result.server_reason is None and window.server.cancels == ["int_1"]
     else:
         assert result.server_reason == "cancelled" and result.usage_seconds == 4
@@ -595,7 +656,10 @@ async def test_slow_resumption_create_reaps_orphan_before_fresh_fallback(window)
     finally:
         await releaser
     assert session.session_id == "int_2"
-    assert [c.get("previous_interaction_id") for c in window.server.creates] == ["prior", None]
+    assert [c.get("previous_interaction_id") for c in window.server.creates] == [
+        "prior",
+        None,
+    ]
     assert await window.server.wait_for_cancel(1) == "int_1"
     assert window.server.cancels == ["int_1"]
     await session.close("user_hangup")

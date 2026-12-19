@@ -111,11 +111,18 @@ class SessionDeps:
     on_ui_control_lost: Callable[[], None]
 
     async def restore_detectors(self) -> None:
-        await asyncio.gather(*(self.ensure_detector(uid) for uid in self.bot_state.get_consented_user_ids()))
+        await asyncio.gather(
+            *(
+                self.ensure_detector(uid)
+                for uid in self.bot_state.get_consented_user_ids()
+            )
+        )
 
 
 def in_voice_channel(
-    connection: VoiceConnectionManager, user_id: int, member: discord.Member | discord.User | None
+    connection: VoiceConnectionManager,
+    user_id: int,
+    member: discord.Member | discord.User | None,
 ) -> bool:
     """True if `user_id` is in the bot's current voice channel."""
     channel = connection.current_channel()

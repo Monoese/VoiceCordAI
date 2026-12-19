@@ -167,7 +167,9 @@ class DelegationExpiredAction:
     waited_s: float
 
 
-type PolicyAction = OpenWindowAction | CloseWindowAction | RejectAction | DelegationExpiredAction
+type PolicyAction = (
+    OpenWindowAction | CloseWindowAction | RejectAction | DelegationExpiredAction
+)
 type Actions = tuple[PolicyAction, ...]
 
 
@@ -345,13 +347,19 @@ class LiveWindowPolicy:
         if self.state in _OPEN_STATES:
             during_opening = self.state is LiveWindowState.OPENING
             self.state = (
-                LiveWindowState.QUARANTINE_CLOSE if quarantine else LiveWindowState.CLOSING
+                LiveWindowState.QUARANTINE_CLOSE
+                if quarantine
+                else LiveWindowState.CLOSING
             )
             self.close_reason = reason
             self.close_quarantine = quarantine
             if quarantine:
                 self._drop_same_owner_reopen()
-            return (CloseWindowAction(self.window_epoch, reason, quarantine, during_opening),)
+            return (
+                CloseWindowAction(
+                    self.window_epoch, reason, quarantine, during_opening
+                ),
+            )
         if quarantine and not self.close_quarantine:
             self.state = LiveWindowState.QUARANTINE_CLOSE
             self.close_reason = reason
@@ -373,7 +381,11 @@ class LiveWindowPolicy:
         """
         pending = self.pending_handoff
         owner = self.owner
-        if pending is not None and owner is not None and pending[0].user_id == owner.user_id:
+        if (
+            pending is not None
+            and owner is not None
+            and pending[0].user_id == owner.user_id
+        ):
             self.pending_handoff = None
             if pending[0].consent_source == "ptt":
                 self.stale_ptt_user_id = pending[0].user_id
@@ -390,7 +402,11 @@ class LiveWindowPolicy:
         """The exact grant `grant_token` of `user_id` was revoked."""
         self.drop_pending_handoff(user_id, grant_token)
         owner = self.owner
-        if owner is None or owner.user_id != user_id or owner.grant_token != grant_token:
+        if (
+            owner is None
+            or owner.user_id != user_id
+            or owner.grant_token != grant_token
+        ):
             return ()
         return self.request_close(reason, now, quarantine=quarantine)
 
@@ -619,7 +635,17 @@ _RATE_LIMIT_NAMES = ("RateLimit",)
 # Name tokens are matched only on vendor classes: stdlib types such as
 # `FileNotFoundError` or `PermissionError` say nothing about the provider.
 _STDLIB_ROOTS = frozenset(
-    {"builtins", "asyncio", "concurrent", "socket", "ssl", "http", "urllib", "json", "os"}
+    {
+        "builtins",
+        "asyncio",
+        "concurrent",
+        "socket",
+        "ssl",
+        "http",
+        "urllib",
+        "json",
+        "os",
+    }
 )
 
 
@@ -965,8 +991,11 @@ class LiveWindowRuntime:
         ):
             return
         with self._lock:
-            accepted = ctx.epoch == self._policy.window_epoch and self._policy.on_owner_vad(
-                event.identity, event.speaking, self._clock()
+            accepted = (
+                ctx.epoch == self._policy.window_epoch
+                and self._policy.on_owner_vad(
+                    event.identity, event.speaking, self._clock()
+                )
             )
         if accepted and self._provider.capabilities.interruption_signal == "none":
             self._output.on_owner_vad(event)
@@ -1005,7 +1034,9 @@ class LiveWindowRuntime:
     def _revocation_kind(
         self, ctx: _WindowContext, source: ConsentSource
     ) -> tuple[CloseReason, bool]:
-        stale_epoch = self._consent.snapshot.disclosure_epoch != ctx.owner.disclosure_epoch
+        stale_epoch = (
+            self._consent.snapshot.disclosure_epoch != ctx.owner.disclosure_epoch
+        )
         if stale_epoch or source == "wake_word":
             return "consent_revoked", True
         # A PTT permit is per-press. Removing it is a release, not a consent
@@ -1159,7 +1190,9 @@ class LiveWindowRuntime:
         with self._lock:
             had_handoff = self._policy.pending_handoff is not None
             self._policy.drop_pending_handoff()
-            actions = self._policy.request_close(reason, self._clock(), quarantine=False)
+            actions = self._policy.request_close(
+                reason, self._clock(), quarantine=False
+            )
         self._dispatch(actions)
         return bool(actions) or had_handoff
 
@@ -1190,7 +1223,9 @@ class LiveWindowRuntime:
 
     def _close_now(self, reason: CloseReason, *, quarantine: bool = False) -> bool:
         with self._lock:
-            actions = self._policy.request_close(reason, self._clock(), quarantine=quarantine)
+            actions = self._policy.request_close(
+                reason, self._clock(), quarantine=quarantine
+            )
         self._dispatch(actions)
         return bool(actions)
 
@@ -1213,7 +1248,8 @@ class LiveWindowRuntime:
             return
         if self._ticker is None or self._ticker.done():
             self._ticker = self._loop.create_task(
-                self._tick_loop(self._tick_interval_s), name=f"live-tick-{self.guild_id}"
+                self._tick_loop(self._tick_interval_s),
+                name=f"live-tick-{self.guild_id}",
             )
 
     async def _tick_loop(self, interval: float) -> None:
@@ -1316,7 +1352,9 @@ class LiveWindowRuntime:
                     continuity_token = wake.token if wake is not None else 0
                 try:
                     key = self._memory.key_for(
-                        self.guild_id, user_id=owner.user_id, channel_id=capture.channel_id
+                        self.guild_id,
+                        user_id=owner.user_id,
+                        channel_id=capture.channel_id,
                     )
                     fingerprint = self._provider.config_fingerprint()
                 except Exception as exc:
@@ -1591,7 +1629,11 @@ class LiveWindowRuntime:
             raise
         except Exception as exc:
             log_unexpected(
-                logger, "Guild %s: Live window %s close failed", self.guild_id, ctx.epoch, exc=exc
+                logger,
+                "Guild %s: Live window %s close failed",
+                self.guild_id,
+                ctx.epoch,
+                exc=exc,
             )
             result = WindowCloseResult(
                 session_id=session.session_id,
@@ -1625,7 +1667,9 @@ class LiveWindowRuntime:
         now = self._clock()
         with self._consent.publication_lock:
             with self._lock:
-                accepted, actions = self._policy.on_window_closed(ctx.epoch, result, now)
+                accepted, actions = self._policy.on_window_closed(
+                    ctx.epoch, result, now
+                )
             if not accepted:
                 return
             self.last_result = result
@@ -1676,18 +1720,17 @@ class LiveWindowRuntime:
         match event:
             case TranscriptDeltaEvent():
                 with self._consent.publication_lock:
-                    if (
-                        self._ctx is ctx
-                        and not ctx.fenced
-                        and not ctx.discard_memory
-                    ):
+                    if self._ctx is ctx and not ctx.fenced and not ctx.discard_memory:
                         self._memory.record_transcript_delta(
                             ctx.key, event.role, event.delta, now=now
                         )
             case WindowHealthEvent():
                 logger.log(
                     logging.DEBUG if event.kind == "unknown_event" else logging.WARNING,
-                    "Guild %s: Live health %s: %s", self.guild_id, event.kind, event.detail
+                    "Guild %s: Live health %s: %s",
+                    self.guild_id,
+                    event.kind,
+                    event.detail,
                 )
                 self._notify_health(
                     LiveHealthNotice(
@@ -1735,7 +1778,10 @@ class LiveWindowRuntime:
                 await callback(status)
             except Exception as exc:
                 log_unexpected(
-                    logger, "Guild %s: Live status callback failed", self.guild_id, exc=exc
+                    logger,
+                    "Guild %s: Live status callback failed",
+                    self.guild_id,
+                    exc=exc,
                 )
 
     # =========================================================== lifecycle

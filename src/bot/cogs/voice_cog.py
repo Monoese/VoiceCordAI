@@ -93,8 +93,8 @@ class VoiceCog(commands.Cog):
                 bot=self.bot,
                 provider_specs=self.provider_specs,
             )
-            session.on_session_lost = (
-                lambda reason, gid=guild.id, s=session: self._request_end(gid, s, reason)
+            session.on_session_lost = lambda reason, gid=guild.id, s=session: (
+                self._request_end(gid, s, reason)
             )
             self._sessions[guild.id] = session
         return self._sessions[guild.id]
@@ -275,7 +275,8 @@ class VoiceCog(commands.Cog):
                 # Any failure, a send error or cancellation rolls the session back.
                 if not success or session.is_closed is True:
                     logger.warning(
-                        "Connection process failed for guild %s. Cleaning up session.", guild.id
+                        "Connection process failed for guild %s. Cleaning up session.",
+                        guild.id,
                     )
                     await self._end_session(guild.id, session, "connect failed")
 
@@ -332,12 +333,16 @@ class VoiceCog(commands.Cog):
 
     # --- Voice-kick grace cleanup ---
 
-    def _start_disconnect_timer(self, guild: discord.Guild, session: GuildSession) -> None:
+    def _start_disconnect_timer(
+        self, guild: discord.Guild, session: GuildSession
+    ) -> None:
         """The bot lost its voice connection; end the session unless it comes back."""
         if guild.id in self._disconnect_timers:
             return
         logger.info(
-            "Bot left voice in guild %s; ending the session in %gs unless it reconnects.", guild.id, Config.EMPTY_CHANNEL_TIMEOUT_SECONDS
+            "Bot left voice in guild %s; ending the session in %gs unless it reconnects.",
+            guild.id,
+            Config.EMPTY_CHANNEL_TIMEOUT_SECONDS,
         )
         self._disconnect_timers[guild.id] = asyncio.create_task(
             self._end_if_still_disconnected(guild, session)
@@ -367,7 +372,8 @@ class VoiceCog(commands.Cog):
             except Exception as exc:
                 logger.warning(
                     "Could not post voice disconnect notice for guild %s (%s).",
-                    guild.id, type(exc).__name__,
+                    guild.id,
+                    type(exc).__name__,
                 )
             await self._end_session(guild.id, session, "voice connection not restored")
 
@@ -440,7 +446,9 @@ class VoiceCog(commands.Cog):
         if guild.id in self._sessions and self._bot_is_alone(guild):
             if guild.id not in self._empty_channel_timers:
                 logger.info(
-                    "Voice channel empty in guild %s; leaving in %gs unless someone joins.", guild.id, Config.EMPTY_CHANNEL_TIMEOUT_SECONDS
+                    "Voice channel empty in guild %s; leaving in %gs unless someone joins.",
+                    guild.id,
+                    Config.EMPTY_CHANNEL_TIMEOUT_SECONDS,
                 )
                 self._empty_channel_timers[guild.id] = asyncio.create_task(
                     self._leave_if_still_alone(guild)
@@ -459,7 +467,8 @@ class VoiceCog(commands.Cog):
             async with self._session_lock(guild.id):
                 session = self._sessions.get(guild.id)
                 if (
-                    self._empty_channel_timers.get(guild.id) is not asyncio.current_task()
+                    self._empty_channel_timers.get(guild.id)
+                    is not asyncio.current_task()
                     or not session
                     or not self._bot_is_alone(guild)
                 ):
@@ -491,7 +500,9 @@ class VoiceCog(commands.Cog):
             await self._end_session_for_error(guild_id, session, e)
 
     @commands.Cog.listener()
-    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
+    async def on_raw_reaction_add(
+        self, payload: discord.RawReactionActionEvent
+    ) -> None:
         await self._dispatch_to_session(
             payload.guild_id,
             lambda s: s.interaction_handler.handle_raw_reaction(payload, True),
@@ -507,7 +518,9 @@ class VoiceCog(commands.Cog):
         )
 
     @commands.Cog.listener()
-    async def on_raw_reaction_clear(self, payload: discord.RawReactionClearEvent) -> None:
+    async def on_raw_reaction_clear(
+        self, payload: discord.RawReactionClearEvent
+    ) -> None:
         await self._dispatch_to_session(
             payload.guild_id,
             lambda s: s.interaction_handler.handle_raw_reaction_clear(payload),
@@ -549,7 +562,9 @@ class VoiceCog(commands.Cog):
                 log_unexpected(logger, "Failed to send session-ended notice", exc=e)
 
     @commands.Cog.listener()
-    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+    async def on_raw_message_delete(
+        self, payload: discord.RawMessageDeleteEvent
+    ) -> None:
         await self._handle_deleted_messages(
             payload.guild_id, payload.channel_id, {payload.message_id}
         )
@@ -680,9 +695,7 @@ class VoiceCog(commands.Cog):
             )
             async with self._session_lock(guild.id):
                 if self._sessions.get(guild.id) is session:
-                    await self._end_session(
-                        guild.id, session, "state error during set"
-                    )
+                    await self._end_session(guild.id, session, "state error during set")
 
     @commands.command(name="hangup")
     @commands.guild_only()

@@ -40,6 +40,7 @@ from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+
 def _accepts_extra_positional(callback: Callable[..., Any], given: int) -> bool:
     """True if `callback` can take one more positional argument than `given`.
 
@@ -116,7 +117,9 @@ class VADAnalyzer:
             return
         if len(frame) != self._frame_bytes:
             logger.debug(
-                "Invalid VAD frame size: expected %s, got %s", self._frame_bytes, len(frame)
+                "Invalid VAD frame size: expected %s, got %s",
+                self._frame_bytes,
+                len(frame),
             )
             return
         self._frames_processed += 1
@@ -300,7 +303,9 @@ class ManualControlSink(voice_recv.AudioSink):
                 return True
         except Exception as e:
             logger.error(
-                "Failed to initialize wake word model for user %s: %s", user_id, e,
+                "Failed to initialize wake word model for user %s: %s",
+                user_id,
+                e,
                 exc_info=True,
             )
             return False

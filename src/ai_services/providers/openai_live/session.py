@@ -9,7 +9,10 @@ import time
 from collections.abc import Callable
 from typing import Any, TypeGuard, cast
 
-from openai.resources.live.forks import AsyncForksConnection, AsyncForksConnectionManager
+from openai.resources.live.forks import (
+    AsyncForksConnection,
+    AsyncForksConnectionManager,
+)
 from openai.resources.live.live import AsyncLiveConnection, AsyncLiveConnectionManager
 from openai.types.live import ForkSessionConfigParam, SessionConfigParam
 from websockets.exceptions import ConnectionClosed
@@ -126,7 +129,9 @@ class OpenAILiveWindowSession:
         upgrade = asyncio.create_task(connect())
         cancelled = asyncio.create_task(signal.wait())
         try:
-            await asyncio.wait((upgrade, cancelled), return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(
+                (upgrade, cancelled), return_when=asyncio.FIRST_COMPLETED
+            )
         finally:
             upgrade.cancel()
             cancelled.cancel()
@@ -168,7 +173,9 @@ class OpenAILiveWindowSession:
                         self._stored,
                     )
                     expires_mono = (
-                        time.monotonic() + (expires - time.time()) if expires is not None else None
+                        time.monotonic() + (expires - time.time())
+                        if expires is not None
+                        else None
                     )
                     self._events(
                         WindowStartedEvent(
@@ -230,12 +237,18 @@ class OpenAILiveWindowSession:
 
     async def inject_context(self, text: str) -> None:
         if self._uplink.is_open and self._conn is not None:
-            await self._conn.session.instructions.append(content=text, delegation_id=None)
+            await self._conn.session.instructions.append(
+                content=text, delegation_id=None
+            )
 
     async def submit_tool_output(self, call_id: str, output: str) -> None:
         if self._uplink.is_open and self._conn is not None:
             await self._conn.response.item.create(
-                item={"type": "function_call_output", "call_id": call_id, "output": output}
+                item={
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": output,
+                }
             )
             if self._uplink.is_open:
                 await self._conn.response.create()
@@ -358,8 +371,14 @@ class OpenAILiveWindowSession:
                 if isinstance(delta, str) and all(
                     t is None or type(t) is int for t in (start, end)
                 ):
-                    role = "user" if kind == "session.input_transcript.delta" else "assistant"
-                    self._events(TranscriptDeltaEvent(*self._epochs, role, delta, start, end))
+                    role = (
+                        "user"
+                        if kind == "session.input_transcript.delta"
+                        else "assistant"
+                    )
+                    self._events(
+                        TranscriptDeltaEvent(*self._epochs, role, delta, start, end)
+                    )
                     return
             case "session.delegation.created":
                 if await self._delegation(event):
@@ -395,7 +414,9 @@ class OpenAILiveWindowSession:
             identifier,
             target,
         )
-        self._events(DelegationStartedEvent(*self._epochs, identifier, response, target, offset))
+        self._events(
+            DelegationStartedEvent(*self._epochs, identifier, response, target, offset)
+        )
         if target == "client" and not self._delegated and self._uplink.is_open:
             assert self._conn is not None
             await self._conn.session.commentary.append(
@@ -422,7 +443,9 @@ class OpenAILiveWindowSession:
         if not _identifier(kind) or not isinstance(response, dict):
             return False
         response_id = (
-            response.get("id") or payload.get("response_id") or (self._pending.get(delegation) if delegation is not None else None)
+            response.get("id")
+            or payload.get("response_id")
+            or (self._pending.get(delegation) if delegation is not None else None)
         )
         if response_id is not None and not _identifier(response_id):
             return False
@@ -430,7 +453,12 @@ class OpenAILiveWindowSession:
             delegation = next(
                 (key for key, val in self._pending.items() if val == response_id), None
             )
-        if kind in ("response.completed", "response.failed", "response.incomplete", "error"):
+        if kind in (
+            "response.completed",
+            "response.failed",
+            "response.incomplete",
+            "error",
+        ):
             if delegation is not None:
                 self._pending.pop(delegation, None)
             status = kind.removeprefix("response.")
@@ -455,7 +483,9 @@ class OpenAILiveWindowSession:
             if not isinstance(item, dict) or not _identifier(item.get("type")):
                 return False
             if item["type"] == "function_call":
-                if not all(_identifier(item.get(k)) for k in ("call_id", "name", "arguments")):
+                if not all(
+                    _identifier(item.get(k)) for k in ("call_id", "name", "arguments")
+                ):
                     return False
                 self._events(
                     ToolCallRequestedEvent(
@@ -478,7 +508,9 @@ class OpenAILiveWindowSession:
             self._settlement = asyncio.create_task(self._settle(reason))
         return self._settlement
 
-    async def close(self, reason: CloseReason, *, quarantine: bool = False) -> WindowCloseResult:
+    async def close(
+        self, reason: CloseReason, *, quarantine: bool = False
+    ) -> WindowCloseResult:
         return await asyncio.shield(self._request_close(reason, quarantine=quarantine))
 
     async def discard_transport(self) -> None:

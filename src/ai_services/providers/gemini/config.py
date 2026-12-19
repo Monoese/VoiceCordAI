@@ -44,9 +44,17 @@ class GeminiRealtimeSettings:
     session_setup_timeout: float
     request_timeout: float
     api_version: str = GEMINI_LIVE_API_VERSION
-    live_connect_config: dict[str, Any] = field(default_factory=build_live_connect_config)
-    processing_audio_format: tuple[int, int] = (GEMINI_INPUT_SAMPLE_RATE, GEMINI_INPUT_CHANNELS)
-    response_audio_format: tuple[int, int] = (GEMINI_OUTPUT_SAMPLE_RATE, GEMINI_OUTPUT_CHANNELS)
+    live_connect_config: dict[str, Any] = field(
+        default_factory=build_live_connect_config
+    )
+    processing_audio_format: tuple[int, int] = (
+        GEMINI_INPUT_SAMPLE_RATE,
+        GEMINI_INPUT_CHANNELS,
+    )
+    response_audio_format: tuple[int, int] = (
+        GEMINI_OUTPUT_SAMPLE_RATE,
+        GEMINI_OUTPUT_CHANNELS,
+    )
 
     @classmethod
     def from_config(cls) -> Self:
@@ -56,5 +64,7 @@ class GeminiRealtimeSettings:
             connection_timeout=Config.AI_SERVICE_CONNECTION_TIMEOUT,
             session_setup_timeout=Config.GEMINI_SESSION_SETUP_TIMEOUT,
             request_timeout=Config.GEMINI_REQUEST_TIMEOUT,
-            live_connect_config=build_live_connect_config(Config.GEMINI_ENABLE_GOOGLE_SEARCH),
+            live_connect_config=build_live_connect_config(
+                Config.GEMINI_ENABLE_GOOGLE_SEARCH
+            ),
         )

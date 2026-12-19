@@ -7,7 +7,12 @@ from unittest.mock import MagicMock
 import pytest
 
 from src.bot.state import BotStateEnum
-from tests.support.sessions import PCM, drain_turns, fake_turn_provider, make_turn_session
+from tests.support.sessions import (
+    PCM,
+    drain_turns,
+    fake_turn_provider,
+    make_turn_session,
+)
 
 
 async def _session_with_bob(mgr):
@@ -28,7 +33,9 @@ async def _start_wake_turn(session, user_id=2):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["before_convert", "cancelled_mid_convert", "after_convert"])
+@pytest.mark.parametrize(
+    "stage", ["before_convert", "cancelled_mid_convert", "after_convert"]
+)
 async def test_aborted_turn_never_strands_sending_phase(stage):
     mgr = fake_turn_provider()
     session = await _session_with_bob(mgr)
@@ -81,7 +88,9 @@ async def test_superseded_turn_does_not_clear_newer_turn_phase():
     await asyncio.sleep(0)  # A parks in convert()
     assert calls == 1
 
-    await session.handle_pushtotalk_reaction(1, True)  # latest turn wins: A is cancelled
+    await session.handle_pushtotalk_reaction(
+        1, True
+    )  # latest turn wins: A is cancelled
     sid_b = session.bot_state.current_session_id
     await session.handle_pushtotalk_reaction(1, False)
     assert session.ui_manager.turn_phase == "sending"

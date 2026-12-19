@@ -257,7 +257,9 @@ def _resample_poly_chunked(
             if end == total_frames
             else ((end - pos) * up) // down
         )
-        out_parts.append(_frames_to_pcm(resampled[trim_left : trim_left + expected_out]))
+        out_parts.append(
+            _frames_to_pcm(resampled[trim_left : trim_left + expected_out])
+        )
         pos = end
     return b"".join(out_parts)
 
@@ -398,7 +400,10 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
 
             if source_format.sample_rate != target_format.sample_rate:
                 frames = self._resample_stream(
-                    frames, source_format.sample_rate, target_format.sample_rate, state_key
+                    frames,
+                    source_format.sample_rate,
+                    target_format.sample_rate,
+                    state_key,
                 )
                 logger.debug(
                     "Resampled %dHz -> %dHz: %d -> %d frames [state_key: %s]",
@@ -538,7 +543,11 @@ class QualityAudioProcessor(BaseAudioProcessor):
             self._stats["conversions_processed"] += 1
             self._stats["total_bytes"] += len(audio_data)
             logger.debug(
-                "Quality audio conversion: %s -> %s bytes (%s -> %s)", len(audio_data), len(result), source_format, target_format
+                "Quality audio conversion: %s -> %s bytes (%s -> %s)",
+                len(audio_data),
+                len(result),
+                source_format,
+                target_format,
             )
             return result
 
@@ -760,7 +769,9 @@ async def load_audio_file(file_path: Path | str) -> tuple[bytes, AudioFormat]:
         AudioProcessingError: If file loading fails
     """
     try:
-        pcm_data, format_info = await asyncio.to_thread(_load_audio_file_sync, file_path)
+        pcm_data, format_info = await asyncio.to_thread(
+            _load_audio_file_sync, file_path
+        )
         logger.debug(
             "Loaded audio file %s: %s, %s bytes", file_path, format_info, len(pcm_data)
         )

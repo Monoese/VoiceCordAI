@@ -115,7 +115,9 @@ class AttemptCancelSignal:
     def cancelled(self) -> bool:
         return self._cancelled
 
-    def cancel(self, reason: CloseReason = "open_cancelled", *, quarantine: bool = False) -> None:
+    def cancel(
+        self, reason: CloseReason = "open_cancelled", *, quarantine: bool = False
+    ) -> None:
         with self._lock:
             self._cancelled = True
             if self.reason is None:

@@ -201,7 +201,8 @@ class Config:
     # --- Wake Word & VAD Settings ---
     # openWakeWord settings
     WAKE_WORD_MODEL_PATH: Path = _resolve_path(
-        os.getenv("WAKE_WORD_MODEL_PATH"), BASE_DIR / "assets/wakeword_models/alexa_v0.1.onnx"
+        os.getenv("WAKE_WORD_MODEL_PATH"),
+        BASE_DIR / "assets/wakeword_models/alexa_v0.1.onnx",
     )
     WAKE_WORD_THRESHOLD: float = 0.5  # Confidence threshold for detection
     # VAD inside openWakeWord to improve ww accuracy.
@@ -225,7 +226,9 @@ class Config:
     )
 
     # --- Live Conversation Window Settings ---
-    SYSTEM_INSTRUCTION: str = os.getenv("SYSTEM_INSTRUCTION", _DEFAULT_SYSTEM_INSTRUCTION).strip()
+    SYSTEM_INSTRUCTION: str = os.getenv(
+        "SYSTEM_INSTRUCTION", _DEFAULT_SYSTEM_INSTRUCTION
+    ).strip()
     LIVE_READY_CUE: bool = parse_bool_env("LIVE_READY_CUE", True)
     LIVE_START_TIMEOUT_S: float = parse_positive_float_env(
         "LIVE_START_TIMEOUT_S", "5", max_value=15.0
@@ -234,9 +237,9 @@ class Config:
     LIVE_SPEECH_EAGERNESS: str = os.getenv("LIVE_SPEECH_EAGERNESS", "").strip().lower()
     LIVE_VOICE: str = os.getenv("LIVE_VOICE", "marin")
     LIVE_BACKEND_MODEL: str = os.getenv("LIVE_BACKEND_MODEL", "gpt-6-luna").strip()
-    LIVE_BACKEND_REASONING_EFFORT: str = os.getenv(
-        "LIVE_BACKEND_REASONING_EFFORT", "low"
-    ).strip().lower()
+    LIVE_BACKEND_REASONING_EFFORT: str = (
+        os.getenv("LIVE_BACKEND_REASONING_EFFORT", "low").strip().lower()
+    )
     LIVE_ENABLE_WEB_SEARCH: bool = parse_bool_env("LIVE_ENABLE_WEB_SEARCH", True)
     LIVE_WINDOW_IDLE_SECONDS: float = parse_positive_float_env(
         "LIVE_WINDOW_IDLE_SECONDS", "30", max_value=300.0
@@ -286,7 +289,9 @@ class Config:
     GEMINI_REALTIME_MODEL_NAME: str = os.getenv(
         "GEMINI_REALTIME_MODEL_NAME", "gemini-live-1"
     )
-    GEMINI_ENABLE_GOOGLE_SEARCH: bool = parse_bool_env("GEMINI_ENABLE_GOOGLE_SEARCH", True)
+    GEMINI_ENABLE_GOOGLE_SEARCH: bool = parse_bool_env(
+        "GEMINI_ENABLE_GOOGLE_SEARCH", True
+    )
     # Bounded timeouts for socket open and outbound send operations.
     GEMINI_SESSION_SETUP_TIMEOUT: float = parse_positive_float_env(
         "GEMINI_SESSION_SETUP_TIMEOUT", "10.0"
@@ -300,7 +305,9 @@ class Config:
         "GEMINI_LIVE_MODEL", "gemini-live-duplex-1"
     ).strip()
     GEMINI_LIVE_VOICE: str = os.getenv("GEMINI_LIVE_VOICE", "Kore").strip()
-    GEMINI_LIVE_ENABLE_GOOGLE_SEARCH: bool = parse_bool_env("GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", True)
+    GEMINI_LIVE_ENABLE_GOOGLE_SEARCH: bool = parse_bool_env(
+        "GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", True
+    )
 
     TURN_REPLY_WAIT_S: float = 30.0
 
@@ -369,7 +376,9 @@ class Config:
                 f"AUDIO_OUTPUT_BACKEND must be 'ffmpeg' or 'pcm', got {cls.AUDIO_OUTPUT_BACKEND!r}."
             )
         if cls.LIVE_SPEECH_EAGERNESS not in {"", "low", "medium", "high"}:
-            raise ConfigurationError("LIVE_SPEECH_EAGERNESS must be empty, low, medium or high.")
+            raise ConfigurationError(
+                "LIVE_SPEECH_EAGERNESS must be empty, low, medium or high."
+            )
         if cls.LIVE_CONTEXT_SCOPE not in ("user", "channel"):
             raise ConfigurationError(
                 f"LIVE_CONTEXT_SCOPE must be 'user' or 'channel', got {cls.LIVE_CONTEXT_SCOPE!r}."

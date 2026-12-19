@@ -652,7 +652,11 @@ def test_import_does_not_log_openwakeword_version():
             "import src.audio.sinks",
         ],
         cwd=Config.BASE_DIR,
-        env={"PATH": "/usr/bin:/bin", "DISCORD_TOKEN": "t", "PYTHON_DOTENV_DISABLED": "1"},
+        env={
+            "PATH": "/usr/bin:/bin",
+            "DISCORD_TOKEN": "t",
+            "PYTHON_DOTENV_DISABLED": "1",
+        },
         capture_output=True,
         text=True,
         check=True,
@@ -664,8 +668,9 @@ def test_import_does_not_log_openwakeword_version():
 async def test_openwakeword_version_logged_once_on_first_load(monkeypatch, caplog):
     monkeypatch.setattr(wakeword_model, "_oww_version_logged", False)
     sink = ManualControlSink(BotState(), set(), AsyncMock(), AsyncMock())
-    with caplog.at_level(logging.INFO, logger="src.audio.wakeword_model"), patch(
-        "src.audio.sinks.Model"
+    with (
+        caplog.at_level(logging.INFO, logger="src.audio.wakeword_model"),
+        patch("src.audio.sinks.Model"),
     ):
         sink.add_user(1)
         sink.add_user(2)
@@ -676,7 +681,9 @@ async def test_openwakeword_version_logged_once_on_first_load(monkeypatch, caplo
 
 
 def _load_real_model():
-    kwargs = wakeword_model.build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH))
+    kwargs = wakeword_model.build_wake_word_model_kwargs(
+        str(Config.WAKE_WORD_MODEL_PATH)
+    )
     model = sinks.Model(**kwargs)
     wakeword_model.snapshot_wake_word_model(model)
     return model

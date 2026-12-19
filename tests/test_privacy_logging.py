@@ -31,7 +31,9 @@ def _no_provider_content(monkeypatch):
     monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
 
 
-def _assert_type_only(caplog: pytest.LogCaptureFixture, type_name: str = "RuntimeError") -> None:
+def _assert_type_only(
+    caplog: pytest.LogCaptureFixture, type_name: str = "RuntimeError"
+) -> None:
     assert MARKER not in caplog.text
     assert type_name in caplog.text
     assert all(record.exc_info is None for record in caplog.records)
@@ -120,7 +122,9 @@ async def test_dispose_manager_failure_logs_type_only(caplog):
     manager.disconnect = AsyncMock(side_effect=RuntimeError(MARKER))
     manager.aclose = AsyncMock(side_effect=RuntimeError(MARKER))
     coord = AIServiceCoordinator(BotState(), MagicMock(), {}, guild_id=1)
-    with caplog.at_level(logging.DEBUG, logger="src.bot.session.ai_service_coordinator"):
+    with caplog.at_level(
+        logging.DEBUG, logger="src.bot.session.ai_service_coordinator"
+    ):
         await coord.dispose_manager(manager, "openai")
     manager.disconnect.assert_awaited_once()
     manager.aclose.assert_awaited_once()
@@ -133,7 +137,9 @@ async def test_send_notice_discord_error_logs_type_only(caplog):
     response = MagicMock(status=500, reason="Internal Server Error")
     ui = SessionUIManager(MagicMock(id=1), BotState())
     message = MagicMock()
-    message.channel.send = AsyncMock(side_effect=discord.HTTPException(response, MARKER))
+    message.channel.send = AsyncMock(
+        side_effect=discord.HTTPException(response, MARKER)
+    )
     ui.standby_message = message
     with caplog.at_level(logging.DEBUG, logger="src.bot.session.session_ui_manager"):
         await ui.send_notice("hello")

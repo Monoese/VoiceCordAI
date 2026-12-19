@@ -28,7 +28,11 @@ from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotStateEnum, RecordingMethod
 from src.config import config as config_module
 from src.exceptions import AIConnectionError, ConfigurationError
-from tests.support.providers import gemini_realtime_settings, openai_realtime_settings, spec
+from tests.support.providers import (
+    gemini_realtime_settings,
+    openai_realtime_settings,
+    spec,
+)
 from tests.support.sessions import (
     PCM,
     drain_turns as drain,
@@ -287,7 +291,9 @@ async def test_stalled_switch_and_revoke_fence_during_create(operation):
         return True
 
     manager.connect = connect
-    session.ai_coordinator.provider_specs["gemini"] = spec("gemini", factory=lambda **kw: manager)
+    session.ai_coordinator.provider_specs["gemini"] = spec(
+        "gemini", factory=lambda **kw: manager
+    )
     token = await session.bot_state.grant_consent(1)
     session.turns.active_grant_token = token
     await session.bot_state.start_recording(user_id=1, method=RecordingMethod.WakeWord)
@@ -345,7 +351,9 @@ async def test_queued_grant_does_not_resurrect_after_remove():
 async def test_switch_mid_upload_frozen_owner(result):
     old, new = provider(), provider()
     session = await live(old)
-    session.ai_coordinator.provider_specs["gemini"] = spec("gemini", factory=lambda **kw: new)
+    session.ai_coordinator.provider_specs["gemini"] = spec(
+        "gemini", factory=lambda **kw: new
+    )
     entered, resume = asyncio.Event(), asyncio.Event()
 
     async def delayed(*args, **kwargs):
@@ -522,7 +530,9 @@ async def test_cog_ends_session_when_moved_to_another_channel():
     cog = cog_with(session)
     member = SimpleNamespace(id=99, guild=SimpleNamespace(id=1))
     await cog.on_voice_state_update(
-        member, SimpleNamespace(channel=SimpleNamespace(id=7)), SimpleNamespace(channel=SimpleNamespace(id=8))
+        member,
+        SimpleNamespace(channel=SimpleNamespace(id=7)),
+        SimpleNamespace(channel=SimpleNamespace(id=8)),
     )
     assert 1 not in cog._sessions
     session.cleanup.assert_awaited_once()
@@ -905,7 +915,9 @@ async def test_cue_is_prewarmed_on_connect():
     session.audio_playback_manager.prewarm_cue = MagicMock()
     session.switcher.prewarm_cue()
     await session.wait_quiescent()
-    session.audio_playback_manager.prewarm_cue.assert_called_once_with("start_recording")
+    session.audio_playback_manager.prewarm_cue.assert_called_once_with(
+        "start_recording"
+    )
     await session.cleanup()
 
 
@@ -1137,7 +1149,9 @@ async def test_reader_restart_replaces_closed_sink_and_reloads_detectors(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_message(monkeypatch):
+async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_message(
+    monkeypatch,
+):
     """B2 (X04 part 2): on_ready / on_resumed reconciles missed consent revokes and deleted status messages."""
     from src.bot.cogs.voice_cog import VoiceCog
 
@@ -1185,7 +1199,9 @@ async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_messag
 
     # Now status message was deleted during outage -> NotFound fails closed and ends session.
     channel.fetch_message = AsyncMock(
-        side_effect=discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "gone")
+        side_effect=discord.NotFound(
+            SimpleNamespace(status=404, reason="Not Found"), "gone"
+        )
     )
     await cog.on_resumed()
     if cog._cleanup_tasks:
@@ -1249,7 +1265,11 @@ def test_quality_conversion_chunked_float32_preserves_length_and_bounds_memory()
     """N1: Long QUALITY conversions use bounded-memory float32 chunked resampling."""
     import tracemalloc
     import numpy as np
-    from src.audio.processing import DISCORD_FORMAT, OPENAI_FORMAT, QualityAudioProcessor
+    from src.audio.processing import (
+        DISCORD_FORMAT,
+        OPENAI_FORMAT,
+        QualityAudioProcessor,
+    )
 
     # 15 seconds of 48kHz stereo (triggers the >10s chunked path).
     duration_s = 15

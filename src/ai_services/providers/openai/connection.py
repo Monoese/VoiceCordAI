@@ -196,7 +196,8 @@ class OpenAIRealtimeConnection(BaseConnectionHandler):
     async def _connection_logic(self) -> None:
         """Opens a GA Realtime socket, validates session setup, then streams events."""
         logger.info(
-            "Attempting to connect to OpenAI GA Realtime API with model: %s...", self.model_name
+            "Attempting to connect to OpenAI GA Realtime API with model: %s...",
+            self.model_name,
         )
         was_ready = False
         try:

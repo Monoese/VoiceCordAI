@@ -23,7 +23,9 @@ CODE_SPAN_TICK = "\u02bc"
 
 
 def member_display_name(
-    guild: discord.Guild, user_id: int | None, member: discord.Member | discord.User | None = None
+    guild: discord.Guild,
+    user_id: int | None,
+    member: discord.Member | discord.User | None = None,
 ) -> str:
     if user_id is None:
         return "another user"
@@ -52,7 +54,11 @@ class SessionNotices:
     """Render and schedule permission, detector and session notices."""
 
     def __init__(
-        self, guild: discord.Guild, ui: SessionUIManager, flags: SessionFlags, tasks: TaskRegistry
+        self,
+        guild: discord.Guild,
+        ui: SessionUIManager,
+        flags: SessionFlags,
+        tasks: TaskRegistry,
     ) -> None:
         self.guild = guild
         self.ui_manager = ui
@@ -93,10 +99,14 @@ class SessionNotices:
         if self._detector_notice_sent or self.flags.closed:
             return
         self._detector_notice_sent = True
-        await self.send_notice("Wake word detection could not start for a user. Push-to-talk still works.")
+        await self.send_notice(
+            "Wake word detection could not start for a user. Push-to-talk still works."
+        )
 
     @staticmethod
-    def _missing_permissions(ctx: commands.Context, voice_channel: object) -> tuple[list[str], list[str]]:
+    def _missing_permissions(
+        ctx: commands.Context, voice_channel: object
+    ) -> tuple[list[str], list[str]]:
         """Check text & voice permissions; only flags explicit False booleans."""
         me = getattr(getattr(ctx, "guild", None), "me", None)
         if me is None:
@@ -124,7 +134,9 @@ class SessionNotices:
             return [], []
         return missing_text, missing_voice
 
-    async def check_permissions(self, ctx: commands.Context, voice_channel: object) -> bool:
+    async def check_permissions(
+        self, ctx: commands.Context, voice_channel: object
+    ) -> bool:
         missing_text, missing_voice = self._missing_permissions(ctx, voice_channel)
         if missing_text or missing_voice:
             parts = []
@@ -132,15 +144,21 @@ class SessionNotices:
                 parts.append(f"{', '.join(missing_text)} (in this text channel)")
             if missing_voice:
                 parts.append(f"{', '.join(missing_voice)} (in the voice channel)")
-            await self.safe_ctx_send(ctx, f"I'm missing required permissions: {'; '.join(parts)}.")
+            await self.safe_ctx_send(
+                ctx, f"I'm missing required permissions: {'; '.join(parts)}."
+            )
             return False
         return True
 
     async def gateway_reset(self, revoked: bool, ptt_cancelled: bool) -> None:
         parts = ["Connection to Discord was briefly interrupted."]
         if revoked:
-            parts.append(f"Re-add {Config.REACTION_GRANT_CONSENT} if you want wake-word listening.")
+            parts.append(
+                f"Re-add {Config.REACTION_GRANT_CONSENT} if you want wake-word listening."
+            )
         if ptt_cancelled:
             parts.append("Your push-to-talk recording was discarded, not sent.")
-        parts.append(f"If {Config.REACTION_TRIGGER_PTT} is still highlighted, remove and re-add it.")
+        parts.append(
+            f"If {Config.REACTION_TRIGGER_PTT} is still highlighted, remove and re-add it."
+        )
         await self.send_notice(" ".join(parts))

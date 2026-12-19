@@ -127,7 +127,9 @@ class BotState:
     def _listener_done(self, task: asyncio.Task) -> None:
         self._listener_tasks.discard(task)
         if not task.cancelled() and (error := task.exception()):
-            log_unexpected(logger, "State listener failed", exc=error, level=logging.ERROR)
+            log_unexpected(
+                logger, "State listener failed", exc=error, level=logging.ERROR
+            )
 
     async def _notify_listeners(self, event: StateEvent) -> None:
         for listener in self._listeners:
@@ -216,7 +218,9 @@ class BotState:
             else self.current_session_id
         )
         if new_state == BotStateEnum.STANDBY:
-            return await self._publish(RecordingSnapshot(BotStateEnum.STANDBY, next_sid))
+            return await self._publish(
+                RecordingSnapshot(BotStateEnum.STANDBY, next_sid)
+            )
         return await self._publish(
             RecordingSnapshot(
                 new_state,

@@ -229,7 +229,9 @@ def test_policy_ptt_release_and_stale_release_noop():
     p.request_open(ptt, 0.0)
     p.on_open_succeeded(1, 0.0)
     assert p.ptt_released(BOB, 1.0) == ()
-    assert p.ptt_released(ALICE, 1.0) == (CloseWindowAction(1, "ptt_released", False, False),)
+    assert p.ptt_released(ALICE, 1.0) == (
+        CloseWindowAction(1, "ptt_released", False, False),
+    )
     p.on_window_closed(1, closed_result("ptt_released"), 2.0)
     assert p.stale_ptt_user_id is None
     # Idle auto-close leaves a stale PTT reaction behind.
@@ -478,7 +480,10 @@ def test_classify_open_error_matrix(exc, expected):
 async def test_wake_open_buffers_preroll_then_flushes_in_order_and_streams():
     h = await make_harness()
     grant = h.consent.grant(ALICE)
-    assert h.rt.on_wake_word_detected(ALICE, grant.token, user_name="alice", after_seq=3) == "opened"
+    assert (
+        h.rt.on_wake_word_detected(ALICE, grant.token, user_name="alice", after_seq=3)
+        == "opened"
+    )
     identity, after_seq = h.pump.activations[-1]
     assert after_seq == 3
     assert (identity.user_id, identity.grant_token, identity.consent_source) == (
@@ -506,7 +511,9 @@ async def test_wake_open_buffers_preroll_then_flushes_in_order_and_streams():
     assert h.provider.calls[-1]["on_ready_check"]() is True
 
     h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "hi there", None, None))
-    h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "assistant", "hello!", None, None))
+    h.emit(
+        TranscriptDeltaEvent(h.rt.window_epoch, 1, "assistant", "hello!", None, None)
+    )
     assert h.rt.hangup() is True
     assert h.rt.state is S.CLOSING
     await h.settle()
@@ -533,7 +540,9 @@ async def test_preroll_is_bounded_by_max_ms():
     await h.settle()
     h.provider.resolve_all()
     await h.settle()
-    assert h.provider.sessions[-1].pushes == [chunk(i) for i in range(7, 12)]  # 5 x 40 ms.
+    assert h.provider.sessions[-1].pushes == [
+        chunk(i) for i in range(7, 12)
+    ]  # 5 x 40 ms.
     await h.rt.shutdown()
 
 
@@ -568,8 +577,12 @@ async def test_consent_revoke_during_opening_is_synchronous_and_pushes_nothing()
     key = h.memory.key_for(GUILD, user_id=ALICE)
     h.memory.record_transcript_delta(key, "user", "old secret", now=0.0)
     h.memory.record_window_closed(
-        key, closed_result(), config_fingerprint="fp-v1", grant_token=grant.token,
-        disclosure_epoch=0, now=h.clock.now,
+        key,
+        closed_result(),
+        config_fingerprint="fp-v1",
+        grant_token=grant.token,
+        disclosure_epoch=0,
+        now=h.clock.now,
     )
     h.rt.on_wake_word_detected(ALICE, grant.token)
     await h.settle()
@@ -657,7 +670,9 @@ async def test_consent_revoke_during_active_fences_session_and_wipes_memory():
 async def test_stored_session_forks_after_clean_close():
     h = await make_harness(disclosure="live_stored.v1", store=True)
     session = await h.open_active(ALICE)
-    h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "remember 42", None, None))
+    h.emit(
+        TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "remember 42", None, None)
+    )
     h.rt.hangup()
     await h.settle()
     grant = h.consent.snapshot.grants[ALICE]
@@ -730,7 +745,9 @@ async def test_wake_consent_revoke_discards_memory_of_ptt_window():
     h = await make_harness()
     wake = h.consent.grant(ALICE)
     session = await h.open_active(ALICE, via="ptt")
-    h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "do not keep", None, None))
+    h.emit(
+        TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "do not keep", None, None)
+    )
     h.consent.revoke_sync(ALICE)  # Withdraw consent; the PTT permit itself stays.
     assert wake.user_id == ALICE
     assert h.rt.state is S.ACTIVE
@@ -823,7 +840,12 @@ async def test_window_cap_and_server_expiry_at_runtime():
     session2 = await h.open_active(ALICE)
     h.emit(
         WindowStartedEvent(
-            h.rt.window_epoch, 1, session2.session_id or "", h.clock.now + 60.0, False, "m"
+            h.rt.window_epoch,
+            1,
+            session2.session_id or "",
+            h.clock.now + 60.0,
+            False,
+            "m",
         )
     )
     h.clock.advance(46.0)  # 14 s left, quiet: a safe point.
@@ -886,7 +908,12 @@ async def test_server_initiated_close_settles_and_content_wipes():
         WindowClosedEvent(
             h.rt.window_epoch,
             1,
-            closed_result("content", session_id=session.session_id, server_reason="content", stored=True),
+            closed_result(
+                "content",
+                session_id=session.session_id,
+                server_reason="content",
+                stored=True,
+            ),
         )
     )
     await h.settle()
@@ -929,7 +956,13 @@ async def test_voice_lost_keeps_memory_but_channel_move_and_disconnect_clear():
         # Capture is detached until GuildSession re-attaches the new reader.
         grant = h.consent.snapshot.grants[ALICE]
         assert h.rt.on_wake_word_detected(ALICE, grant.token) == "no_capture"
-        h.rt.attach_capture(h.pump, guild_session_id=7, voice_epoch=2, reader_epoch=2, channel_id=CHANNEL)
+        h.rt.attach_capture(
+            h.pump,
+            guild_session_id=7,
+            voice_epoch=2,
+            reader_epoch=2,
+            channel_id=CHANNEL,
+        )
         assert h.rt.on_wake_word_detected(ALICE, grant.token) == "opened"
         await h.settle()
         expected = "input" if keeps else "fresh"
@@ -943,8 +976,12 @@ async def test_disclosure_epoch_advance_quarantines_and_clears_guild():
     session = await h.open_active(ALICE)
     bob_key = h.memory.key_for(GUILD, user_id=BOB)
     h.memory.record_window_closed(
-        bob_key, closed_result(), config_fingerprint="fp-v1", grant_token=5,
-        disclosure_epoch=0, now=h.clock.now,
+        bob_key,
+        closed_result(),
+        config_fingerprint="fp-v1",
+        grant_token=5,
+        disclosure_epoch=0,
+        now=h.clock.now,
     )
     h.consent.advance_disclosure_epoch("live_stored.v1")
     assert session.gate_calls == [True]
@@ -1275,7 +1312,9 @@ async def test_seeded_state_machine_invariants(seed, stored):
                 if h.consent.revoke_sync(user) is not None:
                     # Every session this user ever owned is now unforkable.
                     h.provider.tainted.update(
-                        x.session_id for x in h.provider.sessions if x.owner.user_id == user
+                        x.session_id
+                        for x in h.provider.sessions
+                        if x.owner.user_id == user
                     )
             case "vad":
                 h.pump.vad(rng.random() < 0.5, h.clock.now)
@@ -1287,13 +1326,30 @@ async def test_seeded_state_machine_invariants(seed, stored):
             case "fail_open":
                 h.provider.fail_all()
             case "deleg_start" if sink:
-                sink(DelegationStartedEvent(epoch, 1, f"d{step}", f"r{step}", "search", None))
+                sink(
+                    DelegationStartedEvent(
+                        epoch, 1, f"d{step}", f"r{step}", "search", None
+                    )
+                )
             case "deleg_finish" if sink:
                 pending = list(h.rt.policy.pending_delegations)
                 if pending:
-                    sink(DelegationFinishedEvent(epoch, 1, rng.choice(pending), None, "done"))
+                    sink(
+                        DelegationFinishedEvent(
+                            epoch, 1, rng.choice(pending), None, "done"
+                        )
+                    )
             case "transcript" if sink:
-                sink(TranscriptDeltaEvent(epoch, 1, rng.choice(["user", "assistant"]), f"w{step} ", None, None))
+                sink(
+                    TranscriptDeltaEvent(
+                        epoch,
+                        1,
+                        rng.choice(["user", "assistant"]),
+                        f"w{step} ",
+                        None,
+                        None,
+                    )
+                )
             case "stale_event" if sink:
                 sink(TranscriptDeltaEvent(epoch - 1, 1, "user", "stale", None, None))
                 sink(WindowClosedEvent(epoch - 1, 1, closed_result()))
@@ -1337,7 +1393,11 @@ async def test_seeded_state_machine_invariants(seed, stored):
 
         # ---- invariants after every step ----
         assert h.provider.violations == [], (seed, step, op)
-        assert all(s.push_after_gate == 0 for s in h.provider.sessions), (seed, step, op)
+        assert all(s.push_after_gate == 0 for s in h.provider.sessions), (
+            seed,
+            step,
+            op,
+        )
         live = [s for s in h.provider.sessions if not s.gated]
         assert len(live) <= 1, (seed, step, op)
         assert h.rt.window_epoch >= last_epoch, (seed, step, op)
@@ -1378,7 +1438,9 @@ async def test_unknown_health_events_only_log_at_debug(caplog):
         await h.open_active(ALICE)
         with caplog.at_level(logging.DEBUG, logger="src.bot.session.live_window"):
             for _ in range(10):
-                h.emit(WindowHealthEvent(h.rt.window_epoch, 1, "unknown_event", "new_kind"))
+                h.emit(
+                    WindowHealthEvent(h.rt.window_epoch, 1, "unknown_event", "new_kind")
+                )
             await h.settle()
         records = [r for r in caplog.records if "unknown_event" in r.getMessage()]
         assert [r.levelno for r in records] == [logging.DEBUG] * 10

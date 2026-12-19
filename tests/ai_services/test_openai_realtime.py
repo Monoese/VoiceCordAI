@@ -81,7 +81,9 @@ def make_ga_session(
         return RealtimeSessionCreateRequest(
             type="realtime",
             model=model,
-            output_modalities=["audio"] if output_modalities is None else output_modalities,
+            output_modalities=["audio"]
+            if output_modalities is None
+            else output_modalities,
             audio=RealtimeAudioConfig(
                 input=RealtimeAudioConfigInput(
                     format=AudioPCM(type="audio/pcm", rate=24000),
@@ -180,7 +182,9 @@ class FakeRealtimeSocket:
         )
 
     async def _session_update(self, *, session: Any, event_id: Any = None) -> None:
-        self.call_log.append(("session.update", {"session": session, "event_id": event_id}))
+        self.call_log.append(
+            ("session.update", {"session": session, "event_id": event_id})
+        )
         if self.auto_events_on_update is not None:
             for item in self.auto_events_on_update:
                 if callable(item):
@@ -198,11 +202,15 @@ class FakeRealtimeSocket:
     async def _audio_clear(self, *, event_id: Any = None) -> None:
         self.call_log.append(("input_audio_buffer.clear", None))
 
-    async def _response_create(self, *, response: Any = None, event_id: Any = None) -> None:
+    async def _response_create(
+        self, *, response: Any = None, event_id: Any = None
+    ) -> None:
         self.call_log.append(("response.create", response))
         self.last_create_event_id = event_id
 
-    async def _response_cancel(self, *, response_id: Any = None, event_id: Any = None) -> None:
+    async def _response_cancel(
+        self, *, response_id: Any = None, event_id: Any = None
+    ) -> None:
         self.call_log.append(("response.cancel", response_id))
 
     async def _item_truncate(
@@ -364,7 +372,9 @@ class TestOpenAIConfigContract:
         provider_dir = Path("src/ai_services/providers/openai")
         for py_file in provider_dir.glob("*.py"):
             content = py_file.read_text(encoding="utf-8")
-            assert "beta.realtime" not in content, f"Beta realtime reference in {py_file}"
+            assert "beta.realtime" not in content, (
+                f"Beta realtime reference in {py_file}"
+            )
 
     def test_validate_session_updated_checks_manual_vad_without_requiring_optional_echoes(
         self,
@@ -487,7 +497,9 @@ class TestOpenAIRealtimeConnectionContract:
 
     @pytest.mark.asyncio
     async def test_setup_timeout_is_bounded(self):
-        socket = FakeRealtimeSocket(auto_events_on_update=[make_session_created_event()])
+        socket = FakeRealtimeSocket(
+            auto_events_on_update=[make_session_created_event()]
+        )
         client = FakeAsyncOpenAI([socket])
         manager, _ = build_manager(
             client, connection_timeout=5.0, session_setup_timeout=0.15
@@ -556,8 +568,10 @@ class TestOpenAIRealtimeConnectionContract:
         # Only after socket 2 returns valid session.updated does readiness resume
         await socket2.push(make_session_updated_event())
         await wait_until(
-            lambda: manager.is_connected()
-            and manager._connection_handler.get_active_connection() is socket2
+            lambda: (
+                manager.is_connected()
+                and manager._connection_handler.get_active_connection() is socket2
+            )
         )
         # Exactly one session.update per socket
         assert [n for n, _ in socket1.call_log].count("session.update") == 1
@@ -574,7 +588,9 @@ class TestOpenAIRealtimeConnectionContract:
         socket2 = FakeRealtimeSocket(
             auto_events_on_update=[
                 lambda eid: make_error_event(
-                    code="server_error", message="Setup rejected on reconnect", event_id=eid
+                    code="server_error",
+                    message="Setup rejected on reconnect",
+                    event_id=eid,
                 )
             ]
         )
@@ -596,8 +612,10 @@ class TestOpenAIRealtimeConnectionContract:
 
         # Socket 2 fails setup -> must never become ready; Socket 3 validates and recovers
         await wait_until(
-            lambda: manager.is_connected()
-            and manager._connection_handler.get_active_connection() is socket3
+            lambda: (
+                manager.is_connected()
+                and manager._connection_handler.get_active_connection() is socket3
+            )
         )
         assert any(name == "session.update" for name, _ in socket2.call_log)
         assert any(name == "session.update" for name, _ in socket3.call_log)
@@ -687,7 +705,9 @@ class TestOpenAIPushToTalkFlowContract:
         )
 
         await wait_until(lambda: pm.end_audio_stream.await_count == 1)
-        await wait_until(lambda: not manager._event_handler_adapter.has_in_flight_response())
+        await wait_until(
+            lambda: not manager._event_handler_adapter.has_in_flight_response()
+        )
 
         pm.start_new_audio_stream.assert_awaited_once_with("resp_1-item_1", (24000, 1))
         assert [c.args[0] for c in pm.add_audio_chunk.await_args_list] == [
@@ -1072,8 +1092,10 @@ class TestOpenAICancellationContract:
         await wait_until(lambda: pm.clear_stream_playback.await_count == 1)
         pm.clear_stream_playback.assert_awaited_once_with("resp_drop-item_drop")
         await wait_until(
-            lambda: manager.is_connected()
-            and manager._connection_handler.get_active_connection() is socket2
+            lambda: (
+                manager.is_connected()
+                and manager._connection_handler.get_active_connection() is socket2
+            )
         )
 
         await manager.disconnect()
@@ -1182,8 +1204,10 @@ class TestOpenAICancellationContract:
             )
         )
         await wait_until(
-            lambda: pm.end_audio_stream.await_count == 1
-            and not manager._event_handler_adapter.has_in_flight_response()
+            lambda: (
+                pm.end_audio_stream.await_count == 1
+                and not manager._event_handler_adapter.has_in_flight_response()
+            )
         )
 
         # User interrupts while local Discord playback is still playing buffered tail
@@ -1283,8 +1307,10 @@ class TestOpenAICancellationContract:
             )
         )
         await wait_until(
-            lambda: pm.end_audio_stream.await_count == 1
-            and not manager._event_handler_adapter.has_in_flight_response()
+            lambda: (
+                pm.end_audio_stream.await_count == 1
+                and not manager._event_handler_adapter.has_in_flight_response()
+            )
         )
 
         await manager.disconnect()
@@ -1309,7 +1335,9 @@ class TestOpenAICancellationContract:
             clear=socket._audio_clear,
         )
 
-        replacement = FakeRealtimeSocket(auto_events_on_update=[make_session_updated_event()])
+        replacement = FakeRealtimeSocket(
+            auto_events_on_update=[make_session_updated_event()]
+        )
         client = FakeAsyncOpenAI([socket, replacement])
         manager, _ = build_manager(client)
         assert await manager.connect(AsyncMock(), AsyncMock()) is True
@@ -1340,11 +1368,15 @@ class TestOpenAICancellationContract:
 class TestOpenAITurnAbort:
     @pytest.mark.asyncio
     async def test_abort_before_any_write_keeps_socket_healthy(self):
-        socket = FakeRealtimeSocket(auto_events_on_update=[make_session_updated_event()])
+        socket = FakeRealtimeSocket(
+            auto_events_on_update=[make_session_updated_event()]
+        )
         manager, _ = build_manager(FakeAsyncOpenAI([socket]))
         assert await manager.connect(AsyncMock(), AsyncMock()) is True
 
-        result = await manager.send_audio_turn(b"\x01\x02" * 100, should_abort=lambda: True)
+        result = await manager.send_audio_turn(
+            b"\x01\x02" * 100, should_abort=lambda: True
+        )
 
         assert result is TurnSendResult.ABORTED and not result
         assert [name for name, _ in socket.call_log] == ["session.update"]
@@ -1354,7 +1386,9 @@ class TestOpenAITurnAbort:
     @pytest.mark.asyncio
     async def test_revoke_mid_upload_stops_chunks_and_quarantines_socket(self):
         first = FakeRealtimeSocket(auto_events_on_update=[make_session_updated_event()])
-        second = FakeRealtimeSocket(auto_events_on_update=[make_session_updated_event()])
+        second = FakeRealtimeSocket(
+            auto_events_on_update=[make_session_updated_event()]
+        )
         client = FakeAsyncOpenAI([first, second])
         manager, _ = build_manager(client)
         on_connect, on_disconnect = AsyncMock(), AsyncMock()
@@ -1379,7 +1413,9 @@ class TestOpenAITurnAbort:
         assert result is TurnSendResult.ABORTED
         ops = [name for name, _ in first.call_log]
         assert ops == ["session.update", "input_audio_buffer.append"]
-        await wait_until(lambda: len(client.connect_calls) == 2 and manager.is_connected())
+        await wait_until(
+            lambda: len(client.connect_calls) == 2 and manager.is_connected()
+        )
         on_disconnect.assert_not_awaited()
         assert await manager.send_audio_turn(b"\x01\x02" * 10) is TurnSendResult.SENT
         assert [name for name, _ in second.call_log] == [
@@ -1393,19 +1429,25 @@ class TestOpenAITurnAbort:
     @pytest.mark.asyncio
     async def test_revoke_after_commit_never_requests_response(self):
         first = FakeRealtimeSocket(auto_events_on_update=[make_session_updated_event()])
-        second = FakeRealtimeSocket(auto_events_on_update=[make_session_updated_event()])
+        second = FakeRealtimeSocket(
+            auto_events_on_update=[make_session_updated_event()]
+        )
         client = FakeAsyncOpenAI([first, second])
         manager, _ = build_manager(client)
         assert await manager.connect(AsyncMock(), AsyncMock()) is True
 
         result = await manager.send_audio_turn(
             b"\x01\x02" * 100,
-            should_abort=lambda: any(n == "input_audio_buffer.commit" for n, _ in first.call_log),
+            should_abort=lambda: any(
+                n == "input_audio_buffer.commit" for n, _ in first.call_log
+            ),
         )
 
         assert result is TurnSendResult.ABORTED
         assert "response.create" not in [name for name, _ in first.call_log]
-        await wait_until(lambda: len(client.connect_calls) == 2 and manager.is_connected())
+        await wait_until(
+            lambda: len(client.connect_calls) == 2 and manager.is_connected()
+        )
         await manager.disconnect()
 
     @pytest.mark.asyncio

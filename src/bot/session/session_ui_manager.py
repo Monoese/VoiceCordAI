@@ -78,7 +78,11 @@ class SessionUIManager:
         names = []
         for index, user_id in enumerate(users):
             member = self.guild.get_member(user_id)
-            name = escape_inline(member.display_name) if member else f"Unknown User (ID: {user_id})"
+            name = (
+                escape_inline(member.display_name)
+                if member
+                else f"Unknown User (ID: {user_id})"
+            )
             remaining = len(users) - index - 1
             suffix = f", +{remaining} more" if remaining else ""
             if len(", ".join([*names, name]) + suffix) > budget:
@@ -120,7 +124,9 @@ class SessionUIManager:
             if self.turn_phase == "sending":
                 state_info = "⏳ Sending your question..."
             elif self.turn_phase == "thinking":
-                state_info = f"⏳ Thinking... ({Config.REACTION_TRIGGER_PTT} interrupts)"
+                state_info = (
+                    f"⏳ Thinking... ({Config.REACTION_TRIGGER_PTT} interrupts)"
+                )
             else:
                 state_info = "Listening for wake word or Push-to-Talk..."
         elif state == BotStateEnum.RECORDING:
@@ -130,13 +136,17 @@ class SessionUIManager:
             state_info = f"🔴 Recording {name}..."[:100]
         elif state == BotStateEnum.LIVE_OPENING:
             auth_user = self.bot_state.get_authority_user_name()
-            name = code_span_safe(str(auth_user or self.bot_state.authority_user_id), limit=32)
+            name = code_span_safe(
+                str(auth_user or self.bot_state.authority_user_id), limit=32
+            )
             src = ls.consent_source if ls is not None else None
             trigger = wake_word if src == "wake_word" else Config.REACTION_TRIGGER_PTT
             state_info = f"🟡 Opening Live call ({trigger}) for {name}..."[:100]
         elif state == BotStateEnum.LIVE_ACTIVE:
             auth_user = self.bot_state.get_authority_user_name()
-            name = code_span_safe(str(auth_user or self.bot_state.authority_user_id), limit=32)
+            name = code_span_safe(
+                str(auth_user or self.bot_state.authority_user_id), limit=32
+            )
             src = ls.consent_source if ls is not None else None
             trigger = wake_word if src == "wake_word" else Config.REACTION_TRIGGER_PTT
             end_hint = (
@@ -167,7 +177,9 @@ class SessionUIManager:
                 f"Use `{Config.COMMAND_PREFIX}hangup` to end early.\n"
             )
         elif self.disclosure_version == "live_stored.v1":
-            retention = (spec.stored_retention_notice if spec is not None else None) or (
+            retention = (
+                spec.stored_retention_notice if spec is not None else None
+            ) or (
                 f"**{provider_label} may retain session audio & transcripts** "
                 "for server-side continuity"
             )
@@ -216,9 +228,7 @@ class SessionUIManager:
                 f"(auto-hangs up after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s idle).\n"
             )
         else:
-            ptt_line = (
-                f"- **Push-to-Talk**: React with {Config.REACTION_TRIGGER_PTT} to start/stop recording.\n"
-            )
+            ptt_line = f"- **Push-to-Talk**: React with {Config.REACTION_TRIGGER_PTT} to start/stop recording.\n"
             wake_line = f"- **Wake Word**: Say '{wake_word}' to start recording.\n"
 
         return (
@@ -261,9 +271,7 @@ class SessionUIManager:
                     "Lost the connection to the AI provider or to voice. "
                     "Reconnecting automatically..."
                 )
-                advice = (
-                    f"Use `{prefix}set {current}` to reconnect the AI, or {reconnect_voice}."
-                )
+                advice = f"Use `{prefix}set {current}` to reconnect the AI, or {reconnect_voice}."
             return (
                 f"**⚠️ Voice Chat Session: connection problem**\n\n"
                 f"---\n"
@@ -379,7 +387,9 @@ class SessionUIManager:
         try:
             await self.standby_message.channel.send(text)
         except discord.DiscordException as e:
-            log_unexpected(logger, "Failed to send notice in guild %s", self.guild_id, exc=e)
+            log_unexpected(
+                logger, "Failed to send notice in guild %s", self.guild_id, exc=e
+            )
 
     def get_message_id(self) -> int | None:
         """Returns the ID of the standby message, if it exists."""
@@ -406,7 +416,9 @@ class SessionUIManager:
         return old_message, channel
 
     async def finish_disclosure_rebuild(
-        self, old_message: discord.Message | None, channel: discord.abc.MessageableChannel | None
+        self,
+        old_message: discord.Message | None,
+        channel: discord.abc.MessageableChannel | None,
     ) -> bool:
         """Delete the detached message and post a fresh one with the new disclosure."""
         if old_message is not None:

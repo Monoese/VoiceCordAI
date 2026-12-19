@@ -98,7 +98,10 @@ class GeminiLiveWindowSession:
         self._first_audio_recv = False
 
     async def start(
-        self, params: dict[str, Any], connect_timeout: float, signal: AttemptCancelSignal
+        self,
+        params: dict[str, Any],
+        connect_timeout: float,
+        signal: AttemptCancelSignal,
     ) -> None:
         if signal.cancelled:
             return
@@ -115,7 +118,9 @@ class GeminiLiveWindowSession:
             # The runtime logs opening exceptions. SDK errors may echo input.
             if self._log_content:
                 raise
-            raise AIConnectionError(f"Gemini Live create failed ({type(exc).__name__})") from None
+            raise AIConnectionError(
+                f"Gemini Live create failed ({type(exc).__name__})"
+            ) from None
         interaction_id = _field(interaction, "id")
         if not isinstance(interaction_id, str) or not interaction_id:
             raise AIConnectionError("Gemini Live create returned no interaction ID")
@@ -127,7 +132,9 @@ class GeminiLiveWindowSession:
         connect = asyncio.create_task(self._connect(connect_timeout))
         cancelled = asyncio.create_task(signal.wait())
         try:
-            await asyncio.wait((connect, cancelled), return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(
+                (connect, cancelled), return_when=asyncio.FIRST_COMPLETED
+            )
         finally:
             connect.cancel()
             cancelled.cancel()
@@ -160,9 +167,16 @@ class GeminiLiveWindowSession:
                     )
                 )
                 return
-            if event.event_type in ("error", "interaction.cancelled", "interaction.canceled"):
+            if event.event_type in (
+                "error",
+                "interaction.cancelled",
+                "interaction.canceled",
+            ):
                 raise AIConnectionError("Gemini Live connection rejected")
-            if event.event_type in ("interaction.completed", "interaction.requires_reconnection"):
+            if event.event_type in (
+                "interaction.completed",
+                "interaction.requires_reconnection",
+            ):
                 raise AIConnectionError("Gemini Live interaction ended during startup")
         raise AIConnectionError("Gemini Live connection ended before acknowledgement")
 
@@ -194,7 +208,9 @@ class GeminiLiveWindowSession:
         try:
             while (pcm := await self._uplink.next_chunk()) is not None:
                 data = base64.b64encode(pcm).decode("ascii")
-                await self._send_if_open({"event_type": "input.audio.append", "data": data})
+                await self._send_if_open(
+                    {"event_type": "input.audio.append", "data": data}
+                )
                 if not self._first_audio_sent:
                     self._first_audio_sent = True
                     logger.debug(
@@ -312,7 +328,9 @@ class GeminiLiveWindowSession:
                     return  # A late frame from a superseded stream.
                 if handle is None:
                     self._stream_id = stream
-                    need_begin_name = stream or f"gemini-{self.window_epoch}-{self.socket_epoch}"
+                    need_begin_name = (
+                        stream or f"gemini-{self.window_epoch}-{self.socket_epoch}"
+                    )
                 else:
                     enqueue_handle = handle
 
@@ -372,11 +390,19 @@ class GeminiLiveWindowSession:
             ):
                 self._audio_event(kind, event)
             case "output.transcript.start":
-                self._roles[event.transcript_id] = "user" if event.source == "user" else "assistant"
+                self._roles[event.transcript_id] = (
+                    "user" if event.source == "user" else "assistant"
+                )
             case "output.transcript.delta":
-                if event.transcription_type in (None, "final") and isinstance(event.text, str):
+                if event.transcription_type in (None, "final") and isinstance(
+                    event.text, str
+                ):
                     role = self._roles.get(event.transcript_id, "assistant")
-                    self._events(TranscriptDeltaEvent(*self._epochs, role, event.text, None, None))
+                    self._events(
+                        TranscriptDeltaEvent(
+                            *self._epochs, role, event.text, None, None
+                        )
+                    )
             case "output.transcript.stop":
                 self._roles.pop(event.transcript_id, None)
             case "step.start":
@@ -392,7 +418,9 @@ class GeminiLiveWindowSession:
                         target,
                     )
                     self._events(
-                        DelegationStartedEvent(*self._epochs, identifier, None, target, None)
+                        DelegationStartedEvent(
+                            *self._epochs, identifier, None, target, None
+                        )
                     )
             case "step.stop":
                 if identifier := self._steps.pop(event.index, None):
@@ -403,11 +431,15 @@ class GeminiLiveWindowSession:
                         identifier,
                     )
                     self._events(
-                        DelegationFinishedEvent(*self._epochs, identifier, None, "completed")
+                        DelegationFinishedEvent(
+                            *self._epochs, identifier, None, "completed"
+                        )
                     )
                 self._usage(event)
             case "step.delta":
-                if _field(event.delta, "type") == "audio" and _field(event.delta, "data"):
+                if _field(event.delta, "type") == "audio" and _field(
+                    event.delta, "data"
+                ):
                     self._audio_event("output.audio.append", event.delta)
             case "function_call":
                 if event.call_id and event.name:
@@ -427,7 +459,9 @@ class GeminiLiveWindowSession:
             case "interaction.connected" | "interaction.created":
                 pass  # The first acknowledgement already started the window.
             case "interaction.requires_reconnection":
-                self._events(WindowHealthEvent(*self._epochs, "error", "requires_reconnection"))
+                self._events(
+                    WindowHealthEvent(*self._epochs, "error", "requires_reconnection")
+                )
                 self._request_close("expired")
             case "interaction.completed":
                 self._server_reason = "close_requested"
@@ -437,7 +471,11 @@ class GeminiLiveWindowSession:
                 self._usage(event)
             case "error":
                 error = getattr(event, "error", None)
-                detail = _field(error, "message") if self._log_content else _field(error, "code")
+                detail = (
+                    _field(error, "message")
+                    if self._log_content
+                    else _field(error, "code")
+                )
                 safe_detail = detail or "error"
                 logger.warning(
                     "Gemini Live window=%s.%s server error detail=%s.",
@@ -468,12 +506,18 @@ class GeminiLiveWindowSession:
         # Revocation before activation always aborts billing, but only the
         # caller knows whether the attempt also requires quarantine.
         return await asyncio.shield(
-            self._request_close(signal.reason or "open_cancelled", quarantine=signal.quarantine)
+            self._request_close(
+                signal.reason or "open_cancelled", quarantine=signal.quarantine
+            )
         )
 
-    async def close(self, reason: CloseReason, *, quarantine: bool = False) -> WindowCloseResult:
+    async def close(
+        self, reason: CloseReason, *, quarantine: bool = False
+    ) -> WindowCloseResult:
         return await asyncio.shield(
-            self._request_close(reason, quarantine=quarantine or reason == "open_cancelled")
+            self._request_close(
+                reason, quarantine=quarantine or reason == "open_cancelled"
+            )
         )
 
     async def _abort(self) -> None:
@@ -489,7 +533,9 @@ class GeminiLiveWindowSession:
         # No upgrade, or the peer dropped the connection before cancellation.
         try:
             async with asyncio.timeout(self._close_timeout):
-                await self._interactions.cancel(self.session_id, api_version=self._api_version)
+                await self._interactions.cancel(
+                    self.session_id, api_version=self._api_version
+                )
         except Exception as exc:
             self._error = self._error or type(exc).__name__
 
@@ -517,7 +563,9 @@ class GeminiLiveWindowSession:
             try:
                 async with asyncio.timeout(self._close_timeout):
                     await self._conn.complete()
-                    await asyncio.wait((reader, abort), return_when=asyncio.FIRST_COMPLETED)
+                    await asyncio.wait(
+                        (reader, abort), return_when=asyncio.FIRST_COMPLETED
+                    )
             except Exception as exc:
                 self._error = type(exc).__name__
             finally:

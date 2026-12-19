@@ -52,7 +52,9 @@ class GeminiLiveProvider(LiveProviderBase):
         self._client: genai.Client | None = None
         self._socket_epoch = count(1)
         self._sessions: set[GeminiLiveWindowSession] = set()
-        self._opening: dict[asyncio.Task[GeminiLiveWindowSession], AttemptCancelSignal] = {}
+        self._opening: dict[
+            asyncio.Task[GeminiLiveWindowSession], AttemptCancelSignal
+        ] = {}
         self._reapers: set[asyncio.Task[None]] = set()
         self._suppressed = False
 
@@ -81,10 +83,15 @@ class GeminiLiveProvider(LiveProviderBase):
             raise AIConnectionError("Gemini Live provider shut down")
         if self._client is None:
             # A retry of a billable POST could create a second interaction.
-            options: HttpOptionsDict = {"api_version": self._config.api_version, "retry_options": {"attempts": 1}}
+            options: HttpOptionsDict = {
+                "api_version": self._config.api_version,
+                "retry_options": {"attempts": 1},
+            }
             if base_url := self._config.base_url:
                 options["base_url"] = base_url
-            self._client = genai.Client(api_key=self._config.api_key, http_options=options)
+            self._client = genai.Client(
+                api_key=self._config.api_key, http_options=options
+            )
 
         def emit(event: ControlEvent) -> None:
             if not self._suppressed:
@@ -92,14 +99,18 @@ class GeminiLiveProvider(LiveProviderBase):
 
         # Never interrupt create before we have the ID needed to cancel it.
         attempt = asyncio.create_task(
-            self._open(window_epoch, continuity, output, emit, cancel_signal, on_ready_check)
+            self._open(
+                window_epoch, continuity, output, emit, cancel_signal, on_ready_check
+            )
         )
         self._opening[attempt] = cancel_signal
         try:
             session = await asyncio.shield(attempt)
             # A signal may arrive while the shield schedules our wakeup.
             if cancel_signal.cancelled:
-                raise GeminiLiveOpenCancelledError(await session.cancel_open(cancel_signal))
+                raise GeminiLiveOpenCancelledError(
+                    await session.cancel_open(cancel_signal)
+                )
             session.activate()
             return session
         except asyncio.CancelledError:
@@ -167,7 +178,9 @@ class GeminiLiveProvider(LiveProviderBase):
             self._sessions.add(session)
             return session
 
-    def _reap_create(self, create_task: asyncio.Task[Any], cancel_timeout: float) -> None:
+    def _reap_create(
+        self, create_task: asyncio.Task[Any], cancel_timeout: float
+    ) -> None:
         """Cancel any server-side interaction whose create() completes after timeout/abort."""
         client = self._client
         if client is None:
@@ -216,7 +229,9 @@ class GeminiLiveProvider(LiveProviderBase):
                 close_timeout = self._config.close_timeout_s
                 try:
                     async with asyncio.timeout(close_timeout):
-                        await asyncio.gather(*list(self._reapers), return_exceptions=True)
+                        await asyncio.gather(
+                            *list(self._reapers), return_exceptions=True
+                        )
                 except TimeoutError:
                     for reaper in list(self._reapers):
                         reaper.cancel()

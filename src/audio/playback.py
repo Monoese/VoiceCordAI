@@ -348,7 +348,9 @@ class AudioPlaybackManager:
                 raise
         except TimeoutError:
             logger.warning(
-                "Guild %s: Monitor task cleanup timed out after %ss. Attempting force termination.", self.guild.id, Config.FFMPEG_PROCESS_CLEANUP_TIMEOUT
+                "Guild %s: Monitor task cleanup timed out after %ss. Attempting force termination.",
+                self.guild.id,
+                Config.FFMPEG_PROCESS_CLEANUP_TIMEOUT,
             )
             self._force_terminate_ffmpeg_process(stream)
         finally:
@@ -466,7 +468,9 @@ class AudioPlaybackManager:
 
     @staticmethod
     def _cue_path(cue_name: str) -> Path | None:
-        return Config.AUDIO_CUE_START_RECORDING if cue_name == "start_recording" else None
+        return (
+            Config.AUDIO_CUE_START_RECORDING if cue_name == "start_recording" else None
+        )
 
     async def _load_cue(self, cue_path: Path) -> tuple[bytes, tuple[int, int]]:
         """Returns cached cue PCM, joining an in-flight prewarm instead of reloading."""
@@ -548,11 +552,16 @@ class AudioPlaybackManager:
 
         except AudioProcessingError as e:
             logger.error(
-                "Audio processing error with cue file %s: %s", cue_name, e, exc_info=True
+                "Audio processing error with cue file %s: %s",
+                cue_name,
+                e,
+                exc_info=True,
             )
         except Exception as e:
             logger.error(
-                "Unexpected error processing audio cue file %s: %s", cue_name, e,
+                "Unexpected error processing audio cue file %s: %s",
+                cue_name,
+                e,
                 exc_info=True,
             )
         finally:
@@ -701,7 +710,9 @@ class AudioPlaybackManager:
                 writer_fp = os.fdopen(stream.pipe_write_fd, "wb")
             except OSError as e:
                 logger.error(
-                    "Failed to open pipe writer for stream '%s': %s", stream.stream_id, e
+                    "Failed to open pipe writer for stream '%s': %s",
+                    stream.stream_id,
+                    e,
                 )
                 try:
                     os.close(stream.pipe_write_fd)
@@ -776,7 +787,9 @@ class AudioPlaybackManager:
 
             def after(error: Exception | None) -> None:
                 if error:
-                    logger.error("Playback failed for stream %s: %s", stream.stream_id, error)
+                    logger.error(
+                        "Playback failed for stream %s: %s", stream.stream_id, error
+                    )
                 try:
                     loop.call_soon_threadsafe(done.set)
                 except RuntimeError:
@@ -793,7 +806,9 @@ class AudioPlaybackManager:
                     continue
         except asyncio.CancelledError:
             logger.info(
-                "Playback monitor for stream '%s' in guild %s cancelled.", stream.stream_id, self.guild.id
+                "Playback monitor for stream '%s' in guild %s cancelled.",
+                stream.stream_id,
+                self.guild.id,
             )
             if voice_client.is_playing() or voice_client.is_paused():
                 # Use stop_playing() instead of stop() to preserve audio reception
@@ -801,13 +816,17 @@ class AudioPlaybackManager:
             raise
         except Exception as e:
             logger.error(
-                "Error in playback monitor for guild %s: %s", self.guild.id, e,
+                "Error in playback monitor for guild %s: %s",
+                self.guild.id,
+                e,
                 exc_info=True,
             )
         finally:
             await self._cleanup_playback_stream(stream)
             logger.info(
-                "Finished playback for stream '%s' in guild %s.", stream.stream_id, self.guild.id
+                "Finished playback for stream '%s' in guild %s.",
+                stream.stream_id,
+                self.guild.id,
             )
 
     def _force_terminate_ffmpeg_process(
@@ -822,7 +841,9 @@ class AudioPlaybackManager:
             return
         try:
             process.terminate()
-            logger.warning("Force terminated FFmpeg process for guild %s", self.guild.id)
+            logger.warning(
+                "Force terminated FFmpeg process for guild %s", self.guild.id
+            )
         except Exception as e:
             logger.error("Failed to force terminate FFmpeg process: %s", e)
 
@@ -852,7 +873,9 @@ class AudioPlaybackManager:
                         self._monitor_playback(stream, voice_client)
                     )
                 except Exception:
-                    logger.exception("Guild %s: Failed to start playback", self.guild.id)
+                    logger.exception(
+                        "Guild %s: Failed to start playback", self.guild.id
+                    )
                     await self.clear_stream_playback()
         finally:
             await self._stop_monitor_task()

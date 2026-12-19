@@ -38,11 +38,17 @@ class TestGuildSessionRecordingLimits:
             "src.bot.session.guild_session",
             SessionUIManager=MagicMock(),
             AudioPlaybackManager=MagicMock(),
-            VoiceConnectionManager=MagicMock(return_value=AsyncMock(spec=VoiceConnectionManager)),
-            AIServiceCoordinator=MagicMock(return_value=AsyncMock(spec=AIServiceCoordinator)),
+            VoiceConnectionManager=MagicMock(
+                return_value=AsyncMock(spec=VoiceConnectionManager)
+            ),
+            AIServiceCoordinator=MagicMock(
+                return_value=AsyncMock(spec=AIServiceCoordinator)
+            ),
             InteractionHandler=MagicMock(),
         ):
-            session = GuildSession(guild, bot, specs(spec("openai", factory=MagicMock())))
+            session = GuildSession(
+                guild, bot, specs(spec("openai", factory=MagicMock()))
+            )
         session.ai_coordinator.active_ai_service_manager = None
         session.turns.audio_sink = MagicMock()
         session.turns.audio_sink.stop_and_get_audio.return_value = b"captured"
@@ -56,7 +62,9 @@ class TestGuildSessionRecordingLimits:
         return user
 
     async def _start_ptt(self, session, user):
-        session.voice_connection.current_channel.return_value.voice_states = {user.id: None}
+        session.voice_connection.current_channel.return_value.voice_states = {
+            user.id: None
+        }
         await session.bot_state.set_state(BotStateEnum.STANDBY)
         await session.handle_pushtotalk_reaction(user.id, added=True, member=user)
         assert session.bot_state.current_state == BotStateEnum.RECORDING
@@ -119,21 +127,36 @@ async def live_session(monkeypatch):
     guild = SimpleNamespace(id=55, voice_client=None)
     with patch.multiple(
         "src.bot.session.guild_session",
-        VoiceConnectionManager=MagicMock(return_value=MagicMock(spec=VoiceConnectionManager)),
-        AIServiceCoordinator=MagicMock(return_value=MagicMock(spec=AIServiceCoordinator)),
+        VoiceConnectionManager=MagicMock(
+            return_value=MagicMock(spec=VoiceConnectionManager)
+        ),
+        AIServiceCoordinator=MagicMock(
+            return_value=MagicMock(spec=AIServiceCoordinator)
+        ),
     ):
         session = GuildSession(guild, MagicMock(), {})
-    session.voice_connection.current_channel.return_value = SimpleNamespace(id=7, voice_states={1: None, 2: None})
-    session.voice_connection.audio_playback_manager = MagicMock(spec=AudioPlaybackManager)
+    session.voice_connection.current_channel.return_value = SimpleNamespace(
+        id=7, voice_states={1: None, 2: None}
+    )
+    session.voice_connection.audio_playback_manager = MagicMock(
+        spec=AudioPlaybackManager
+    )
     session.audio_playback_manager.is_playing_cue.return_value = False
     # No active spec, so no minimum turn length: these tests use tiny marker
     # payloads; the 100 ms guard has its own tests.
     session.ai_coordinator.active_spec = None
     session.ai_coordinator.active_ai_service_manager = MagicMock()
     session.ai_coordinator.get_processing_audio_format.return_value = (24000, 1)
-    session.turns.audio_processor.convert = AsyncMock(side_effect=lambda **kw: kw["audio_data"])
+    session.turns.audio_processor.convert = AsyncMock(
+        side_effect=lambda **kw: kw["audio_data"]
+    )
     await session.bot_state.set_state(BotStateEnum.STANDBY)
-    session.turns.audio_sink = ManualControlSink(session.bot_state, set(), session.on_wake_word_detected, session.on_vad_speech_end)
+    session.turns.audio_sink = ManualControlSink(
+        session.bot_state,
+        set(),
+        session.on_wake_word_detected,
+        session.on_vad_speech_end,
+    )
     yield session
     await session.cleanup()
 
@@ -173,7 +196,9 @@ async def test_interrupted_recording_isolated(live_session, reason):
 async def test_vad_empty_and_off_channel_users(live_session):
     session = live_session
     await session.handle_pushtotalk_reaction(3, True)
-    await session.on_wake_word_detected(SimpleNamespace(id=3), await session.bot_state.grant_consent(3))
+    await session.on_wake_word_detected(
+        SimpleNamespace(id=3), await session.bot_state.grant_consent(3)
+    )
     assert session.bot_state.current_state == BotStateEnum.STANDBY
     await start_wake(session)
     await session.on_vad_speech_end(1)
@@ -212,24 +237,33 @@ async def test_disconnect_never_touches_a_client_this_session_does_not_own():
 @pytest.mark.asyncio
 async def test_failed_initialization_rolls_back(failure):
     from src.bot.cogs.voice_cog import VoiceCog
+
     ctx = MagicMock()
     ctx.guild.id = 5
     ctx.send = AsyncMock()
     cog = VoiceCog(MagicMock(), {})
     with patch.multiple(
         "src.bot.session.guild_session",
-        VoiceConnectionManager=MagicMock(return_value=MagicMock(spec=VoiceConnectionManager)),
-        AIServiceCoordinator=MagicMock(return_value=MagicMock(spec=AIServiceCoordinator)),
+        VoiceConnectionManager=MagicMock(
+            return_value=MagicMock(spec=VoiceConnectionManager)
+        ),
+        AIServiceCoordinator=MagicMock(
+            return_value=MagicMock(spec=AIServiceCoordinator)
+        ),
         SessionUIManager=MagicMock(return_value=MagicMock(spec=SessionUIManager)),
     ):
         session = GuildSession(ctx.guild, cog.bot, {})
     session.ai_coordinator.active_ai_service_manager = None
-    session.voice_connection.audio_playback_manager = MagicMock(spec=AudioPlaybackManager)
+    session.voice_connection.audio_playback_manager = MagicMock(
+        spec=AudioPlaybackManager
+    )
     session.audio_playback_manager.is_playing_cue.return_value = False
+
     async def connect(*args, **kwargs):
         if failure == "left":
             ctx.author.voice = None
         return True
+
     session.ai_coordinator.ensure_connected.side_effect = connect
     session.voice_connection.start_listening.return_value = False
     if failure == "exception":
@@ -271,7 +305,9 @@ def gate_upload(session, result=TurnSendResult.SENT):
     started, release = asyncio.Event(), asyncio.Event()
     seen = {}
 
-    async def send(pcm, expected_format=None, *, should_abort=None, manager=None, owner_key=None):
+    async def send(
+        pcm, expected_format=None, *, should_abort=None, manager=None, owner_key=None
+    ):
         seen["pcm"] = pcm
         started.set()
         await release.wait()
@@ -329,7 +365,9 @@ async def test_revoking_wake_consent_keeps_own_push_to_talk(live_session):
 
 
 @pytest.mark.asyncio
-async def test_queued_wake_word_from_revoked_grant_is_rejected_after_regrant(live_session):
+async def test_queued_wake_word_from_revoked_grant_is_rejected_after_regrant(
+    live_session,
+):
     session = live_session
     user = SimpleNamespace(id=1, name="a")
     with patch("src.audio.sinks.Model"):
@@ -384,7 +422,7 @@ async def test_revoke_during_conversion_cancels_turn(live_session):
     a = await start_wake(session, 1)
     await finish_wake(session, a, b"A")
     await asyncio.wait_for(started.wait(), 1)
-    (_, task), = session.turns.tasks.values()
+    ((_, task),) = session.turns.tasks.values()
 
     await session.handle_consent_reaction(1, added=False)
     # No release: the turn must be cancelled while still converting.
@@ -417,7 +455,9 @@ async def test_revoke_mid_upload_aborts_without_connection_error(live_session):
 @pytest.mark.asyncio
 async def test_failed_upload_preserves_healthy_connection(live_session):
     session = live_session
-    session.ai_coordinator.send_audio_turn = AsyncMock(return_value=TurnSendResult.FAILED)
+    session.ai_coordinator.send_audio_turn = AsyncMock(
+        return_value=TurnSendResult.FAILED
+    )
     a = await start_wake(session, 1)
     await finish_wake(session, a, b"A")
     await drain_turns(session)
@@ -472,18 +512,22 @@ async def test_new_recording_supersedes_converting_turn(live_session):
     a = await start_wake(session, 1)
     await finish_wake(session, a, b"A")
     await asyncio.wait_for(started.wait(), 1)
-    (_, old_task), = session.turns.tasks.values()
+    ((_, old_task),) = session.turns.tasks.values()
 
     await session.handle_pushtotalk_reaction(2, added=True)
     await asyncio.wait_for(asyncio.gather(old_task, return_exceptions=True), 1)
     assert old_task.done() and not session.turns.tasks  # cancelled while converting
 
-    session.turns.audio_processor.convert = AsyncMock(side_effect=lambda **kw: kw["audio_data"])
+    session.turns.audio_processor.convert = AsyncMock(
+        side_effect=lambda **kw: kw["audio_data"]
+    )
     session.turns.audio_sink.write(SimpleNamespace(id=2), SimpleNamespace(pcm=b"B"))
     await session.handle_pushtotalk_reaction(2, added=False)
     await drain_turns(session)
     release.set()
-    assert [c.args[0] for c in session.ai_coordinator.send_audio_turn.await_args_list] == [b"B"]
+    assert [
+        c.args[0] for c in session.ai_coordinator.send_audio_turn.await_args_list
+    ] == [b"B"]
 
 
 @pytest.mark.asyncio
@@ -537,7 +581,9 @@ async def test_raw_remove_works_for_uncached_member(ui_session):
     await handler.handle_raw_reaction(raw(1, Config.REACTION_GRANT_CONSENT), True)
     assert session.bot_state.get_consent_token(1) is not None
 
-    await handler.handle_raw_reaction(raw(1, Config.REACTION_GRANT_CONSENT, member=None), False)
+    await handler.handle_raw_reaction(
+        raw(1, Config.REACTION_GRANT_CONSENT, member=None), False
+    )
     assert session.bot_state.get_consent_token(1) is None
 
     # PTT emoji without the variation selector still matches.
@@ -551,8 +597,12 @@ async def test_raw_remove_works_for_uncached_member(ui_session):
 async def test_raw_reactions_ignore_bot_other_messages_and_guilds(ui_session):
     session, handler = ui_session, ui_session.interaction_handler
     await handler.handle_raw_reaction(raw(BOT_ID, Config.REACTION_GRANT_CONSENT), True)
-    await handler.handle_raw_reaction(raw(1, Config.REACTION_GRANT_CONSENT, message_id=1), True)
-    await handler.handle_raw_reaction(raw(1, Config.REACTION_GRANT_CONSENT, guild_id=1), True)
+    await handler.handle_raw_reaction(
+        raw(1, Config.REACTION_GRANT_CONSENT, message_id=1), True
+    )
+    await handler.handle_raw_reaction(
+        raw(1, Config.REACTION_GRANT_CONSENT, guild_id=1), True
+    )
     await handler.handle_raw_reaction(raw(1, "👍"), True)
     assert not session.bot_state.get_consented_user_ids()
     assert session.bot_state.current_state == BotStateEnum.STANDBY
@@ -573,7 +623,9 @@ async def test_clear_emoji_and_clear_revoke_and_restore_reactions(ui_session):
     assert message.add_reaction.await_count == 2
 
     session.turns.audio_sink.write(SimpleNamespace(id=1), SimpleNamespace(pcm=b"P"))
-    await handler.handle_raw_reaction_clear(SimpleNamespace(guild_id=55, message_id=STATUS_ID))
+    await handler.handle_raw_reaction_clear(
+        SimpleNamespace(guild_id=55, message_id=STATUS_ID)
+    )
     assert session.bot_state.current_state == BotStateEnum.STANDBY
     await drain_turns(session)
     session.ai_coordinator.send_audio_turn.assert_not_called()

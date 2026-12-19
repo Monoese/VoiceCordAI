@@ -77,7 +77,9 @@ class FakeLiveWSServer:
         async def started() -> None:
             await self.allow_started.wait()
             await conn.send(
-                json.dumps({"type": "session.started", "event_id": "start", "session": session})
+                json.dumps(
+                    {"type": "session.started", "event_id": "start", "session": session}
+                )
             )
 
         reply = None
