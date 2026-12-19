@@ -22,6 +22,7 @@ class FakeLiveWSServer:
         self.frames: list[dict[str, Any]] = []
         self.connections: list[ServerConnection] = []
         self.fork_failure: Literal[400, 404, "error", "timeout"] | None = None
+        self.echo_store: bool | Literal["requested"] | None = "requested"
         self.final_seconds = 7.25
         self.upgrade_requested = asyncio.Event()
         self.start_received = asyncio.Event()
@@ -107,7 +108,12 @@ class FakeLiveWSServer:
                             )
                         )
                         continue
-                    session["store"] = frame["session"]["store"]
+                    if self.echo_store is not None:
+                        session["store"] = (
+                            frame["session"]["store"]
+                            if self.echo_store == "requested"
+                            else self.echo_store
+                        )
                     reply = asyncio.create_task(started())
                 elif frame["type"] == "session.close":
                     self.close_received.set()

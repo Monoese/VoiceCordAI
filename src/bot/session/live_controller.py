@@ -197,6 +197,7 @@ class LiveModeController:
                 "rate_limited": f"{vendor} is rate-limiting or the account is out of quota",
                 "timeout": f"connecting to {vendor} timed out",
                 "config": "Live settings are incomplete; check the bot log",
+                "storage": f"{vendor} reported storage ON despite our request for OFF; no audio was sent",
                 "connection": f"couldn't reach {vendor}",
             }
             reason = reasons.get(notice.detail, f"couldn't reach {vendor}")
@@ -317,7 +318,23 @@ class LiveModeController:
             self._deps.consent,
             reader_epoch=self._flags.reader_epoch,
         )
-        wake_pool = WakeWordPool(ingress, on_detected=self.on_wake_detected)
+
+        def on_failed(user_id: int, token: int) -> None:
+            grant = self._deps.consent.snapshot.grants.get(user_id)
+            if (
+                self.wake_pool is not wake_pool
+                or grant is None
+                or grant.token != token
+                or user_id not in self.budget.resident
+                or wake_pool.has_user(user_id)
+            ):
+                return
+            self.budget.release(self._deps.guild.id, user_id)
+            self._deps.tasks.spawn(self._deps.notices.detector_failed_notice())
+
+        wake_pool = WakeWordPool(
+            ingress, on_detected=self.on_wake_detected, on_detector_failed=on_failed
+        )
         target_rate = rt.provider.processing_audio_format[0]
         pump = OwnerStreamPump(ingress, target_rate=target_rate)
         pump.start()
@@ -360,6 +377,7 @@ class LiveModeController:
         if self._flags.closed:
             return False
         if self._turns.audio_sink is not None:
+            self._turns.release_detector_reservations()
             try:
                 self._turns.audio_sink.cleanup()
             except Exception as exc:
@@ -383,6 +401,7 @@ class LiveModeController:
             on_status_change=self.on_status_change,
             on_busy=self.on_busy,
             on_health=self.on_health,
+            is_member_present=lambda uid: in_voice_channel(self._deps.voice, uid, None),
         )
         self.runtime = rt
         if not self._start_live_capture():
@@ -415,6 +434,10 @@ class LiveModeController:
             )
         else:
             await ctx.send("Closing the Live conversation window...")
+
+    def on_member_left(self, user_id: int) -> None:
+        if self.runtime is not None:
+            self.runtime.on_member_left(user_id)
 
     def ensure_detector(self, user_id: int) -> None:
         if self.wake_pool is None:

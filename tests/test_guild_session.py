@@ -7,6 +7,7 @@ proper cleanup and error handling.
 """
 
 import asyncio
+from tests.support.ingress import write_turn
 from types import SimpleNamespace
 from src.audio.sinks import ManualControlSink
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -175,7 +176,7 @@ async def test_interrupted_recording_isolated(live_session, reason):
     session = live_session
     sink = session.turns.audio_sink
     a = await start_wake(session)
-    sink.write(a, SimpleNamespace(pcm=b"A"))
+    write_turn(sink, a, SimpleNamespace(pcm=b"A"))
     if reason == "ai":
         await session.deps.on_ai_disconnect(None)
         await session.deps.on_ai_connect(None)
@@ -186,7 +187,7 @@ async def test_interrupted_recording_isolated(live_session, reason):
     assert session.bot_state.current_state == BotStateEnum.STANDBY
     b = await start_wake(session, 2)
     await session.on_vad_speech_end(1)
-    sink.write(b, SimpleNamespace(pcm=b"B"))
+    write_turn(sink, b, SimpleNamespace(pcm=b"B"))
     await session.on_vad_speech_end(2)
     await session.wait_quiescent()
     assert session.ai_coordinator.send_audio_turn.await_args.args[0] == b"B"
@@ -284,7 +285,7 @@ from tests.support.sessions import drain_turns  # noqa: E402
 
 
 async def finish_wake(session, user, pcm):
-    session.turns.audio_sink.write(user, SimpleNamespace(pcm=pcm))
+    write_turn(session.turns.audio_sink, user, SimpleNamespace(pcm=pcm))
     await session.on_vad_speech_end(session.bot_state.current_session_id)
     assert session.bot_state.current_state == BotStateEnum.STANDBY
 
@@ -322,7 +323,7 @@ def gate_upload(session, result=TurnSendResult.SENT):
 async def test_revoke_during_active_wake_recording_discards_it(live_session):
     session = live_session
     a = await start_wake(session, 1)
-    session.turns.audio_sink.write(a, SimpleNamespace(pcm=b"A"))
+    write_turn(session.turns.audio_sink, a, SimpleNamespace(pcm=b"A"))
 
     await session.handle_consent_reaction(1, added=False)
 
@@ -354,7 +355,9 @@ async def test_revoking_wake_consent_keeps_own_push_to_talk(live_session):
     session = live_session
     await session.bot_state.grant_consent(1)
     await session.handle_pushtotalk_reaction(1, added=True)
-    session.turns.audio_sink.write(SimpleNamespace(id=1), SimpleNamespace(pcm=b"P"))
+    write_turn(
+        session.turns.audio_sink, SimpleNamespace(id=1), SimpleNamespace(pcm=b"P")
+    )
 
     await session.handle_consent_reaction(1, added=False)
 
@@ -521,7 +524,9 @@ async def test_new_recording_supersedes_converting_turn(live_session):
     session.turns.audio_processor.convert = AsyncMock(
         side_effect=lambda **kw: kw["audio_data"]
     )
-    session.turns.audio_sink.write(SimpleNamespace(id=2), SimpleNamespace(pcm=b"B"))
+    write_turn(
+        session.turns.audio_sink, SimpleNamespace(id=2), SimpleNamespace(pcm=b"B")
+    )
     await session.handle_pushtotalk_reaction(2, added=False)
     await drain_turns(session)
     release.set()
@@ -535,7 +540,9 @@ async def test_new_recording_aborts_uploading_turn(live_session):
     session = live_session
     started, release, seen = gate_upload(session)
     await session.handle_pushtotalk_reaction(1, added=True)
-    session.turns.audio_sink.write(SimpleNamespace(id=1), SimpleNamespace(pcm=b"A"))
+    write_turn(
+        session.turns.audio_sink, SimpleNamespace(id=1), SimpleNamespace(pcm=b"A")
+    )
     await session.handle_pushtotalk_reaction(1, added=False)
     await asyncio.wait_for(started.wait(), 1)
 
@@ -622,7 +629,9 @@ async def test_clear_emoji_and_clear_revoke_and_restore_reactions(ui_session):
     assert session.bot_state.current_state == BotStateEnum.RECORDING  # PTT untouched
     assert message.add_reaction.await_count == 2
 
-    session.turns.audio_sink.write(SimpleNamespace(id=1), SimpleNamespace(pcm=b"P"))
+    write_turn(
+        session.turns.audio_sink, SimpleNamespace(id=1), SimpleNamespace(pcm=b"P")
+    )
     await handler.handle_raw_reaction_clear(
         SimpleNamespace(guild_id=55, message_id=STATUS_ID)
     )
@@ -636,7 +645,7 @@ async def test_clear_emoji_and_clear_revoke_and_restore_reactions(ui_session):
 async def test_status_message_delete_fails_closed_and_ignores_own_cleanup(ui_session):
     session, handler = ui_session, ui_session.interaction_handler
     a = await start_wake(session, 1)
-    session.turns.audio_sink.write(a, SimpleNamespace(pcm=b"A"))
+    write_turn(session.turns.audio_sink, a, SimpleNamespace(pcm=b"A"))
 
     assert not await handler.handle_raw_message_delete(55, {1, 2})
     assert await handler.handle_raw_message_delete(55, {STATUS_ID, 3})

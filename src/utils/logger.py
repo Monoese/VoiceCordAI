@@ -10,6 +10,7 @@ from src.config.config import Config, parse_log_level
 THIRD_PARTY_LOGGERS: tuple[str, ...] = (
     "websockets",
     "httpx",
+    "httpx2",
     "httpcore",
     "openai",
     "google_genai",

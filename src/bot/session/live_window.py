@@ -792,6 +792,7 @@ class LiveWindowRuntime:
         on_status_change: StatusCallback | None = None,
         on_busy: BusyCallback | None = None,
         on_health: HealthCallback | None = None,
+        is_member_present: Callable[[int], bool] | None = None,
     ) -> None:
         self.guild_id = guild_id
         self._provider = provider
@@ -809,6 +810,7 @@ class LiveWindowRuntime:
         self._on_status_change = on_status_change
         self._on_busy = on_busy
         self._on_health = on_health
+        self._is_member_present = is_member_present
 
         self._lock = threading.RLock()
         self._policy = LiveWindowPolicy(self.settings)
@@ -1070,6 +1072,9 @@ class LiveWindowRuntime:
             # Even a PTT or shared-channel window must not retain history after
             # a contributor withdraws consent.
             ctx.discard_memory = True
+            if owner_wake_revoked:
+                # A new channel owner is not in participant_tokens until settlement.
+                self._memory.wipe(ctx.key)
         owner_hit = (
             ctx is not None
             and grant.user_id == ctx.owner.user_id
@@ -1196,6 +1201,14 @@ class LiveWindowRuntime:
         self._dispatch(actions)
         return bool(actions) or had_handoff
 
+    def on_member_left(self, user_id: int) -> None:
+        """Cancel a departed requester's handoff or end their current call."""
+        with self._lock:
+            self._policy.drop_pending_handoff(user_id)
+            owner = self._policy.owner
+        if owner is not None and owner.user_id == user_id:
+            self.hangup("voice_lost")
+
     def on_voice_lost(self) -> None:
         """``A -> None`` reconnect: close, keep memory for a later ``A -> A``."""
         with self._lock:
@@ -1237,6 +1250,12 @@ class LiveWindowRuntime:
         snapshot = self._output.snapshot()
         cue = self._output.is_playing_cue()
         now = self._clock()
+        ctx = self._ctx
+        self._memory.evict_expired(
+            now=now,
+            ttl_s=self.settings.context_ttl_s,
+            exclude_key=ctx.key if ctx else None,
+        )
         with self._lock:
             self._policy.observe_output(snapshot.state, cue, now)
             actions = self._policy.tick(now)
@@ -1256,7 +1275,7 @@ class LiveWindowRuntime:
         while not self._closed:
             await asyncio.sleep(interval)
             self.tick()
-            if self._policy.state is LiveWindowState.STANDBY:
+            if self._policy.state is LiveWindowState.STANDBY and not self._memory:
                 return
 
     # ========================================================== dispatch
@@ -1342,7 +1361,15 @@ class LiveWindowRuntime:
         ctx: _WindowContext | None = None
         with self._consent.publication_lock:
             snap = self._consent.snapshot
-            if self._closed or capture is None or not self._grant_matches(snap, owner):
+            if (
+                self._closed
+                or capture is None
+                or not self._grant_matches(snap, owner)
+                or (
+                    self._is_member_present is not None
+                    and not self._is_member_present(owner.user_id)
+                )
+            ):
                 ctx = None
             else:
                 if owner.consent_source == "wake_word":

@@ -395,6 +395,7 @@ async def make_harness(
     settings: LiveWindowSettings = SETTINGS,
     status_hook: Callable[[LiveWindowStatus], Awaitable[None]] | None = None,
     health_hook: Callable[[LiveHealthNotice], Awaitable[None]] | None = None,
+    is_member_present: Callable[[int], bool] | None = None,
 ) -> Harness:
     loop = asyncio.get_running_loop()
     consent = ConsentRegistry(disclosure)
@@ -439,6 +440,7 @@ async def make_harness(
         on_status_change=on_status,
         on_busy=on_busy,
         on_health=on_health,
+        is_member_present=is_member_present,
     )
     h.rt.attach_capture(
         pump, guild_session_id=7, voice_epoch=1, reader_epoch=1, channel_id=CHANNEL

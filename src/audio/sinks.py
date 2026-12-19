@@ -12,6 +12,7 @@ activity detection for push-to-talk and wake-word triggered interactions.
 import asyncio
 import inspect
 import threading
+import time
 from typing import Any
 from collections.abc import Awaitable, Callable
 
@@ -21,6 +22,7 @@ import webrtcvad
 from discord.ext import voice_recv
 from openwakeword.model import Model
 
+from src.audio.dave_adapter import PacketArrivals
 from src.audio.processing import (
     UnifiedAudioProcessor,
     DISCORD_FORMAT,
@@ -169,6 +171,8 @@ class ManualControlSink(voice_recv.AudioSink):
         initial_consented_users: set[int],
         on_wake_word_detected: Callable[[discord.User, int | None], Awaitable[None]],
         on_vad_speech_end: Callable[..., Awaitable[None]],
+        *,
+        reader_epoch: int = 0,
     ):
         """
         `on_vad_speech_end(session_id, speech_detected)` receives False when the
@@ -177,6 +181,9 @@ class ManualControlSink(voice_recv.AudioSink):
         """
         super().__init__()
         self._bot_state = bot_state
+        self.reader_epoch = reader_epoch
+        self.arrivals = PacketArrivals(reader_epoch)
+        self._recording_started_at = float("inf")
         self._on_wake_word_detected = on_wake_word_detected
         self._on_vad_speech_end = on_vad_speech_end
         self._vad_end_takes_flag = _accepts_extra_positional(on_vad_speech_end, 1)
@@ -235,10 +242,13 @@ class ManualControlSink(voice_recv.AudioSink):
         if not self._loop.is_closed():
             self._loop.call_soon_threadsafe(start)
 
-    def has_user(self, user_id: int) -> bool:
-        """True if `user_id` currently has a wake-word detector."""
+    def has_user(self, user_id: int, expected_token: int | None = None) -> bool:
+        """Check detector residency, optionally for one specific grant."""
         with self._user_data_lock:
-            return user_id in self._detectors
+            return user_id in self._detectors and (
+                expected_token is None
+                or self._detector_tokens[user_id] == expected_token
+            )
 
     def detector_count(self) -> int:
         """Number of loaded wake-word detectors in this sink."""
@@ -248,7 +258,13 @@ class ManualControlSink(voice_recv.AudioSink):
     def _at_detector_cap_locked(self) -> bool:
         return len(self._detectors) >= Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD
 
-    def add_user(self, user_id: int, grant_token: int | None = None) -> bool:
+    def add_user(
+        self,
+        user_id: int,
+        grant_token: int | None = None,
+        *,
+        retired: threading.Event | None = None,
+    ) -> bool:
         """Load a wake-word detector for `user_id`.
 
         Blocking (loads ONNX models); call it off the event loop.
@@ -259,10 +275,12 @@ class ManualControlSink(voice_recv.AudioSink):
             the per-guild detector cap is reached, or the model failed to load.
         """
         with self._user_data_lock:
-            if self._closed:
+            if self._closed or (retired is not None and retired.is_set()):
                 return False
             if user_id in self._detectors:
-                return True
+                return (
+                    grant_token is None or self._detector_tokens[user_id] == grant_token
+                )
             if self._at_detector_cap_locked():
                 logger.warning(
                     "Not adding wake word detector for user %s: per-guild limit "
@@ -285,10 +303,15 @@ class ManualControlSink(voice_recv.AudioSink):
             snapshot_wake_word_model(model)
 
             with self._user_data_lock:
-                if self._closed:
+                # Cancelling to_thread doesn't stop ONNX loading. Check retirement
+                # under the same lock as removal and publication.
+                if self._closed or (retired is not None and retired.is_set()):
                     return False
                 if user_id in self._detectors:
-                    return True
+                    return (
+                        grant_token is None
+                        or self._detector_tokens[user_id] == grant_token
+                    )
                 if (
                     grant_token is not None
                     and not self._bot_state.is_consent_token_valid(user_id, grant_token)
@@ -310,16 +333,28 @@ class ManualControlSink(voice_recv.AudioSink):
             )
             return False
 
-    def remove_user(self, user_id: int) -> None:
+    def remove_user(self, user_id: int, expected_token: int | None = None) -> None:
         with self._user_data_lock:
-            if user_id not in self._detectors:
+            if (
+                expected_token is not None
+                and self._detector_tokens.get(user_id) != expected_token
+            ):
                 return
-            logger.info("Removing user %s from ManualControlSink detectors.", user_id)
-            self._detector_tokens.pop(user_id, None)
-            self._detectors.pop(user_id, None)
-            self._user_audio_buffers.pop(user_id, None)
-            self._ww_resampled_buffers.pop(user_id, None)
-            self._audio_processor.reset_state(f"wake_word_user_{user_id}")
+            if user_id in self._detectors:
+                self._remove_user_locked(user_id)
+
+    def clear_all_users(self) -> None:
+        """Drop all actual detectors and DSP state on a reused reader."""
+        with self._user_data_lock:
+            for user_id in tuple(self._detectors):
+                self._remove_user_locked(user_id)
+
+    def _remove_user_locked(self, user_id: int) -> None:
+        self._detector_tokens.pop(user_id, None)
+        self._detectors.pop(user_id, None)
+        self._user_audio_buffers.pop(user_id, None)
+        self._ww_resampled_buffers.pop(user_id, None)
+        self._audio_processor.reset_state(f"wake_word_user_{user_id}")
 
     def _stop_vad_monitor(self) -> None:
         task = self._vad_monitor_task
@@ -336,6 +371,7 @@ class ManualControlSink(voice_recv.AudioSink):
 
     def cleanup(self) -> None:
         self._closed = True
+        self.arrivals.close()
         self._stop_vad_monitor()
         with self._vad_lock:
             self._is_vad_enabled = False
@@ -413,6 +449,13 @@ class ManualControlSink(voice_recv.AudioSink):
                 self._vad_monitor_task = asyncio.create_task(self._vad_monitor_loop())
         else:
             self._stop_vad_monitor()
+
+    def start_recording(self, session_id: int) -> None:
+        """Open only this recording to packets received after its start."""
+        with self._buffer_lock:
+            self._authority_buffer.clear()
+            self._buffer_session_id = session_id
+            self._recording_started_at = time.monotonic()
 
     def stop_and_get_audio(self, session_id: int | None = None) -> bytes:
         return self._close_recording(session_id, discard=False)
@@ -537,7 +580,15 @@ class ManualControlSink(voice_recv.AudioSink):
 
         Must stay fast, non-blocking, and thread-safe.
         """
-        if self._closed or not user:
+        if self._closed or (packet := getattr(data, "packet", None)) is None:
+            return
+        arrival = self.arrivals.take(packet)
+        if (
+            arrival is None
+            or arrival.reader_epoch != self.reader_epoch
+            or not user
+            or arrival.user_id != user.id
+        ):
             return
         snap = self._bot_state.snapshot
         if snap.state == BotStateEnum.STANDBY:
@@ -552,13 +603,12 @@ class ManualControlSink(voice_recv.AudioSink):
                 self._closed
                 or not isinstance(snap.authority_user_id, int)
                 or snap.authority_user_id != user.id
+                or sid != self._buffer_session_id
+                or arrival.arrival_at < self._recording_started_at
                 or sid <= self._closed_through
                 or sid == self._vad_triggered_session
             ):
                 return
-            if sid != self._buffer_session_id:
-                self._authority_buffer.clear()
-                self._buffer_session_id = sid
             self._authority_buffer.extend(data.pcm)
 
         if snap.recording_method == RecordingMethod.WakeWord:
@@ -576,6 +626,11 @@ class ManualControlSink(voice_recv.AudioSink):
         """Runs per-user wake word detection while the bot is in STANDBY."""
         with self._user_data_lock:
             if user.id not in self._detectors:
+                return
+            token = self._detector_tokens[user.id]
+            if token is not None and not self._bot_state.is_consent_token_valid(
+                user.id, token
+            ):
                 return
             self._user_audio_buffers[user.id].extend(data.pcm)
             buffer = self._user_audio_buffers[user.id]
@@ -617,7 +672,6 @@ class ManualControlSink(voice_recv.AudioSink):
                     and prediction[model_name] > Config.WAKE_WORD_THRESHOLD
                 ):
                     logger.info("Wake word detected for user %s", user.id)
-                    token = self._detector_tokens[user.id]
                     self._schedule_coro(
                         lambda user=user, token=token: self._on_wake_word_detected(
                             user, token

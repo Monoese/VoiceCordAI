@@ -7,6 +7,8 @@ ManualControlSink.
 """
 
 import asyncio
+import time
+from tests.support.ingress import rtp, write_turn
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import discord
@@ -284,7 +286,7 @@ class TestManualControlSink:
         voice_data.pcm = b"test_audio"
 
         # Should not raise exception and should not process
-        manual_control_sink.write(user, voice_data)
+        write_turn(manual_control_sink, user, voice_data)
 
     def test_write_with_allowed_user(self, manual_control_sink):
         """Test write method processes allowed users."""
@@ -299,8 +301,9 @@ class TestManualControlSink:
             authority_user_id=123,
             recording_method=RecordingMethod.PushToTalk,
         )
+        manual_control_sink.start_recording(100)
         # Should buffer the authorized user's audio synchronously
-        manual_control_sink.write(user, voice_data)
+        write_turn(manual_control_sink, user, voice_data)
         assert bytes(manual_control_sink._authority_buffer) == b"test_audio_data"
 
     @pytest.mark.asyncio
@@ -356,6 +359,27 @@ class TestManualControlSink:
 
 
 @pytest.mark.asyncio
+async def test_turn_recording_requires_attributed_packets_after_each_start():
+    state = BotState()
+    await state.set_state(BotStateEnum.STANDBY)
+    sink = ManualControlSink(state, set(), AsyncMock(), AsyncMock())
+    user = SimpleNamespace(id=1, name="Alice")
+    for seq in (1, 10):
+        queued = rtp(seq)
+        sink.arrivals.record(queued, user.id, time.monotonic() - 1)
+        await state.start_recording(user, RecordingMethod.PushToTalk)
+        sink.start_recording(state.current_session_id)
+        wrong_user = rtp(seq + 1)
+        sink.arrivals.record(wrong_user, 2, time.monotonic())
+        for packet in (queued, wrong_user, rtp(seq + 2), None):
+            sink.write(user, SimpleNamespace(packet=packet, pcm=b"private"))
+        write_turn(sink, user, SimpleNamespace(pcm=b"allowed"))
+        assert sink.stop_and_get_audio() == b"allowed"
+        await state.stop_recording()
+    sink.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_threaded_session_isolation():
     state = BotState()
     await state.set_state(BotStateEnum.STANDBY)
@@ -367,7 +391,7 @@ async def test_threaded_session_isolation():
         for _ in range(100):
             barrier.wait()
             for user in users * 5:
-                sink.write(user, SimpleNamespace(pcm=bytes([user.id])))
+                write_turn(sink, user, SimpleNamespace(pcm=bytes([user.id])))
             barrier.wait()
 
     writer = Thread(target=write_frames)
@@ -375,6 +399,7 @@ async def test_threaded_session_isolation():
     for i in range(100):
         user = users[i % 2]
         await state.start_recording(user, RecordingMethod.PushToTalk)
+        sink.start_recording(state.current_session_id)
         await asyncio.to_thread(barrier.wait)
         audio = sink.stop_and_get_audio()
         await state.stop_recording()
@@ -393,12 +418,13 @@ async def test_vad_single_drain_no_speech_and_trailing_frames():
     callback = AsyncMock()
     sink = ManualControlSink(state, set(), AsyncMock(), callback)
     await state.start_recording(user, RecordingMethod.WakeWord)
+    sink.start_recording(state.current_session_id)
     sink.enable_vad(True)
-    sink.write(user, SimpleNamespace(pcm=b"first"))
+    write_turn(sink, user, SimpleNamespace(pcm=b"first"))
     vad = sink._vad_analyzer
     for _ in range(9000 // vad._frame_duration_ms):
         vad.process(bytes(vad._frame_bytes))
-    sink.write(user, SimpleNamespace(pcm=b"tail"))
+    write_turn(sink, user, SimpleNamespace(pcm=b"tail"))
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     callback.assert_awaited_once_with(1, False)
@@ -406,7 +432,8 @@ async def test_vad_single_drain_no_speech_and_trailing_frames():
     assert sink._vad_monitor_task is None
     await state.stop_recording()
     await state.start_recording(user, RecordingMethod.PushToTalk)
-    sink.write(user, SimpleNamespace(pcm=b"second"))
+    sink.start_recording(state.current_session_id)
+    write_turn(sink, user, SimpleNamespace(pcm=b"second"))
     assert sink.stop_and_get_audio() == b"second"
     sink.cleanup()
 
@@ -421,16 +448,17 @@ async def test_prediction_failure_and_router_cleanup():
         sink = ManualControlSink(state, {1}, AsyncMock(), AsyncMock())
     model.return_value.predict.side_effect = RuntimeError("bad model")
     sink._ww_resampled_buffers[1].extend(bytes(sink._ww_chunk_size))
-    sink.write(user, SimpleNamespace(pcm=b""))
+    write_turn(sink, user, SimpleNamespace(pcm=b""))
     model.return_value.predict.assert_called_once()
     assert sink._detector_tokens[1] == token
     await state.start_recording(user, RecordingMethod.WakeWord)
+    sink.start_recording(state.current_session_id)
     sink.enable_vad(True)
     task = sink._vad_monitor_task
     await asyncio.to_thread(sink.cleanup)
     await asyncio.wait({task}, timeout=1)
     assert task.done()
-    sink.write(user, SimpleNamespace(pcm=b"ignored"))
+    write_turn(sink, user, SimpleNamespace(pcm=b"ignored"))
     assert not sink._authority_buffer
 
 
@@ -450,7 +478,7 @@ async def test_free_running_writes_never_cross_speakers():
         start_barrier.wait()
         while not stop.is_set() or writes < 1000:
             user = users[writes % 2]
-            sink.write(user, SimpleNamespace(pcm=bytes([user.id])))
+            write_turn(sink, user, SimpleNamespace(pcm=bytes([user.id])))
             writes += 1
 
     writer = Thread(target=write_frames)
@@ -459,6 +487,7 @@ async def test_free_running_writes_never_cross_speakers():
     for i in range(100):
         user = users[i % 2]
         await state.start_recording(user, RecordingMethod.PushToTalk)
+        sink.start_recording(state.current_session_id)
         await asyncio.sleep(0)
         session_id = state.current_session_id
         audio = sink.stop_and_get_audio(session_id)
@@ -716,7 +745,7 @@ async def test_80ms_of_discord_audio_advances_real_model_one_feature_step():
         for step in range(1, 4):
             for _ in range(4):  # Four 20 ms Discord frames = 80 ms.
                 pcm = rng.integers(-3000, 3000, size=1920, dtype=np.int16).tobytes()
-                sink.write(user, SimpleNamespace(pcm=pcm))
+                write_turn(sink, user, SimpleNamespace(pcm=pcm))
             assert predict.call_count == step
             assert len(predict.call_args.args[0]) == 1280
             assert model.preprocessor.accumulated_samples == 0

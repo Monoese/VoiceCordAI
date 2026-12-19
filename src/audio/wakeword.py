@@ -64,10 +64,12 @@ class WakeWordPool:
         on_detected: Callable[[int, int, int, float, int], None],
         *,
         loop: asyncio.AbstractEventLoop | None = None,
+        on_detector_failed: Callable[[int, int], None] | None = None,
     ):
         self.ingress = ingress
         self._loop = loop or asyncio.get_running_loop()
         self._on_detected = on_detected
+        self._on_detector_failed = on_detector_failed
         self._processor = RealtimeAudioProcessor()
         self._lock = ingress.registry.publication_lock
         self._users: dict[int, _Detector] = {}
@@ -173,11 +175,26 @@ class WakeWordPool:
             for detector in users:  # One frame each for fairness.
                 try:
                     self._step(detector)
-                except Exception:
-                    logger.exception("Disabling failed wake detector")
+                except Exception as exc:
+                    logger.warning(
+                        "Disabling failed wake detector (%s)", type(exc).__name__
+                    )
                     with self._lock:
-                        if self._current(detector):
-                            self.remove_user(detector.grant.user_id)
+                        if not self._current(detector):
+                            continue
+                        grant = detector.grant
+                        self.remove_user(grant.user_id)
+                    if (
+                        self._on_detector_failed is not None
+                        and not self._loop.is_closed()
+                    ):
+                        try:
+                            self._loop.call_soon_threadsafe(
+                                self._on_detector_failed, grant.user_id, grant.token
+                            )
+                        except RuntimeError:
+                            # Shutdown can close the loop after is_closed().
+                            return
 
     def _current(self, detector: _Detector) -> bool:
         return self._users.get(detector.grant.user_id) is detector

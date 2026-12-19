@@ -152,7 +152,7 @@ def test_third_party_debug_requires_opt_in(tmp_path, opt_in):
         configure_logging()
         for name in ("src", "src.test", "main", "__main__"):
             get_logger(name).debug("application-debug")
-        for name in ("websockets.client", "httpx", "httpcore", "openai",
+        for name in ("websockets.client", "httpx", "httpx2", "httpcore", "openai",
                      "google_genai", "discord.gateway", "discord.ext.voice_recv",
                      "src_other"):
             get_logger(name).debug("third-party-debug")
@@ -166,7 +166,7 @@ def test_third_party_debug_requires_opt_in(tmp_path, opt_in):
     )
     for output in (result.stderr, path.read_text()):
         assert output.count("application-debug") == 4
-        assert output.count("third-party-debug") == (8 if opt_in else 0)
+        assert output.count("third-party-debug") == (9 if opt_in else 0)
         assert output.count("third-party-info") == 1
 
 
@@ -390,6 +390,32 @@ def test_system_instruction_default_and_override():
         CHECK_LATEST_MODELS="0",
         LIVE_READY_CUE="0",
     )
+
+
+def test_default_startup_has_no_budget_warning():
+    run_python(
+        """
+        from src.config.config import Config
+        assert Config.LIVE_PREROLL_MAX_MS == 5000
+        assert Config.startup_warnings() == []
+        """,
+        Config.BASE_DIR,
+    )
+
+
+@pytest.mark.parametrize("prefix", ["", " \t"])
+def test_blank_command_prefix_rejected(monkeypatch, prefix):
+    monkeypatch.setattr(Config, "COMMAND_PREFIX", prefix)
+    with pytest.raises(ConfigurationError, match="COMMAND_PREFIX"):
+        Config.validate()
+
+
+@pytest.mark.parametrize("ptt", ["🎙", "🎙\ufe0f"])
+def test_colliding_reactions_rejected(monkeypatch, ptt):
+    monkeypatch.setattr(Config, "REACTION_GRANT_CONSENT", "🎙")
+    monkeypatch.setattr(Config, "REACTION_TRIGGER_PTT", ptt)
+    with pytest.raises(ConfigurationError, match="REACTION_TRIGGER_PTT"):
+        Config.validate()
 
 
 def test_startup_warnings_for_missing_default_key(monkeypatch):
@@ -642,6 +668,7 @@ def test_third_party_loggers_clamped(
     logger.configure_logging()
     for name in logger.THIRD_PARTY_LOGGERS:
         assert logging.getLogger(name).level == expected, name
+    assert logging.getLogger("httpx2").level == expected
     assert not logging.getLogger("websockets.client").isEnabledFor(logging.DEBUG)
     # The app's own loggers are untouched.
     assert logging.getLogger("src.test").isEnabledFor(logging.getLogger().level)
@@ -664,6 +691,7 @@ def test_third_party_loggers_unclamped_with_opt_in(log_file, monkeypatch):
     for name in logger.THIRD_PARTY_LOGGERS:
         assert logging.getLogger(name).level == logging.NOTSET
     assert logging.getLogger("httpx").isEnabledFor(logging.DEBUG)
+    assert logging.getLogger("httpx2").isEnabledFor(logging.DEBUG)
 
 
 def test_third_party_loggers_clamped_even_when_file_setup_fails(log_file, monkeypatch):

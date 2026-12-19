@@ -4,9 +4,8 @@ Drives real ``BotState`` + ``StateTransitionValidator``, ``ConsentRegistry``,
 ``ConversationMemory``, and (Live variant) ``LiveWindowRuntime`` with fake
 network/audio edges and event-gated async operations released in random order.
 
-Phase 5 acceptance rule: this file must pass across the ``GuildSession`` split
-with no edits to its test bodies; any internal wiring lives in
-``tests/support/probe.py``.
+A deterministic prefix exercises the same operation handlers as the random
+schedule so every seed tests real transitions and the upload oracle.
 """
 
 from __future__ import annotations
@@ -25,9 +24,9 @@ from src.ai_services.events import TranscriptDeltaEvent, WindowStartedEvent
 from src.ai_services.interface import TurnSendResult
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_window import LiveWindowState
-from src.bot.state import BotStateEnum
+from src.bot.state import BotStateEnum, RecordingMethod
 from src.config.config import Config
-from src.exceptions import StateTransitionError
+from src.core.consent import ConsentGrant
 from tests.support import probe
 from tests.support.live_harness import FakeClock, FakeProvider, chunk
 from tests.support.providers import spec, specs
@@ -59,6 +58,26 @@ class _StateTransitionLogCatcher(logging.Handler):
             self.errors.append(msg)
 
 
+def _check_upload(session: GuildSession, owner_key: object) -> bool:
+    """Check exactly the submission that passed the final transport gate."""
+    (sub,) = (
+        sub
+        for sub, _ in probe.turn_tasks(session).values()
+        if sub.owner_key is owner_key
+    )
+    assert sub.session_id in probe.uploading_sessions(session)
+    if sub.method is not RecordingMethod.WakeWord:
+        return False
+    snap = probe.consent(session).snapshot
+    grant = snap.grants.get(sub.user_id)
+    assert (
+        grant is not None
+        and grant.token == sub.grant_token
+        and grant.disclosure_epoch == snap.disclosure_epoch
+    ), f"unconsented wake upload for user {sub.user_id}"
+    return True
+
+
 async def _run_fuzz_seed(
     seed: int,
     *,
@@ -68,6 +87,7 @@ async def _run_fuzz_seed(
     rng = random.Random(seed)
     monkeypatch.setattr(Config, "MAX_RECORDING_SECONDS", 3600)
     monkeypatch.setattr(Config, "LIVE_READY_CUE", False)
+    monkeypatch.setattr(Config, "AUDIO_OUTPUT_BACKEND", "pcm")
 
     clock = FakeClock()
     pumps: list = []
@@ -87,7 +107,8 @@ async def _run_fuzz_seed(
 
     gates: list[asyncio.Event] = []
     draining = [False]
-    turn_violations: list[str] = []
+    coverage: Counter[str] = Counter()
+    op_exceptions: list[BaseException] = []
     live_providers: list[FakeProvider] = []
 
     # Shared model of Discord voice channel & status card reactions.
@@ -95,7 +116,17 @@ async def _run_fuzz_seed(
     voice_channel = SimpleNamespace(id=7, voice_states={uid: None for uid in USERS})
     model_ear: set[int] = set()
     model_mic: set[int] = set()
-    revoked_wake_users: set[int] = set()
+    revoked_wake_users: dict[int, tuple[object, int] | None] = {}
+    stale_tokens: dict[int, int] = {}
+
+    def _on_revoke(grant: ConsentGrant) -> None:
+        if grant.source == "wake_word":
+            stale_tokens[grant.user_id] = grant.token
+            rt = probe.live_runtime(session)
+            revoked_wake_users[grant.user_id] = (
+                (rt.provider, rt.window_epoch) if rt is not None else None
+            )
+
     # Users whose remove/clear is in flight (ref-counted so overlapping ops don't clobber).
     inflight_ear_removals: Counter[int] = Counter()
     inflight_mic_removals: Counter[int] = Counter()
@@ -104,42 +135,56 @@ async def _run_fuzz_seed(
     def _sync_voice_states() -> None:
         voice_channel.voice_states = {uid: None for uid in present_users}
 
-    def _make_gated_turn_provider(name: str):
+    def _make_gated_turn_provider():
         mgr = fake_turn_provider()
 
-        async def _send_audio_turn(audio_data: bytes, should_abort=None, **_kwargs):
+        async def _send_audio_turn(
+            audio_data: bytes, should_abort=None, *, owner_key=None
+        ):
             if not draining[0]:
                 gate = asyncio.Event()
                 gates.append(gate)
                 await gate.wait()
             if should_abort is not None and should_abort():
                 return TurnSendResult.ABORTED
-            # Verify no unconsented wake-word turn uploads past the gate.
-            snap = consent.snapshot
-            for sub, _task in list(probe.turn_tasks(session).values()):
-                if sub.method is not None and sub.method.value == "wake_word":
-                    grant = snap.grants.get(sub.user_id)
-                    if sub.session_id in probe.uploading_sessions(session) and (
-                        grant is None
-                        or grant.token != sub.consent_token
-                        or grant.disclosure_epoch != snap.disclosure_epoch
-                    ):
-                        turn_violations.append(
-                            f"seed={seed}: unconsented wake upload for user {sub.user_id} on {name}"
-                        )
+            # Production catches provider exceptions. Preserve oracle failures for
+            # the driver rather than letting them turn into a failed send.
+            try:
+                if _check_upload(session, owner_key):
+                    coverage["wake_upload"] += 1
+            except Exception as exc:
+                op_exceptions.append(exc)
+                raise
             return TurnSendResult.SENT
 
         mgr.send_audio_turn = AsyncMock(side_effect=_send_audio_turn)
         return mgr
 
+    class _TrackedLiveProvider(FakeProvider):
+        async def open_window(self, **kwargs):
+            opened = await super().open_window(**kwargs)
+            owner = opened.owner
+            permit = consent.snapshot.permits.get(owner.user_id)
+            # Only a new, authorized PTT window can start fresh continuity
+            # without a new wake grant. A PTT already opening at revoke cannot.
+            if (
+                owner.consent_source == "ptt"
+                and permit is not None
+                and permit.token == owner.grant_token
+                and kwargs["on_ready_check"]()
+                and revoked_wake_users.get(owner.user_id) != (self, opened.window_epoch)
+            ):
+                revoked_wake_users.pop(owner.user_id, None)
+            return opened
+
     def _make_live_provider():
-        p = FakeProvider(consent)
+        p = _TrackedLiveProvider(consent)
         live_providers.append(p)
         return p
 
     factories = specs(
-        spec("openai", factory=lambda **_: _make_gated_turn_provider("openai")),
-        spec("gemini", factory=lambda **_: _make_gated_turn_provider("gemini")),
+        spec("openai", factory=lambda **_: _make_gated_turn_provider()),
+        spec("gemini", factory=lambda **_: _make_gated_turn_provider()),
     )
     if mode == "live":
         factories["openai-live"] = spec(
@@ -163,12 +208,16 @@ async def _run_fuzz_seed(
     status_msg.delete = AsyncMock()
     status_msg.add_reaction = AsyncMock()
     session.ui_manager.standby_message = status_msg
-    session.ui_manager.finish_disclosure_rebuild = AsyncMock(return_value=True)
+
+    async def _rebuild(*_args):
+        session.ui_manager.standby_message = status_msg
+        return True
+
+    session.ui_manager.finish_disclosure_rebuild = _rebuild
     session.ui_manager.restore_reactions = AsyncMock()
     orig_detach = session.ui_manager.detach_for_disclosure
 
     def _tracked_detach(new_version: str):
-        revoked_wake_users.update(consent.snapshot.grants)
         model_ear.clear()
         model_mic.clear()
         return orig_detach(new_version)
@@ -198,38 +247,16 @@ async def _run_fuzz_seed(
     probe.audio_processor(session).convert = AsyncMock(side_effect=_gated_convert)
 
     await state.set_state(BotStateEnum.STANDBY)
-    if mode == "turn":
-        session.ai_coordinator.active_ai_service_manager = _make_gated_turn_provider(
-            "openai"
-        )
-        await state.set_active_ai_provider_name("openai")
-        probe.install_sink(
-            session, MagicMock(stop_and_get_audio=MagicMock(return_value=PCM))
-        )
-    else:
-        initial_live = _make_live_provider()
-        session.ai_coordinator.active_ai_service_manager = initial_live
-        await state.set_active_ai_provider_name("openai-live")
-        consent.advance_disclosure_epoch("live.v1")
-        ctx_init = SimpleNamespace(send=AsyncMock(), channel=MagicMock())
-        # Initialize Live mode cleanly via public switch from Turn -> Live.
-        session.ai_coordinator.active_ai_service_manager = _make_gated_turn_provider(
-            "openai"
-        )
-        await state.set_active_ai_provider_name("openai")
-        consent.advance_disclosure_epoch("turn.v1")
-        probe.install_sink(
-            session, MagicMock(stop_and_get_audio=MagicMock(return_value=PCM))
-        )
-        await session.set_provider(ctx_init, "openai-live")
+    session.origin_channel_id = voice_channel.id
+    session.ai_coordinator.active_ai_service_manager = _make_gated_turn_provider()
+    await state.set_active_ai_provider_name("openai")
+    assert await session.turns.initialize_sink()
 
     log_catcher = _StateTransitionLogCatcher()
     root_logger = logging.getLogger("src.bot")
     root_logger.addHandler(log_catcher)
 
     active_op_tasks: set[asyncio.Task] = set()
-    op_exceptions: list[BaseException] = []
-    stale_tokens: dict[int, int] = {}
 
     def _spawn(coro) -> asyncio.Task:
         t = asyncio.create_task(coro)
@@ -265,8 +292,11 @@ async def _run_fuzz_seed(
 
     def _check_invariants(step: int, *, quiescent: bool = False) -> None:
         tag = f"mode={mode} seed={seed} step={step}"
+        if op_exceptions:
+            raise AssertionError(
+                f"{tag}: unexpected operation error"
+            ) from op_exceptions[0]
         # 1. No unconsented turn uploads or Live pushes.
-        assert not turn_violations, f"{tag}: {turn_violations}"
         for p in live_providers:
             assert not p.violations, f"{tag}: Live push violations {p.violations}"
             for sess in p.sessions:
@@ -286,11 +316,6 @@ async def _run_fuzz_seed(
         )
 
         # 3. Every BotState transition was legal.
-        for exc in op_exceptions:
-            if isinstance(exc, StateTransitionError):
-                raise AssertionError(
-                    f"{tag}: StateTransitionError raised: {exc}"
-                ) from exc
         assert not log_catcher.errors, (
             f"{tag}: illegal state transition logged: {log_catcher.errors}"
         )
@@ -324,39 +349,56 @@ async def _run_fuzz_seed(
 
         # 6. Conversation memory has no entry for a revoked wake user.
         for uid in list(revoked_wake_users):
-            if uid not in snap.grants:
+            if uid in snap.grants:
+                del revoked_wake_users[uid]
+            else:
                 key = memory.key_for(guild.id, user_id=uid, channel_id=7)
                 assert key not in memory, (
                     f"{tag}: memory retained for revoked wake user {uid}"
                 )
 
+    consent.subscribe(_on_revoke)
     try:
-        for step in range(STEPS):
-            op = rng.choice(
-                [
-                    "consent_add",
-                    "consent_remove",
-                    "ptt_add",
-                    "ptt_remove",
-                    "reactions_cleared",
-                    "reconcile",
-                    "set_provider",
-                    "voice_conn_update",
-                    "member_voice_update",
-                    "wake_detected",
-                    "vad_end",
-                    "release_gate",
-                    "live_pump_and_events",
-                    "hangup",
-                ]
+        prefix = (
+            "consent_add",
+            "member_voice_update",
+            "member_voice_update",
+            "wake_detected",
+            "vad_end",
+            "voice_conn_update",
+            "voice_conn_update",
+            "set_provider",
+        )
+        for step in range(-len(prefix), STEPS):
+            scripted = step < 0
+            op = (
+                prefix[step]
+                if scripted
+                else rng.choice(
+                    [
+                        "consent_add",
+                        "consent_remove",
+                        "ptt_add",
+                        "ptt_remove",
+                        "reactions_cleared",
+                        "reconcile",
+                        "set_provider",
+                        "voice_conn_update",
+                        "member_voice_update",
+                        "wake_detected",
+                        "vad_end",
+                        "release_gate",
+                        "live_pump_and_events",
+                        "hangup",
+                    ]
+                )
             )
-            uid = rng.choice(USERS)
+            uid = USERS[0] if scripted else rng.choice(USERS)
             member = members[uid]
 
             if op == "consent_add":
                 card_epoch = session.ui_manager.message_epoch
                 model_ear.add(uid)
-                revoked_wake_users.discard(uid)
 
                 async def _do_consent_add(u: int = uid, ep: int = card_epoch) -> None:
                     if session.ui_manager.message_epoch != ep:
@@ -367,10 +409,6 @@ async def _run_fuzz_seed(
 
             elif op == "consent_remove":
                 card_epoch = session.ui_manager.message_epoch
-                old_grant = consent.snapshot.grants.get(uid)
-                if old_grant is not None:
-                    stale_tokens[uid] = old_grant.token
-                    revoked_wake_users.add(uid)
                 model_ear.discard(uid)
                 inflight_ear_removals[uid] += 1
 
@@ -389,7 +427,6 @@ async def _run_fuzz_seed(
             elif op == "ptt_add":
                 card_epoch = session.ui_manager.message_epoch
                 model_mic.add(uid)
-                revoked_wake_users.discard(uid)
 
                 async def _do_ptt_add(
                     u: int = uid, m=member, ep: int = card_epoch
@@ -423,7 +460,6 @@ async def _run_fuzz_seed(
                 cleared_ear = set(model_ear) if kind in (None, "consent") else set()
                 cleared_mic = set(model_mic) if kind in (None, "ptt") else set()
                 if kind in (None, "consent"):
-                    revoked_wake_users.update(consent.snapshot.grants)
                     model_ear.clear()
                     for u in cleared_ear:
                         inflight_ear_removals[u] += 1
@@ -454,7 +490,6 @@ async def _run_fuzz_seed(
                 cm = set(model_mic) if fail else set()
                 if fail:
                     # Uncertain reset revokes all grants & permits locally without changing Discord reactions.
-                    revoked_wake_users.update(consent.snapshot.grants)
                     for u in ce:
                         inflight_ear_removals[u] += 1
                     for u in cm:
@@ -475,34 +510,28 @@ async def _run_fuzz_seed(
                 choices = ["openai", "gemini"] + (
                     ["openai-live"] if mode == "live" else []
                 )
-                target = rng.choice(choices)
+                target = choices[-1] if scripted else rng.choice(choices)
                 ctx = SimpleNamespace(send=AsyncMock(), channel=MagicMock())
                 _spawn(session.set_provider(ctx, target))
 
             elif op == "voice_conn_update":
-                if rng.random() < 0.5:
-                    before_ch, after_ch = SimpleNamespace(id=7), None
-                else:
-                    before_ch, after_ch = None, SimpleNamespace(id=7)
+                before_ch, after_ch = (7, None) if session.voice_ok else (None, 7)
                 _spawn(session.handle_voice_connection_update(before_ch, after_ch))
 
             elif op == "member_voice_update":
-                if uid in present_users and len(present_users) > 1:
+                leaving = uid in present_users and len(present_users) > 1
+                if leaving:
                     present_users.discard(uid)
-                    _sync_voice_states()
-                    _spawn(
-                        session.handle_member_voice_update(member, voice_channel, None)
-                    )
                 else:
                     present_users.add(uid)
-                    _sync_voice_states()
-                    _spawn(
-                        session.handle_member_voice_update(member, None, voice_channel)
-                    )
+                _sync_voice_states()
+                before = SimpleNamespace(channel=voice_channel if leaving else None)
+                after = SimpleNamespace(channel=None if leaving else voice_channel)
+                _spawn(session.handle_member_voice_update(member, before, after))
 
             elif op == "wake_detected":
                 grant = consent.snapshot.grants.get(uid)
-                if rng.random() < 0.7 and grant is not None:
+                if (scripted or rng.random() < 0.7) and grant is not None:
                     token = grant.token
                 else:
                     token = stale_tokens.get(uid, 999999)
@@ -513,7 +542,8 @@ async def _run_fuzz_seed(
                     _spawn(session.on_wake_word_detected(member, grant_token=token))
 
             elif op == "vad_end":
-                _spawn(session.on_vad_speech_end(member))
+                if state.current_state is BotStateEnum.RECORDING:
+                    _spawn(session.on_vad_speech_end(state.current_session_id))
 
             elif op == "release_gate":
                 _release_one_gate()
@@ -534,29 +564,26 @@ async def _run_fuzz_seed(
                                 not last_sess.gated
                                 and st.state is LiveWindowState.ACTIVE
                             ):
-                                try:
-                                    p.sink()(
-                                        WindowStartedEvent(
-                                            window_epoch=last_sess.window_epoch,
-                                            socket_epoch=1,
-                                            session_id=last_sess.session_id or "",
-                                            expires_at_mono=None,
-                                            stored=last_sess.stored,
-                                            model="gpt-live",
-                                        )
+                                p.sink()(
+                                    WindowStartedEvent(
+                                        window_epoch=last_sess.window_epoch,
+                                        socket_epoch=1,
+                                        session_id=last_sess.session_id or "",
+                                        expires_at_mono=None,
+                                        stored=last_sess.stored,
+                                        model="gpt-live",
                                     )
-                                    p.sink()(
-                                        TranscriptDeltaEvent(
-                                            window_epoch=last_sess.window_epoch,
-                                            socket_epoch=1,
-                                            role="user",
-                                            delta="hello ",
-                                            start_ms=0,
-                                            end_ms=100,
-                                        )
+                                )
+                                p.sink()(
+                                    TranscriptDeltaEvent(
+                                        window_epoch=last_sess.window_epoch,
+                                        socket_epoch=1,
+                                        role="user",
+                                        delta="hello ",
+                                        start_ms=0,
+                                        end_ms=100,
                                     )
-                                except Exception:
-                                    pass
+                                )
                     if pumps:
                         pumps[-1].feed(chunk(step))
 
@@ -565,13 +592,46 @@ async def _run_fuzz_seed(
                     ctx = SimpleNamespace(send=AsyncMock(), channel=MagicMock())
                     _spawn(session.hangup_live_window(ctx))
 
-            for _ in range(rng.randint(0, 3)):
-                await asyncio.sleep(0)
+            if scripted:
+                draining[0] = True
+                await asyncio.gather(*active_op_tasks)
+                await session.wait_quiescent()
+                draining[0] = False
+                if op == "member_voice_update":
+                    assert (uid in probe.resident_detectors(session)) == (
+                        uid in present_users
+                    )
+                    coverage["member_leave" if leaving else "member_join"] += 1
+                elif (
+                    op == "wake_detected"
+                    and state.recording_method is RecordingMethod.WakeWord
+                ):
+                    coverage["wake_recording"] += 1
+                elif op == "voice_conn_update":
+                    assert session.voice_ok == (after_ch is not None)
+                    coverage["reconnect" if session.voice_ok else "disconnect"] += 1
+                elif op == "set_provider" and state.active_ai_provider_name == target:
+                    assert (probe.live_runtime(session) is not None) == (mode == "live")
+                    coverage["switch"] += 1
+            else:
+                for _ in range(rng.randint(0, 3)):
+                    await asyncio.sleep(0)
 
             _check_invariants(step, quiescent=False)
 
             # Periodically release gates and settle so long-running invariants are checked too.
-            if step % 40 == 39:
+            if step == -1:
+                required = {
+                    "member_leave",
+                    "member_join",
+                    "wake_recording",
+                    "wake_upload",
+                    "disconnect",
+                    "reconnect",
+                    "switch",
+                }
+                assert not required.difference(coverage), (mode, seed, coverage)
+            if step >= 0 and step % 40 == 39:
                 draining[0] = True
                 try:
                     _release_all_gates()
@@ -617,20 +677,42 @@ async def _run_fuzz_seed(
         assert not any(g == guild.id for g, _ in probe.global_detectors()), (
             f"{tag}: global detectors leaked after cleanup"
         )
-        assert not turn_violations, f"{tag}: {turn_violations}"
+        if op_exceptions:
+            raise AssertionError(
+                f"{tag}: unexpected operation error"
+            ) from op_exceptions[0]
         for p in live_providers:
             assert not p.violations, f"{tag}: Live push violations {p.violations}"
-        for exc in op_exceptions:
-            if isinstance(exc, StateTransitionError):
-                raise AssertionError(
-                    f"{tag}: StateTransitionError raised: {exc}"
-                ) from exc
         assert not log_catcher.errors, f"{tag}: {log_catcher.errors}"
     finally:
+        consent.unsubscribe(_on_revoke)
         root_logger.removeHandler(log_catcher)
+        draining[0] = True
         _release_all_gates()
+        if active_op_tasks:
+            await asyncio.gather(*active_op_tasks, return_exceptions=True)
         if not session.is_cleaned_up:
             await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_upload_oracle_rejects_unconsented_wake_submission(monkeypatch):
+    probe.patch_fuzz_edges(monkeypatch, FakeClock(), [])
+    monkeypatch.setattr(Config, "AUDIO_OUTPUT_BACKEND", "pcm")
+    session = GuildSession(SimpleNamespace(id=1, voice_client=None), MagicMock(), {})
+    state = probe.bot_state(session)
+    await state.set_state(BotStateEnum.STANDBY)
+    await state.start_recording(user_id=1, method=RecordingMethod.WakeWord)
+    sub = session.turns.freeze_submission()
+    probe.turn_tasks(session)[sub.session_id] = (sub, asyncio.current_task())
+    probe.uploading_sessions(session).add(sub.session_id)
+    try:
+        with pytest.raises(AssertionError, match="unconsented wake upload"):
+            _check_upload(session, sub.owner_key)
+    finally:
+        probe.turn_tasks(session).clear()
+        probe.uploading_sessions(session).clear()
+        await session.cleanup()
 
 
 @pytest.mark.asyncio
@@ -639,4 +721,5 @@ async def test_guild_session_seeded_interleaving_invariants(
     mode: str, monkeypatch: pytest.MonkeyPatch
 ):
     for seed in range(SEEDS):
-        await _run_fuzz_seed(seed, mode=mode, monkeypatch=monkeypatch)
+        with monkeypatch.context() as patch:
+            await _run_fuzz_seed(seed, mode=mode, monkeypatch=patch)

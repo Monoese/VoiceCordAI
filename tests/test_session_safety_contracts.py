@@ -1,6 +1,7 @@
 """Session safety contracts: fault-injected consent, teardown, and turn-lifecycle tests."""
 
 import asyncio
+from tests.support.ingress import write_turn
 import base64
 import logging
 import runpy
@@ -648,16 +649,19 @@ class FakeSink:
         self.fail = set(fail)
         self.loads = []
 
-    def add_user(self, user_id, token=None):
+    def add_user(self, user_id, token=None, *, retired=None):
         self.loads.append(user_id)
         if user_id not in self.fail:
-            self._detectors[user_id] = object()
+            self._detectors[user_id] = token
 
-    def has_user(self, user_id):
-        return user_id in self._detectors
+    def has_user(self, user_id, expected_token=None):
+        return user_id in self._detectors and (
+            expected_token is None or self._detectors[user_id] == expected_token
+        )
 
-    def remove_user(self, user_id):
-        self._detectors.pop(user_id, None)
+    def remove_user(self, user_id, expected_token=None):
+        if self._detectors.get(user_id) == expected_token:
+            self._detectors.pop(user_id, None)
 
     def cleanup(self):
         pass
@@ -1142,7 +1146,7 @@ async def test_reader_restart_replaces_closed_sink_and_reloads_detectors(monkeyp
     assert session.bot_state.current_state == BotStateEnum.RECORDING
     sid = session.bot_state.current_session_id
     pkt = SimpleNamespace(pcm=b"\x01\x02" * 960)
-    session.turns.audio_sink.write(SimpleNamespace(id=1, name="Alice"), pkt)
+    write_turn(session.turns.audio_sink, SimpleNamespace(id=1, name="Alice"), pkt)
     captured = session.turns.audio_sink.stop_and_get_audio(sid)
     assert len(captured) == len(pkt.pcm)
     await session.cleanup()
@@ -1165,9 +1169,10 @@ async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_messag
         session.guild.id, session, reason
     )
 
-    await session.bot_state.grant_consent(1)
-    await session.bot_state.grant_consent(2)
-    session.budget.resident.update({1, 2})
+    session.voice_connection.current_channel().voice_states[2] = object()
+    await session.handle_consent_reaction(1, True)
+    await session.handle_consent_reaction(2, True)
+    assert session.budget.resident == {1, 2}
 
     async def _users(ids):
         for uid in ids:
