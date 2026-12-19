@@ -167,6 +167,46 @@ async def test_consent_grant_waits_for_action_lock():
 
 
 @pytest.mark.asyncio
+async def test_start_cleanup_fences_consent_before_first_await():
+    """A direct cleanup() revokes consent synchronously, before teardown awaits anything."""
+    session = await make_turn_session()
+    consent = probe.consent(session)
+    consent.grant(1)
+    consent.issue_ptt_permit(2)
+
+    task = session.start_cleanup()
+    assert consent.snapshot.grants == {}
+    assert consent.snapshot.permits == {}
+    await task
+
+
+@pytest.mark.asyncio
+async def test_wait_quiescent_awaits_notices_spawned_during_live_wait_idle():
+    """A callback that spawns a notice while the Live runtime drains is awaited too."""
+    session = await make_turn_session()
+    fired = False
+
+    async def wait_idle():
+        nonlocal fired
+        if not fired:
+            fired = True
+            session.ai_coordinator.on_turn_error("server_error")
+
+    rt_mock = MagicMock(spec=LiveWindowRuntime)
+    rt_mock.wait_idle = AsyncMock(side_effect=wait_idle)
+    probe.install_live_runtime(session, rt_mock)
+    try:
+        await session.wait_quiescent()
+        assert fired
+        session.send_notice.assert_awaited_once()
+        assert "couldn't get a reply" in session.send_notice.await_args.args[0]
+        assert probe.pending_tasks(session) == set()
+    finally:
+        probe.install_live_runtime(session, None)
+        await session.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_cleanup_revokes_all_consent():
     """Teardown leaves no wake grant or PTT permit behind in the session's registry."""
     session = await make_turn_session()

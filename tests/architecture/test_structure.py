@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
 GS = ROOT / "src/bot/session/guild_session.py"
 
-GS_MAX_LOC = 2167
+GS_MAX_LOC = 2166
 GS_MAX_METHODS = 80
 TESTS_PRIVATE_MAX = 814
 
