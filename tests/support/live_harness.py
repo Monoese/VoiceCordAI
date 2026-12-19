@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -373,6 +374,8 @@ async def make_harness(
     store: bool = False,
     scope: str = "user",
     settings: LiveWindowSettings = SETTINGS,
+    status_hook: Callable[[LiveWindowStatus], Awaitable[None]] | None = None,
+    health_hook: Callable[[LiveHealthNotice], Awaitable[None]] | None = None,
 ) -> Harness:
     loop = asyncio.get_running_loop()
     consent = ConsentRegistry(disclosure)
@@ -393,12 +396,16 @@ async def make_harness(
 
     async def on_status(status: LiveWindowStatus) -> None:
         h.statuses.append(status)
+        if status_hook is not None:
+            await status_hook(status)
 
     async def on_busy(notice: BusyNotice) -> None:
         h.busy.append(notice)
 
     async def on_health(notice: LiveHealthNotice) -> None:
         h.health.append(notice)
+        if health_hook is not None:
+            await health_hook(notice)
 
     h.rt = LiveWindowRuntime(
         guild_id=GUILD,

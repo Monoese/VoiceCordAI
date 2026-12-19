@@ -10,6 +10,7 @@ conversation item truncation, and GA event handling.
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -22,6 +23,7 @@ from src.ai_services.interface import ShouldAbort, TurnSendResult
 from src.audio.contracts import OutputPort
 from src.audio.processing import encode_pcm_to_base64_async
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 from .config import (
     OPENAI_MAX_AUDIO_CHUNK_BYTES,
@@ -258,8 +260,8 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
             return
         try:
             await close()
-        except Exception:
-            logger.exception("Error closing AsyncOpenAI client")
+        except Exception as exc:
+            log_unexpected(logger, "Error closing AsyncOpenAI client", exc=exc, level=logging.ERROR)
 
     async def _drain_controls(self) -> None:
         while self._controls:

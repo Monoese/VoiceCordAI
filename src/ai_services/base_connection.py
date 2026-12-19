@@ -12,6 +12,7 @@ for managing WebSocket-like connections, including:
 from __future__ import annotations
 
 import asyncio
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from enum import Enum, auto
@@ -19,6 +20,7 @@ from typing import Any
 
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
@@ -291,9 +293,13 @@ class BaseConnectionHandler(ABC):
                 logger.warning(
                     "%s: Timed out waiting for cancelled event loop task.", class_name
                 )
-            except Exception:
-                logger.exception(
-                    "%s: Error during event loop task shutdown.", class_name
+            except Exception as exc:
+                log_unexpected(
+                    logger,
+                    "%s: Error during event loop task shutdown.",
+                    class_name,
+                    exc=exc,
+                    level=logging.ERROR,
                 )
 
         if self._first_connect_future and not self._first_connect_future.done():

@@ -12,6 +12,7 @@ This module provides the OpenAIEventHandlerAdapter class, responsible for:
 
 from __future__ import annotations
 
+import logging
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.audio.processing import decode_base64_to_pcm_async
 from src.config.config import Config
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
@@ -360,8 +362,13 @@ class OpenAIEventHandlerAdapter:
             return
         try:
             self.on_turn_error(code)
-        except Exception:
-            logger.exception("Error in OpenAI on_turn_error callback")
+        except Exception as exc:
+            log_unexpected(
+                logger,
+                "Error in OpenAI on_turn_error callback",
+                exc=exc,
+                level=logging.ERROR,
+            )
 
     async def _handle_error(self, event: RealtimeEvent) -> None:
         details = _get_field(event, "error")
@@ -472,8 +479,14 @@ class OpenAIEventHandlerAdapter:
         except (ValueError, TypeError):
             logger.error("Invalid base64 audio data for response '%s'", response_id)
             return
-        except Exception:
-            logger.exception("Error decoding audio chunk for response '%s'", response_id)
+        except Exception as exc:
+            log_unexpected(
+                logger,
+                "Error decoding audio chunk for response '%s'",
+                response_id,
+                exc=exc,
+                level=logging.ERROR,
+            )
             return
 
         # Re-check after awaiting executor decode in case cancellation happened concurrently.
@@ -542,9 +555,13 @@ class OpenAIEventHandlerAdapter:
                 )
             else:
                 await self.audio_playback_manager.add_audio_chunk(decoded_audio)
-        except Exception:
-            logger.exception(
-                "Error adding audio chunk for stream '%s'", current_event_stream_id
+        except Exception as exc:
+            log_unexpected(
+                logger,
+                "Error adding audio chunk for stream '%s'",
+                current_event_stream_id,
+                exc=exc,
+                level=logging.ERROR,
             )
 
     async def _handle_response_output_audio_done(self, event: RealtimeEvent) -> None:

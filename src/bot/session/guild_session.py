@@ -9,6 +9,7 @@ state conflicts.
 
 import asyncio
 import inspect
+import logging
 import re
 import secrets
 from collections import deque
@@ -57,6 +58,7 @@ from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState, BotStateEnum, RecordingMethod
 from src.config.config import Config
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
@@ -287,10 +289,8 @@ class GuildSession:
                 ):
                     try:
                         await step()
-                    except Exception:
-                        logger.exception(
-                            "Session state reset failed for guild %s", self.guild.id
-                        )
+                    except Exception as exc:
+                        log_unexpected(logger, "Session state reset failed for guild %s", self.guild.id, exc=exc, level=logging.ERROR)
                 if self._audio_sink:
                     self._audio_sink.cleanup()
                     self._audio_sink = None
@@ -312,10 +312,8 @@ class GuildSession:
             ):
                 try:
                     await teardown()
-                except Exception:
-                    logger.exception(
-                        "Session cleanup failed for guild %s", self.guild.id
-                    )
+                except Exception as exc:
+                    log_unexpected(logger, "Session cleanup failed for guild %s", self.guild.id, exc=exc, level=logging.ERROR)
             self._consent_registry.revoke_all_sync()
         logger.info("Session for guild %s cleaned up.", self.guild.id)
 
@@ -503,8 +501,8 @@ class GuildSession:
         )
         try:
             self.voice_connection.stop_playback()
-        except Exception:
-            logger.exception("Failed to stop playback in guild %s", self.guild.id)
+        except Exception as exc:
+            log_unexpected(logger, "Failed to stop playback in guild %s", self.guild.id, exc=exc, level=logging.ERROR)
 
     def _request_end(self, reason: str) -> None:
         callback = self.on_session_lost
@@ -554,8 +552,8 @@ class GuildSession:
         try:
             if not getattr(old_sink, "_closed", False):
                 old_sink.cleanup()
-        except Exception:
-            logger.exception("Error cleaning up previous audio sink in guild %s", self.guild.id)
+        except Exception as exc:
+            log_unexpected(logger, "Error cleaning up previous audio sink in guild %s", self.guild.id, exc=exc, level=logging.ERROR)
         self._release_detector_slots()
         new_sink = ManualControlSink(
             bot_state=self.bot_state,
@@ -568,8 +566,8 @@ class GuildSession:
             self.reader_ok = bool(
                 self.voice_connection.start_listening(new_sink, self._on_reader_stopped)
             )
-        except Exception:
-            logger.exception("Failed to restart voice reader in guild %s", self.guild.id)
+        except Exception as exc:
+            log_unexpected(logger, "Failed to restart voice reader in guild %s", self.guild.id, exc=exc, level=logging.ERROR)
             self.reader_ok = False
         if not self.reader_ok:
             new_sink.cleanup()
@@ -783,18 +781,18 @@ class GuildSession:
         if pump is not None:
             try:
                 pump.close()
-            except Exception:
-                logger.exception("Error closing OwnerStreamPump in guild %s", self.guild.id)
+            except Exception as exc:
+                log_unexpected(logger, "Error closing OwnerStreamPump in guild %s", self.guild.id, exc=exc, level=logging.ERROR)
         if pool is not None:
             try:
                 pool.close()
-            except Exception:
-                logger.exception("Error closing WakeWordPool in guild %s", self.guild.id)
+            except Exception as exc:
+                log_unexpected(logger, "Error closing WakeWordPool in guild %s", self.guild.id, exc=exc, level=logging.ERROR)
         if ingress is not None:
             try:
                 ingress.cleanup()
-            except Exception:
-                logger.exception("Error cleaning up VoiceIngress in guild %s", self.guild.id)
+            except Exception as exc:
+                log_unexpected(logger, "Error cleaning up VoiceIngress in guild %s", self.guild.id, exc=exc, level=logging.ERROR)
         self._release_detector_slots()
 
     def _start_live_capture_locked(self) -> bool:
@@ -817,8 +815,8 @@ class GuildSession:
             started = bool(
                 self.voice_connection.start_listening(ingress, self._on_reader_stopped)
             )
-        except Exception:
-            logger.exception("Failed to start Live voice ingress in guild %s", self.guild.id)
+        except Exception as exc:
+            log_unexpected(logger, "Failed to start Live voice ingress in guild %s", self.guild.id, exc=exc, level=logging.ERROR)
             started = False
         if not started:
             pump.close()
@@ -847,8 +845,8 @@ class GuildSession:
         if self._audio_sink is not None:
             try:
                 self._audio_sink.cleanup()
-            except Exception:
-                logger.exception("Error cleaning up Turn sink in guild %s", self.guild.id)
+            except Exception as exc:
+                log_unexpected(logger, "Error cleaning up Turn sink in guild %s", self.guild.id, exc=exc, level=logging.ERROR)
             self._audio_sink = None
         await self._ensure_pcm_output_for_live()
         if self._closed:
@@ -1251,8 +1249,8 @@ class GuildSession:
                 ):
                     await asyncio.to_thread(sink.add_user, user_id, token)
                     loaded = _sink_has_detector(sink, user_id)
-        except Exception:
-            logger.exception("Wake-word detector load failed in guild %s", self.guild.id)
+        except Exception as exc:
+            log_unexpected(logger, "Wake-word detector load failed in guild %s", self.guild.id, exc=exc, level=logging.ERROR)
         finally:
             if not loaded:
                 self._release_detector_slot(user_id)

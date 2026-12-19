@@ -11,6 +11,7 @@ Processes synthetic turn events from the Gemini Live API stream:
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -21,6 +22,7 @@ from google.genai import types
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.config.config import Config
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
@@ -199,9 +201,13 @@ class GeminiEventHandlerAdapter:
         if handler:
             try:
                 await handler(event)
-            except Exception:
-                logger.exception(
-                    "Error in handler for Gemini event type %s", type(event).__name__
+            except Exception as exc:
+                log_unexpected(
+                    logger,
+                    "Error in handler for Gemini event type %s",
+                    type(event).__name__,
+                    exc=exc,
+                    level=logging.ERROR,
                 )
         else:
             logger.warning(
@@ -312,9 +318,12 @@ class GeminiEventHandlerAdapter:
                             await self.audio_playback_manager.add_audio_chunk(
                                 audio_data
                             )
-                    except Exception:
-                        logger.exception(
-                            "Error adding audio chunk to AudioPlaybackManager"
+                    except Exception as exc:
+                        log_unexpected(
+                            logger,
+                            "Error adding audio chunk to AudioPlaybackManager",
+                            exc=exc,
+                            level=logging.ERROR,
                         )
                 else:
                     text_data = getattr(message, "text", None)

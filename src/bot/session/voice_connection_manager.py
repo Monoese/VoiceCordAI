@@ -9,6 +9,7 @@ This module provides the VoiceConnectionManager class which handles:
 """
 
 import asyncio
+import logging
 import os
 from collections.abc import Callable
 
@@ -18,6 +19,7 @@ from discord.ext import voice_recv
 from src.audio.dave_adapter import install_dave_receive_adapter
 from src.audio.playback import AudioPlaybackManager
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
@@ -129,7 +131,7 @@ class VoiceConnectionManager:
             )
             return False
         except Exception as e:
-            logger.error("Error connecting to voice channel: %s", e, exc_info=True)
+            log_unexpected(logger, "Error connecting to voice channel", exc=e, level=logging.ERROR)
             return False
 
     async def disconnect(self) -> bool:
@@ -142,17 +144,17 @@ class VoiceConnectionManager:
         try:
             if getattr(client, "is_listening", lambda: False)():
                 client.stop_listening()
-        except Exception:
-            logger.exception("Error stopping voice receive")
+        except Exception as exc:
+            log_unexpected(logger, "Error stopping voice receive", exc=exc, level=logging.ERROR)
         try:
             await self.audio_playback_manager.stop()
-        except Exception:
-            logger.exception("Error stopping voice playback")
+        except Exception as exc:
+            log_unexpected(logger, "Error stopping voice playback", exc=exc, level=logging.ERROR)
         try:
             await client.disconnect(force=True)
             return True
-        except Exception:
-            logger.exception("Error disconnecting from voice channel")
+        except Exception as exc:
+            log_unexpected(logger, "Error disconnecting from voice channel", exc=exc, level=logging.ERROR)
             return False
 
     def stop_listening(self) -> None:
@@ -162,8 +164,8 @@ class VoiceConnectionManager:
         if client is not None and getattr(client, "is_listening", lambda: False)():
             try:
                 client.stop_listening()
-            except Exception:
-                logger.exception("Error stopping voice reader")
+            except Exception as exc:
+                log_unexpected(logger, "Error stopping voice reader", exc=exc, level=logging.ERROR)
 
     def start_listening(
         self, sink: voice_recv.AudioSink, on_failure: Callable[[], None]
@@ -186,9 +188,9 @@ class VoiceConnectionManager:
         try:
             client.listen(sink, after=after)
             return True
-        except Exception:
+        except Exception as exc:
             self._listening_sink = None
-            logger.exception("Error starting voice reader")
+            log_unexpected(logger, "Error starting voice reader", exc=exc, level=logging.ERROR)
             return False
 
     def stop_playback(self) -> None:

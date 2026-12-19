@@ -8,6 +8,7 @@ managing the lifecycle and interactions with the AI service providers.
 from __future__ import annotations
 
 import asyncio
+import logging
 import secrets
 from collections.abc import Awaitable, Callable
 
@@ -25,6 +26,7 @@ from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
 from src.exceptions import AIAuthenticationError, AIModelError, ConfigurationError
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 _SAFE_CONFIG_ERRORS = (ConfigurationError, AIAuthenticationError, AIModelError)
@@ -97,16 +99,26 @@ class AIServiceCoordinator:
                 logger.info(
                     "Disconnected from %s for guild %s.", provider_label, self.guild_id
                 )
-            except Exception:
-                logger.exception(
-                    "Error disconnecting '%s' for guild %s", provider_label, self.guild_id
+            except Exception as exc:
+                log_unexpected(
+                    logger,
+                    "Error disconnecting '%s' for guild %s",
+                    provider_label,
+                    self.guild_id,
+                    exc=exc,
+                    level=logging.ERROR,
                 )
         if isinstance(manager, IRealtimeAIServiceManager) or is_live_provider(manager):
             try:
                 await manager.aclose()
-            except Exception:
-                logger.exception(
-                    "Error closing '%s' client for guild %s", provider_label, self.guild_id
+            except Exception as exc:
+                log_unexpected(
+                    logger,
+                    "Error closing '%s' client for guild %s",
+                    provider_label,
+                    self.guild_id,
+                    exc=exc,
+                    level=logging.ERROR,
                 )
 
     @property
@@ -337,7 +349,7 @@ class AIServiceCoordinator:
         if isinstance(exc, _SAFE_CONFIG_ERRORS):
             logger.error(
                 "AI %s failed guild=%s provider=%s ref=%s: %s: %s",
-                category, self.guild_id, provider_name, reference, type(exc).__name__, exc,
+                category, self.guild_id, provider_name, reference, type(exc).__name__, exc.message,
             )
             problem = self._config_error_text(provider_name, exc, initial)
             await ctx.send(f"{problem} (ref `{reference}`)")

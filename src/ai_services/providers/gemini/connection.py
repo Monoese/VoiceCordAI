@@ -11,6 +11,7 @@ Manages a Gemini Live API session on top of BaseConnectionHandler:
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -22,6 +23,7 @@ from google.genai import types
 from src.ai_services.base_connection import BaseConnectionHandler
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 from .config import GEMINI_SESSION_SETUP_TIMEOUT
 from .event_handler import TurnEndEvent, TurnMessageEvent, TurnStartEvent
@@ -140,9 +142,12 @@ class GeminiRealtimeConnection(BaseConnectionHandler):
             if was_ready and self._on_socket_reset:
                 try:
                     await self._on_socket_reset()
-                except Exception:
-                    logger.exception(
-                        "Error resetting Gemini adapter state on socket close"
+                except Exception as exc:
+                    log_unexpected(
+                        logger,
+                        "Error resetting Gemini adapter state on socket close",
+                        exc=exc,
+                        level=logging.ERROR,
                     )
 
     def get_active_session(self) -> genai_live.AsyncSession | None:
