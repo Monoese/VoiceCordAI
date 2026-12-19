@@ -10,7 +10,6 @@ activity detection for push-to-talk and wake-word triggered interactions.
 """
 
 import asyncio
-import importlib.metadata
 import inspect
 import threading
 from typing import Any
@@ -29,37 +28,17 @@ from src.audio.processing import (
     VAD_FORMAT,
     ProcessingStrategy,
 )
-from src.bot.state import BotState, BotStateEnum, RecordingMethod
+from src.audio.wakeword_model import (
+    build_wake_word_model_kwargs,
+    log_oww_version_once,
+    reset_wake_word_model,
+    snapshot_wake_word_model,
+)
 from src.config.config import Config
+from src.core.recording import BotStateEnum, RecordingMethod, RecordingStateView
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
-
-# Detect installed OpenWakeWord version from package metadata (0.4.x has no __version__).
-try:
-    OWW_VERSION = importlib.metadata.version("openwakeword")
-except importlib.metadata.PackageNotFoundError:
-    OWW_VERSION = "0.4.0"
-
-if OWW_VERSION.startswith("0.4"):
-    OWW_PARAM_NAME = "wakeword_model_paths"
-else:
-    OWW_PARAM_NAME = "wakeword_models"
-
-_oww_version_logged = False
-
-
-def _log_oww_version_once() -> None:
-    """Log the detected openWakeWord API once, on first model load (not at import)."""
-    global _oww_version_logged
-    if not _oww_version_logged:
-        _oww_version_logged = True
-        logger.info(
-            "OpenWakeWord version %s detected, using parameter '%s'",
-            OWW_VERSION,
-            OWW_PARAM_NAME,
-        )
-
 
 def _accepts_extra_positional(callback: Callable[..., Any], given: int) -> bool:
     """True if `callback` can take one more positional argument than `given`.
@@ -81,62 +60,6 @@ def _accepts_extra_positional(callback: Callable[..., Any], given: int) -> bool:
         ):
             positional += 1
     return positional > given
-
-
-_INITIAL_STATE_ATTR = "_voicecord_initial_state"
-
-
-def _snapshot_wake_word_model(model: Model) -> None:
-    """Remember a freshly loaded model's preprocessor buffers for full resets."""
-    preprocessor = getattr(model, "preprocessor", None)
-    if preprocessor is None:
-        return
-    setattr(
-        model,
-        _INITIAL_STATE_ATTR,
-        (
-            np.array(preprocessor.melspectrogram_buffer, copy=True),
-            np.array(preprocessor.feature_buffer, copy=True),
-        ),
-    )
-
-
-def _reset_wake_word_model(model: Model) -> None:
-    """Return an openWakeWord model to its freshly loaded streaming state.
-
-    openwakeword 0.4's `Model.reset()` clears only the prediction buffer. The
-    audio preprocessor keeps raw samples, mel frames, embeddings and its
-    `accumulated_samples` counter, and Silero VAD keeps its LSTM state and score
-    history, so a detection would otherwise leak into the next utterance.
-    """
-    model.reset()
-    preprocessor = getattr(model, "preprocessor", None)
-    if preprocessor is not None:
-        preprocessor.raw_data_buffer.clear()
-        preprocessor.accumulated_samples = 0
-        initial = getattr(model, _INITIAL_STATE_ATTR, None)
-        if initial is None:
-            melspectrogram = np.ones((76, 32))
-            features = preprocessor._get_embeddings(np.zeros(160000, dtype=np.int16))  # noqa: SLF001  openwakeword==0.4.0 pinned internals
-        else:
-            melspectrogram, features = initial
-        preprocessor.melspectrogram_buffer = np.array(melspectrogram, copy=True)
-        preprocessor.feature_buffer = np.array(features, copy=True)
-    vad = getattr(model, "vad", None)
-    if vad is not None:
-        vad.prediction_buffer.clear()
-        vad.reset_states()
-
-
-def _build_wake_word_model_kwargs(model_path: str) -> dict[str, Any]:
-    """Builds verified Model(**kwargs) for the installed openwakeword API."""
-    model_kwargs: dict[str, Any] = {
-        OWW_PARAM_NAME: [model_path],
-        "vad_threshold": Config.WAKE_WORD_VAD_THRESHOLD,
-    }
-    if OWW_PARAM_NAME == "wakeword_models":
-        model_kwargs["inference_framework"] = "onnx"
-    return model_kwargs
 
 
 class VADAnalyzer:
@@ -239,7 +162,7 @@ class ManualControlSink(voice_recv.AudioSink):
 
     def __init__(
         self,
-        bot_state: BotState,
+        bot_state: RecordingStateView,
         initial_consented_users: set[int],
         on_wake_word_detected: Callable[[discord.User, int | None], Awaitable[None]],
         on_vad_speech_end: Callable[..., Awaitable[None]],
@@ -353,10 +276,10 @@ class ManualControlSink(voice_recv.AudioSink):
             if not Config.WAKE_WORD_MODEL_PATH.exists():
                 raise FileNotFoundError(f"Wake word model file not found: {model_path}")
 
-            _log_oww_version_once()
-            model_kwargs = _build_wake_word_model_kwargs(model_path)
+            log_oww_version_once()
+            model_kwargs = build_wake_word_model_kwargs(model_path)
             model = Model(**model_kwargs)
-            _snapshot_wake_word_model(model)
+            snapshot_wake_word_model(model)
 
             with self._user_data_lock:
                 if self._closed:
@@ -430,7 +353,7 @@ class ManualControlSink(voice_recv.AudioSink):
         with self._user_data_lock:
             for user_id, model in self._detectors.items():
                 try:
-                    _reset_wake_word_model(model)
+                    reset_wake_word_model(model)
                 except Exception as e:
                     logger.error(
                         "Failed to reset wake word model for user %s: %s", user_id, e
@@ -696,7 +619,7 @@ class ManualControlSink(voice_recv.AudioSink):
                         )
                     )
                     try:
-                        _reset_wake_word_model(model)
+                        reset_wake_word_model(model)
                     except Exception:
                         logger.exception("Wake word reset failed for user %s", user.id)
                     self._user_audio_buffers[user.id].clear()

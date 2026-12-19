@@ -249,7 +249,6 @@ async def test_bulk_consent_clear_keeps_unrelated_live_ptt_permit():
     """#22: clearing only the 👂 reaction group revokes wake grants without killing unrelated Live PTT permits."""
     mgr = provider()
     session = await live(mgr)
-    session._consent_registry.grant(2)
     await session.bot_state.grant_consent(2)
     p1 = session._consent_registry.issue_ptt_permit(1)
 
@@ -382,7 +381,6 @@ async def test_gateway_reconcile_normalizes_variation_selector_and_enumeration_f
 
     # Now test enumeration error -> fails closed on consent and mentions PTT re-add.
     await session.bot_state.grant_consent(2)
-    session._consent_registry.grant(2)
 
     async def _broken_users():
         raise RuntimeError("discord http 500")

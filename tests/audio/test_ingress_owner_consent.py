@@ -14,7 +14,7 @@ from __future__ import annotations
 import pytest
 
 from src.audio.ingress import VoiceIngress
-from src.bot.session.consent import ConsentRegistry
+from src.core.consent import ConsentRegistry
 from tests.support.ingress import identity, write
 
 

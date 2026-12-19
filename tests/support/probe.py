@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from src.bot.session.consent import ConsentRegistry
+from src.core.consent import ConsentRegistry
 from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_window import LiveWindowRuntime

@@ -19,13 +19,13 @@ from src.audio.processing import (
     WAKE_WORD_FORMAT,
     RealtimeAudioProcessor,
 )
-from src.audio.sinks import (
-    _build_wake_word_model_kwargs,
-    _reset_wake_word_model,
-    _snapshot_wake_word_model,
+from src.audio.wakeword_model import (
+    build_wake_word_model_kwargs,
+    reset_wake_word_model,
+    snapshot_wake_word_model,
 )
-from src.bot.session.consent import ConsentGrant, ConsentRegistry
 from src.config.config import Config
+from src.core.consent import ConsentGrant, ConsentRegistry
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -149,7 +149,7 @@ class WakeWordPool:
         self._processor.reset_state(f"wake-{detector.grant.token}")
         self._processor.reset_state(f"ring-{detector.grant.token}")
         if detector.model is not None:
-            _reset_wake_word_model(detector.model)
+            reset_wake_word_model(detector.model)
 
     def _run(self) -> None:
         # Clear before inspecting all queues. Any later push sets the event
@@ -188,9 +188,9 @@ class WakeWordPool:
                 return
         if detector.model is None:
             detector.model = Model(
-                **_build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH))
+                **build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH))
             )
-            _snapshot_wake_word_model(detector.model)
+            snapshot_wake_word_model(detector.model)
 
         queue = detector.queue
         with self.ingress.routing_lock:

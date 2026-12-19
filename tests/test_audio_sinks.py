@@ -480,6 +480,7 @@ import sys  # noqa: E402
 import numpy as np  # noqa: E402
 
 from src.audio import sinks  # noqa: E402
+from src.audio import wakeword_model  # noqa: E402
 from src.config.config import Config  # noqa: E402
 
 
@@ -661,9 +662,9 @@ def test_import_does_not_log_openwakeword_version():
 
 @pytest.mark.asyncio
 async def test_openwakeword_version_logged_once_on_first_load(monkeypatch, caplog):
-    monkeypatch.setattr(sinks, "_oww_version_logged", False)
+    monkeypatch.setattr(wakeword_model, "_oww_version_logged", False)
     sink = ManualControlSink(BotState(), set(), AsyncMock(), AsyncMock())
-    with caplog.at_level(logging.INFO, logger="src.audio.sinks"), patch(
+    with caplog.at_level(logging.INFO, logger="src.audio.wakeword_model"), patch(
         "src.audio.sinks.Model"
     ):
         sink.add_user(1)
@@ -675,9 +676,9 @@ async def test_openwakeword_version_logged_once_on_first_load(monkeypatch, caplo
 
 
 def _load_real_model():
-    kwargs = sinks._build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH))
+    kwargs = wakeword_model.build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH))
     model = sinks.Model(**kwargs)
-    sinks._snapshot_wake_word_model(model)
+    wakeword_model.snapshot_wake_word_model(model)
     return model
 
 
@@ -728,7 +729,7 @@ def test_full_reset_matches_freshly_loaded_model():
     assert len(used.vad.prediction_buffer) == 7
     assert np.any(used.vad._h != 0)
 
-    sinks._reset_wake_word_model(used)
+    wakeword_model.reset_wake_word_model(used)
 
     assert pre.accumulated_samples == 0
     assert len(pre.raw_data_buffer) == 0
@@ -752,9 +753,9 @@ def test_full_reset_matches_freshly_loaded_model():
 def test_full_reset_without_snapshot_rebuilds_initial_state():
     fresh = _load_real_model()
     used = _load_real_model()
-    delattr(used, sinks._INITIAL_STATE_ATTR)
+    delattr(used, wakeword_model.INITIAL_STATE_ATTR)
     used.predict(np.full(1280, 4000, dtype=np.int16))
-    sinks._reset_wake_word_model(used)
+    wakeword_model.reset_wake_word_model(used)
     np.testing.assert_allclose(
         used.preprocessor.feature_buffer, fresh.preprocessor.feature_buffer, atol=1e-5
     )

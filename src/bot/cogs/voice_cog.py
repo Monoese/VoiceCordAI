@@ -9,7 +9,7 @@ bot to support concurrent voice sessions across multiple guilds.
 
 import asyncio
 import logging
-from collections import defaultdict
+import weakref
 from collections.abc import Mapping
 
 import discord
@@ -59,11 +59,22 @@ class VoiceCog(commands.Cog):
         self.provider_specs = provider_specs
         self.voice_preflight_error = voice_preflight_error
         self._sessions: dict[int, GuildSession] = {}
-        self._session_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # Weak values: a lock held by `async with` is strongly referenced by the
+        # waiting frames, so idle guilds are pruned without ever losing a held lock.
+        self._session_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
         self._empty_channel_timers: dict[int, asyncio.Task] = {}
         self._disconnect_timers: dict[int, asyncio.Task] = {}
         self._cleanup_tasks: set[asyncio.Task] = set()
         logger.info("VoiceCog initialized.")
+
+    def _session_lock(self, guild_id: int) -> asyncio.Lock:
+        """Return the guild's session lock, creating it on a miss."""
+        lock = self._session_locks.get(guild_id)
+        if lock is None:
+            lock = self._session_locks[guild_id] = asyncio.Lock()
+        return lock
 
     def _get_or_create_session(self, guild: discord.Guild) -> GuildSession:
         """
@@ -169,7 +180,7 @@ class VoiceCog(commands.Cog):
         """End `session` from a non-command path, tracked so unload joins it."""
 
         async def run() -> None:
-            async with self._session_locks[guild_id]:
+            async with self._session_lock(guild_id):
                 if self._sessions.get(guild_id) is not session:
                     return
                 if notice:
@@ -201,7 +212,7 @@ class VoiceCog(commands.Cog):
             exc=error,
             level=logging.CRITICAL,
         )
-        async with self._session_locks[guild_id]:
+        async with self._session_lock(guild_id):
             await self._end_session(guild_id, session, "unrecoverable state error")
 
     async def _handle_connect_command(self, ctx: commands.Context) -> None:
@@ -222,7 +233,7 @@ class VoiceCog(commands.Cog):
             )
             return
         prefix = Config.COMMAND_PREFIX
-        async with self._session_locks[ctx.guild.id]:
+        async with self._session_lock(ctx.guild.id):
             if ctx.guild.id in self._sessions:
                 await ctx.send(
                     f"I'm already in a session in this server. Use `{prefix}disconnect` to end it first."
@@ -337,7 +348,7 @@ class VoiceCog(commands.Cog):
         self, guild: discord.Guild, session: GuildSession
     ) -> None:
         await asyncio.sleep(Config.EMPTY_CHANNEL_TIMEOUT_SECONDS)
-        async with self._session_locks[guild.id]:
+        async with self._session_lock(guild.id):
             if self._disconnect_timers.get(guild.id) is not asyncio.current_task():
                 return
             del self._disconnect_timers[guild.id]
@@ -359,7 +370,7 @@ class VoiceCog(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         """The bot was removed from a guild: drop its session immediately."""
-        async with self._session_locks[guild.id]:
+        async with self._session_lock(guild.id):
             session = self._sessions.get(guild.id)
             if session is not None:
                 await self._end_session(guild.id, session, "removed from guild")
@@ -441,7 +452,7 @@ class VoiceCog(commands.Cog):
     async def _leave_if_still_alone(self, guild: discord.Guild) -> None:
         try:
             await asyncio.sleep(Config.EMPTY_CHANNEL_TIMEOUT_SECONDS)
-            async with self._session_locks[guild.id]:
+            async with self._session_lock(guild.id):
                 session = self._sessions.get(guild.id)
                 if (
                     self._empty_channel_timers.get(guild.id) is not asyncio.current_task()
@@ -519,7 +530,7 @@ class VoiceCog(commands.Cog):
             guild_id, message_ids
         ):
             return
-        async with self._session_locks[guild_id]:
+        async with self._session_lock(guild_id):
             if self._sessions.get(guild_id) is not session:
                 return
             await self._end_session(guild_id, session, "status message deleted")
@@ -660,7 +671,7 @@ class VoiceCog(commands.Cog):
             await ctx.send(
                 "An unexpected internal error occurred. The session will now terminate."
             )
-            async with self._session_locks[ctx.guild.id]:
+            async with self._session_lock(ctx.guild.id):
                 if self._sessions.get(ctx.guild.id) is session:
                     await self._end_session(
                         ctx.guild.id, session, "state error during set"
@@ -692,7 +703,7 @@ class VoiceCog(commands.Cog):
         Args:
             ctx: The command context.
         """
-        async with self._session_locks[ctx.guild.id]:
+        async with self._session_lock(ctx.guild.id):
             session = self._sessions.get(ctx.guild.id)
             if not session:
                 await ctx.send("The bot is not currently in a session in this server.")

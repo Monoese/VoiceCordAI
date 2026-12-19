@@ -12,18 +12,29 @@ prevents conflicting operations from occurring simultaneously.
 """
 
 import asyncio
-import itertools
-from typing import Literal
 import logging
-from src.exceptions import StateTransitionError, ValidationError
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from enum import Enum, auto
-from collections.abc import Callable, Awaitable
+from typing import Literal
 
 import discord
+
 from src.config.config import Config
+from src.core.consent import ConsentRegistry
+from src.core.recording import BotStateEnum, RecordingMethod, RecordingSnapshot
+from src.exceptions import StateTransitionError, ValidationError
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
+
+__all__ = [
+    "BotState",
+    "BotStateEnum",
+    "ProviderChangedEvent",
+    "RecordingMethod",
+    "RecordingSnapshot",
+    "StateChangedEvent",
+    "StateEvent",
+]
 
 logger = get_logger(__name__)
 
@@ -43,52 +54,22 @@ class ProviderChangedEvent:
     new_provider_name: str
 
 
-class RecordingMethod(Enum):
-    """Enumeration of methods for starting a recording."""
-
-    PushToTalk = auto()
-    WakeWord = auto()
-
-
 StateEvent = StateChangedEvent | ProviderChangedEvent
 
 
-class BotStateEnum(Enum):
-    """
-    Enumeration of possible operational states for the Discord bot.
-
-    Each state represents a distinct mode of operation, influencing
-    how the bot responds to commands and events.
-    """
-
-    IDLE = "idle"
-    STANDBY = "standby"
-    RECORDING = "recording"
-    LIVE_OPENING = "live_opening"
-    LIVE_ACTIVE = "live_active"
-    LIVE_CLOSING = "live_closing"
-    CONNECTION_ERROR = "connection_error"
-
-
-@dataclass(frozen=True)
-class RecordingSnapshot:
-    state: BotStateEnum
-    session_id: int
-    authority_user_id: int | Literal["anyone"] = "anyone"
-    authority_user_name: str = "anyone"
-    recording_method: RecordingMethod | None = None
-
-
 class BotState:
-    """GuildSession serializes mutations. Audio threads read one immutable snapshot."""
+    """GuildSession serializes mutations. Audio threads read one immutable snapshot.
 
-    def __init__(self) -> None:
+    Consent lives only in the shared `ConsentRegistry`; the consent methods here
+    are a read/write view over its wake-word grants, not a second ledger.
+    """
+
+    def __init__(self, consent: ConsentRegistry | None = None) -> None:
+        self._consent = consent if consent is not None else ConsentRegistry()
         self._snapshot = RecordingSnapshot(BotStateEnum.IDLE, 0)
         self._active_ai_provider_name = Config.AI_SERVICE_PROVIDER
         self._listeners: list[Callable[[StateEvent], Awaitable[None]]] = []
         self._listener_tasks: set[asyncio.Task] = set()
-        self._consent_token_counter = itertools.count(1)
-        self._consent_tokens: dict[int, int] = {}
 
     @property
     def snapshot(self) -> RecordingSnapshot:
@@ -114,25 +95,26 @@ class BotState:
         return self._snapshot.recording_method
 
     def get_consented_user_ids(self) -> set[int]:
-        return set(self._consent_tokens)
+        return set(self._consent.snapshot.grants)
 
     async def grant_consent(self, user_id: int) -> int:
-        if user_id not in self._consent_tokens:
-            self._consent_tokens[user_id] = next(self._consent_token_counter)
-        return self._consent_tokens[user_id]
+        """Grant (idempotently) and return the registry token for `user_id`."""
+        return self._consent.grant(user_id).token
 
     async def revoke_consent(self, user_id: int) -> int | None:
         return self.revoke_consent_sync(user_id)
 
     def revoke_consent_sync(self, user_id: int) -> int | None:
         """Invalidate a grant in the gateway callback before any lock wait."""
-        return self._consent_tokens.pop(user_id, None)
+        grant = self._consent.revoke_sync(user_id)
+        return grant.token if grant is not None else None
 
     def revoke_all_consent_sync(self) -> None:
-        self._consent_tokens.clear()
+        self._consent.revoke_all_grants_sync()
 
     def get_consent_token(self, user_id: int) -> int | None:
-        return self._consent_tokens.get(user_id)
+        grant = self._consent.snapshot.grants.get(user_id)
+        return grant.token if grant is not None else None
 
     def is_consent_token_valid(self, user_id: int, token: int | None) -> bool:
         return token is not None and self.get_consent_token(user_id) == token
@@ -181,7 +163,7 @@ class BotState:
         if new_state == BotStateEnum.RECORDING:
             raise StateTransitionError("Use start_recording to bind the speaker")
         if new_state == BotStateEnum.IDLE:
-            self._consent_tokens.clear()
+            self._consent.revoke_all_grants_sync()
         return await self._publish(
             RecordingSnapshot(new_state, self.current_session_id)
         )
