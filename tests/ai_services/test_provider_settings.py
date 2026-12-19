@@ -178,22 +178,12 @@ def test_openai_live_validate_rules():
     with pytest.raises(ConfigurationError, match="LIVE_BACKEND_MODEL is required"):
         dataclasses.replace(valid, backend_model="").validate()
     dataclasses.replace(valid, backend_model="", enable_web_search=False).validate()
-    with pytest.raises(ConfigurationError) as info:
-        dataclasses.replace(valid, api_key="").validate()
-    assert (
-        info.value.message
-        == "OPENAI_API_KEY is required for openai-live. See .env.example."
-    )
+    dataclasses.replace(valid, api_key="").validate()
 
 
 def test_gemini_live_validate_rules():
     GEMINI_LIVE_BASE.validate()
-    with pytest.raises(ConfigurationError) as info:
-        dataclasses.replace(GEMINI_LIVE_BASE, api_key=None).validate()
-    assert (
-        info.value.message
-        == "GEMINI_API_KEY is required for gemini-live. See .env.example."
-    )
+    dataclasses.replace(GEMINI_LIVE_BASE, api_key=None).validate()
     with pytest.raises(ConfigurationError, match="GEMINI_LIVE_MODEL must not be empty"):
         dataclasses.replace(GEMINI_LIVE_BASE, model="").validate()
 

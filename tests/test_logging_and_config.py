@@ -60,6 +60,8 @@ def test_imports_do_not_configure_logging(tmp_path):
         import src.audio.sinks
         import main
 
+        assert main.Config.AI_SERVICE_PROVIDER == "openai-live"
+        assert main.Config.OPENAI_API_KEY is None
         assert not logging.getLogger().handlers
         # discord.py itself installs a NullHandler.
         assert all(isinstance(h, logging.NullHandler)
@@ -432,6 +434,36 @@ async def test_coordinator_config_error_names_env_var_without_secret(
     assert ("AI_SERVICE_PROVIDER=gemini" if initial else "set gemini") in text
     assert "secret-gem" not in text + caplog.text
     assert "AIAuthenticationError" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [True, False])
+@pytest.mark.parametrize(
+    ("provider", "alternative"), [("openai-live", "gemini"), ("gemini-live", "openai")]
+)
+async def test_live_missing_key_offers_usable_provider(
+    monkeypatch, initial, provider, alternative
+):
+    providers = registry.PROVIDERS
+    key = providers[provider].key_env
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", provider)
+    monkeypatch.setattr(Config, key, None)
+    monkeypatch.setattr(Config, providers[alternative].key_env, "dummy")
+    coordinator = AIServiceCoordinator(BotState(), Mock(), providers, 1)
+    ctx = AsyncMock()
+    if initial:
+        assert not await coordinator.ensure_connected(ctx, AsyncMock(), AsyncMock())
+        suggestion = f"AI_SERVICE_PROVIDER={alternative}"
+    else:
+        assert (
+            await coordinator.prepare_candidate_provider(
+                provider, ctx, True, AsyncMock(), AsyncMock()
+            )
+            is None
+        )
+        suggestion = f"{Config.COMMAND_PREFIX}set {alternative}"
+    text = ctx.send.await_args.args[0]
+    assert key in text and suggestion in text
 
 
 def test_turn_error_listener_only_forwards_active_manager():

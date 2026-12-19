@@ -14,7 +14,7 @@ Voice chat with ChatGPT or Gemini normally happens inside their own apps, one pe
      - *Turn mode (`openai`, `gemini`):* add 🎙️ to record, speak, then **remove 🎙️** to send your turn and hear the reply.
      - *Live full-duplex mode (`openai-live`, `gemini-live`):* add 🎙️ to open a Live call and **keep 🎙️ on** while talking back and forth (you can interrupt mid-reply); remove 🎙️ or send `/hangup` to end the call.
    - **Wake word ("Alexa"):** opt in once with 👂, then say "Alexa". In turn mode the bot records until you pause; in Live mode it opens a full-duplex call that auto-hangs up after 30 s idle.
-3. `AI_SERVICE_PROVIDER` in `.env` sets the startup default. While idle in standby, you can switch dynamically at runtime between `openai`, `openai-live`, `gemini`, and `gemini-live` with `/set <provider>`.
+3. The bot starts in `openai-live` mode (`gpt-live-1.2`) by default. Set `AI_SERVICE_PROVIDER` in `.env` to `openai`, `gemini`, or `gemini-live` to start in another mode. In standby, use `/set <provider>` to switch between all four modes for the current session.
 
 ## Getting Started
 
@@ -79,7 +79,7 @@ You will also need a Discord bot and at least one AI API key.
       OPENAI_API_KEY=your_openai_api_key
       GEMINI_API_KEY=your_gemini_api_key
       ```
-    *You only need one of `OPENAI_API_KEY` or `GEMINI_API_KEY`. The bot starts with OpenAI by default. If you only have a Gemini key, also add `AI_SERVICE_PROVIDER=gemini` (or `gemini-live`).*
+    You only need the key for the selected provider. A missing key triggers a startup warning and blocks `/connect` or `/set` for that provider. If you only have a Gemini key, set `AI_SERVICE_PROVIDER=gemini` or `AI_SERVICE_PROVIDER=gemini-live`.
 
     The default models are `OPENAI_REALTIME_MODEL_NAME=gpt-realtime-2.1-mini`, `GEMINI_REALTIME_MODEL_NAME=gemini-live-1`, `LIVE_MODEL=gpt-live-1.2`, and `GEMINI_LIVE_MODEL=gemini-live-duplex-1`. Override them in `.env`.
 
@@ -156,7 +156,7 @@ The test suite is fully offline. `tests/conftest.py` disables `.env` loading and
 
 - **The bot ignores your commands:** check that "Message Content Intent" is enabled in the Discord Developer Portal and that you're using the right prefix.
 - **No sound, Opus, or audio errors:** make sure FFmpeg (and on macOS, `brew install opus`) is installed and on your `PATH` (not needed with Docker).
-- **"API key is missing" or connect fails when you only have a Gemini key:** set `AI_SERVICE_PROVIDER=gemini` in `.env` and restart the bot. `/set gemini` only works inside an active session, which `/connect` cannot start while the default provider (OpenAI) has no key.
+- **"API key is missing" or connect fails when you only have a Gemini key:** set `AI_SERVICE_PROVIDER=gemini` in `.env` and restart the bot. `/set gemini` only works inside an active session, which `/connect` cannot start while the default provider (`openai-live`) has no key.
 - **Reactions do nothing:** make sure the bot has `Add Reactions` and `Read Message History` in that channel.
 
 ## Acknowledgments

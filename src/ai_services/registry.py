@@ -182,7 +182,7 @@ def usable_provider_names(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> list
 def validate_selected_provider(
     name: str, specs: Mapping[str, ProviderSpec] = PROVIDERS
 ) -> None:
-    """Fail fast on an unknown provider or one whose required settings are missing."""
+    """Validate provider selection and structural settings independently of credentials."""
     spec = specs.get(name)
     if spec is None:
         raise ConfigurationError(

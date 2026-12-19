@@ -303,10 +303,6 @@ def test_validate_live_provider_lazy_rules(monkeypatch):
     monkeypatch.setattr(Config, "LIVE_ENABLE_WEB_SEARCH", False)
     OpenAILiveSettings.from_config().validate()
 
-    monkeypatch.setattr(Config, "OPENAI_API_KEY", "")
-    with pytest.raises(ConfigurationError, match="OPENAI_API_KEY"):
-        OpenAILiveSettings.from_config().validate()
-
 
 def test_window_close_result_dataclass_frozen():
     res = WindowCloseResult(

@@ -79,11 +79,7 @@ class OpenAILiveSettings:
 
     def validate(self) -> None:
         """Offline checks run at startup when openai-live is the selected provider."""
-        if not self.api_key:
-            raise ConfigurationError(
-                "OPENAI_API_KEY is required for openai-live. See .env.example."
-            )
-        if self.enable_web_search and not self.backend_model:
+        if self.enable_web_search and not self.backend_model.strip():
             raise ConfigurationError(
                 "LIVE_BACKEND_MODEL is required when LIVE_ENABLE_WEB_SEARCH=1. "
                 "Set LIVE_BACKEND_MODEL (e.g. gpt-6-luna) or set LIVE_ENABLE_WEB_SEARCH=0. "
