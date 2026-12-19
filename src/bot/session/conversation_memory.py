@@ -28,7 +28,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from typing import Literal, Optional
+from typing import Literal
 
 from src.ai_services.events import ContinuityMessage, ContinuityPlan, WindowCloseResult
 from src.config.config import Config
@@ -126,14 +126,14 @@ class LiveContinuityEntry:
     """
 
     messages: list[ContinuityMessage] = field(default_factory=list)
-    last_session_id: Optional[str] = None
+    last_session_id: str | None = None
     config_fingerprint: str = ""
     grant_token: int = 0
     disclosure_epoch: int = 0
     updated_at: float = 0.0
     settled: bool = False
     participant_tokens: dict[int, int] = field(default_factory=dict)
-    open_segment: Optional[_OpenSegment] = None
+    open_segment: _OpenSegment | None = None
 
     def flush(self) -> None:
         """Seal the in-progress transcript segment into bounded history."""
@@ -181,7 +181,7 @@ class ConversationMemory:
 
     # ------------------------------------------------------------------ keys
     def key_for(
-        self, guild_id: int, *, user_id: int, channel_id: Optional[int] = None
+        self, guild_id: int, *, user_id: int, channel_id: int | None = None
     ) -> ScopeKey:
         """Scope key for a window owned by `user_id` in `channel_id`."""
         if self.scope == "user":
@@ -190,7 +190,7 @@ class ConversationMemory:
             raise ValueError("channel scope requires a channel_id")
         return (guild_id, channel_id)
 
-    def _owner_id(self, key: ScopeKey, user_id: Optional[int]) -> int:
+    def _owner_id(self, key: ScopeKey, user_id: int | None) -> int:
         if self.scope == "user":
             return key[1]
         if user_id is None:
@@ -206,7 +206,7 @@ class ConversationMemory:
         with self._lock:
             return key in self._entries
 
-    def entry(self, key: ScopeKey) -> Optional[LiveContinuityEntry]:
+    def entry(self, key: ScopeKey) -> LiveContinuityEntry | None:
         """Detached copy of the entry for `key`, if any."""
         with self._lock:
             entry = self._entries.get(key)
@@ -219,7 +219,7 @@ class ConversationMemory:
         role: TranscriptRole,
         delta: str,
         *,
-        now: Optional[float] = None,
+        now: float | None = None,
     ) -> None:
         """Merge `delta` into the open segment, or start a new one.
 
@@ -278,7 +278,7 @@ class ConversationMemory:
         grant_token: int,
         disclosure_epoch: int,
         now: float,
-        user_id: Optional[int] = None,
+        user_id: int | None = None,
     ) -> None:
         """Settle a closed window into continuity state.
 
@@ -327,7 +327,7 @@ class ConversationMemory:
         disclosure_epoch: int,
         ttl_s: float,
         now: float,
-        user_id: Optional[int] = None,
+        user_id: int | None = None,
     ) -> ContinuityPlan:
         """Decide how the next window for `key` restores prior context.
 

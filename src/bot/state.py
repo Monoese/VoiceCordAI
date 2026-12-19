@@ -16,7 +16,7 @@ import itertools
 from src.exceptions import StateTransitionError, ValidationError
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Callable, Awaitable, Union, Optional
+from collections.abc import Callable, Awaitable
 
 import discord
 from src.config.config import Config
@@ -47,7 +47,7 @@ class RecordingMethod(Enum):
     WakeWord = auto()
 
 
-StateEvent = Union[StateChangedEvent, ProviderChangedEvent]
+StateEvent = StateChangedEvent | ProviderChangedEvent
 
 
 class BotStateEnum(Enum):
@@ -71,9 +71,9 @@ class BotStateEnum(Enum):
 class RecordingSnapshot:
     state: BotStateEnum
     session_id: int
-    authority_user_id: Union[str, int] = "anyone"
+    authority_user_id: str | int = "anyone"
     authority_user_name: str = "anyone"
-    recording_method: Optional[RecordingMethod] = None
+    recording_method: RecordingMethod | None = None
 
 
 class BotState:
@@ -100,26 +100,15 @@ class BotState:
         return self._snapshot.session_id
 
     @property
-    def authority_user_id(self) -> Union[str, int]:
+    def authority_user_id(self) -> str | int:
         return self._snapshot.authority_user_id
 
     def get_authority_user_name(self) -> str:
         return self._snapshot.authority_user_name
 
     @property
-    def recording_method(self) -> Optional[RecordingMethod]:
+    def recording_method(self) -> RecordingMethod | None:
         return self._snapshot.recording_method
-
-    @property
-    def is_live_busy(self) -> bool:
-        return self._snapshot.state in (
-            BotStateEnum.LIVE_OPENING,
-            BotStateEnum.LIVE_ACTIVE,
-            BotStateEnum.LIVE_CLOSING,
-        )
-
-    def is_authorized(self, user: discord.User) -> bool:
-        return self.authority_user_id in ("anyone", user.id)
 
     def get_consented_user_ids(self) -> set[int]:
         return set(self._consent_tokens)
@@ -129,17 +118,17 @@ class BotState:
             self._consent_tokens[user_id] = next(self._consent_token_counter)
         return self._consent_tokens[user_id]
 
-    async def revoke_consent(self, user_id: int) -> Optional[int]:
+    async def revoke_consent(self, user_id: int) -> int | None:
         return self.revoke_consent_sync(user_id)
 
-    def revoke_consent_sync(self, user_id: int) -> Optional[int]:
+    def revoke_consent_sync(self, user_id: int) -> int | None:
         """Invalidate a grant in the gateway callback before any lock wait."""
         return self._consent_tokens.pop(user_id, None)
 
     def revoke_all_consent_sync(self) -> None:
         self._consent_tokens.clear()
 
-    def get_consent_token(self, user_id: int) -> Optional[int]:
+    def get_consent_token(self, user_id: int) -> int | None:
         return self._consent_tokens.get(user_id)
 
     def is_consent_token_valid(self, user_id: int, token: int) -> bool:
@@ -222,9 +211,9 @@ class BotState:
         self,
         new_state: BotStateEnum,
         *,
-        user_id: Union[str, int] = "anyone",
+        user_id: str | int = "anyone",
         user_name: str = "anyone",
-        method: Optional[RecordingMethod] = None,
+        method: RecordingMethod | None = None,
     ) -> bool:
         """Transition into or between Live conversation window states."""
         if new_state not in (

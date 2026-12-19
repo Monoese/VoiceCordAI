@@ -40,7 +40,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, Union
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from src.ai_services.events import (
     AttemptCancelSignal,
@@ -130,7 +130,7 @@ class OpenWindowAction:
 
     window_epoch: int
     owner: WindowOwner
-    after_seq: Optional[int] = None
+    after_seq: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,7 +152,7 @@ class RejectAction:
     """Tell `user_id` the slot is busy. Never steals or mixes audio."""
 
     user_id: int
-    active_owner_user_id: Optional[int]
+    active_owner_user_id: int | None
     reason: Literal["busy"] = "busy"
 
 
@@ -165,9 +165,7 @@ class DelegationExpiredAction:
     waited_s: float
 
 
-type PolicyAction = Union[
-    OpenWindowAction, CloseWindowAction, RejectAction, DelegationExpiredAction
-]
+type PolicyAction = OpenWindowAction | CloseWindowAction | RejectAction | DelegationExpiredAction
 type Actions = tuple[PolicyAction, ...]
 
 
@@ -180,7 +178,7 @@ class AdmissionDecision:
 @dataclass(slots=True)
 class _Delegation:
     started_at: float
-    response_id: Optional[str]
+    response_id: str | None
 
 
 class LiveWindowPolicy:
@@ -191,35 +189,35 @@ class LiveWindowPolicy:
     runtime serializes access with its own lock.
     """
 
-    def __init__(self, settings: Optional[LiveWindowSettings] = None) -> None:
+    def __init__(self, settings: LiveWindowSettings | None = None) -> None:
         self.settings = settings or LiveWindowSettings()
         self.state = LiveWindowState.STANDBY
         self.window_epoch = 0
-        self.owner: Optional[WindowOwner] = None
-        self.after_seq: Optional[int] = None
-        self.pending_handoff: Optional[tuple[WindowOwner, Optional[int]]] = None
-        self.stale_ptt_user_id: Optional[int] = None
-        self.last_close: Optional[WindowCloseResult] = None
+        self.owner: WindowOwner | None = None
+        self.after_seq: int | None = None
+        self.pending_handoff: tuple[WindowOwner, int | None] | None = None
+        self.stale_ptt_user_id: int | None = None
+        self.last_close: WindowCloseResult | None = None
         # Outcome of the most recently settled window. Kept across `_begin_open`
         # (the UI shows it only in STANDBY; the next settlement overwrites it).
-        self.last_close_reason: Optional[CloseReason] = None
+        self.last_close_reason: CloseReason | None = None
         self.last_close_opened = False
-        self.last_close_owner_user_id: Optional[int] = None
+        self.last_close_owner_user_id: int | None = None
         self._reset_window(0.0)
 
     def _reset_window(self, now: float) -> None:
         self.attempt_started_at = now
-        self.active_since: Optional[float] = None
+        self.active_since: float | None = None
         self.activated = False  # True once this attempt reached ACTIVE.
-        self.session_id: Optional[str] = None
+        self.session_id: str | None = None
         self.stored = False
-        self.expires_at_mono: Optional[float] = None
-        self.usage_seconds: Optional[float] = None
+        self.expires_at_mono: float | None = None
+        self.usage_seconds: float | None = None
         self.last_activity_at = now
         self.owner_speaking = False
         self.output_busy = False
         self.pending_delegations: dict[str, _Delegation] = {}
-        self.close_reason: Optional[CloseReason] = None
+        self.close_reason: CloseReason | None = None
         self.close_quarantine = False
 
     # ------------------------------------------------------------- queries
@@ -251,7 +249,7 @@ class LiveWindowPolicy:
 
     # ----------------------------------------------------------- admission
     def _begin_open(
-        self, owner: WindowOwner, now: float, after_seq: Optional[int]
+        self, owner: WindowOwner, now: float, after_seq: int | None
     ) -> Actions:
         self.window_epoch += 1
         self.state = LiveWindowState.OPENING
@@ -263,7 +261,7 @@ class LiveWindowPolicy:
         return (OpenWindowAction(self.window_epoch, owner, after_seq),)
 
     def request_open(
-        self, owner: WindowOwner, now: float, *, after_seq: Optional[int] = None
+        self, owner: WindowOwner, now: float, *, after_seq: int | None = None
     ) -> AdmissionDecision:
         """Wake word or PTT add from a consented/permitted user."""
         if self.state is LiveWindowState.STANDBY:
@@ -325,7 +323,7 @@ class LiveWindowPolicy:
         return ()
 
     def drop_pending_handoff(
-        self, user_id: Optional[int] = None, grant_token: Optional[int] = None
+        self, user_id: int | None = None, grant_token: int | None = None
     ) -> None:
         pending = self.pending_handoff
         if pending is None:
@@ -396,7 +394,7 @@ class LiveWindowPolicy:
 
     # ------------------------------------------------------------- results
     def on_open_succeeded(
-        self, window_epoch: int, now: float, *, session_id: Optional[str] = None
+        self, window_epoch: int, now: float, *, session_id: str | None = None
     ) -> tuple[bool, Actions]:
         """`open_window` returned a session. Returns (activated, actions).
 
@@ -575,21 +573,21 @@ class LiveWindowStatus:
     """Read-only UI snapshot of the guild's Live window."""
 
     state: LiveWindowState
-    owner_user_id: Optional[int]
-    owner_user_name: Optional[str]
-    consent_source: Optional[ConsentSource]
-    session_id: Optional[str]
-    usage_seconds: Optional[float]
+    owner_user_id: int | None
+    owner_user_name: str | None
+    consent_source: ConsentSource | None
+    session_id: str | None
+    usage_seconds: float | None
     pending_delegations: int
     stored: bool
     disclosure_version: str
     stale_ptt_hint: bool
     window_epoch: int = 0
-    close_reason: Optional[CloseReason] = None
-    last_close_reason: Optional[CloseReason] = None
+    close_reason: CloseReason | None = None
+    last_close_reason: CloseReason | None = None
     last_close_opened: bool = False
     # Set only when `stale_ptt_hint` is True: whose 🎙️ is lit but inert.
-    stale_ptt_user_id: Optional[int] = None
+    stale_ptt_user_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -597,7 +595,7 @@ class BusyNotice:
     """`user_id` was refused because `active_owner_user_id` holds the window."""
 
     user_id: int
-    active_owner_user_id: Optional[int]
+    active_owner_user_id: int | None
     reason: str = "busy"
 
 
@@ -606,7 +604,7 @@ class LiveHealthNotice:
     window_epoch: int
     kind: str
     detail: str = ""
-    user_id: Optional[int] = None
+    user_id: int | None = None
 
 
 type OpenErrorCategory = Literal[
@@ -681,7 +679,7 @@ class OwnerPumpPort(Protocol):
     vad_events: _ChunkSource
 
     def activate(
-        self, identity: CaptureIdentity, *, after_seq: Optional[int] = None
+        self, identity: CaptureIdentity, *, after_seq: int | None = None
     ) -> None: ...
 
     def gate_close_sync(self) -> None: ...
@@ -690,9 +688,6 @@ class OwnerPumpPort(Protocol):
 type StatusCallback = Callable[[LiveWindowStatus], Awaitable[None]]
 type BusyCallback = Callable[[BusyNotice], Awaitable[None]]
 type HealthCallback = Callable[[LiveHealthNotice], Awaitable[None]]
-type ToolCallCallback = Callable[
-    [LiveWindowSession, ToolCallRequestedEvent], Awaitable[None]
-]
 
 
 @dataclass(slots=True)
@@ -701,7 +696,7 @@ class _CaptureBinding:
     guild_session_id: int
     voice_epoch: int
     reader_epoch: int
-    channel_id: Optional[int]
+    channel_id: int | None
     tasks: list[asyncio.Task[None]] = field(default_factory=list)
 
 
@@ -714,21 +709,21 @@ class _WindowContext:
     plan: ContinuityPlan
     signal: AttemptCancelSignal
     capture: _CaptureBinding
-    session: Optional[LiveWindowSession] = None
+    session: LiveWindowSession | None = None
     preroll: deque[bytes] = field(default_factory=deque)
     preroll_ms: float = 0.0
     fenced: bool = False
     discard_memory: bool = False
     closing: bool = False
-    close_task: Optional[asyncio.Task[None]] = None
+    close_task: asyncio.Task[None] | None = None
     pushed_chunks: int = 0
     pushed_bytes: int = 0
     dropped_preroll: int = 0
-    gate_level: Optional[bool] = None  # None: not gated; else quarantine flag applied.
-    session_gate_level: Optional[bool] = None
+    gate_level: bool | None = None  # None: not gated; else quarantine flag applied.
+    session_gate_level: bool | None = None
 
 
-def _covers(applied: Optional[bool], quarantine: bool) -> bool:
+def _covers(applied: bool | None, quarantine: bool) -> bool:
     """True if a gate already applied at `applied` subsumes a `quarantine` request."""
     return applied is not None and (applied or not quarantine)
 
@@ -758,15 +753,14 @@ class LiveWindowRuntime:
         output: OutputPort,
         consent: ConsentRegistry,
         memory: ConversationMemory,
-        settings: Optional[LiveWindowSettings] = None,
-        store_sessions: Optional[bool] = None,
+        settings: LiveWindowSettings | None = None,
+        store_sessions: bool | None = None,
         clock: Callable[[], float] = time.monotonic,
-        loop: Optional[asyncio.AbstractEventLoop] = None,
-        tick_interval_s: Optional[float] = 0.5,
-        on_status_change: Optional[StatusCallback] = None,
-        on_busy: Optional[BusyCallback] = None,
-        on_health: Optional[HealthCallback] = None,
-        on_tool_call: Optional[ToolCallCallback] = None,
+        loop: asyncio.AbstractEventLoop | None = None,
+        tick_interval_s: float | None = 0.5,
+        on_status_change: StatusCallback | None = None,
+        on_busy: BusyCallback | None = None,
+        on_health: HealthCallback | None = None,
     ) -> None:
         self.guild_id = guild_id
         self._provider = provider
@@ -784,22 +778,20 @@ class LiveWindowRuntime:
         self._on_status_change = on_status_change
         self._on_busy = on_busy
         self._on_health = on_health
-        self._on_tool_call = on_tool_call
 
         self._lock = threading.RLock()
         self._policy = LiveWindowPolicy(self.settings)
-        self._ctx: Optional[_WindowContext] = None
-        self._capture: Optional[_CaptureBinding] = None
+        self._ctx: _WindowContext | None = None
+        self._capture: _CaptureBinding | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._open_tasks: set[asyncio.Task[Any]] = set()
-        self._ticker: Optional[asyncio.Task[None]] = None
+        self._ticker: asyncio.Task[None] | None = None
         self._closed = False
         self._known_disclosure_epoch = consent.disclosure_epoch
-        self._last_status: Optional[LiveWindowStatus] = None
-        self._status_pending: Optional[LiveWindowStatus] = None
-        self._status_task: Optional[asyncio.Task[None]] = None
-        self.last_result: Optional[WindowCloseResult] = None
-        self.last_plan_mode: Optional[str] = None
+        self._last_status: LiveWindowStatus | None = None
+        self._status_pending: LiveWindowStatus | None = None
+        self._status_task: asyncio.Task[None] | None = None
+        self.last_result: WindowCloseResult | None = None
         consent.subscribe(self._on_consent_revoked_sync)
 
     # ================================================================ queries
@@ -817,7 +809,7 @@ class LiveWindowRuntime:
         return self._policy.window_epoch
 
     @property
-    def session(self) -> Optional[LiveWindowSession]:
+    def session(self) -> LiveWindowSession | None:
         ctx = self._ctx
         return None if ctx is None else ctx.session
 
@@ -869,7 +861,7 @@ class LiveWindowRuntime:
         guild_session_id: int,
         voice_epoch: int,
         reader_epoch: int,
-        channel_id: Optional[int] = None,
+        channel_id: int | None = None,
     ) -> None:
         """Bind the current reader's owner pump and start its consumers.
 
@@ -1088,7 +1080,7 @@ class LiveWindowRuntime:
         grant_token: int,
         *,
         user_name: str = "",
-        after_seq: Optional[int] = None,
+        after_seq: int | None = None,
     ) -> Admission:
         """Wake word from `user_id` under `grant_token` (from `WakeWordPool`)."""
         snap = self._consent.snapshot
@@ -1111,7 +1103,7 @@ class LiveWindowRuntime:
         grant: ConsentGrant,
         source: ConsentSource,
         user_name: str,
-        after_seq: Optional[int],
+        after_seq: int | None,
     ) -> Admission:
         if self._closed:
             return "closed"
@@ -1180,20 +1172,6 @@ class LiveWindowRuntime:
     def on_disconnect(self) -> None:
         """``/disconnect``: close the window and forget the guild's continuity."""
         self._close_and_forget("disconnect")
-
-    def on_disclosure_changed(self, new_version: Optional[str] = None) -> None:
-        """Disclosure text changed: wipe memory and quarantine any open window."""
-        self._known_disclosure_epoch = self._consent.disclosure_epoch
-        self._memory.clear_guild(self.guild_id)
-        ctx = self._ctx
-        with self._lock:
-            self._policy.drop_pending_handoff()
-        if ctx is not None:
-            self._revoke_window_sync(ctx, "consent_revoked", True)
-        if new_version is not None:
-            logger.info(
-                "Guild %s: Live disclosure changed to %s.", self.guild_id, new_version
-            )
 
     def _close_and_forget(self, reason: CloseReason) -> None:
         ctx = self._ctx
@@ -1315,7 +1293,7 @@ class LiveWindowRuntime:
         owner = action.owner
         capture = self._capture
         now = self._clock()
-        ctx: Optional[_WindowContext] = None
+        ctx: _WindowContext | None = None
         with self._consent.publication_lock:
             snap = self._consent.snapshot
             if self._closed or capture is None or not self._grant_matches(snap, owner):
@@ -1381,7 +1359,6 @@ class LiveWindowRuntime:
                         ctx = None
                     else:
                         self._ctx = candidate
-                        self.last_plan_mode = plan.mode
                         ctx = candidate
         if ctx is None:
             self._fail_open_sync(action.window_epoch)
@@ -1690,9 +1667,6 @@ class LiveWindowRuntime:
                         self._memory.record_transcript_delta(
                             ctx.key, event.role, event.delta, now=now
                         )
-            case ToolCallRequestedEvent():
-                if self._on_tool_call is not None and ctx.session is not None and not ctx.fenced:
-                    self._spawn(self._on_tool_call(ctx.session, event), "live-tool")
             case WindowHealthEvent():
                 logger.warning(
                     "Guild %s: Live health %s: %s", self.guild_id, event.kind, event.detail

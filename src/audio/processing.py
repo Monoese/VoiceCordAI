@@ -1,4 +1,7 @@
 """
+Legacy Turn-mode audio stack: MAINTENANCE-ONLY (bug fixes only). New audio work
+belongs in ingress.py / owner_pump.py / wakeword.py / output.py.
+
 Unified Audio Processing Framework
 
 This module provides a comprehensive audio processing interface that consolidates
@@ -20,7 +23,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any
 
 import numpy as np
 from scipy import signal
@@ -272,7 +275,7 @@ def _check_widths(source_format: AudioFormat, target_format: AudioFormat) -> Non
         )
 
 
-def _resample_ratio(source_rate: int, target_rate: int) -> Tuple[int, int]:
+def _resample_ratio(source_rate: int, target_rate: int) -> tuple[int, int]:
     """Reduced (up, down) factors for rational resampling."""
     if source_rate <= 0 or target_rate <= 0:
         raise AudioProcessingError(
@@ -336,7 +339,7 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
 
     def __init__(self):
         """Initialize the real-time processor with empty state tracking."""
-        self._resample_states: Dict[str, Optional[Any]] = {}
+        self._resample_states: dict[str, Any | None] = {}
         self._stats = {"chunks_processed": 0, "total_bytes": 0}
 
     async def convert_async(
@@ -344,7 +347,7 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
         audio_data: bytes,
         source_format: AudioFormat,
         target_format: AudioFormat,
-        state_key: Optional[str] = None,
+        state_key: str | None = None,
         **kwargs,
     ) -> bytes:
         """
@@ -370,7 +373,7 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
         audio_data: bytes,
         source_format: AudioFormat,
         target_format: AudioFormat,
-        state_key: Optional[str] = None,
+        state_key: str | None = None,
         **kwargs,
     ) -> bytes:
         """
@@ -413,7 +416,7 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
         except AudioProcessingError:
             raise
         except Exception as e:
-            logger.error(f"Unexpected error in real-time audio processing: {e}")
+            logger.error("Unexpected error in real-time audio processing: %s", e)
             raise AudioProcessingError(f"Real-time audio processing error: {e}") from e
 
     def _resample_stream(
@@ -421,7 +424,7 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
         frames: np.ndarray,
         source_rate: int,
         target_rate: int,
-        state_key: Optional[str],
+        state_key: str | None,
     ) -> np.ndarray:
         up, down = _resample_ratio(source_rate, target_rate)
         taps = _polyphase_taps(up, down)
@@ -459,14 +462,14 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
         """
         if state_key in self._resample_states:
             del self._resample_states[state_key]
-            logger.debug(f"Reset real-time processing state for: {state_key}")
+            logger.debug("Reset real-time processing state for: %s", state_key)
 
     def clear_all_states(self) -> None:
         """Clear all resampling states."""
         state_count = len(self._resample_states)
         self._resample_states.clear()
         logger.debug(
-            f"Cleared all real-time processing states ({state_count} contexts)"
+            "Cleared all real-time processing states (%s contexts)", state_count
         )
 
 
@@ -521,7 +524,7 @@ class QualityAudioProcessor(BaseAudioProcessor):
 
         try:
             if source_format == target_format:
-                logger.debug(f"No conversion needed: {source_format}")
+                logger.debug("No conversion needed: %s", source_format)
                 return audio_data
 
             _check_widths(source_format, target_format)
@@ -535,15 +538,14 @@ class QualityAudioProcessor(BaseAudioProcessor):
             self._stats["conversions_processed"] += 1
             self._stats["total_bytes"] += len(audio_data)
             logger.debug(
-                f"Quality audio conversion: {len(audio_data)} -> {len(result)} bytes "
-                f"({source_format} -> {target_format})"
+                "Quality audio conversion: %s -> %s bytes (%s -> %s)", len(audio_data), len(result), source_format, target_format
             )
             return result
 
         except AudioProcessingError:
             raise
         except Exception as e:
-            logger.error(f"Quality audio conversion failed: {e}")
+            logger.error("Quality audio conversion failed: %s", e)
             raise AudioProcessingError(f"Quality audio conversion failed: {e}") from e
 
     def reset_state(self, state_key: str) -> None:
@@ -582,7 +584,7 @@ class UnifiedAudioProcessor:
         target_format: AudioFormat,
         audio_data: bytes,
         strategy: ProcessingStrategy = ProcessingStrategy.AUTO,
-        state_key: Optional[str] = None,
+        state_key: str | None = None,
         **kwargs,
     ) -> bytes:
         """
@@ -620,7 +622,7 @@ class UnifiedAudioProcessor:
         target_format: AudioFormat,
         audio_data: bytes,
         strategy: ProcessingStrategy = ProcessingStrategy.AUTO,
-        state_key: Optional[str] = None,
+        state_key: str | None = None,
         **kwargs,
     ) -> bytes:
         """
@@ -660,7 +662,7 @@ class UnifiedAudioProcessor:
         self,
         requested_strategy: ProcessingStrategy,
         audio_data: bytes,
-        state_key: Optional[str],
+        state_key: str | None,
     ) -> ProcessingStrategy:
         """
         Select the optimal processing strategy based on context.
@@ -703,7 +705,7 @@ class UnifiedAudioProcessor:
 
 
 # Utility functions for common operations
-def _read_wav(path: Path) -> Tuple[bytes, AudioFormat]:
+def _read_wav(path: Path) -> tuple[bytes, AudioFormat]:
     """Read PCM WAV with the stdlib; closes the file before returning."""
     with wave.open(str(path), "rb") as wav_file:
         audio_format = AudioFormat(
@@ -715,7 +717,7 @@ def _read_wav(path: Path) -> Tuple[bytes, AudioFormat]:
     return pcm_data, audio_format
 
 
-def _read_with_pydub(path: Path) -> Tuple[bytes, AudioFormat]:
+def _read_with_pydub(path: Path) -> tuple[bytes, AudioFormat]:
     """Decode compressed formats (MP3 etc.) through pydub/FFmpeg."""
     # Imported lazily: pydub warns at import time when FFmpeg is not on PATH.
     from pydub import AudioSegment
@@ -730,7 +732,7 @@ def _read_with_pydub(path: Path) -> Tuple[bytes, AudioFormat]:
     return segment.raw_data, audio_format
 
 
-def _load_audio_file_sync(file_path: Union[Path, str]) -> Tuple[bytes, AudioFormat]:
+def _load_audio_file_sync(file_path: Path | str) -> tuple[bytes, AudioFormat]:
     path = Path(file_path)
     if path.suffix.lower() == ".wav":
         try:
@@ -741,7 +743,7 @@ def _load_audio_file_sync(file_path: Union[Path, str]) -> Tuple[bytes, AudioForm
     return _read_with_pydub(path)
 
 
-async def load_audio_file(file_path: Union[Path, str]) -> Tuple[bytes, AudioFormat]:
+async def load_audio_file(file_path: Path | str) -> tuple[bytes, AudioFormat]:
     """
     Load an audio file and return raw PCM data with format information.
 
@@ -760,12 +762,12 @@ async def load_audio_file(file_path: Union[Path, str]) -> Tuple[bytes, AudioForm
     try:
         pcm_data, format_info = await asyncio.to_thread(_load_audio_file_sync, file_path)
         logger.debug(
-            f"Loaded audio file {file_path}: {format_info}, {len(pcm_data)} bytes"
+            "Loaded audio file %s: %s, %s bytes", file_path, format_info, len(pcm_data)
         )
         return pcm_data, format_info
 
     except Exception as e:
-        logger.error(f"Failed to load audio file {file_path}: {e}")
+        logger.error("Failed to load audio file %s: %s", file_path, e)
         raise AudioProcessingError(f"Audio file loading failed: {e}") from e
 
 

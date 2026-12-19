@@ -23,6 +23,10 @@ NOISY_VOICE_RECV_LOGGERS: tuple[str, ...] = (
     "discord.ext.voice_recv.gateway",
 )
 
+# Handlers this module installs are named "voicecord.console" / "voicecord.file",
+# so repeated configure_logging() calls reuse them instead of stacking duplicates.
+_HANDLER_PREFIX = "voicecord."
+
 
 def get_logger(name: str) -> logging.Logger:
     """Return a module logger that inherits the root configuration."""
@@ -90,15 +94,15 @@ def _configure_handlers(root: logging.Logger) -> None:
         "[{asctime}] [{levelname:<8}] {name}: {message}", "%Y-%m-%d %H:%M:%S", style="{"
     )
     owned = {
-        handler._voicecord_handler: handler
+        name.removeprefix(_HANDLER_PREFIX): handler
         for handler in root.handlers
-        if hasattr(handler, "_voicecord_handler")
+        if (name := handler.get_name() or "").startswith(_HANDLER_PREFIX)
     }
 
     console = owned.get("console")
     if console is None:
         console = logging.StreamHandler()
-        console._voicecord_handler = "console"
+        console.set_name(f"{_HANDLER_PREFIX}console")
         console.setFormatter(formatter)
         console.addFilter(_DebugFilter())
         console.addFilter(_VoiceRecvNoiseFilter())
@@ -138,7 +142,7 @@ def _configure_handlers(root: logging.Logger) -> None:
                 )
             )
             return
-        file_handler._voicecord_handler = "file"
+        file_handler.set_name(f"{_HANDLER_PREFIX}file")
         file_handler.setFormatter(formatter)
         file_handler.addFilter(_DebugFilter())
         file_handler.addFilter(_VoiceRecvNoiseFilter())

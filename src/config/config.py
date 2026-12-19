@@ -265,6 +265,32 @@ class Config:
         "LIVE_BARGE_UNDUCK_MS", "300", max_value=5000
     )
 
+    # --- Turn provider settings (aliased by src/ai_services/providers/*/config.py) ---
+    OPENAI_REALTIME_MODEL_NAME: str = os.getenv(
+        "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-2.1-mini"
+    )
+    # Bounded wait for the initial socket handshake and session.updated validation.
+    OPENAI_SESSION_SETUP_TIMEOUT: float = parse_positive_float_env(
+        "OPENAI_SESSION_SETUP_TIMEOUT", "10.0"
+    )
+    # Bounded wait for individual outbound Realtime operations (append/commit/create/cancel).
+    OPENAI_REQUEST_TIMEOUT: float = parse_positive_float_env(
+        "OPENAI_REQUEST_TIMEOUT", "10.0"
+    )
+    GEMINI_REALTIME_MODEL_NAME: str = os.getenv(
+        "GEMINI_REALTIME_MODEL_NAME", "gemini-live-1"
+    )
+    GEMINI_ENABLE_GOOGLE_SEARCH: bool = (
+        os.getenv("GEMINI_ENABLE_GOOGLE_SEARCH", "1") == "1"
+    )
+    # Bounded timeouts for socket open and outbound send operations.
+    GEMINI_SESSION_SETUP_TIMEOUT: float = parse_positive_float_env(
+        "GEMINI_SESSION_SETUP_TIMEOUT", "10.0"
+    )
+    GEMINI_REQUEST_TIMEOUT: float = parse_positive_float_env(
+        "GEMINI_REQUEST_TIMEOUT", "10.0"
+    )
+
     # --- Gemini Live Duplex Window Settings ---
     GEMINI_LIVE_MODEL: str = os.getenv(
         "GEMINI_LIVE_MODEL", "gemini-live-duplex-1"

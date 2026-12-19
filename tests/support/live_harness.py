@@ -5,13 +5,12 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
 
 from src.ai_services.events import (
     AttemptCancelSignal,
     ContinuityPlan,
     ProviderCapabilities,
-    ToolCallRequestedEvent,
     WindowCloseResult,
     WindowOwner,
     WindowStartedEvent,
@@ -83,11 +82,11 @@ class FakeOutput:
     def end_stream(self, handle) -> None:  # pragma: no cover
         pass
 
-    def flush(self, handle=None) -> Optional[int]:
+    def flush(self, handle=None) -> int | None:
         self.flushes += 1
         return None
 
-    def get_played_ms(self, stream_id) -> Optional[int]:  # pragma: no cover
+    def get_played_ms(self, stream_id) -> int | None:  # pragma: no cover
         return None
 
     def stream_overflowed(self, stream_id) -> bool:  # pragma: no cover
@@ -121,13 +120,13 @@ class FakePump:
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
         self.chunks = CoalescedAsyncQueue[OwnerChunk](loop, 4096)
         self.vad_events = CoalescedAsyncQueue[OwnerVadChanged](loop, 256)
-        self.identity: Optional[CaptureIdentity] = None
-        self.activations: list[tuple[CaptureIdentity, Optional[int]]] = []
+        self.identity: CaptureIdentity | None = None
+        self.activations: list[tuple[CaptureIdentity, int | None]] = []
         self.gates = 0
         self.seq = 0
         self.reject_after_seq = False
 
-    def activate(self, identity: CaptureIdentity, *, after_seq: Optional[int] = None) -> None:
+    def activate(self, identity: CaptureIdentity, *, after_seq: int | None = None) -> None:
         if after_seq is not None and self.reject_after_seq:
             raise ValueError("Invalid wake boundary")
         self.identity = identity
@@ -165,7 +164,7 @@ class FakeSession:
         self.provider = provider
         self.window_epoch = window_epoch
         self.socket_epoch = 1
-        self.session_id: Optional[str] = session_id
+        self.session_id: str | None = session_id
         self.owner = owner
         self.stored = stored
         self.pushes: list[bytes] = []
@@ -249,7 +248,7 @@ class FakeProvider:
         self.return_despite_cancel = False
         self.fp = "fp-v1"
         self.violations: list[str] = []
-        self.tainted: set[Optional[str]] = set()
+        self.tainted: set[str | None] = set()
         self._ids = 0
 
     @property
@@ -302,7 +301,7 @@ class FakeProvider:
                 count += 1
         return count
 
-    def fail_all(self, exc: Optional[Exception] = None) -> None:
+    def fail_all(self, exc: Exception | None = None) -> None:
         for pending in list(self.pending):
             if not pending.future.done():
                 pending.future.set_exception(exc or RuntimeError("socket refused"))
@@ -329,7 +328,6 @@ class Harness:
     statuses: list[LiveWindowStatus] = field(default_factory=list)
     busy: list[BusyNotice] = field(default_factory=list)
     health: list[LiveHealthNotice] = field(default_factory=list)
-    tools: list[ToolCallRequestedEvent] = field(default_factory=list)
 
     async def settle(self) -> None:
         for _ in range(4):
@@ -402,9 +400,6 @@ async def make_harness(
     async def on_health(notice: LiveHealthNotice) -> None:
         h.health.append(notice)
 
-    async def on_tool(session, event: ToolCallRequestedEvent) -> None:
-        h.tools.append(event)
-
     h.rt = LiveWindowRuntime(
         guild_id=GUILD,
         provider=provider,  # type: ignore[arg-type]
@@ -418,7 +413,6 @@ async def make_harness(
         on_status_change=on_status,
         on_busy=on_busy,
         on_health=on_health,
-        on_tool_call=on_tool,
     )
     h.rt.attach_capture(
         pump, guild_session_id=7, voice_epoch=1, reader_epoch=1, channel_id=CHANNEL

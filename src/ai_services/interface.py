@@ -8,7 +8,8 @@ through a common set of methods.
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Any, Awaitable, Callable, Dict, Optional, Protocol, Tuple, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
+from collections.abc import Awaitable, Callable
 
 from src.ai_services.events import (
     AttemptCancelSignal,
@@ -40,7 +41,7 @@ class TurnSendResult(Enum):
         return self is TurnSendResult.SENT
 
 
-ShouldAbort = Optional[Callable[[], bool]]
+ShouldAbort = Callable[[], bool] | None
 
 
 class IRealtimeAIServiceManager(ABC):
@@ -57,7 +58,7 @@ class IRealtimeAIServiceManager(ABC):
     def __init__(
         self,
         audio_playback_manager: OutputPort,
-        service_config: Dict[str, Any],
+        service_config: dict[str, Any],
     ) -> None:
         """
         Initializes the AI service manager.
@@ -73,18 +74,18 @@ class IRealtimeAIServiceManager(ABC):
                             - `response_audio_frame_rate` and `response_audio_channels`
         """
         self._audio_playback_manager: OutputPort = audio_playback_manager
-        self._service_config: Dict[str, Any] = service_config
+        self._service_config: dict[str, Any] = service_config
 
         # --- Audio Format Configuration ---
         # Directly access configuration keys. A KeyError will be raised if a key is
         # missing, which indicates a configuration error that should be fixed.
         try:
-            self._processing_audio_format: Tuple[int, int] = (
+            self._processing_audio_format: tuple[int, int] = (
                 service_config["processing_audio_frame_rate"],
                 service_config["processing_audio_channels"],
             )
 
-            self._response_audio_format: Tuple[int, int] = (
+            self._response_audio_format: tuple[int, int] = (
                 service_config["response_audio_frame_rate"],
                 service_config["response_audio_channels"],
             )
@@ -94,7 +95,7 @@ class IRealtimeAIServiceManager(ABC):
             ) from e
 
     @property
-    def processing_audio_format(self) -> Tuple[int, int]:
+    def processing_audio_format(self) -> tuple[int, int]:
         """
         Returns the audio format required by the AI service for processing input audio.
 
@@ -104,7 +105,7 @@ class IRealtimeAIServiceManager(ABC):
         return self._processing_audio_format
 
     @property
-    def response_audio_format(self) -> Tuple[int, int]:
+    def response_audio_format(self) -> tuple[int, int]:
         """
         Returns the audio format of the response audio from the AI service.
 
@@ -212,7 +213,7 @@ class LiveWindowSession(Protocol):
 
     window_epoch: int
     socket_epoch: int
-    session_id: Optional[str]
+    session_id: str | None
 
     def push(self, pcm: bytes) -> bool:
         """Synchronously enqueue mono PCM if the local privacy gate is open."""
@@ -244,10 +245,10 @@ class LiveProvider(Protocol):
     capabilities: ProviderCapabilities
 
     @property
-    def processing_audio_format(self) -> Tuple[int, int]: ...
+    def processing_audio_format(self) -> tuple[int, int]: ...
 
     @property
-    def response_audio_format(self) -> Tuple[int, int]: ...
+    def response_audio_format(self) -> tuple[int, int]: ...
 
     def config_fingerprint(self) -> str: ...
 
@@ -262,7 +263,7 @@ class LiveProvider(Protocol):
         events: ControlEventSink,
         owner: WindowOwner,
         cancel_signal: AttemptCancelSignal,
-        on_ready_check: Optional[Callable[[], bool]] = None,
+        on_ready_check: Callable[[], bool] | None = None,
     ) -> LiveWindowSession: ...
 
     def suppress_callbacks(self) -> None: ...
@@ -278,20 +279,3 @@ def is_live_provider(provider: Any) -> bool:
         and hasattr(provider, "capabilities")
         and "live_window" in getattr(provider.capabilities, "modes", ())
     )
-
-    # Note on internal event handling by implementations:
-    # Concrete implementations of this interface are responsible for:
-    # 1. Receiving events/data from their respective AI services (e.g., audio chunks for playback,
-    #    transcribed text, errors, stream lifecycle events).
-    # 2. Using the `self._audio_playback_manager` instance (provided in __init__) to handle audio playback.
-    #    This involves calling methods like:
-    #    - `self._audio_playback_manager.start_new_audio_stream(stream_id, self.response_audio_format)`
-    #    - `self._audio_playback_manager.add_audio_chunk(audio_chunk_bytes)`
-    #    - `self._audio_playback_manager.end_audio_stream()`
-    #    The `stream_id` would be generated or obtained by the manager to uniquely identify
-    #    an AI response audio stream being played.
-    #
-    # 3. Handling text responses or transcriptions from the AI. This might involve logging,
-    #    or if `VoiceCog` needs to act on these directly, a callback mechanism could be
-    #    added to the interface (e.g., `register_text_handler(callback)`), though this
-    #    is not part of the current interface design for simplicity.

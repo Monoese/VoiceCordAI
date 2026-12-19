@@ -11,7 +11,7 @@ import asyncio
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, Optional, Tuple, Union
+from typing import Literal, NamedTuple
 
 
 CloseReason = Literal[
@@ -35,8 +35,8 @@ class ProviderCapabilities(NamedTuple):
     """Compact capability descriptor consumed by session policies and coordinator."""
 
     modes: frozenset[Literal["turn", "live_window"]]
-    input_format: Tuple[int, int]
-    output_format: Tuple[int, int]
+    input_format: tuple[int, int]
+    output_format: tuple[int, int]
     billing: Literal["per_session_second", "per_token"]
     turn_boundaries: bool
     interruption_signal: Literal["server_event", "none"]
@@ -72,8 +72,8 @@ class ContinuityPlan:
     """Frozen plan deciding how a new Live window restores prior context."""
 
     mode: Literal["fresh", "fork", "input"]
-    fork_session_id: Optional[str] = None
-    initial_input: Tuple[ContinuityMessage, ...] = ()
+    fork_session_id: str | None = None
+    initial_input: tuple[ContinuityMessage, ...] = ()
     store: bool = False
     config_fingerprint: str = ""
 
@@ -82,14 +82,14 @@ class ContinuityPlan:
 class WindowCloseResult:
     """Authoritative settlement outcome returned when a Live window closes."""
 
-    session_id: Optional[str]
+    session_id: str | None
     local_reason: CloseReason
-    server_reason: Optional[str]
+    server_reason: str | None
     finalized: bool
     stored: bool
     quarantined: bool
-    usage_seconds: Optional[float]
-    error: Optional[str] = None
+    usage_seconds: float | None
+    error: str | None = None
 
 
 class AttemptCancelSignal:
@@ -104,11 +104,11 @@ class AttemptCancelSignal:
         self._lock = threading.Lock()
         self._event = asyncio.Event()
         try:
-            self._loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+            self._loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
         except RuntimeError:
             self._loop = None
         self._cancelled = False
-        self.reason: Optional[CloseReason] = None
+        self.reason: CloseReason | None = None
         self.quarantine: bool = False
 
     @property
@@ -155,7 +155,7 @@ class WindowStartedEvent:
     window_epoch: int
     socket_epoch: int
     session_id: str
-    expires_at_mono: Optional[float]
+    expires_at_mono: float | None
     stored: bool
     model: str
 
@@ -166,8 +166,8 @@ class TranscriptDeltaEvent:
     socket_epoch: int
     role: Literal["user", "assistant"]
     delta: str
-    start_ms: Optional[int]
-    end_ms: Optional[int]
+    start_ms: int | None
+    end_ms: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,27 +175,27 @@ class DelegationStartedEvent:
     window_epoch: int
     socket_epoch: int
     delegation_id: str
-    response_id: Optional[str]
+    response_id: str | None
     target: str
-    offset_ms: Optional[int]
+    offset_ms: int | None
 
 
 @dataclass(frozen=True, slots=True)
 class DelegationFinishedEvent:
     window_epoch: int
     socket_epoch: int
-    delegation_id: Optional[str]
-    response_id: Optional[str]
+    delegation_id: str | None
+    response_id: str | None
     status: str
-    summary_text: Optional[str] = None
+    summary_text: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class ToolCallRequestedEvent:
     window_epoch: int
     socket_epoch: int
-    delegation_id: Optional[str]
-    response_id: Optional[str]
+    delegation_id: str | None
+    response_id: str | None
     call_id: str
     name: str
     arguments_json: str
@@ -223,15 +223,15 @@ class WindowHealthEvent:
     detail: str = ""
 
 
-ControlEvent = Union[
-    WindowStartedEvent,
-    TranscriptDeltaEvent,
-    DelegationStartedEvent,
-    DelegationFinishedEvent,
-    ToolCallRequestedEvent,
-    UsageUpdatedEvent,
-    WindowClosedEvent,
-    WindowHealthEvent,
-]
+ControlEvent = (
+    WindowStartedEvent
+    | TranscriptDeltaEvent
+    | DelegationStartedEvent
+    | DelegationFinishedEvent
+    | ToolCallRequestedEvent
+    | UsageUpdatedEvent
+    | WindowClosedEvent
+    | WindowHealthEvent
+)
 
 ControlEventSink = Callable[[ControlEvent], None]

@@ -33,7 +33,8 @@ import time
 import wave
 from collections import OrderedDict, deque
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, Optional, Tuple
+from typing import Any
+from collections.abc import Callable
 
 import discord
 import numpy as np
@@ -135,7 +136,7 @@ class _SourceStream:
         self.ratio = _resample_ratio(audio_format.sample_rate, OUTPUT_RATE)
         self.profile = profile
         self.max_bytes = max(self.frame_bytes, max_bytes - max_bytes % self.frame_bytes)
-        self.chunks: Deque[bytes] = deque()
+        self.chunks: deque[bytes] = deque()
         self.head = 0  # Read offset into chunks[0].
         self.queued_bytes = 0
         self.partial = b""  # Sub-frame remainder waiting for the next chunk.
@@ -205,7 +206,7 @@ class _SourceStream:
 class PcmOutputSource(discord.AudioSource):
     """Persistent non-Opus `AudioSource` that converts queued PCM on the read thread."""
 
-    def __init__(self, *, notify: Optional[SourceNotify] = None) -> None:
+    def __init__(self, *, notify: SourceNotify | None = None) -> None:
         self._lock = threading.Lock()
         # Serialises read() callers (e.g. a stopping player overlapping a new one)
         # without ever blocking: a contended read just returns silence.
@@ -214,7 +215,7 @@ class PcmOutputSource(discord.AudioSource):
 
         # --- State guarded by self._lock --------------------------------------
         self._gen = 0  # Bumped on every invalidation (begin/flush/clear/close).
-        self._stream: Optional[_SourceStream] = None
+        self._stream: _SourceStream | None = None
         self._closed = False
         self._fade_armed = False
         self._last_sample = np.zeros(OUTPUT_CHANNELS, dtype=np.float64)
@@ -262,7 +263,7 @@ class PcmOutputSource(discord.AudioSource):
         finally:
             self._read_guard.release()
 
-    def _try_read_frame(self) -> Optional[bytes]:
+    def _try_read_frame(self) -> bytes | None:
         """One read attempt; None means the generation moved, so retry."""
         with self._lock:
             if self._closed:
@@ -281,7 +282,7 @@ class PcmOutputSource(discord.AudioSource):
             starved = 0 if reset_dsp else self._starved_reads
             held = False
             raw = b""
-            src_format: Optional[AudioFormat] = None
+            src_format: AudioFormat | None = None
             if stream is not None:
                 src_format = stream.format
                 need_out = FRAME_SAMPLES - carry_len
@@ -430,7 +431,7 @@ class PcmOutputSource(discord.AudioSource):
         audio_format: AudioFormat,
         profile: OutputProfile,
         max_bytes: int,
-    ) -> Optional[Tuple[int, int, bool]]:
+    ) -> tuple[int, int, bool] | None:
         """Replace the current stream (its queued audio is dropped with a fade).
 
         Returns the replaced stream's ``(token, played_ms, overflowed)``, read
@@ -449,7 +450,7 @@ class PcmOutputSource(discord.AudioSource):
                 return None
             return old.token, old.played_ms, old.overflowed
 
-    def _current(self, token: int) -> Optional[_SourceStream]:
+    def _current(self, token: int) -> _SourceStream | None:
         stream = self._stream
         return stream if stream is not None and stream.token == token else None
 
@@ -487,7 +488,7 @@ class PcmOutputSource(discord.AudioSource):
             self._drain_notified = False
             return True
 
-    def flush(self, token: Optional[int] = None, *, keep_stream: bool = False) -> Optional[int]:
+    def flush(self, token: int | None = None, *, keep_stream: bool = False) -> int | None:
         """Clear queued audio and arm a fade; returns the stream's played_ms.
 
         Without `keep_stream` the stream is detached so later enqueues for its
@@ -517,12 +518,12 @@ class PcmOutputSource(discord.AudioSource):
             self._stream = None
             self._gen += 1
 
-    def played_ms(self, token: int) -> Optional[int]:
+    def played_ms(self, token: int) -> int | None:
         with self._lock:
             stream = self._current(token)
             return stream.played_ms if stream is not None else None
 
-    def delivered_frames(self, token: int) -> Optional[int]:
+    def delivered_frames(self, token: int) -> int | None:
         with self._lock:
             stream = self._current(token)
             return stream.delivered_frames if stream is not None else None
@@ -576,7 +577,7 @@ class _Timer:
             self._handle = None
 
 
-def _read_wav_pcm(path: Path) -> Tuple[bytes, AudioFormat]:
+def _read_wav_pcm(path: Path) -> tuple[bytes, AudioFormat]:
     """Decode a PCM `.wav` with the stdlib (no FFmpeg)."""
     with wave.open(str(path), "rb") as wav_file:
         audio_format = AudioFormat(
@@ -603,16 +604,16 @@ class OutputController:
         self,
         guild: discord.Guild,
         *,
-        loop: Optional[Any] = None,
+        loop: Any | None = None,
     ) -> None:
         self.guild = guild
         self._loop = loop
         self._source = PcmOutputSource(notify=self._post_from_thread)
         self._token_counter = itertools.count(1)
-        self._latest_tokens: Dict[str, int] = {}
-        self._played: "OrderedDict[str, Tuple[int, int]]" = OrderedDict()
+        self._latest_tokens: dict[str, int] = {}
+        self._played: OrderedDict[str, tuple[int, int]] = OrderedDict()
         self._overflowed: set[str] = set()
-        self._active: Optional[PlaybackStreamHandle] = None
+        self._active: PlaybackStreamHandle | None = None
         self._active_eos = False
         self._last_profile = OutputProfile.TURN
         self._state: str = "idle"
@@ -633,13 +634,13 @@ class OutputController:
         # Live barge-in heuristic state.
         self._owner_speaking = False
         self._ducked = False
-        self._duck_at: Optional[float] = None
+        self._duck_at: float | None = None
         self.barge_flushes = 0
 
-        self._last_delta_at: Optional[float] = None
+        self._last_delta_at: float | None = None
         self._cue_counter = 0
-        self._cue_cache: Dict[str, bytes] = {}
-        self._cue_loads: Dict[str, asyncio.Task] = {}
+        self._cue_cache: dict[str, bytes] = {}
+        self._cue_loads: dict[str, asyncio.Task] = {}
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -713,7 +714,7 @@ class OutputController:
                 self._overflowed.discard(old_id)
                 self._latest_tokens.pop(old_id, None)
 
-    def _finalize_active(self, stats: Optional[Tuple[int, int, bool]] = None) -> None:
+    def _finalize_active(self, stats: tuple[int, int, bool] | None = None) -> None:
         """Freeze the active stream's played_ms/overflow and forget the handle."""
         active = self._active
         if active is None:
@@ -740,10 +741,10 @@ class OutputController:
         except RuntimeError:
             pass  # Loop closed during shutdown.
 
-    def _make_after(self, player_gen: int) -> Callable[[Optional[Exception]], None]:
+    def _make_after(self, player_gen: int) -> Callable[[Exception | None], None]:
         loop = self._loop
 
-        def after(error: Optional[Exception]) -> None:
+        def after(error: Exception | None) -> None:
             if loop is None:
                 return
             try:
@@ -858,7 +859,7 @@ class OutputController:
         if self._player_running():
             self._enter_draining()
 
-    def _on_player_after(self, player_gen: int, error: Optional[Exception]) -> None:
+    def _on_player_after(self, player_gen: int, error: Exception | None) -> None:
         if player_gen != self._player_gen or not self._mounted:
             return  # Stale player.
         if error is not None:
@@ -924,7 +925,7 @@ class OutputController:
     def begin(
         self,
         stream_id: str,
-        response_format: Tuple[int, int],
+        response_format: tuple[int, int],
         *,
         profile: OutputProfile = OutputProfile.TURN,
     ) -> PlaybackStreamHandle:
@@ -982,7 +983,7 @@ class OutputController:
             self._priming_timer.cancel()
             self._state = "idle"
 
-    def flush(self, handle: Optional[PlaybackStreamHandle] = None) -> Optional[int]:
+    def flush(self, handle: PlaybackStreamHandle | None = None) -> int | None:
         if handle is None:
             target = self._active
             if target is None:
@@ -1019,7 +1020,7 @@ class OutputController:
         )
         return played
 
-    def get_played_ms(self, stream_id: str) -> Optional[int]:
+    def get_played_ms(self, stream_id: str) -> int | None:
         token = self._latest_tokens.get(stream_id)
         if token is None:
             return None
@@ -1160,7 +1161,7 @@ class OutputController:
 
     # ------------------------------------------------------------------ cues
     @staticmethod
-    def _cue_path(cue_name: str) -> Optional[Path]:
+    def _cue_path(cue_name: str) -> Path | None:
         if cue_name != "start_recording":
             return None
         base = Path(Config.AUDIO_CUE_START_RECORDING)
@@ -1267,7 +1268,7 @@ class OutputController:
         self.end_stream(handle)
 
 
-def create_output_port(guild: discord.Guild, backend: Optional[str] = None) -> OutputPort:
+def create_output_port(guild: discord.Guild, backend: str | None = None) -> OutputPort:
     """Build the configured output backend (`AUDIO_OUTPUT_BACKEND`)."""
     name = (backend or Config.AUDIO_OUTPUT_BACKEND or "ffmpeg").strip().lower()
     if name == "pcm":

@@ -9,7 +9,6 @@ bot to support concurrent voice sessions across multiple guilds.
 
 import asyncio
 from collections import defaultdict
-from typing import Dict, Optional, Set
 
 import discord
 from discord.ext import commands
@@ -41,7 +40,7 @@ class VoiceCog(commands.Cog):
     def __init__(
         self,
         bot: commands.Bot,
-        ai_service_factories: Dict[str, tuple],
+        ai_service_factories: dict[str, tuple],
         voice_preflight_error: str | None = None,
     ):
         """
@@ -55,11 +54,11 @@ class VoiceCog(commands.Cog):
         self.bot = bot
         self.ai_service_factories = ai_service_factories
         self.voice_preflight_error = voice_preflight_error
-        self._sessions: Dict[int, GuildSession] = {}
-        self._session_locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self._empty_channel_timers: Dict[int, asyncio.Task] = {}
-        self._disconnect_timers: Dict[int, asyncio.Task] = {}
-        self._cleanup_tasks: Set[asyncio.Task] = set()
+        self._sessions: dict[int, GuildSession] = {}
+        self._session_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._empty_channel_timers: dict[int, asyncio.Task] = {}
+        self._disconnect_timers: dict[int, asyncio.Task] = {}
+        self._cleanup_tasks: set[asyncio.Task] = set()
         logger.info("VoiceCog initialized.")
 
     def _get_or_create_session(self, guild: discord.Guild) -> GuildSession:
@@ -73,7 +72,7 @@ class VoiceCog(commands.Cog):
             The GuildSession instance for the specified guild.
         """
         if guild.id not in self._sessions:
-            logger.info(f"Creating new session for guild {guild.id} ({guild.name})")
+            logger.info("Creating new session for guild %s (%s)", guild.id, guild.name)
             session = GuildSession(
                 guild=guild,
                 bot=self.bot,
@@ -89,7 +88,7 @@ class VoiceCog(commands.Cog):
         """
         Clean up all active sessions when the cog is unloaded.
         """
-        logger.info(f"Unloading VoiceCog, cleaning up {len(self._sessions)} sessions.")
+        logger.info("Unloading VoiceCog, cleaning up %s sessions.", len(self._sessions))
         for guild_id in set(self._empty_channel_timers) | set(self._disconnect_timers):
             self._cancel_timers(guild_id)
         sessions = list(self._sessions.values())
@@ -121,7 +120,7 @@ class VoiceCog(commands.Cog):
         try:
             await session.cleanup()
         except Exception as exc:
-            logger.exception(f"Error cleaning up session for guild {guild_id}")
+            logger.exception("Error cleaning up session for guild %s", guild_id)
             return exc
         return None
 
@@ -141,7 +140,7 @@ class VoiceCog(commands.Cog):
         (e.g. a timer or a command) never interrupts the cleanup itself; it
         still waits for the teardown before propagating the cancellation.
         """
-        logger.info(f"Ending session for guild {guild_id}: {reason}")
+        logger.info("Ending session for guild %s: %s", guild_id, reason)
         self._detach_session(guild_id, session)
         task = self._start_cleanup(guild_id, session)
         try:
@@ -186,7 +185,7 @@ class VoiceCog(commands.Cog):
         self, guild_id: int, session: GuildSession, error: Exception
     ) -> None:
         logger.critical(
-            f"Caught unrecoverable state error in guild {guild_id}: {error}",
+            "Caught unrecoverable state error in guild %s: %s", guild_id, error,
             exc_info=True,
         )
         async with self._session_locks[guild_id]:
@@ -224,7 +223,7 @@ class VoiceCog(commands.Cog):
                     success = await session.initialize_session(ctx)
                 except StateTransitionError as e:
                     logger.critical(
-                        f"Caught unrecoverable state error in guild {ctx.guild.id} during connect: {e}",
+                        "Caught unrecoverable state error in guild %s during connect: %s", ctx.guild.id, e,
                         exc_info=True,
                     )
                     await self._safe_send(
@@ -233,7 +232,7 @@ class VoiceCog(commands.Cog):
                     )
                 except Exception:
                     logger.exception(
-                        f"Unexpected error during connect in guild {ctx.guild.id}"
+                        "Unexpected error during connect in guild %s", ctx.guild.id
                     )
                     await self._safe_send(
                         ctx, "Failed to start the session due to an unexpected error."
@@ -242,7 +241,7 @@ class VoiceCog(commands.Cog):
                 # Any failure, a send error or cancellation rolls the session back.
                 if not success or session.is_closed is True:
                     logger.warning(
-                        f"Connection process failed for guild {ctx.guild.id}. Cleaning up session."
+                        "Connection process failed for guild %s. Cleaning up session.", ctx.guild.id
                     )
                     await self._end_session(ctx.guild.id, session, "connect failed")
 
@@ -303,8 +302,7 @@ class VoiceCog(commands.Cog):
         if guild.id in self._disconnect_timers:
             return
         logger.info(
-            f"Bot left voice in guild {guild.id}; ending the session in "
-            f"{Config.EMPTY_CHANNEL_TIMEOUT_SECONDS:g}s unless it reconnects."
+            "Bot left voice in guild %s; ending the session in %gs unless it reconnects.", guild.id, Config.EMPTY_CHANNEL_TIMEOUT_SECONDS
         )
         self._disconnect_timers[guild.id] = asyncio.create_task(
             self._end_if_still_disconnected(guild, session)
@@ -351,7 +349,7 @@ class VoiceCog(commands.Cog):
     # --- Control-plane loss ---
 
     async def _control_plane_lost(
-        self, guild_id: Optional[int], reason: str, *, channel_id: int | None = None
+        self, guild_id: int | None, reason: str, *, channel_id: int | None = None
     ) -> None:
         if guild_id is None:
             return
@@ -407,8 +405,7 @@ class VoiceCog(commands.Cog):
         if guild.id in self._sessions and self._bot_is_alone(guild):
             if guild.id not in self._empty_channel_timers:
                 logger.info(
-                    f"Voice channel empty in guild {guild.id}; leaving in "
-                    f"{Config.EMPTY_CHANNEL_TIMEOUT_SECONDS:g}s unless someone joins."
+                    "Voice channel empty in guild %s; leaving in %gs unless someone joins.", guild.id, Config.EMPTY_CHANNEL_TIMEOUT_SECONDS
                 )
                 self._empty_channel_timers[guild.id] = asyncio.create_task(
                     self._leave_if_still_alone(guild)
@@ -435,7 +432,7 @@ class VoiceCog(commands.Cog):
                 # Detach this timer first: a member joining from now on can no
                 # longer cancel the cleanup below.
                 del self._empty_channel_timers[guild.id]
-                logger.info(f"Leaving empty voice channel in guild {guild.id}.")
+                logger.info("Leaving empty voice channel in guild %s.", guild.id)
                 await session.send_notice(
                     "Left the voice channel because it was empty. "
                     f"Use `{Config.COMMAND_PREFIX}connect` to start a new session."
@@ -447,7 +444,7 @@ class VoiceCog(commands.Cog):
 
     # --- Raw reaction / message events ---
 
-    async def _dispatch_to_session(self, guild_id: Optional[int], action) -> None:
+    async def _dispatch_to_session(self, guild_id: int | None, action) -> None:
         if guild_id is None:
             return
         session = self._sessions.get(guild_id)
@@ -491,7 +488,7 @@ class VoiceCog(commands.Cog):
         )
 
     async def _handle_deleted_messages(
-        self, guild_id: Optional[int], channel_id: int, message_ids: Set[int]
+        self, guild_id: int | None, channel_id: int, message_ids: set[int]
     ) -> None:
         if guild_id is None:
             return
@@ -514,7 +511,7 @@ class VoiceCog(commands.Cog):
                     f"Use `{Config.COMMAND_PREFIX}connect` to start a new one."
                 )
             except discord.DiscordException as e:
-                logger.warning(f"Failed to send session-ended notice: {e}")
+                logger.warning("Failed to send session-ended notice: %s", e)
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
@@ -579,7 +576,7 @@ class VoiceCog(commands.Cog):
             await ctx.send("This command can only be used in a server.")
         else:
             logger.error(
-                f"Unhandled error in command {getattr(ctx.command, 'qualified_name', '?')}",
+                "Unhandled error in command %s", getattr(ctx.command, 'qualified_name', '?'),
                 exc_info=error,
             )
 
@@ -626,7 +623,7 @@ class VoiceCog(commands.Cog):
             await session.set_provider(ctx, provider_name)
         except StateTransitionError as e:
             logger.critical(
-                f"Caught unrecoverable state error in guild {ctx.guild.id} during set provider: {e}",
+                "Caught unrecoverable state error in guild %s during set provider: %s", ctx.guild.id, e,
                 exc_info=True,
             )
             await ctx.send(

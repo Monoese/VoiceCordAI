@@ -14,6 +14,8 @@ import pytest
 from google.genai import types
 
 import src.ai_services.providers.gemini.config as gemini_config_mod
+import src.config.config as config_module
+from src.config.config import Config
 from src.ai_services.providers.gemini.config import (
     GEMINI_DEFAULT_LIVE_CONNECT_CONFIG,
     GEMINI_LIVE_API_VERSION,
@@ -144,8 +146,11 @@ class TestGeminiConfigContract:
     def test_default_model_v1beta_audio_only_manual_vad(self, monkeypatch):
         monkeypatch.delenv("GEMINI_REALTIME_MODEL_NAME", raising=False)
         monkeypatch.delenv("GEMINI_ENABLE_GOOGLE_SEARCH", raising=False)
+        env_defaults = runpy.run_path(config_module.__file__)["Config"]
+        assert env_defaults.GEMINI_REALTIME_MODEL_NAME == "gemini-live-1"
+        assert env_defaults.GEMINI_ENABLE_GOOGLE_SEARCH is True
+        monkeypatch.setattr(Config, "GEMINI_ENABLE_GOOGLE_SEARCH", True)
         defaults = runpy.run_path(gemini_config_mod.__file__)
-        assert defaults["GEMINI_REALTIME_MODEL_NAME"] == "gemini-live-1"
         assert GEMINI_LIVE_API_VERSION == "v1beta"
         assert defaults["GEMINI_DEFAULT_LIVE_CONNECT_CONFIG"] == {
             "response_modalities": ["AUDIO"],
@@ -155,6 +160,8 @@ class TestGeminiConfigContract:
             "tools": [{"google_search": {}}],
         }
         monkeypatch.setenv("GEMINI_ENABLE_GOOGLE_SEARCH", "0")
+        assert runpy.run_path(config_module.__file__)["Config"].GEMINI_ENABLE_GOOGLE_SEARCH is False
+        monkeypatch.setattr(Config, "GEMINI_ENABLE_GOOGLE_SEARCH", False)
         no_search = runpy.run_path(gemini_config_mod.__file__)
         assert "tools" not in no_search["GEMINI_DEFAULT_LIVE_CONNECT_CONFIG"]
         # Unvalidated inherited options removed
@@ -168,6 +175,10 @@ class TestGeminiConfigContract:
 
     def test_model_env_override_preserved(self, monkeypatch):
         monkeypatch.setenv("GEMINI_REALTIME_MODEL_NAME", "gemini-4-live-custom")
+        env_config = runpy.run_path(config_module.__file__)["Config"]
+        assert env_config.GEMINI_REALTIME_MODEL_NAME == "gemini-4-live-custom"
+        # The provider module takes its model from Config.
+        monkeypatch.setattr(Config, "GEMINI_REALTIME_MODEL_NAME", "gemini-4-live-custom")
         reloaded = runpy.run_path(gemini_config_mod.__file__)
         assert reloaded["GEMINI_REALTIME_MODEL_NAME"] == "gemini-4-live-custom"
         assert reloaded["GEMINI_SERVICE_CONFIG"]["model_name"] == "gemini-4-live-custom"

@@ -93,7 +93,7 @@ class BaseConnectionHandler(ABC):
         if self._shutdown_signal.is_set() or attempt is None or attempt.done():
             return False
         logger.warning(
-            f"{self.__class__.__name__}: Quarantining current socket; reconnecting."
+            "%s: Quarantining current socket; reconnecting.", self.__class__.__name__
         )
         self._reconnect_requested = True
         self._quarantine_reconnecting = True
@@ -101,6 +101,11 @@ class BaseConnectionHandler(ABC):
         self._connected_event.clear()
         attempt.cancel()
         return True
+
+    @property
+    def planned_rotation(self) -> bool:
+        """True while the provider is retiring the current socket on purpose."""
+        return self._planned_rotation
 
     def request_planned_rotation(self) -> None:
         """The provider is retiring this socket. Its receive loop will exit cleanly."""
@@ -167,10 +172,10 @@ class BaseConnectionHandler(ABC):
         """Establishes the connection and starts the event processing loop."""
         class_name = self.__class__.__name__
         if self._is_attempting_connection:
-            logger.info(f"{class_name}: Connection attempt already in progress.")
+            logger.info("%s: Connection attempt already in progress.", class_name)
             return
         if self._event_loop_task and not self._event_loop_task.done():
-            logger.info(f"{class_name}: Connection task is already active.")
+            logger.info("%s: Connection task is already active.", class_name)
             return
 
         self._is_attempting_connection = True
@@ -192,7 +197,7 @@ class BaseConnectionHandler(ABC):
                 self._is_attempting_connection = False
 
         self._event_loop_task = asyncio.create_task(_connect_task_wrapper())
-        logger.info(f"{class_name}: Connection task initiated.")
+        logger.info("%s: Connection task initiated.", class_name)
 
     async def _run_event_loop(self) -> None:
         """Manages the connection and event stream with exponential backoff retries."""
@@ -251,14 +256,14 @@ class BaseConnectionHandler(ABC):
                     logger.error("%s: Disconnect callback failed.", class_name)
 
             logger.info(
-                f"Waiting {self._retry_delay:.1f} seconds before next connection attempt."
+                "Waiting %.1f seconds before next connection attempt.", self._retry_delay
             )
             try:
                 await asyncio.wait_for(
                     self._shutdown_signal.wait(), timeout=self._retry_delay
                 )
                 logger.info(
-                    f"{class_name}: Shutdown signal received while waiting to retry. Exiting loop."
+                    "%s: Shutdown signal received while waiting to retry. Exiting loop.", class_name
                 )
                 break
             except TimeoutError:
@@ -266,12 +271,12 @@ class BaseConnectionHandler(ABC):
 
             self._retry_delay = min(self._retry_delay * 2, self._max_retry_delay)
 
-        logger.info(f"{class_name} event loop has terminated.")
+        logger.info("%s event loop has terminated.", class_name)
 
     async def disconnect(self) -> None:
         """Signals the connection to shut down cleanly and cancels active reads."""
         class_name = self.__class__.__name__
-        logger.info(f"Attempting to disconnect from {class_name}...")
+        logger.info("Attempting to disconnect from %s...", class_name)
         self._shutdown_signal.set()
         self._callbacks_suppressed = True
 
@@ -281,14 +286,14 @@ class BaseConnectionHandler(ABC):
             try:
                 await asyncio.wait_for(task, timeout=5.0)
             except asyncio.CancelledError:
-                logger.info(f"{class_name}: Event loop task was cancelled.")
+                logger.info("%s: Event loop task was cancelled.", class_name)
             except TimeoutError:
                 logger.warning(
-                    f"{class_name}: Timed out waiting for cancelled event loop task."
+                    "%s: Timed out waiting for cancelled event loop task.", class_name
                 )
             except Exception:
                 logger.exception(
-                    f"{class_name}: Error during event loop task shutdown."
+                    "%s: Error during event loop task shutdown.", class_name
                 )
 
         if self._first_connect_future and not self._first_connect_future.done():
@@ -300,7 +305,7 @@ class BaseConnectionHandler(ABC):
         self._quarantine_done_event.set()
         self._attempt_became_ready = False
         self._is_attempting_connection = False
-        logger.info(f"Disconnected from {class_name}.")
+        logger.info("Disconnected from %s.", class_name)
 
     def is_connected(self) -> bool:
         """Checks if the connection is currently validated and active."""

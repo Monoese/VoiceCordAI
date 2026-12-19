@@ -5,7 +5,7 @@ UI Manager module for handling GuildSession UI components.
 import asyncio
 import os
 from collections.abc import Callable
-from typing import Literal, Optional
+from typing import Literal
 
 import discord
 
@@ -25,13 +25,18 @@ def wake_word_name() -> str:
     return model_filename.split("_")[0].capitalize()
 
 
+def escape_user_text(name: str) -> str:
+    """Render a user-controlled name safely: single line, no markdown, no mentions."""
+    return discord.utils.escape_mentions(discord.utils.escape_markdown(name.replace("\n", " ")))
+
+
 class SessionUIManager:
     """Manages the UI components of a GuildSession, primarily the standby message."""
 
     disclosure_version: str = "turn.v1"
     message_epoch: int = 0
-    live_status: Optional[LiveWindowStatus] = None
-    turn_phase: Optional[str] = None
+    live_status: LiveWindowStatus | None = None
+    turn_phase: str | None = None
     # Which transport put the card in CONNECTION_ERROR; None means unknown.
     connection_issue: ConnectionIssue | None = None
 
@@ -39,26 +44,22 @@ class SessionUIManager:
         self.guild = guild
         self.guild_id = guild.id
         self.bot_state = bot_state
-        self.standby_message: Optional[discord.Message] = None
+        self.standby_message: discord.Message | None = None
         self.disclosure_version: str = "turn.v1"
         self.message_epoch: int = 0
-        self.live_status: Optional[LiveWindowStatus] = None
-        self.turn_phase: Optional[str] = None
+        self.live_status: LiveWindowStatus | None = None
+        self.turn_phase: str | None = None
         self.connection_issue: ConnectionIssue | None = None
         self._dirty = asyncio.Event()
         self.on_control_lost: Callable[[], None] | None = None
         self.channel_id: int | None = None
         self.parent_channel_id: int | None = None
-        self._updater_task: Optional[asyncio.Task[None]] = None
+        self._updater_task: asyncio.Task[None] | None = None
         self.bot_state.subscribe_to_state_changes(self._on_state_change)
 
     async def _on_state_change(self, event: StateEvent) -> None:
         """Callback for when bot state changes, which schedules a UI update."""
         self.schedule_update()
-
-    @staticmethod
-    def _escape(name: str) -> str:
-        return discord.utils.escape_mentions(discord.utils.escape_markdown(name.replace("\n", " ")))
 
     def _get_consented_user_list(self, budget: int) -> str:
         users = sorted(self.bot_state.get_consented_user_ids())
@@ -67,7 +68,7 @@ class SessionUIManager:
         names = []
         for index, user_id in enumerate(users):
             member = self.guild.get_member(user_id)
-            name = self._escape(member.display_name) if member else f"Unknown User (ID: {user_id})"
+            name = escape_user_text(member.display_name) if member else f"Unknown User (ID: {user_id})"
             remaining = len(users) - index - 1
             suffix = f", +{remaining} more" if remaining else ""
             if len(", ".join([*names, name]) + suffix) > budget:
@@ -77,7 +78,7 @@ class SessionUIManager:
         return ", ".join(names)
 
     @staticmethod
-    def _close_phrase(reason: Optional[str], opened: bool) -> str:
+    def _close_phrase(reason: str | None, opened: bool) -> str:
         if reason == "idle":
             return f"ended after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s of silence"
         if reason == "user_hangup":
@@ -188,7 +189,7 @@ class SessionUIManager:
                 if ls.stale_ptt_user_id is not None:
                     member = self.guild.get_member(ls.stale_ptt_user_id)
                     if member is not None:
-                        who = f"{self._escape(member.display_name)}'s"
+                        who = f"{escape_user_text(member.display_name)}'s"
                 stale_ptt_line = (
                     f"- **Tip**: {who} last call {phrase}; "
                     f"remove and re-add {Config.REACTION_TRIGGER_PTT} to start a new one.\n"
@@ -317,7 +318,7 @@ class SessionUIManager:
         """Start the background UI updater task if it is not already running."""
         if self._updater_task is None or self._updater_task.done():
             self._updater_task = asyncio.create_task(self._updater_loop())
-            logger.info(f"UI updater task started for guild {self.guild_id}.")
+            logger.info("UI updater task started for guild %s.", self.guild_id)
 
     async def stop(self) -> None:
         """Stop the background UI updater task gracefully."""
@@ -329,7 +330,7 @@ class SessionUIManager:
                 pass  # This is expected.
             finally:
                 self._updater_task = None
-                logger.info(f"UI updater task stopped for guild {self.guild_id}.")
+                logger.info("UI updater task stopped for guild %s.", self.guild_id)
 
     async def create(self, channel: discord.TextChannel) -> bool:
         """Creates and sends the initial standby message."""
@@ -342,7 +343,7 @@ class SessionUIManager:
             return True
         except discord.DiscordException as e:
             logger.error(
-                f"Failed to create standby message for guild {self.guild_id}: {e}",
+                "Failed to create standby message for guild %s: %s", self.guild_id, e,
                 exc_info=True,
             )
             return False
@@ -357,7 +358,7 @@ class SessionUIManager:
                 pass  # Message was already deleted
             except discord.DiscordException as e:
                 logger.warning(
-                    f"Failed to delete standby message during cleanup for guild {self.guild_id}: {e}",
+                    "Failed to delete standby message during cleanup for guild %s: %s", self.guild_id, e,
                     exc_info=True,
                 )
             finally:
@@ -370,13 +371,13 @@ class SessionUIManager:
         try:
             await self.standby_message.channel.send(text)
         except discord.DiscordException as e:
-            logger.warning(f"Failed to send notice in guild {self.guild_id}: {e}")
+            logger.warning("Failed to send notice in guild %s: %s", self.guild_id, e)
 
-    def get_message_id(self) -> Optional[int]:
+    def get_message_id(self) -> int | None:
         """Returns the ID of the standby message, if it exists."""
         return self.standby_message.id if self.standby_message else None
 
-    def status_jump_url(self) -> Optional[str]:
+    def status_jump_url(self) -> str | None:
         """Returns the Discord jump_url for the standby message when available."""
         url = getattr(self.standby_message, "jump_url", None)
         return url if isinstance(url, str) and url else None
@@ -387,7 +388,7 @@ class SessionUIManager:
 
     def detach_for_disclosure(
         self, new_version: str
-    ) -> tuple[Optional[discord.Message], object]:
+    ) -> tuple[discord.Message | None, object]:
         """Synchronously detach the old status message under the session lock."""
         old_message = self.standby_message
         channel = getattr(old_message, "channel", None)
@@ -397,7 +398,7 @@ class SessionUIManager:
         return old_message, channel
 
     async def finish_disclosure_rebuild(
-        self, old_message: Optional[discord.Message], channel: object
+        self, old_message: discord.Message | None, channel: object
     ) -> bool:
         """Delete the detached message and post a fresh one with the new disclosure."""
         if old_message is not None:
@@ -407,7 +408,7 @@ class SessionUIManager:
                 pass
             except discord.DiscordException as e:
                 logger.warning(
-                    f"Failed to delete superseded standby message in guild {self.guild_id}: {e}"
+                    "Failed to delete superseded standby message in guild %s: %s", self.guild_id, e
                 )
         if channel is None:
             return True
@@ -418,7 +419,7 @@ class SessionUIManager:
         old_message, channel = self.detach_for_disclosure(new_version)
         return await self.finish_disclosure_rebuild(old_message, channel)
 
-    async def fetch_status_message(self) -> Optional[discord.Message]:
+    async def fetch_status_message(self) -> discord.Message | None:
         """Re-fetches the live standby message from Discord for gateway reconciliation."""
         message = self.standby_message
         epoch = self.message_epoch
@@ -443,5 +444,5 @@ class SessionUIManager:
                 await message.add_reaction(emoji)
             except discord.DiscordException as e:
                 logger.warning(
-                    f"Failed to restore reaction {emoji} in guild {self.guild_id}: {e}"
+                    "Failed to restore reaction %s in guild %s: %s", emoji, self.guild_id, e
                 )

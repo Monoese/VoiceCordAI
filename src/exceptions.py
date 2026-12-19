@@ -5,7 +5,6 @@ This module defines a structured exception hierarchy to replace generic exceptio
 throughout the codebase, making error handling more precise and maintainable.
 """
 
-from typing import Optional
 
 
 class VoiceCordAIError(Exception):
@@ -14,8 +13,8 @@ class VoiceCordAIError(Exception):
     def __init__(
         self,
         message: str,
-        error_code: Optional[str] = None,
-        original_error: Optional[Exception] = None,
+        error_code: str | None = None,
+        original_error: Exception | None = None,
     ):
         super().__init__(message)
         self.message = message
