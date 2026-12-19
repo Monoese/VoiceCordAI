@@ -21,6 +21,7 @@ from src.config import config as config_module
 from src.config.config import (
     Config,
     bytes_for_ms,
+    parse_bool_env,
     parse_positive_float_env,
     samples_for_ms,
 )
@@ -467,6 +468,41 @@ def test_sub_debug_third_party_records_are_filtered(log_file, monkeypatch, capsy
     assert "trace-secret" not in file_text
     assert "app-trace" in err
     assert "app-trace" in file_text
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("1", True),
+        (" TrUe ", True),
+        ("YES", True),
+        ("on", True),
+        ("0", False),
+        ("false", False),
+        (" No ", False),
+        ("OFF", False),
+    ],
+)
+def test_parse_bool_env_spellings(monkeypatch, value, expected):
+    monkeypatch.setenv("VOICECORD_TEST_BOOL", value)
+    assert parse_bool_env("VOICECORD_TEST_BOOL", not expected) is expected
+
+
+@pytest.mark.parametrize("default", [True, False])
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_parse_bool_env_default(monkeypatch, default, value):
+    if value is None:
+        monkeypatch.delenv("VOICECORD_TEST_BOOL", raising=False)
+    else:
+        monkeypatch.setenv("VOICECORD_TEST_BOOL", value)
+    assert parse_bool_env("VOICECORD_TEST_BOOL", default) is default
+
+
+@pytest.mark.parametrize("value", ["ture", "2"])
+def test_parse_bool_env_rejects_invalid_values(monkeypatch, value):
+    monkeypatch.setenv("VOICECORD_TEST_BOOL", value)
+    with pytest.raises(ConfigurationError, match="VOICECORD_TEST_BOOL must be a boolean"):
+        parse_bool_env("VOICECORD_TEST_BOOL", False)
 
 
 @pytest.mark.parametrize(
