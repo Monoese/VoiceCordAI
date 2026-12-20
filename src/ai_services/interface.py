@@ -290,6 +290,7 @@ class LocalTaskRunner(Protocol):
         *,
         on_update: Callable[[TaskUpdate], None],
         can_send: PublishCheck,
+        can_prompt: PublishCheck,
     ) -> LocalTaskHandle: ...
     async def aclose(self) -> None: ...
 
