@@ -25,7 +25,7 @@ def spec(
     if factory is not None:
         overrides["factory"] = factory
     if settings is not None:
-        overrides["build_config"] = lambda: settings
+        overrides["build_config"] = lambda preferences=None: settings
     return dataclasses.replace(base, **overrides)
 
 

@@ -15,7 +15,7 @@ from tests.support.providers import gemini_live_settings, openai_live_settings
 def openai_session(preroll_ms, **kwargs):
     return OpenAILiveWindowSession(
         config=openai_live_settings(preroll_max_ms=preroll_ms),
-        delegated=False,
+        routing_mode="disabled",
         **kwargs,
     )
 

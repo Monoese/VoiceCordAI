@@ -1,7 +1,6 @@
 """Typed, frozen provider settings built from Config at call time.
 
-The golden fingerprints were captured from the dict-based
-`compute_config_fingerprint` at 6155d28, before the settings refactor. They
+The golden fingerprints include the OpenAI delegation mode. They
 pin the fork/resumption continuity identity: if one changes, stored sessions
 can no longer be continued after an upgrade.
 """
@@ -36,6 +35,7 @@ from src.ai_services.providers.openai_live.config import (
     compute_config_fingerprint as openai_fingerprint,
 )
 from src.ai_services.events import ContinuityPlan
+from src.ai_services.local_tools import POST_CARD
 from src.config.config import Config
 from src.exceptions import AIAuthenticationError, AIModelError, ConfigurationError
 
@@ -65,18 +65,26 @@ GEMINI_LIVE_BASE = GeminiLiveSettings(
 @pytest.mark.parametrize(
     "overrides, golden",
     [
-        ({}, "0b6b46ccf6ca3483d0439efe8dc75a8a6aeca9aead492935ff8c019e181328c6"),
+        ({}, "7aa02bacff64fce376bbaf362ebc99997f5ccbfe6160201f9f18465aba8e13e0"),
         (
             {
                 "enable_web_search": False,
                 "speech_eagerness": "",
                 "safety_key_version": 2,
             },
-            "ef007c4e997c3780624890f2bb56be434006571c32c48bb80c72e014a2add501",
+            "5b1ae0b8cf0660f7bece557111f4a4f64ecf29ab4db71833a9003e2677e678b7",
         ),
         (
             {"tools": (LOOKUP_TOOL,), "acknowledgement_delay_ms": 250},
-            "724398ca76e5b21ff54b85ce6063a2560a157cbde651bc027f6a411b2ddedd47",
+            "5de8e5a6c529227914b5be38139f1ebd16348716285b662a87eae276eb7750dc",
+        ),
+        (
+            {"delegation_mode": "local"},
+            "727bd00e1fba1e16e533390baf957b7c3149aa2816d66ff1cabe5e07468ec0c0",
+        ),
+        (
+            {"tools": (POST_CARD,)},
+            "21838fa48f1f3bd773abdd1ddbff71a34668a4a69177b8817c19ea2be81c9c97",
         ),
     ],
 )

@@ -7,6 +7,7 @@ from typing import get_args
 
 import openai
 import pytest
+from src.ai_services.providers.openai_live.response_steps import ResponseSteps
 import pytest_asyncio
 from openai.resources.live.forks import AsyncForks, AsyncForksConnection
 from openai.resources.live.live import AsyncLive, AsyncLiveConnection
@@ -18,7 +19,9 @@ from src.ai_services.events import (
     ContinuityPlan,
     DelegationFinishedEvent,
     DelegationStartedEvent,
-    ToolCallRequestedEvent,
+    ToolBatchRequestedEvent,
+    ToolCall,
+    ToolOutput,
     TranscriptDeltaEvent,
     UsageUpdatedEvent,
     WindowClosedEvent,
@@ -60,6 +63,7 @@ DELEGATION = {
     "responses": {
         "model": "gpt-6-luna",
         "tools": [{"type": "web_search"}],
+        "parallel_tool_calls": True,
         "reasoning": {"effort": "low"},
     },
     "acknowledgement_delay_ms": 123,
@@ -106,6 +110,116 @@ async def test_omitted_store_preserves_requested_off(window):
     assert window.types[-1] == "session.input_audio.append"
     result = await session.close("idle")
     assert result.finalized and not result.stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan", [FRESH_PLAN, FORK_PLAN])
+async def test_local_wire_and_privacy(window, plan, caplog):
+    window.config = replace(
+        window.config,
+        delegation_mode="local",
+        backend_model="",
+        log_provider_content=True,
+    )
+    session = await window.open(plan)
+    params = window.server.frames[0]["session"]
+    if plan.mode == "fork":
+        assert set(params) == {"audio", "store"}
+    else:
+        assert params["delegation"] == {
+            "type": "client",
+            "acknowledgement_delay_ms": 123,
+        }
+    await window.server.send({"type": "session.thinking.appended"})
+    await window.server.send(
+        {
+            "type": "session.delegation.created",
+            "offset_ms": 200,
+            "delegation": {"id": "client1", "target": "client"},
+        }
+    )
+    assert (await window.wait_for(DelegationStartedEvent)).background
+    assert await session.append_thinking(
+        "查找中", delegation_id="client1", can_publish=lambda: True
+    )
+    assert await session.append_commentary(
+        "好了。" + "你" * 500, delegation_id="client1", can_publish=lambda: True
+    )
+    session.finish_client_delegation("client1")
+    assert not await session.append_commentary(
+        "no", delegation_id="client1", can_publish=lambda: True
+    )
+    await window.server.wait_frames(3)
+    assert window.server.frames[-1]["content"] == "好了。"
+    assert not window.of_type(WindowHealthEvent)
+    await window.server.send(
+        {"type": "error", "error": {"code": "bad", "message": "SECRETMARKER"}}
+    )
+    await window.server.send({"type": "SECRETMARKER"})
+    await window.wait_for(WindowHealthEvent, 2)
+    assert "SECRETMARKER" not in repr(window.events) + caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [False, True])
+async def test_parallel_steps(window, stop):
+    session = await window.open()
+    server = window.server
+    await server.send(
+        {
+            "type": "session.delegation.created",
+            "delegation": {"id": "d", "response_id": "r", "target": "responses"},
+        }
+    )
+
+    async def send(**event):
+        await server.send(
+            {"type": "response.event", "delegation_id": "d", "event": event}
+        )
+
+    items = [
+        dict(type="function_call", name="lookup", arguments="{}", call_id=str(i))
+        for i in range(3)
+    ]
+    for i in [1, 0, 1]:
+        await send(type="response.output_item.done", output_index=i, item=items[i])
+    await send(type="response.completed", response={"id": "r", "output": items})
+    batch = await window.wait_for(ToolBatchRequestedEvent)
+    assert [c.call_id for c in batch.calls] == ["0", "1", "2"]
+    assert not window.of_type(DelegationFinishedEvent)
+    outputs = tuple(ToolOutput(c.call_id, "ok") for c in batch.calls)
+    checks = iter([True, True, True, False])
+    assert not await session.submit_tool_outputs(
+        batch.batch_id, outputs[::-1], can_publish=lambda: True
+    )
+    assert (
+        await session.submit_tool_outputs(
+            batch.batch_id, outputs, can_publish=lambda: not stop or next(checks)
+        )
+        is not stop
+    )
+    assert not await session.submit_tool_outputs(
+        batch.batch_id, outputs, can_publish=lambda: True
+    )
+    await server.wait_frames(3 if stop else 5)
+    assert window.types[1:] == (
+        ["response.item.create"] * 2
+        if stop
+        else ["response.item.create"] * 3 + ["response.create"]
+    )
+    if stop:
+        return
+    await send(type="response.created", response={"id": "next"})
+    await send(type="response.completed", response={"id": "r", "output": items})
+    await send(type="response.completed", response={"id": "next", "output": []})
+    assert (await window.wait_for(DelegationFinishedEvent)).response_id == "next"
+    assert len(window.of_type(ToolBatchRequestedEvent)) == 1
+    assert await session.append_commentary(
+        "查" * 500, delegation_id="d", can_publish=lambda: True
+    )
+    await server.wait_frames(6)
+    assert server.frames[-1]["delegation_id"] is None
+    assert len(server.frames[-1]["content"].encode()) == 480
 
 
 def test_sdk_drift_guard():
@@ -476,11 +590,30 @@ async def test_delegation_tool_and_instructions(window):
                     },
                 }
             )
-            tool = await window.wait_for(ToolCallRequestedEvent)
-            assert tool == ToolCallRequestedEvent(
-                45, 1, "d1", "r1", "tool", "lookup", '{"city":"Tokyo"}'
+            await server.send(
+                {
+                    "type": "response.event",
+                    "delegation_id": delegation,
+                    "event": {
+                        "type": "response.completed",
+                        "response": {"id": response},
+                    },
+                }
             )
-            await session.submit_tool_output(tool.call_id, "sunny")
+            batch = await window.wait_for(ToolBatchRequestedEvent)
+            assert batch == ToolBatchRequestedEvent(
+                45,
+                1,
+                batch.batch_id,
+                "d1",
+                "r1",
+                (ToolCall("tool", "lookup", '{"city":"Tokyo"}'),),
+            )
+            assert not window.of_type(DelegationFinishedEvent)
+            assert await session.submit_tool_outputs(
+                batch.batch_id, (ToolOutput("tool", "sunny"),), can_publish=lambda: True
+            )
+            response = "continued"
         await server.send(
             {
                 "type": "response.event",
@@ -504,7 +637,7 @@ async def test_delegation_tool_and_instructions(window):
             45, 1, delegation, response, status, "done"
         )
         assert window.of_type(DelegationStartedEvent)[-1] == DelegationStartedEvent(
-            45, 1, delegation, response, "responses", 40
+            45, 1, delegation, f"r{i}", "responses", 40
         )
     await session.inject_context("new context")
     await server.wait_frames(4)
@@ -527,11 +660,15 @@ async def test_delegation_tool_and_instructions(window):
 
 
 @pytest.mark.asyncio
-async def test_client_delegation_gets_immediate_explanation(window):
-    window.config = replace(window.config, enable_web_search=False, backend_model="")
+@pytest.mark.parametrize("disabled", [True, False])
+async def test_mismatched_client_target_never_binds_id(window, disabled):
+    if disabled:
+        window.config = replace(
+            window.config, enable_web_search=False, backend_model=""
+        )
     await window.open()
     server = window.server
-    assert server.frames[0]["session"]["delegation"] is None
+    assert (server.frames[0]["session"]["delegation"] is None) == disabled
     await server.send(
         {
             "type": "session.delegation.created",
@@ -539,15 +676,14 @@ async def test_client_delegation_gets_immediate_explanation(window):
             "delegation": {"id": "d", "target": "client", "type": "delegation"},
         }
     )
-    await server.wait_frames(2)
-    assert server.frames[1] == {
-        "type": "session.commentary.append",
-        "delegation_id": "d",
-        "content": "Web search and external tools are unavailable in this mode.",
-    }
-    assert (
-        await window.wait_for(DelegationFinishedEvent)
-    ).status == "unsupported_client_target"
+    await window.wait_for(WindowHealthEvent)
+    assert not window.of_type(DelegationStartedEvent)
+    if disabled:
+        assert len(server.frames) == 1
+    else:
+        await server.wait_frames(2)
+        assert server.frames[1]["type"] == "session.commentary.append"
+        assert server.frames[1]["delegation_id"] is None
 
 
 @pytest.mark.asyncio
@@ -665,3 +801,35 @@ async def test_settings_and_validation(window):
         12, 3, b"k"
     )
     await provider.aclose()
+
+
+@pytest.mark.parametrize("call_id,index", [("b", 0), ("a", 1)])
+def test_conflicting_explicit_positions_retire_entire_step(call_id, index):
+    events = []
+    steps = ResponseSteps((1, 1), events.append)
+    assert steps.start("d", "r")
+
+    def receive(key, position):
+        return steps.receive(
+            "d",
+            {
+                "type": "response.output_item.done",
+                "output_index": position,
+                "item": {
+                    "type": "function_call",
+                    "call_id": key,
+                    "name": "post_card",
+                    "arguments": "{}",
+                },
+            },
+            None,
+        )
+
+    assert receive("a", None)
+    assert receive("a", 0)
+    assert not receive(call_id, index)
+    steps.receive(
+        "d", {"type": "response.completed", "response": {"id": "r", "output": []}}, None
+    )
+    assert len(events) == 1 and isinstance(events[0], DelegationFinishedEvent)
+    assert events[0].status == "failed"

@@ -184,7 +184,7 @@ def test_startup_warnings_never_contain_key_values(monkeypatch):
 def test_create_builds_config_per_call():
     built = []
 
-    def build():
+    def build(preferences):
         built.append({"n": len(built)})
         return built[-1]
 

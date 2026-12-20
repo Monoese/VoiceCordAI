@@ -1,0 +1,190 @@
+"""One socket's Responses steps. Only the reader and serialized submitter mutate this."""
+
+import secrets
+from dataclasses import dataclass, field
+from typing import Any
+
+from src.ai_services.events import (
+    ControlEventSink,
+    DelegationFinishedEvent,
+    ToolBatchRequestedEvent,
+    ToolCall,
+    ToolOutput,
+)
+
+
+@dataclass(slots=True)
+class _Step:
+    response_id: str | None
+    calls: dict[str, tuple[int, ToolCall]] = field(default_factory=dict)
+    positions: dict[int, str] = field(default_factory=dict)
+    batch_id: str | None = None
+    claimed: bool = False
+
+
+class ResponseSteps:
+    def __init__(self, epochs: tuple[int, int], emit: ControlEventSink):
+        self.epochs = epochs
+        self.emit = emit
+        self.active: dict[str, _Step] = {}
+        self.seen: set[str] = set()
+        self.responses: set[str] = set()
+        self.calls: set[str] = set()
+        self.steps = 0
+
+    def start(self, key: str, response: str | None) -> bool:
+        if (
+            key in self.seen
+            or len(self.active) >= 16
+            or self.steps >= 512
+            or (response is not None and self._bound(response))
+        ):
+            return False
+        self.seen.add(key)
+        self.active[key] = _Step(response)
+        self.steps += 1
+        return True
+
+    def _bound(self, response: str) -> bool:
+        return response in self.responses or any(
+            s.response_id == response for s in self.active.values()
+        )
+
+    def _retire(self, key: str) -> None:
+        step = self.active.pop(key)
+        self.calls.update(step.calls)
+        if step.response_id:
+            self.responses.add(step.response_id)
+
+    def _finish(self, key: str, status: str, summary: str | None = None) -> None:
+        response = self.active[key].response_id
+        self._retire(key)
+        self.emit(DelegationFinishedEvent(*self.epochs, key, response, status, summary))
+
+    def _add(self, step: _Step, item: Any, index: Any) -> bool:
+        if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+            return False
+        if item["type"] != "function_call":
+            return True
+        if not all(
+            isinstance(item.get(k), str) and item[k].strip()
+            for k in ("call_id", "name", "arguments")
+        ):
+            return False
+        call = ToolCall(item["call_id"], item["name"], item["arguments"])
+        # Receipt order is only a fallback; explicit positions (including
+        # completed snapshots) must be one-to-one and stable across replays.
+        if index is not None:
+            if type(index) is not int or index < 0:
+                return False
+            if step.positions.setdefault(index, call.call_id) != call.call_id:
+                return False
+        if call.call_id in step.calls:
+            previous, known = step.calls[call.call_id]
+            if index is not None:
+                if previous != index and step.positions.get(previous) == call.call_id:
+                    return False
+                step.calls[call.call_id] = index, call
+            return known == call
+        if (
+            call.call_id in self.calls
+            or any(call.call_id in other.calls for other in self.active.values())
+            or len(step.calls) >= 32
+            or len(call.arguments_json) > 32768
+        ):
+            return False
+        if index is None:
+            index = len(step.calls)
+        step.calls[call.call_id] = (index, call)
+        return True
+
+    def receive(
+        self, key: str | None, payload: dict[str, Any], summary: str | None
+    ) -> bool:
+        kind = payload.get("type")
+        response = payload.get("response", {})
+        if not isinstance(kind, str) or not isinstance(response, dict):
+            return False
+        rid = response.get("id") or payload.get("response_id")
+        if rid is not None and (not isinstance(rid, str) or not rid.strip()):
+            return False
+        if rid in self.responses:
+            return True
+        if key is None and rid:
+            key = next(
+                (k for k, s in self.active.items() if s.response_id == rid), None
+            )
+        if not key or key not in self.active:
+            return bool(key and key in self.seen)
+        step = self.active[key]
+        if rid and step.response_id != rid:
+            if self._bound(rid) or (
+                step.response_id is not None
+                and (kind != "response.created" or step.calls or step.batch_id)
+            ):
+                self._finish(key, "failed")
+                return False
+            if step.response_id:
+                self.responses.add(step.response_id)
+            step.response_id = rid
+        if kind in {"response.failed", "response.incomplete", "error"}:
+            self._finish(key, kind.removeprefix("response."), summary)
+        elif step.batch_id:
+            return True
+        elif kind == "response.output_item.done":
+            if not self._add(step, payload.get("item"), payload.get("output_index")):
+                self._finish(key, "failed")
+                return False
+        elif kind == "response.completed":
+            output = response.get("output", [])
+            if not isinstance(output, list) or not all(
+                self._add(step, item, i) for i, item in enumerate(output)
+            ):
+                self._finish(key, "failed")
+                return False
+            if not step.calls:
+                self._finish(key, "completed", summary)
+            elif self.steps >= 512:
+                self._finish(key, "failed")
+            else:
+                step.batch_id = secrets.token_hex(16)
+                self.emit(
+                    ToolBatchRequestedEvent(
+                        *self.epochs,
+                        step.batch_id,
+                        key,
+                        step.response_id,
+                        self._ordered(step),
+                    )
+                )
+        return True
+
+    @staticmethod
+    def _ordered(step: _Step) -> tuple[ToolCall, ...]:
+        return tuple(
+            call for _, call in sorted(step.calls.values(), key=lambda pair: pair[0])
+        )
+
+    def claim(self, batch_id: str, outputs: tuple[ToolOutput, ...]) -> str | None:
+        for key, step in self.active.items():
+            if (
+                step.batch_id == batch_id
+                and not step.claimed
+                and [c.call_id for c in self._ordered(step)]
+                == [o.call_id for o in outputs]
+            ):
+                step.claimed = True
+                return key
+        return None
+
+    def continue_step(self, key: str, batch_id: str) -> bool:
+        if (
+            key not in self.active
+            or self.active[key].batch_id != batch_id
+            or self.steps >= 512
+        ):
+            return False
+        self._retire(key)
+        self.steps += 1
+        self.active[key] = _Step(None)
+        return True
