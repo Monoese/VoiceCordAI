@@ -14,6 +14,7 @@ from src.bot.session import live_controller, turn_controller
 from src.bot.state import BotStateEnum
 from src.audio import sinks, wakeword
 from src.bot.session.context import GLOBAL_DETECTORS
+from src.bot.session.live_window import LiveWindowState
 from tests.support.sessions import (
     drain_turns,
     fake_turn_provider,
@@ -558,7 +559,7 @@ async def test_disconnect_during_phase2_does_not_resurrect_turn_sink(monkeypatch
     mgr1 = fake_turn_provider()
     session = await make_turn_session(mgr1)
     await session.bot_state.set_active_ai_provider_name("openai-live")
-    session.live.runtime = MagicMock()
+    session.live.runtime = MagicMock(state=LiveWindowState.STANDBY)
     session.live.runtime.shutdown = AsyncMock()
     session.voice_connection.start_listening = MagicMock(return_value=True)
     session.voice_connection.stop_listening = MagicMock()

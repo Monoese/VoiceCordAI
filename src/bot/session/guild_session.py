@@ -135,10 +135,6 @@ class GuildSession:
     def is_closed(self) -> bool:
         return self.flags.closed
 
-    async def start_background_tasks(self) -> None:
-        self.ui_manager.start()
-        logger.info("Background tasks started for guild %s.", self.guild.id)
-
     @property
     def cleanup_task(self) -> asyncio.Task | None:
         """The single owned teardown task, once teardown has started."""
@@ -148,13 +144,18 @@ class GuildSession:
     def is_cleaned_up(self) -> bool:
         return self._cleanup_task is not None and self._cleanup_task.done()
 
-    def start_cleanup(self) -> asyncio.Task:
-        """Fence audio and promotions synchronously, then start or reuse teardown."""
-        if self._cleanup_task is None:
+    def fence_cleanup(self) -> None:
+        """Revoke immediately, even while initial resource acquisition is pending."""
+        if not self.flags.closed:
             self.flags.closed = True
             self.live.revoke_tasks_sync(cause="session_ended")
             self.consent_registry.revoke_all_sync()
             self.turns.release_detector_reservations()
+
+    def start_cleanup(self) -> asyncio.Task:
+        """Start or reuse the owned teardown after initialization exits."""
+        self.fence_cleanup()
+        if self._cleanup_task is None:
             self._cleanup_task = asyncio.create_task(self._run_cleanup())
         return self._cleanup_task
 
@@ -640,7 +641,7 @@ class GuildSession:
         if not await self.voice_connection.connect_to_channel(channel):
             await ctx.send("Failed to connect to the voice channel.")
             return False
-        if not await self.switcher.initialize_capture(ctx):
+        if self.flags.closed or not await self.switcher.initialize_capture(ctx):
             return False
         await self.bot_state.set_state(BotStateEnum.STANDBY)
         if not await self.ui_manager.create(ctx.channel):
@@ -650,11 +651,10 @@ class GuildSession:
                 "I need Send Messages, Add Reactions and Read Message History in this channel.",
             )
             return False
-
-        await self.start_background_tasks()
-        logger.info(
-            "Connect command successful for guild %s. Bot is in STANDBY.", self.guild.id
-        )
+        if self.flags.closed:
+            return False
+        self.ui_manager.start()
+        logger.info("Guild %s connected in STANDBY.", self.guild.id)
         return True
 
     async def set_provider(self, ctx: commands.Context, provider_name: str) -> None:

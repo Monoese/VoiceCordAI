@@ -38,6 +38,7 @@ intents = discord.Intents.default()
 intents.message_content = True
 bot: commands.Bot = commands.Bot(
     command_prefix=Config.COMMAND_PREFIX,
+    help_command=None,
     intents=intents,
     allowed_mentions=discord.AllowedMentions.none(),
 )

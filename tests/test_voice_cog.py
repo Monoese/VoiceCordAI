@@ -7,6 +7,7 @@ manages guild sessions, and provides proper error handling and cleanup.
 
 import asyncio
 import gc
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import discord
@@ -17,13 +18,21 @@ from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
 from src.exceptions import SessionError, StateTransitionError
 from tests.support.providers import spec, specs
+from tests.support.sessions import make_guild_and_channel, wait_until
+
+
+def session_mock():
+    mock = AsyncMock()
+    mock.fence_cleanup = MagicMock()
+    mock.start_cleanup = MagicMock()
+    return mock
 
 
 @pytest.mark.asyncio
 async def test_connect_refuses_fast_when_voice_preflight_failed():
     cog = VoiceCog(MagicMock(), {}, voice_preflight_error="libopus")
     ctx = AsyncMock()
-    await cog._handle_connect_command(ctx)
+    await cog.connect_command.callback(cog, ctx)
     reply = ctx.send.await_args.args[0]
     assert "libopus" in reply and "brew install opus" in reply
     assert not cog._sessions and not cog._session_locks
@@ -35,7 +44,7 @@ async def test_disconnect_grace_expiry_posts_notice(monkeypatch, notice_error):
     monkeypatch.setattr(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0.01)
     cog = VoiceCog(MagicMock(), {})
     guild = MagicMock(id=123)
-    session = AsyncMock()
+    session = session_mock()
     session.send_notice.side_effect = notice_error
     cog._sessions[guild.id] = session
     cog._start_disconnect_timer(guild, session)
@@ -44,8 +53,75 @@ async def test_disconnect_grace_expiry_posts_notice(monkeypatch, notice_error):
     notice = session.send_notice.await_args.args[0]
     assert "0.01 s" in notice and f"{Config.COMMAND_PREFIX}connect" in notice
     session.cleanup.assert_awaited_once()
-    assert [call[0] for call in session.mock_calls] == ["send_notice", "cleanup"]
+    assert [call[0] for call in session.mock_calls] == [
+        "send_notice",
+        "start_cleanup",
+        "cleanup",
+    ]
     assert guild.id not in cog._sessions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["join", "status"])
+@pytest.mark.parametrize("unload", [False, True])
+async def test_teardown_waits_for_initial_acquisition(stage, unload):
+    guild, voice, text, member, client = make_guild_and_channel()
+    guild.voice_client = None
+    client.disconnect = AsyncMock()
+    cog = VoiceCog(MagicMock(), {})
+    session = GuildSession(guild, cog.bot, {})
+    ctx = SimpleNamespace(guild=guild, author=member, channel=text, send=AsyncMock())
+    session.notices.check_permissions = AsyncMock(return_value=True)
+    session.ai_coordinator.ensure_connected = AsyncMock(return_value=True)
+    session.audio_playback_manager.start = MagicMock()
+    session.switcher.initialize_capture = AsyncMock(return_value=True)
+    session.ui_manager.get_message_content = MagicMock(return_value="status")
+    entered, release = asyncio.Event(), asyncio.Event()
+    card = MagicMock(add_reaction=AsyncMock(), delete=AsyncMock())
+
+    async def join(**kwargs):
+        guild.voice_client = client
+        if stage == "join":
+            entered.set()
+            await release.wait()
+        return client
+
+    async def send(content):
+        entered.set()
+        await release.wait()
+        return card
+
+    voice.connect = join
+    text.send = AsyncMock(side_effect=send)
+    with (
+        patch("src.bot.cogs.voice_cog.GuildSession", return_value=session),
+        patch("src.bot.session.voice_connection_manager.install_dave_receive_adapter"),
+        patch.object(
+            session.ui_manager, "start", wraps=session.ui_manager.start
+        ) as start,
+    ):
+        connect = asyncio.create_task(cog.connect_command.callback(cog, ctx))
+        await asyncio.wait_for(entered.wait(), 2)
+        end = asyncio.create_task(
+            cog.cog_unload() if unload else cog.disconnect_command.callback(cog, ctx)
+        )
+        try:
+            await wait_until(lambda: session.is_closed, limit_s=1)
+            assert not end.done() and session.cleanup_task is None
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(connect, end), 2)
+
+    assert guild.id not in cog._sessions and session.is_cleaned_up
+    client.disconnect.assert_awaited_once_with(force=True)
+    # The fake remains registered and reports connected if still owned.
+    assert not session.voice_connection.is_connected()
+    assert session.ui_manager.standby_message is None
+    start.assert_not_called()
+    if stage == "status":
+        card.delete.assert_awaited_once()
+    else:
+        text.send.assert_not_awaited()
 
 
 class TestVoiceCogInitialization:
@@ -100,8 +176,8 @@ class TestVoiceCogInitialization:
     async def test_cog_unload_with_active_sessions(self, voice_cog):
         """Test that cog unloading properly cleans up active sessions."""
         # Create mock sessions
-        mock_session1 = AsyncMock()
-        mock_session2 = AsyncMock()
+        mock_session1 = session_mock()
+        mock_session2 = session_mock()
         voice_cog._sessions[123] = mock_session1
         voice_cog._sessions[456] = mock_session2
 
@@ -116,7 +192,7 @@ class TestVoiceCogInitialization:
     async def test_cog_unload_handles_cleanup_exceptions(self, voice_cog):
         """Test that cog unloading handles exceptions during cleanup gracefully."""
         # Create mock session that raises exception during cleanup
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         mock_session.cleanup.side_effect = Exception("Cleanup failed")
         voice_cog._sessions[123] = mock_session
 
@@ -161,7 +237,7 @@ class TestVoiceCogSessionManagement:
         result = voice_cog._get_or_create_session(mock_guild)
 
         assert result == mock_session
-        assert voice_cog._sessions[789] == mock_session
+        assert voice_cog.session_for(SimpleNamespace(guild=mock_guild)) is mock_session
         mock_guild_session_class.assert_called_once_with(
             guild=mock_guild,
             bot=voice_cog.bot,
@@ -233,14 +309,14 @@ class TestVoiceCogCommands:
         self, mock_guild_session_class, voice_cog, mock_ctx
     ):
         """Test successful connect command."""
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         mock_session.initialize_session.return_value = True
         mock_guild_session_class.return_value = mock_session
 
         await voice_cog._handle_connect_command(mock_ctx)
 
         mock_session.initialize_session.assert_called_once_with(mock_ctx)
-        assert voice_cog._sessions[789] == mock_session
+        assert voice_cog.session_for(mock_ctx) is mock_session
 
     @pytest.mark.asyncio
     @patch("src.bot.cogs.voice_cog.GuildSession")
@@ -248,7 +324,7 @@ class TestVoiceCogCommands:
         self, mock_guild_session_class, voice_cog, mock_ctx
     ):
         """Test connect command when session initialization fails."""
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         mock_session.initialize_session.return_value = False
         mock_guild_session_class.return_value = mock_session
 
@@ -265,7 +341,7 @@ class TestVoiceCogCommands:
         self, mock_guild_session_class, voice_cog, mock_ctx
     ):
         """A failing cleanup after a failed connect must not leave the session behind."""
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         mock_session.initialize_session.return_value = False
         mock_session.cleanup.side_effect = Exception("cleanup failed")
         mock_guild_session_class.return_value = mock_session
@@ -281,7 +357,7 @@ class TestVoiceCogCommands:
         self, mock_guild_session_class, voice_cog, mock_ctx
     ):
         """Test connect command when StateTransitionError occurs."""
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         mock_session.initialize_session.side_effect = StateTransitionError("Test error")
         mock_guild_session_class.return_value = mock_session
 
@@ -305,7 +381,7 @@ class TestVoiceCogCommands:
     @pytest.mark.asyncio
     async def test_set_provider_command_success(self, voice_cog, mock_ctx):
         """Test successful set provider command."""
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         voice_cog._sessions[789] = mock_session
 
         await voice_cog.set_provider_command.callback(voice_cog, mock_ctx, "openai")
@@ -317,7 +393,7 @@ class TestVoiceCogCommands:
         self, voice_cog, mock_ctx
     ):
         """Test set provider command when StateTransitionError occurs."""
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         mock_session.set_provider.side_effect = StateTransitionError("Test error")
         voice_cog._sessions[789] = mock_session
 
@@ -341,7 +417,7 @@ class TestVoiceCogCommands:
     @pytest.mark.asyncio
     async def test_disconnect_command_success(self, voice_cog, mock_ctx):
         """Test successful disconnect command."""
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         voice_cog._sessions[789] = mock_session
 
         await voice_cog.disconnect_command.callback(voice_cog, mock_ctx)
@@ -352,7 +428,7 @@ class TestVoiceCogCommands:
     @pytest.mark.asyncio
     async def test_disconnect_command_state_transition_error(self, voice_cog, mock_ctx):
         """Test disconnect command when StateTransitionError occurs during cleanup."""
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         mock_session.cleanup.side_effect = StateTransitionError("Test error")
         voice_cog._sessions[789] = mock_session
 
@@ -366,7 +442,7 @@ class TestVoiceCogCommands:
     @pytest.mark.asyncio
     async def test_disconnect_command_session_error(self, voice_cog, mock_ctx):
         """Test disconnect command when SessionError occurs during cleanup."""
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         mock_session.cleanup.side_effect = SessionError("Test session error")
         voice_cog._sessions[789] = mock_session
 
@@ -378,7 +454,7 @@ class TestVoiceCogCommands:
     @pytest.mark.asyncio
     async def test_disconnect_command_generic_exception(self, voice_cog, mock_ctx):
         """Test disconnect command when generic exception occurs during cleanup."""
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         mock_session.cleanup.side_effect = Exception("Unexpected error")
         voice_cog._sessions[789] = mock_session
 
@@ -436,7 +512,7 @@ class TestVoiceCogEventHandlers:
         self, voice_cog, mock_member
     ):
         """Other members' changes reach the session so it can stop their recording."""
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         voice_cog._sessions[789] = mock_session
         other_member = MagicMock(spec=discord.Member)
         other_member.id = 99999
@@ -481,7 +557,7 @@ class TestVoiceCogEventHandlers:
         self, voice_cog, mock_member
     ):
         """Test voice state update with session - bot connects."""
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         voice_cog._sessions[789] = mock_session
 
         before = MagicMock(spec=discord.VoiceState)
@@ -500,7 +576,7 @@ class TestVoiceCogEventHandlers:
         self, voice_cog, mock_member
     ):
         """Test voice state update with session - bot disconnects."""
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         voice_cog._sessions[789] = mock_session
 
         before = MagicMock(spec=discord.VoiceState)
@@ -547,7 +623,7 @@ class TestVoiceCogEventHandlers:
 
     @pytest.mark.asyncio
     async def test_on_raw_reaction_add_and_remove_route_payload(self, voice_cog):
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         voice_cog._sessions[789] = mock_session
         payload = self._payload()
 
@@ -561,7 +637,7 @@ class TestVoiceCogEventHandlers:
 
     @pytest.mark.asyncio
     async def test_on_raw_reaction_state_transition_error_ends_session(self, voice_cog):
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         mock_session.interaction_handler.handle_raw_reaction.side_effect = (
             StateTransitionError("Test error")
         )
@@ -574,7 +650,7 @@ class TestVoiceCogEventHandlers:
 
     @pytest.mark.asyncio
     async def test_raw_clear_events_route_payload(self, voice_cog):
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         voice_cog._sessions[789] = mock_session
         payload = self._payload()
 
@@ -590,7 +666,7 @@ class TestVoiceCogEventHandlers:
 
     @pytest.mark.asyncio
     async def test_status_message_delete_ends_session(self, voice_cog):
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         mock_session.is_closed = False
         mock_session.interaction_handler.handle_raw_message_delete.return_value = True
         voice_cog._sessions[789] = mock_session
@@ -608,7 +684,7 @@ class TestVoiceCogEventHandlers:
 
     @pytest.mark.asyncio
     async def test_unrelated_or_closing_message_delete_is_ignored(self, voice_cog):
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         mock_session.is_closed = False
         mock_session.interaction_handler.handle_raw_message_delete.return_value = False
         voice_cog._sessions[789] = mock_session
@@ -683,7 +759,7 @@ class TestVoiceCogConcurrency:
     @pytest.mark.asyncio
     async def test_concurrent_disconnect_commands(self, voice_cog, mock_ctx):
         """Test that concurrent disconnect commands are properly serialized."""
-        mock_session = AsyncMock()
+        mock_session = session_mock()
         voice_cog._sessions[789] = mock_session
 
         # Start two concurrent disconnect tasks
@@ -775,7 +851,7 @@ class TestVoiceCogAutoLeave:
 
     @pytest.mark.asyncio
     async def test_leaves_after_timeout_when_alone(self, voice_cog, guild):
-        session = AsyncMock()
+        session = session_mock()
         voice_cog._sessions[self.GUILD_ID] = session
         self._set_channel(guild, humans=0)
 
@@ -790,7 +866,7 @@ class TestVoiceCogAutoLeave:
 
     @pytest.mark.asyncio
     async def test_someone_rejoining_cancels_leave(self, voice_cog, guild):
-        session = AsyncMock()
+        session = session_mock()
         voice_cog._sessions[self.GUILD_ID] = session
         self._set_channel(guild, humans=0)
 
@@ -806,7 +882,7 @@ class TestVoiceCogAutoLeave:
 
     @pytest.mark.asyncio
     async def test_member_leaving_starts_countdown(self, voice_cog, guild):
-        session = AsyncMock()
+        session = session_mock()
         voice_cog._sessions[self.GUILD_ID] = session
         self._set_channel(guild, humans=0)
         member = MagicMock(spec=discord.Member)
@@ -821,7 +897,7 @@ class TestVoiceCogAutoLeave:
 
     @pytest.mark.asyncio
     async def test_cleanup_survives_member_join(self, voice_cog, guild):
-        session = AsyncMock()
+        session = session_mock()
         voice_cog._sessions[guild.id] = session
         self._set_channel(guild)
         started, release = asyncio.Event(), asyncio.Event()
@@ -844,7 +920,7 @@ class TestVoiceCogAutoLeave:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("reconnect", [False, True])
     async def test_voice_kick_grace(self, voice_cog, guild, reconnect):
-        session = AsyncMock()
+        session = session_mock()
         voice_cog._sessions[guild.id] = session
         self._set_channel(guild, humans=1)
         bot = MagicMock(id=self.BOT_ID, guild=guild)

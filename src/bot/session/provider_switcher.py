@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Protocol
 
 import discord
@@ -19,6 +20,10 @@ from src.bot.session.turn_controller import TurnController
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from src.core.consent import live_disclosure
+from src.core.preferences import SessionPreferences
+from src.ai_services.registry import resolve_preferences
+from src.exceptions import ConfigurationError
+from src.bot.session.live_window import LiveWindowState
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -61,10 +66,15 @@ class ProviderSwitcher:
         return self._switch_ticket
 
     @staticmethod
-    def _target_disclosure_version(provider: object) -> str:
+    def _target_disclosure_version(
+        provider: object, preferences: SessionPreferences
+    ) -> str:
         if not is_live_provider(provider):
             return "turn.v1"
-        return live_disclosure(stored=Config.LIVE_STORE_SESSIONS, local=False)
+        return live_disclosure(
+            stored=Config.LIVE_STORE_SESSIONS,
+            local=preferences.delegation_mode == "local",
+        )
 
     def prewarm_cue(self) -> None:
         try:
@@ -77,7 +87,8 @@ class ProviderSwitcher:
     async def initialize_capture(self, ctx: commands.Context) -> bool:
         """Apply the initial disclosure and activate capture after voice connects."""
         version = self._target_disclosure_version(
-            self._deps.coordinator.active_ai_service_manager
+            self._deps.coordinator.active_ai_service_manager,
+            self._deps.coordinator.preferences,
         )
         self._deps.ui.disclosure_version = version
         if version != self._deps.consent.disclosure_version:
@@ -95,17 +106,42 @@ class ProviderSwitcher:
             return False
         return True
 
-    async def set_provider(self, ctx: commands.Context, provider_name: str) -> None:
+    async def set_brain(self, ctx: commands.Context, mode: str) -> None:
+        await self.set_provider(ctx, self._deps.bot_state.active_ai_provider_name, mode)
+
+    def _busy(self) -> bool:
+        rt = self._live.runtime
+        return (
+            self._live.has_pending_tasks
+            or (rt is not None and rt.state is not LiveWindowState.STANDBY)
+            or self._deps.bot_state.current_state
+            in (
+                BotStateEnum.RECORDING,
+                BotStateEnum.LIVE_OPENING,
+                BotStateEnum.LIVE_ACTIVE,
+                BotStateEnum.LIVE_CLOSING,
+            )
+        )
+
+    async def set_provider(
+        self, ctx: commands.Context, provider_name: str, mode: str | None = None
+    ) -> None:
         """Stage a candidate off-lock and promote only into the same idle voice session."""
         provider_name = provider_name.lower()
         coord = self._deps.coordinator
         if provider_name not in coord.provider_specs:
             valid = ", ".join(coord.provider_specs)
+            label = (
+                provider_name
+                if re.fullmatch("[a-z0-9-]{1,32}", provider_name)
+                else "unknown"
+            )
             await ctx.send(
-                f"Invalid provider name '{provider_name}'. Valid options are: {valid}."
+                f"Invalid provider name '{label}'. Valid options are: {valid}."
             )
             return
 
+        spec = coord.provider_specs[provider_name]
         ticket = object()
         async with self._deps.lock:
             if self._flags.closed or self._flags.control_lost:
@@ -115,15 +151,14 @@ class ProviderSwitcher:
             )
             busy = False
             if not in_progress:
-                busy = self._deps.bot_state.current_state in (
-                    BotStateEnum.RECORDING,
-                    BotStateEnum.LIVE_OPENING,
-                    BotStateEnum.LIVE_ACTIVE,
-                    BotStateEnum.LIVE_CLOSING,
-                )
+                busy = self._busy()
                 if not busy:
                     self._switch_ticket = ticket
-            epochs = self._flags.provider_epoch, self._flags.voice_epoch
+            epochs = (
+                self._flags.provider_epoch,
+                self._flags.voice_epoch,
+                self._deps.consent.disclosure_epoch,
+            )
             voice_connected = self._flags.voice_ok and self._deps.voice.is_connected()
         if in_progress:
             await ctx.send(
@@ -132,22 +167,47 @@ class ProviderSwitcher:
             return
         if busy:
             await ctx.send(
-                "Finish the current recording or Live window before switching providers."
+                "Finish the current recording or Live window and finish or cancel any background tasks before switching providers."
             )
             return
         try:
+            try:
+                preferences, fallback = resolve_preferences(
+                    spec, coord.preferences, mode
+                )
+            except ConfigurationError:
+                if (
+                    spec.supports("local")
+                    and (mode or coord.preferences.delegation_mode) == "local"
+                ):
+                    await ctx.send(
+                        "Local tasks unavailable. Check ALLOWED_USER_IDS and Pi configuration on the host."
+                    )
+                    return
+                await ctx.send(
+                    f"Unsupported mode for {spec.name}. Available: {', '.join(sorted(spec.supported_delegation_modes))}."
+                )
+                return
+            try:
+                launch = await coord.preflight(preferences)
+            except ConfigurationError:
+                await ctx.send(
+                    "Local tasks unavailable. Check Pi configuration on the host."
+                )
+                return
             candidate = await coord.prepare_candidate_provider(
                 provider_name,
                 ctx,
                 voice_connected,
                 self._deps.on_ai_connect,
                 self._deps.on_ai_disconnect,
+                preferences,
             )
             if candidate is None:
                 return
             dispose = candidate
             cancel_reason: str | None = None
-            new_version = self._target_disclosure_version(candidate)
+            new_version = self._target_disclosure_version(candidate, preferences)
             disclosure_changed = False
             was_live = False
             had_capture = False
@@ -158,12 +218,7 @@ class ProviderSwitcher:
                 async with self._deps.lock:
                     if self._flags.closed or self._flags.control_lost:
                         return
-                    if self._deps.bot_state.current_state in (
-                        BotStateEnum.RECORDING,
-                        BotStateEnum.LIVE_OPENING,
-                        BotStateEnum.LIVE_ACTIVE,
-                        BotStateEnum.LIVE_CLOSING,
-                    ):
+                    if self._busy():
                         cancel_reason = (
                             "a recording or Live window started while connecting"
                         )
@@ -181,6 +236,7 @@ class ProviderSwitcher:
                     elif epochs != (
                         self._flags.provider_epoch,
                         self._flags.voice_epoch,
+                        self._deps.consent.disclosure_epoch,
                     ):
                         cancel_reason = "the session changed while connecting"
                     else:
@@ -208,7 +264,7 @@ class ProviderSwitcher:
                                 self._deps.ui.detach_for_disclosure(new_version)
                             )
                         dispose = await coord.promote_candidate_provider(
-                            provider_name, candidate
+                            provider_name, candidate, preferences, launch
                         )
                         self._flags.ai_ok = True
                         promoted = True
@@ -255,16 +311,25 @@ class ProviderSwitcher:
                     f"Try `{Config.COMMAND_PREFIX}disconnect` and `{Config.COMMAND_PREFIX}connect`."
                 )
                 return
+            notice = (
+                f" Background tasks: cloud (local unsupported on {spec.name})."
+                if fallback
+                else f" Background tasks: {preferences.delegation_mode}."
+                if mode
+                else ""
+            )
             if disclosure_changed:
                 url = self._deps.ui.status_jump_url()
                 where = f": {url}" if url else "."
                 await ctx.send(
                     f"Switched to '{provider_name.upper()}'. Privacy terms changed, so wake-word "
                     f"consent and conversation history were reset; re-add {Config.REACTION_GRANT_CONSENT} "
-                    f"on the new status message{where}"
+                    f"on the new status message{where}{notice}"
                 )
             else:
-                await ctx.send(f"AI provider switched to '{provider_name.upper()}'.")
+                await ctx.send(
+                    f"AI provider switched to '{provider_name.upper()}'.{notice}"
+                )
         finally:
             if self._switch_ticket is ticket and self._handoff is None:
                 self._switch_ticket = None

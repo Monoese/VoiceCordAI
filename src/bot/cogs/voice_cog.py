@@ -20,6 +20,7 @@ from src.bot.session.context import current_access_policy
 from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
 from src.core.access import Action
+from src.core.consent import is_stored_disclosure
 from src.exceptions import SessionError, StateTransitionError
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -108,15 +109,15 @@ class VoiceCog(commands.Cog):
         logger.info("Unloading VoiceCog, cleaning up %s sessions.", len(self._sessions))
         for guild_id in set(self._empty_channel_timers) | set(self._disconnect_timers):
             self._cancel_timers(guild_id)
-        sessions = list(self._sessions.values())
-        self._sessions.clear()
-        cleanup_tasks = [
-            self._cleanup_session(session.guild.id, session) for session in sessions
-        ]
-        if cleanup_tasks:
-            await asyncio.gather(*cleanup_tasks, return_exceptions=True)
+        # Fence every guild before yielding. The same guild lock as /connect
+        # protects final cleanup from a late voice join or status send.
+        for guild_id, session in tuple(self._sessions.items()):
+            session.fence_cleanup()
+            self._request_end(guild_id, session, "cog unload")
         while self._cleanup_tasks:
-            await asyncio.gather(*tuple(self._cleanup_tasks), return_exceptions=True)
+            await asyncio.shield(
+                asyncio.gather(*tuple(self._cleanup_tasks), return_exceptions=True)
+            )
         logger.info("All active sessions cleaned up.")
 
     # --- Session teardown helpers ---
@@ -149,6 +150,7 @@ class VoiceCog(commands.Cog):
 
     def _start_cleanup(self, guild_id: int, session: GuildSession) -> asyncio.Task:
         """Track the session's single owned teardown task in the cog."""
+        session.start_cleanup()  # Fence before detaching or yielding to queued results.
         task = asyncio.create_task(self._cleanup_session(guild_id, session))
         self._cleanup_tasks.add(task)
         task.add_done_callback(self._cleanup_tasks.discard)
@@ -164,8 +166,8 @@ class VoiceCog(commands.Cog):
         still waits for the teardown before propagating the cancellation.
         """
         logger.info("Ending session for guild %s: %s", guild_id, reason)
-        self._detach_session(guild_id, session)
         task = self._start_cleanup(guild_id, session)
+        self._detach_session(guild_id, session)
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -240,47 +242,48 @@ class VoiceCog(commands.Cog):
             return
         async with self._session_lock(guild.id):
             if guild.id in self._sessions:
-                await ctx.send(
-                    f"I'm already in a session in this server. Use `{prefix}disconnect` to end it first."
-                )
-                return
+                notice = f"I'm already in a session in this server. Use `{prefix}disconnect` to end it first."
+            else:
+                notice = await self._initialize_session(ctx, guild)
+        if notice:
+            await self._safe_send(ctx, notice)
 
-            session = self._get_or_create_session(guild)
-            success = False
-            try:
-                try:
-                    success = await session.initialize_session(ctx)
-                except StateTransitionError as e:
-                    log_unexpected(
-                        logger,
-                        "Caught unrecoverable state error in guild %s during connect",
-                        guild.id,
-                        exc=e,
-                        level=logging.CRITICAL,
-                    )
-                    await self._safe_send(
-                        ctx,
-                        "An unexpected internal error occurred. The session will now terminate.",
-                    )
-                except Exception as exc:
-                    log_unexpected(
-                        logger,
-                        "Unexpected error during connect in guild %s",
-                        guild.id,
-                        exc=exc,
-                        level=logging.ERROR,
-                    )
-                    await self._safe_send(
-                        ctx, "Failed to start the session due to an unexpected error."
-                    )
-            finally:
-                # Any failure, a send error or cancellation rolls the session back.
-                if not success or session.is_closed is True:
-                    logger.warning(
-                        "Connection process failed for guild %s. Cleaning up session.",
-                        guild.id,
-                    )
-                    await self._end_session(guild.id, session, "connect failed")
+    async def _initialize_session(
+        self, ctx: commands.Context, guild: discord.Guild
+    ) -> str | None:
+        """Serialize connection and rollback, not delivery of the command reply."""
+        session = self._get_or_create_session(guild)
+        success = False
+        try:
+            success = await session.initialize_session(ctx)
+        except StateTransitionError as e:
+            log_unexpected(
+                logger,
+                "Caught unrecoverable state error in guild %s during connect",
+                guild.id,
+                exc=e,
+                level=logging.CRITICAL,
+            )
+            return (
+                "An unexpected internal error occurred. The session will now terminate."
+            )
+        except Exception as exc:
+            log_unexpected(
+                logger,
+                "Unexpected error during connect in guild %s",
+                guild.id,
+                exc=exc,
+                level=logging.ERROR,
+            )
+            return "Failed to start the session due to an unexpected error."
+        finally:
+            if not success or session.is_closed is True:
+                logger.warning(
+                    "Connection process failed for guild %s. Cleaning up session.",
+                    guild.id,
+                )
+                await self._end_session(guild.id, session, "connect failed")
+        return None
 
     # --- Voice state ---
 
@@ -646,6 +649,8 @@ class VoiceCog(commands.Cog):
 
     async def cog_check(self, ctx: commands.Context) -> bool:
         """Only allow-listed roles or users may control the bot."""
+        if ctx.command is self.cancel_command:
+            return True
         author = ctx.author
         member = author if isinstance(author, discord.Member) else None
         return current_access_policy().is_allowed(
@@ -667,6 +672,8 @@ class VoiceCog(commands.Cog):
             await ctx.send(
                 f"Missing required argument `{error.param.name}`. Usage: `{usage}`.{hint}"
             )
+        elif isinstance(error, commands.UserInputError):
+            await ctx.send(f"Invalid arguments. See `{prefix}help`.")
         elif isinstance(error, commands.NoPrivateMessage):
             await ctx.send("This command can only be used in a server.")
         elif isinstance(error, commands.CheckFailure):
@@ -685,7 +692,7 @@ class VoiceCog(commands.Cog):
                 level=logging.ERROR,
             )
 
-    @commands.command(name="connect")
+    @commands.command(name="connect", ignore_extra=False)
     @commands.guild_only()
     async def connect_command(self, ctx: commands.Context) -> None:
         """
@@ -699,10 +706,10 @@ class VoiceCog(commands.Cog):
         """
         await self._handle_connect_command(ctx)
 
-    @commands.command(name="set")
+    @commands.command(name="set", ignore_extra=False)
     @commands.guild_only()
     async def set_provider_command(
-        self, ctx: commands.Context, provider_name: str
+        self, ctx: commands.Context, provider_name: str, mode: str | None = None
     ) -> None:
         """
         Delegates the 'set' command to an active GuildSession.
@@ -719,8 +726,8 @@ class VoiceCog(commands.Cog):
         guild = ctx.guild
         if guild is None:
             return
-        session = self._sessions.get(guild.id)
-        if not session or session.is_closed is True:
+        session = self.session_for(ctx)
+        if not session:
             await ctx.send(
                 "The bot is not currently in a session. "
                 f"Use `{Config.COMMAND_PREFIX}connect` first."
@@ -728,7 +735,10 @@ class VoiceCog(commands.Cog):
             return
 
         try:
-            await session.set_provider(ctx, provider_name)
+            if mode is None:
+                await session.set_provider(ctx, provider_name)
+            else:
+                await session.switcher.set_provider(ctx, provider_name, mode)
         except StateTransitionError as e:
             log_unexpected(
                 logger,
@@ -744,7 +754,70 @@ class VoiceCog(commands.Cog):
                 if self._sessions.get(guild.id) is session:
                     await self._end_session(guild.id, session, "state error during set")
 
-    @commands.command(name="hangup")
+    def session_for(self, ctx: commands.Context) -> GuildSession | None:
+        session = self._sessions.get(ctx.guild.id) if ctx.guild else None
+        return session if session and session.is_closed is not True else None
+
+    @commands.command(name="cancel", ignore_extra=False)
+    @commands.guild_only()
+    async def cancel_command(self, ctx: commands.Context) -> None:
+        """Removal, not control. Never acknowledge someone else's task."""
+        session = self.session_for(ctx)
+        if session:
+            session.live.cancel_task(ctx.author.id)
+
+    @commands.command(name="brain", ignore_extra=False)
+    @commands.guild_only()
+    async def brain_command(
+        self, ctx: commands.Context, mode: str | None = None
+    ) -> None:
+        session = self.session_for(ctx)
+        if not session or not (spec := session.ai_coordinator.active_spec):
+            await ctx.send(f"Use `{Config.COMMAND_PREFIX}connect` first.")
+            return
+        if mode is not None:
+            await session.switcher.set_brain(ctx, mode)
+            return
+        prefs = session.ai_coordinator.preferences
+        await ctx.send(
+            f"Background tasks: {prefs.delegation_mode}. Available: {', '.join(sorted(spec.supported_delegation_modes))}."
+        )
+
+    @commands.command(name="settings", ignore_extra=False)
+    @commands.guild_only()
+    async def settings_command(self, ctx: commands.Context) -> None:
+        session = self.session_for(ctx)
+        if not session or not (spec := session.ai_coordinator.active_spec):
+            await ctx.send(f"Use `{Config.COMMAND_PREFIX}connect` first.")
+            return
+        coord = session.ai_coordinator
+        gateway = session.live.gateway
+        active = bool(gateway and ctx.author.id in gateway.jobs)
+        stored = is_stored_disclosure(session.consent_registry.disclosure_version)
+        await ctx.send(
+            f"**{spec.name}** · {spec.vendor_label} · {spec.mode}\n"
+            f"Background tasks: {coord.preferences.delegation_mode} (supported: {', '.join(sorted(spec.supported_delegation_modes))})\n"
+            f"Live storage: {'on' if stored else 'off'} · Idle {Config.LIVE_WINDOW_IDLE_SECONDS:g}s · Handoff {Config.LIVE_HANDOFF_IDLE_S:g}s · Hold {Config.LIVE_DELEGATION_MAX_WAIT_S:g}s\n"
+            f"Cards: {'configured channel' if Config.TASK_CARD_CHANNEL else 'status channel'} · Pi: {'ready' if coord.active_pi_launch else 'not ready'} · Pi profile: {'custom' if Config.PI_AGENT_DIR else 'default'} · Clean context: {'on' if Config.PI_CLEAN_CONTEXT else 'off'} · Your task: {'active' if active else 'none'}"
+        )
+
+    @commands.command(name="help", ignore_extra=False)
+    @commands.guild_only()
+    async def help_command(self, ctx: commands.Context) -> None:
+        p = Config.COMMAND_PREFIX
+        providers = "\n".join(
+            f"• `{s.name}` · {s.vendor_label} · {s.mode}: {', '.join(sorted(s.supported_delegation_modes))}"
+            for s in self.provider_specs.values()
+        )
+        await ctx.send(
+            f"**Voice / 语音**  `{p}connect` join · `{p}disconnect` leave · `{p}hangup` end call only\n"
+            f"`{p}set <provider> [cloud|local]` · `{p}brain [cloud|local]` · `{p}settings` · `{p}help`\n"
+            f"{providers}\n"
+            f"Local tasks continue on cards after hangup. `{p}cancel` or Cancel stops yours. 挂断后任务继续，取消仅限本人。\n"
+            "Same call: ‘Actually… / 改成…’ corrects a task; ‘Also… / 另外…’ adds work."
+        )
+
+    @commands.command(name="hangup", ignore_extra=False)
     @commands.guild_only()
     async def hangup_command(self, ctx: commands.Context) -> None:
         """Ends the current Live conversation window while staying in voice standby."""
@@ -760,7 +833,7 @@ class VoiceCog(commands.Cog):
             return
         await session.hangup_live_window(ctx)
 
-    @commands.command(name="disconnect")
+    @commands.command(name="disconnect", ignore_extra=False)
     @commands.guild_only()
     async def disconnect_command(self, ctx: commands.Context) -> None:
         """
@@ -776,14 +849,23 @@ class VoiceCog(commands.Cog):
         guild = ctx.guild
         if guild is None:
             return
-        async with self._session_lock(guild.id):
-            session = self._sessions.get(guild.id)
-            if not session:
-                await ctx.send("The bot is not currently in a session in this server.")
-                return
-            # Joins the session's single owned teardown; a cancelled command
-            # still waits for it instead of orphaning resources.
-            error = await self._end_session(guild.id, session, "disconnect command")
+        # The session lock may be held by a connection or teardown. Fence
+        # the observed generation now, never a replacement found after waiting.
+        session = self._sessions.get(guild.id)
+        if session is None:
+            await ctx.send("The bot is not currently in a session in this server.")
+            return
+        session.fence_cleanup()
+        try:
+            async with self._session_lock(guild.id):
+                if self._sessions.get(guild.id) is not session:
+                    return
+                error = await self._end_session(guild.id, session, "disconnect command")
+        except asyncio.CancelledError:
+            # Cancellation while queued must not strand a closed session.
+            if self._sessions.get(guild.id) is session:
+                self._request_end(guild.id, session, "cancelled disconnect")
+            raise
         if isinstance(error, StateTransitionError):
             await ctx.send(
                 "An unexpected internal error occurred during cleanup. "

@@ -21,7 +21,13 @@ from src.ai_services.interface import (
     TurnSendResult,
     is_live_provider,
 )
-from src.ai_services.registry import ProviderSpec, usable_provider_names
+from src.ai_services.registry import (
+    ProviderSpec,
+    usable_provider_names,
+    default_preferences,
+)
+from src.ai_services.harness import PiLaunch
+from src.core.preferences import SessionPreferences
 from src.audio.contracts import OutputPort
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
@@ -47,6 +53,8 @@ class AIServiceCoordinator:
         self.audio_playback_manager = audio_playback_manager
         self.provider_specs = provider_specs
         self.guild_id = guild_id
+        self.preferences = SessionPreferences(bot_state.active_ai_provider_name)
+        self.active_pi_launch: PiLaunch | None = None
         self.on_turn_error: Callable[[str], None] | None = None
         self.active_ai_service_manager: (
             IRealtimeAIServiceManager | LiveProviderBase | None
@@ -246,6 +254,7 @@ class AIServiceCoordinator:
         """Shuts down the current AI provider, even if it is mid-reconnect/retrying."""
         manager = self.active_ai_service_manager
         self.active_ai_service_manager = None
+        self.active_pi_launch = None
         if manager is not None:
             provider_name = self.bot_state.active_ai_provider_name
             logger.info(
@@ -315,12 +324,16 @@ class AIServiceCoordinator:
         self,
         provider_name: str,
         candidate: IRealtimeAIServiceManager | LiveProviderBase,
+        preferences: SessionPreferences | None = None,
+        launch: PiLaunch | None = None,
     ) -> IRealtimeAIServiceManager | LiveProviderBase | None:
         """Publish a ready candidate without doing network I/O under the session lock."""
         old = self.active_ai_service_manager
         if old:
             old.suppress_callbacks()
         self.active_ai_service_manager = candidate
+        self.preferences = preferences or SessionPreferences(provider_name)
+        self.active_pi_launch = launch
         await self.bot_state.set_active_ai_provider_name(provider_name)
         return old
 
@@ -368,13 +381,12 @@ class AIServiceCoordinator:
         reference = secrets.token_hex(4)
         if isinstance(exc, _SAFE_CONFIG_ERRORS):
             logger.error(
-                "AI %s failed guild=%s provider=%s ref=%s: %s: %s",
+                "AI %s failed guild=%s provider=%s ref=%s: %s",
                 category,
                 self.guild_id,
                 provider_name,
                 reference,
                 type(exc).__name__,
-                exc.message,
             )
             problem = self._config_error_text(provider_name, exc, initial)
             await ctx.send(f"{problem} (ref `{reference}`)")
@@ -401,9 +413,13 @@ class AIServiceCoordinator:
     ) -> bool:
         """Creates and sets the AI service manager instance."""
         try:
-            manager_instance = self.provider_specs[provider_name].create(
-                self.audio_playback_manager
-            )
+            spec = self.provider_specs[provider_name]
+            preferences = default_preferences(spec)
+            spec.validate(preferences)
+            launch = await self.preflight(preferences)
+            manager_instance = spec.create(self.audio_playback_manager, preferences)
+            self.preferences = preferences
+            self.active_pi_launch = launch
             self.active_ai_service_manager = manager_instance
             await self.bot_state.set_active_ai_provider_name(provider_name)
             logger.info(
@@ -419,6 +435,18 @@ class AIServiceCoordinator:
             self.active_ai_service_manager = None
             return False
 
+    @staticmethod
+    async def preflight(preferences: SessionPreferences) -> PiLaunch | None:
+        if preferences.delegation_mode == "local":
+            Config.validate_local_tasks()
+            try:
+                return await asyncio.to_thread(PiLaunch.from_config)
+            except Exception:
+                raise ConfigurationError(
+                    "Local tasks unavailable. Check Pi configuration on the host."
+                ) from None
+        return None
+
     async def prepare_candidate_provider(
         self,
         provider_name: str,
@@ -426,13 +454,16 @@ class AIServiceCoordinator:
         is_voice_connected: bool,
         on_connect: Callable[[IRealtimeAIServiceManager], Awaitable[None]],
         on_disconnect: Callable[[IRealtimeAIServiceManager], Awaitable[None]],
+        preferences: SessionPreferences | None = None,
     ) -> IRealtimeAIServiceManager | LiveProviderBase | None:
         """Open a candidate without disturbing the active provider."""
+        preferences = preferences or SessionPreferences(provider_name)
         if not is_voice_connected:
             await ctx.send("Connect to voice before switching providers.")
             return None
         if (
             self.bot_state.active_ai_provider_name == provider_name
+            and preferences.delegation_mode == self.preferences.delegation_mode
             and self.is_connected()
             and self.bot_state.current_state != BotStateEnum.CONNECTION_ERROR
         ):
@@ -440,9 +471,9 @@ class AIServiceCoordinator:
             return None
 
         try:
-            candidate = self.provider_specs[provider_name].create(
-                self.audio_playback_manager
-            )
+            spec = self.provider_specs[provider_name]
+            spec.validate(preferences)
+            candidate = spec.create(self.audio_playback_manager, preferences)
         except Exception as exc:
             await self._report_failure(
                 ctx, "configuration", provider_name=provider_name, exc=exc

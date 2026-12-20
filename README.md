@@ -85,8 +85,24 @@ docker run --env-file .env voicecordai
 | --- | --- |
 | `/connect` | Joins your voice channel and posts the status card in standby (`$0` idle in Live modes). |
 | `/disconnect` | Leaves the voice channel and ends the session. |
-| `/set <provider>` | Switches between `openai-live`, `gemini-live`, `gemini`, `openai` while idle. Calling `/set <current>` reconnects an unhealthy provider. |
+| `/set <provider> [cloud\|local]` | Switches between `openai-live`, `gemini-live`, `gemini`, `openai` while idle. Calling `/set <current>` reconnects an unhealthy provider. |
 | `/hangup` | Ends the current Live call early while staying in voice standby. |
+| `/brain [cloud\|local]` | Inspect or switch background tasks for this session. |
+| `/cancel` | Stop your own task, including after hangup (also available on its card). |
+| `/settings` | Show effective session settings without secrets, paths or allowlists. |
+| `/help` | List providers, modes and commands, even before connecting. |
+
+### Background tasks
+
+- **Cloud** (default): `openai-live` can use Responses tools, including `post_card` when a backend model is set. Ask for a reference card in Discord. A blank backend with search disabled turns off delegation. Other providers currently support only the cloud setting, not necessarily the same tools.
+- **Local** (`openai-live` only): on a dedicated POSIX machine install and authenticate Pi (tested with 1.10.0). Use `/brain local` while idle, or start with `DELEGATION_MODE=local`. A mode change replaces the status card and clears consent and conversation history. Explicit unsupported combinations fail. Plain `/set` to a cloud-only provider announces the switch back to cloud. Changes are session-local and not persisted. Finish or cancel outstanding tasks before switching.
+- **Trust boundary:** local mode **requires a nonempty `ALLOWED_USER_IDS`** at startup and on switches. Only explicitly listed users can start or amend local work. Roles can still grant ordinary bot and voice access, never Pi access by themselves. A spoken request can execute commands with the host account's privileges, without interactive approvals. This is **not a sandbox**. Pi inherits its profile, credentials, extensions and tools; models may be remote and have their own retention policies. Clean environment and working directory do not prevent filesystem access, network access or detached subprocesses. Cancellation cannot undo actions already taken.
+- The voice provider still processes voice. Pi receives text plus up to six recent same-call user/assistant lines (1,500 characters of context). Results go to **everyone who can see the card channel**. Progress edits the card; only the original call can hear the result. Say “Actually…” / “改成…” to correct or “Also…” / “另外…” to add work during that call. Pending work delays idle close for up to `LIVE_DELEGATION_MAX_WAIT_S` but does not prevent quiet handoff. At that deadline the job becomes card-only, even during an ongoing conversation.
+- PTT release, `/hangup`, idle timeout and handoff end **voice only**. To stop work use `/cancel` or the card Cancel button (owner only), remove 👂 or leave voice. The bot attempts to delete the active card. `/disconnect` stops the session for everyone.
+- Operator settings in `.env.example`: `PI_COMMAND` is a bare executable or absolute path (no flags), `PI_MODEL` optionally selects `provider/model`. Unset any inherited unqualified `PI_MODEL` before using local mode. Cloud startup ignores Pi settings. `PI_ENV_ALLOWLIST` copies only variables inherited **before** dotenv, never bot credentials; include HOME and a PATH with Node. `PI_WORKDIR` defaults to `~/.voicecordai/pi-work` (created private); pre-create custom absolute directories outside the repo, owned by the service user, not group/world writable, without a .env file. Per-job subdirectories are deleted after exit. `PI_MAX_JOBS_PER_GUILD` defaults to 1 (1–4), `PI_JOB_TIMEOUT_S` to 300 (up to 1,800). `TASK_CARD_CHANNEL` defaults to the status channel/thread; an explicit ID is global and must be accessible in the same server, so it blocks tasks in other servers. There is no fallback. Pi starts only after the initial card is posted. If Discord accepts a send but times out before returning its ID, an inert working card may need manual removal. `VAD_AGGRESSIVENESS` accepts 0–3 (default 1).
+
+- `PI_AGENT_DIR` defaults to blank (use Pi’s normal profile). For a dedicated profile, pass an absolute path to an existing private directory outside the repo, owned by the service account (mode 0700, no .env or symlink). Pi receives it via `--agent-dir`; authenticate that profile separately.
+- `PI_CLEAN_CONTEXT=1` adds `--no-extensions --no-skills --no-prompt-templates --no-context-files --no-mcp`. Default `0` preserves discovery. This does **not** disable shell tools or hide host files. `/settings` reports only default/custom and on/off, not the path or credentials.
 
 ### Voice Controls (Reactions on the Status Card)
 
