@@ -9,7 +9,10 @@ from types import MappingProxyType
 from typing import Any, Self
 
 from src.ai_services.events import ProviderCapabilities
+from src.ai_services.local_tools import POST_CARD
 from src.config.config import Config
+from src.core.tasks import DelegationMode
+from src.core.preferences import SessionPreferences
 from src.exceptions import ConfigurationError
 
 
@@ -24,6 +27,9 @@ OPENAI_LIVE_CAPABILITIES = ProviderCapabilities(
     continuity="fork",
     continuity_locks_config=True,
     abort_semantics="close",
+    delegation_modes=frozenset({"cloud", "local"}),
+    local_task_ingress="client_delegation",
+    tool_output_batching="step",
 )
 
 # The OpenAI Live SDK models pcm_24khz as AudioPCM with an explicit rate.
@@ -58,10 +64,16 @@ class OpenAILiveSettings:
     safety_key_version: int = 1
     acknowledgement_delay_ms: int = 0
     tools: tuple[Mapping[str, Any], ...] = ()
+    delegation_mode: DelegationMode = "cloud"
 
     @classmethod
-    def from_config(cls) -> Self:
+    def from_config(cls, preferences: SessionPreferences | None = None) -> Self:
+        mode = preferences.delegation_mode if preferences else "cloud"
         return cls(
+            tools=(POST_CARD,)
+            if mode == "cloud" and Config.LIVE_BACKEND_MODEL.strip() and preferences
+            else (),
+            delegation_mode=preferences.delegation_mode if preferences else "cloud",
             api_key=Config.OPENAI_API_KEY,
             model=Config.LIVE_MODEL,
             speech_eagerness=Config.LIVE_SPEECH_EAGERNESS,
@@ -79,7 +91,11 @@ class OpenAILiveSettings:
 
     def validate(self) -> None:
         """Offline checks run at startup when openai-live is the selected provider."""
-        if self.enable_web_search and not self.backend_model.strip():
+        if (
+            self.delegation_mode == "cloud"
+            and self.enable_web_search
+            and not self.backend_model.strip()
+        ):
             raise ConfigurationError(
                 "LIVE_BACKEND_MODEL is required when LIVE_ENABLE_WEB_SEARCH=1. "
                 "Set LIVE_BACKEND_MODEL (e.g. gpt-6-luna) or set LIVE_ENABLE_WEB_SEARCH=0. "
@@ -87,7 +103,25 @@ class OpenAILiveSettings:
             )
 
 
+LOCAL_MODE_INSTRUCTIONS = (
+    "Delegate external or lengthy tasks to the client, including corrections and additions. "
+    "Keep chatting while it works. Do not invent results. Speak verified commentary briefly "
+    "in the user's language (English or Chinese)."
+)
+
+
+def effective_instructions(settings: OpenAILiveSettings) -> str:
+    if settings.delegation_mode == "local":
+        return settings.instructions + "\n" + LOCAL_MODE_INSTRUCTIONS
+    return settings.instructions
+
+
 def build_delegation_param(settings: OpenAILiveSettings) -> dict[str, Any] | None:
+    if settings.delegation_mode == "local":
+        return {
+            "type": "client",
+            "acknowledgement_delay_ms": settings.acknowledgement_delay_ms,
+        }
     tools = [dict(tool) for tool in settings.tools]
     if settings.enable_web_search:
         tools.append({"type": "web_search"})
@@ -98,6 +132,7 @@ def build_delegation_param(settings: OpenAILiveSettings) -> dict[str, Any] | Non
         "responses": {
             "model": settings.backend_model,
             "tools": tools,
+            "parallel_tool_calls": True,
             "reasoning": {"effort": settings.backend_reasoning_effort},
         },
         "acknowledgement_delay_ms": settings.acknowledgement_delay_ms,
@@ -109,7 +144,8 @@ def compute_config_fingerprint(settings: OpenAILiveSettings) -> str:
     locked = {
         "model": settings.model,
         "speech_eagerness": settings.speech_eagerness,
-        "instructions": settings.instructions,
+        "instructions": effective_instructions(settings),
+        "delegation_mode": settings.delegation_mode,
         "voice": settings.voice,
         "delegation": build_delegation_param(settings),
         "audio": {"format": PCM_24KHZ},

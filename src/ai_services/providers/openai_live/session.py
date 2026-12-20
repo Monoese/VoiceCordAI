@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import math
+import re
 import time
 from collections.abc import Callable
-from typing import Any, TypeGuard, cast
+from typing import Any, TypeGuard, cast, Literal
 
 from openai.resources.live.forks import (
     AsyncForksConnection,
@@ -21,9 +22,8 @@ from src.ai_services.events import (
     AttemptCancelSignal,
     CloseReason,
     ControlEventSink,
-    DelegationFinishedEvent,
     DelegationStartedEvent,
-    ToolCallRequestedEvent,
+    ToolOutput,
     TranscriptDeltaEvent,
     UsageUpdatedEvent,
     WindowClosedEvent,
@@ -32,6 +32,8 @@ from src.ai_services.events import (
     WindowStartedEvent,
 )
 from src.ai_services.live_uplink import GatedPcmUplink
+from src.ai_services.interface import PublishCheck
+from .response_steps import ResponseSteps
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
@@ -82,7 +84,7 @@ class OpenAILiveWindowSession:
         on_settled: Callable[[OpenAILiveWindowSession], None],
         config: OpenAILiveSettings,
         stored: bool,
-        delegated: bool,
+        routing_mode: Literal["client", "responses", "disabled"],
     ) -> None:
         self.window_epoch = window_epoch
         self.socket_epoch = socket_epoch
@@ -94,10 +96,12 @@ class OpenAILiveWindowSession:
         self._output_handle: PlaybackStreamHandle | None = None
         self._close_timeout = config.close_timeout_s
         self._model = config.model
-        self._log_content = config.log_provider_content
         self._stored = stored
-        self._delegated = delegated
-        self._pending: dict[str, str | None] = {}
+        self._routing = routing_mode
+        self._steps = ResponseSteps(self._epochs, events)
+        self._client_ids: set[str] = set()
+        self._seen_clients: set[str] = set()
+        self._submit = asyncio.Lock()
         self._conn: AsyncLiveConnection | AsyncForksConnection | None = None
         self._reader: asyncio.Task[None] | None = None
         self._writer: asyncio.Task[None] | None = None
@@ -181,11 +185,9 @@ class OpenAILiveWindowSession:
                     self._uplink.mark_started()
                     self._started_at = time.monotonic()
                     logger.info(
-                        "OpenAI Live window=%s.%s started session=%s model=%s store=%s.",
+                        "OpenAI Live window=%s.%s started store=%s.",
                         self.window_epoch,
                         self.socket_epoch,
-                        self.session_id,
-                        model or self._model,
                         self._stored,
                     )
                     expires_mono = (
@@ -269,6 +271,94 @@ class OpenAILiveWindowSession:
             if self._uplink.is_open:
                 await self._conn.response.create()
 
+    async def submit_tool_outputs(
+        self,
+        batch_id: str,
+        outputs: tuple[ToolOutput, ...],
+        *,
+        can_publish: PublishCheck,
+    ) -> bool:
+        async with self._submit:
+            conn = self._conn
+            if conn is None or not can_publish() or not self._uplink.is_open:
+                return False
+            key = self._steps.claim(batch_id, outputs)
+            if not key:
+                return False
+            try:
+                for output in outputs:
+                    if (
+                        not can_publish()
+                        or not self._uplink.is_open
+                        or key not in self._steps.active
+                    ):
+                        return False
+                    await conn.response.item.create(
+                        item={
+                            "type": "function_call_output",
+                            "call_id": output.call_id,
+                            "output": output.output,
+                        }
+                    )
+                if (
+                    not can_publish()
+                    or not self._uplink.is_open
+                    or not self._steps.continue_step(key, batch_id)
+                ):
+                    return False
+                await conn.response.create()
+                return True
+            except (Exception, asyncio.CancelledError) as exc:
+                self._error = type(exc).__name__
+                self._request_close("error", quarantine=True)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                return False
+
+    def finish_client_delegation(self, delegation_id: str) -> None:
+        self._client_ids.discard(delegation_id)
+
+    async def append_commentary(
+        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
+    ) -> bool:
+        return await self._append(content, delegation_id, can_publish, thinking=False)
+
+    async def append_thinking(
+        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
+    ) -> bool:
+        return await self._append(content, delegation_id, can_publish, thinking=True)
+
+    async def _append(
+        self,
+        content: str,
+        key: str | None,
+        can_publish: PublishCheck,
+        *,
+        thinking: bool,
+    ) -> bool:
+        text = " ".join(re.sub(r"[^\w\s.,!?。！？、，：;:'%-]", " ", content).split())
+        if len(text.encode()) > 480:
+            text = text.encode()[:480].decode(errors="ignore")
+            ends = list(re.finditer(r"[.!?。！？]", text))
+            if ends:
+                text = text[: ends[-1].end()]
+        async with self._submit:
+            if self._routing == "responses":
+                key = None
+            elif self._routing != "client" or key not in self._client_ids:
+                return False
+            if (
+                not text
+                or self._conn is None
+                or not can_publish()
+                or not self._uplink.is_open
+            ):
+                return False
+            session = self._conn.session
+            resource = session.thinking if thinking else session.commentary
+            await resource.append(content=text, delegation_id=key)
+            return True
+
     async def _receive(self) -> Any:
         assert self._conn is not None
         try:
@@ -278,7 +368,7 @@ class OpenAILiveWindowSession:
             return None
 
     def _unknown(self, kind: Any) -> None:
-        detail = kind if isinstance(kind, str) else "malformed event"
+        detail = "unrecognized event" if isinstance(kind, str) else "malformed event"
         logger.debug(
             "OpenAI Live window=%s.%s unknown event type=%s.",
             self.window_epoch,
@@ -293,8 +383,11 @@ class OpenAILiveWindowSession:
         message = getattr(error, "message", None)
         if not _identifier(code) and not _identifier(message):
             return False
-        detail = message if self._log_content and _identifier(message) else code
-        safe_detail = detail if _identifier(detail) else "error"
+        safe_detail = (
+            code
+            if code in ("rate_limit_exceeded", "invalid_request_error", "server_error")
+            else "error"
+        )
         logger.warning(
             "OpenAI Live window=%s.%s server error detail=%s.",
             self.window_epoch,
@@ -393,7 +486,16 @@ class OpenAILiveWindowSession:
                         else "assistant"
                     )
                     self._events(
-                        TranscriptDeltaEvent(*self._epochs, role, delta, start, end)
+                        TranscriptDeltaEvent(
+                            *self._epochs,
+                            role,
+                            delta,
+                            start,
+                            end,
+                            event_id
+                            if _identifier(event_id := getattr(event, "event_id", None))
+                            else None,
+                        )
                     )
                     return
             case "session.delegation.created":
@@ -405,7 +507,11 @@ class OpenAILiveWindowSession:
             case "error":
                 if self._report_error(event):
                     return
-            case "session.instructions.appended" | "session.commentary.appended":
+            case (
+                "session.instructions.appended"
+                | "session.commentary.appended"
+                | "session.thinking.appended"
+            ):
                 return
         self._unknown(kind)
 
@@ -422,29 +528,45 @@ class OpenAILiveWindowSession:
             or (offset is not None and type(offset) is not int)
         ):
             return False
-        self._pending[identifier] = response
+        if target != self._routing:
+            # A Responses socket can only issue unbound commentary. Never
+            # register a mismatched client id, even for a refusal.
+            if target == "client" and self._routing == "responses":
+                await self.append_commentary(
+                    "Web search and external tools are unavailable in this mode.",
+                    delegation_id=None,
+                    can_publish=lambda: True,
+                )
+            return False
+        if target == "client":
+            if (
+                identifier in self._seen_clients
+                or len(self._seen_clients) >= 512
+                or len(self._client_ids) >= 16
+            ):
+                return False
+            self._seen_clients.add(identifier)
+            self._client_ids.add(identifier)
+        elif self._routing != "responses" or not self._steps.start(
+            identifier, response
+        ):
+            return False
         logger.info(
-            "OpenAI Live window=%s.%s delegation started id=%s target=%s.",
+            "OpenAI Live window=%s.%s delegation started target=%s.",
             self.window_epoch,
             self.socket_epoch,
-            identifier,
             target,
         )
         self._events(
-            DelegationStartedEvent(*self._epochs, identifier, response, target, offset)
+            DelegationStartedEvent(
+                *self._epochs,
+                identifier,
+                response,
+                target,
+                offset,
+                background=target == "client" and self._routing == "client",
+            )
         )
-        if target == "client" and not self._delegated and self._uplink.is_open:
-            assert self._conn is not None
-            await self._conn.session.commentary.append(
-                delegation_id=identifier,
-                content="Web search and external tools are unavailable in this mode.",
-            )
-            self._pending.pop(identifier, None)
-            self._events(
-                DelegationFinishedEvent(
-                    *self._epochs, identifier, response, "unsupported_client_target"
-                )
-            )
         return True
 
     def _response(self, event: Any) -> bool:
@@ -458,62 +580,9 @@ class OpenAILiveWindowSession:
         response = payload.get("response", {})
         if not _identifier(kind) or not isinstance(response, dict):
             return False
-        response_id = (
-            response.get("id")
-            or payload.get("response_id")
-            or (self._pending.get(delegation) if delegation is not None else None)
+        return self._steps.receive(
+            delegation, payload, _summary(response) or _summary(payload)
         )
-        if response_id is not None and not _identifier(response_id):
-            return False
-        if delegation is None and response_id:
-            delegation = next(
-                (key for key, val in self._pending.items() if val == response_id), None
-            )
-        if kind in (
-            "response.completed",
-            "response.failed",
-            "response.incomplete",
-            "error",
-        ):
-            if delegation is not None:
-                self._pending.pop(delegation, None)
-            status = kind.removeprefix("response.")
-            logger.info(
-                "OpenAI Live window=%s.%s delegation finished id=%s status=%s.",
-                self.window_epoch,
-                self.socket_epoch,
-                delegation,
-                status,
-            )
-            self._events(
-                DelegationFinishedEvent(
-                    *self._epochs,
-                    delegation,
-                    response_id,
-                    status,
-                    _summary(response) or _summary(payload),
-                )
-            )
-        elif kind == "response.output_item.done":
-            item = payload.get("item")
-            if not isinstance(item, dict) or not _identifier(item.get("type")):
-                return False
-            if item["type"] == "function_call":
-                if not all(
-                    _identifier(item.get(k)) for k in ("call_id", "name", "arguments")
-                ):
-                    return False
-                self._events(
-                    ToolCallRequestedEvent(
-                        *self._epochs,
-                        delegation,
-                        response_id,
-                        item["call_id"],
-                        item["name"],
-                        item["arguments"],
-                    )
-                )
-        return True
 
     def _request_close(
         self, reason: CloseReason, *, quarantine: bool = False

@@ -26,6 +26,7 @@ from .config import (
     OPENAI_LIVE_CAPABILITIES,
     PCM_24KHZ,
     build_delegation_param,
+    effective_instructions,
     compute_config_fingerprint,
     compute_safety_identifier,
     OpenAILiveSettings,
@@ -68,9 +69,11 @@ class OpenAILiveProvider(LiveProviderBase):
         config = self._config
         if not (config.api_key or "").strip():
             raise ConfigurationError("OPENAI_API_KEY is required for openai-live.")
-        if (config.enable_web_search or config.tools) and not (
-            config.backend_model or ""
-        ).strip():
+        if (
+            config.delegation_mode == "cloud"
+            and (config.enable_web_search or config.tools)
+            and not (config.backend_model or "").strip()
+        ):
             raise ConfigurationError(
                 "LIVE_BACKEND_MODEL is required for Responses delegation."
             )
@@ -84,7 +87,7 @@ class OpenAILiveProvider(LiveProviderBase):
         config = self._config
         params: dict[str, Any] = {"audio": {"format": PCM_24KHZ}, "store": plan.store}
         delegation = build_delegation_param(config)
-        if delegation:
+        if delegation and not (fork and config.delegation_mode == "local"):
             params["delegation"] = delegation
         if fork:
             return params
@@ -96,7 +99,7 @@ class OpenAILiveProvider(LiveProviderBase):
             secret = secret.encode()
         params.update(
             model=config.model,
-            instructions=config.instructions,
+            instructions=effective_instructions(config),
             safety_identifier=compute_safety_identifier(
                 owner.guild_id, owner.user_id, secret
             ),
@@ -209,7 +212,11 @@ class OpenAILiveProvider(LiveProviderBase):
                 on_settled=self._sessions.discard,
                 config=self._config,
                 stored=plan.store,
-                delegated=bool(params.get("delegation")),
+                routing_mode="client"
+                if self._config.delegation_mode == "local"
+                else "responses"
+                if params.get("delegation")
+                else "disabled",
             )
             timeout = self._config.start_timeout_s
             if fork_id:

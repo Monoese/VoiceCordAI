@@ -145,5 +145,61 @@ class FakeLiveWSServer:
     async def send(self, event: dict[str, Any]) -> None:
         await self.connections[-1].send(json.dumps(event))
 
+    async def delegate(
+        self, key: str, text: str, offset: int, *, late: bool = False
+    ) -> None:
+        event = {
+            "type": "session.delegation.created",
+            "delegation": {"id": key, "type": "delegation", "target": "client"},
+            "offset_ms": offset,
+        }
+        delta = {
+            "type": "session.input_transcript.delta",
+            "event_id": "t-" + key,
+            "delta": text,
+            "start_ms": offset - 100,
+            "end_ms": offset,
+        }
+        for frame in (event, delta) if late else (delta, event):
+            await self.send(frame)
+
+    async def parallel_cards(self, n: int) -> None:
+        await self.send(
+            {
+                "type": "session.delegation.created",
+                "offset_ms": 0,
+                "delegation": {"id": "d", "target": "responses", "response_id": "r"},
+            }
+        )
+        for index in reversed(range(n)):
+            await self.send(
+                {
+                    "type": "response.event",
+                    "delegation_id": "d",
+                    "event": {
+                        "type": "response.output_item.done",
+                        "output_index": index,
+                        "item": {
+                            "type": "function_call",
+                            "call_id": str(index),
+                            "name": "post_card",
+                            "arguments": json.dumps(
+                                {"title": "Card", "body": str(index)}
+                            ),
+                        },
+                    },
+                }
+            )
+        await self.send(
+            {
+                "type": "response.event",
+                "delegation_id": "d",
+                "event": {
+                    "type": "response.completed",
+                    "response": {"id": "r", "output": []},
+                },
+            }
+        )
+
     def drop(self) -> None:
         self.connections[-1].transport.abort()

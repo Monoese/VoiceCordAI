@@ -36,6 +36,7 @@ class Window:
             instructions="Be helpful",
             acknowledgement_delay_ms=123,
             enable_web_search=True,
+            tools=(),  # Isolate the search-only wire fixture from registry defaults.
             log_provider_content=False,
             close_timeout_s=1,
         )
