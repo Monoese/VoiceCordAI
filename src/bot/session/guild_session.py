@@ -15,7 +15,7 @@ from src.audio.playback import AudioPlaybackManager
 from src.bot.session import context
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.session.conversation_memory import ConversationMemory
-from src.bot.session.interaction_handler import InteractionHandler, reaction_kind
+from src.bot.session.interaction_handler import InteractionHandler
 from src.bot.session.live_controller import LiveModeController
 from src.bot.session.notices import SessionNotices
 from src.bot.session.provider_switcher import ProviderSwitcher
@@ -152,6 +152,7 @@ class GuildSession:
         """Fence audio and promotions synchronously, then start or reuse teardown."""
         if self._cleanup_task is None:
             self.flags.closed = True
+            self.live.revoke_tasks_sync(cause="session_ended")
             self.consent_registry.revoke_all_sync()
             self.turns.release_detector_reservations()
             self._cleanup_task = asyncio.create_task(self._run_cleanup())
@@ -285,6 +286,8 @@ class GuildSession:
                 self.flags.voice_ok = False
                 await self.turns.discard_recording_locked(BotStateEnum.STANDBY)
             return True
+        if after_channel_id is None and before_channel_id is not None:
+            self.live.revoke_tasks_sync(cause="voice_lost")
         restarted_reader = False
         async with self._action_lock:
             if self.flags.closed or before_channel_id == after_channel_id:
@@ -309,6 +312,7 @@ class GuildSession:
         if self.flags.closed or self.flags.control_lost:
             return
         self.flags.control_lost = True
+        self.live.revoke_tasks_sync(cause="control_lost")
         self.consent_registry.revoke_all_sync()
         if self.live.runtime is not None:
             self.live.runtime.on_disconnect()
@@ -389,6 +393,7 @@ class GuildSession:
             self._pending_grants.pop(user_id, None)
             self.consent_registry.revoke_sync(user_id)
 
+        self.live.revoke_tasks_sync(user_id)
         self.turns.revoke_sync(user_id, all_turns=all_turns)
         return users
 
@@ -511,18 +516,10 @@ class GuildSession:
         if message is None:
             return True
 
-        bot_user_id = getattr(getattr(self.bot, "user", None), "id", None)
-        live_consent: set[int] = set()
-        live_ptt: set[int] = set()
         try:
-            for reaction in getattr(message, "reactions", ()):
-                kind = reaction_kind(reaction.emoji)
-                if kind is None:
-                    continue
-                target = live_consent if kind == "consent" else live_ptt
-                async for user in reaction.users():
-                    if bot_user_id is None or user.id != bot_user_id:
-                        target.add(user.id)
+            live_consent, live_ptt = await self.interaction_handler.read_reactions(
+                message
+            )
         except Exception:
             logger.warning(
                 "Could not enumerate status reactions during gateway reconcile in guild %s; failing closed.",
@@ -609,6 +606,7 @@ class GuildSession:
             return
         if before.channel != bot_channel:
             return
+        self.live.on_member_left(member.id)
         evictions = self._evict_detectors({member.id})
         async with self._action_lock:
             if (
@@ -617,8 +615,6 @@ class GuildSession:
             ):
                 logger.info("Discarding recording: user %s left voice.", member.id)
                 await self.turns.discard_recording_locked(BotStateEnum.STANDBY)
-            else:
-                self.live.on_member_left(member.id)
         await asyncio.gather(*evictions)
 
     async def initialize_session(self, ctx: commands.Context) -> bool:

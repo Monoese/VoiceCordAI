@@ -18,6 +18,7 @@ from src.bot.session.live_controller import LiveModeController
 from src.bot.session.turn_controller import TurnController
 from src.bot.state import BotStateEnum
 from src.config.config import Config
+from src.core.consent import live_disclosure
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -63,7 +64,7 @@ class ProviderSwitcher:
     def _target_disclosure_version(provider: object) -> str:
         if not is_live_provider(provider):
             return "turn.v1"
-        return "live_stored.v1" if Config.LIVE_STORE_SESSIONS else "live.v1"
+        return live_disclosure(stored=Config.LIVE_STORE_SESSIONS, local=False)
 
     def prewarm_cue(self) -> None:
         try:

@@ -59,6 +59,21 @@ class InteractionHandler:
         self.ui_manager = ui_manager
         self.guild_session = guild_session
 
+    async def read_reactions(
+        self, message: discord.Message
+    ) -> tuple[set[int], set[int]]:
+        consent: set[int] = set()
+        ptt: set[int] = set()
+        for reaction in message.reactions:
+            kind = reaction_kind(reaction.emoji)
+            if kind is None:
+                continue
+            target = consent if kind == "consent" else ptt
+            async for user in reaction.users():
+                if not self._is_bot(user.id):
+                    target.add(user.id)
+        return consent, ptt
+
     async def cleanup(self) -> None:
         """No-op cleanup for the dispatcher. All resources are managed by GuildSession."""
         pass

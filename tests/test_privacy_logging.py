@@ -22,6 +22,9 @@ from src.bot.state import BotState
 from src.config.config import Config
 from src.utils.safe_log import log_unexpected
 from tests.support.live_harness import ALICE, make_harness
+from tests.support.call_only_provider import FunctionCall
+from tests.support.fake_runner import TaskHarness
+from src.core.tasks import TaskResult
 
 MARKER = "sk-" + uuid4().hex
 
@@ -37,6 +40,37 @@ def _assert_type_only(
     assert MARKER not in caplog.text
     assert type_name in caplog.text
     assert all(record.exc_info is None for record in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["send", "edit", "delete", "result"])
+async def test_task_privacy_matrix(fault, caplog):
+    h = TaskHarness()
+    try:
+        if fault == "send":
+            h.channel.send.side_effect = RuntimeError(MARKER)
+        window = await h.open()
+        window.request(FunctionCall("task", "run_task", {"text": MARKER}))
+        if fault != "send":
+            job = await h.runner.started()
+            card = h.cards[0]
+            if fault == "delete":
+                card.delete.side_effect = RuntimeError(MARKER)
+                h.gateway.cancel_task(42)
+            else:
+                if fault == "edit":
+                    card.edit.side_effect = RuntimeError(MARKER)
+                job.result = TaskResult(job.job_id, "completed", MARKER, MARKER, 0)
+                job.finish()
+        await h.gateway.wait_settled()
+        if fault != "result":
+            _assert_type_only(caplog)
+        assert MARKER not in caplog.text + repr(window.responses) + repr(
+            h.channel.send.await_args_list
+        )
+        assert all(MARKER not in repr(c.edit.await_args_list) for c in h.cards)
+    finally:
+        await h.close()
 
 
 def test_log_unexpected_logs_type_and_ref_without_text_or_traceback(caplog):

@@ -870,6 +870,8 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
             assert h.rt.on_wake_word_detected(BOB, g_b.token) == "busy"
             # Once idle again, Bob triggers soft handoff; hangup while close ack is held cancels Bob!
             h.output.state = "idle"
+            h.rt.tick()  # Sample the busy → idle edge before advancing the quiet clock.
+            assert h.rt.on_wake_word_detected(BOB, g_b.token) == "busy"
             h.clock.advance(9)
             h.rt.tick()
             server.allow_closed.clear()

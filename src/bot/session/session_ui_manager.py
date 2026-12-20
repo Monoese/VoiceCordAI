@@ -16,6 +16,11 @@ from src.ai_services.registry import ProviderSpec
 from src.bot.session.live_window import LiveWindowState, LiveWindowStatus
 from src.bot.session.notices import code_span_safe, escape_inline
 from src.config.config import Config
+from src.core.consent import (
+    is_live_disclosure,
+    is_stored_disclosure,
+    is_local_disclosure,
+)
 from src.bot.state import BotState, BotStateEnum, StateEvent
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -160,7 +165,11 @@ class SessionUIManager:
                 if ls.usage_seconds is not None:
                     parts.append(f"{int(ls.usage_seconds)}s")
                 if ls.pending_delegations:
-                    parts.append("searching...")
+                    parts.append(
+                        "task running"
+                        if is_local_disclosure(self.disclosure_version)
+                        else "searching..."
+                    )
                 if parts:
                     extra = f" ({', '.join(parts)})"
             state_info = f"🟢 Live ({trigger}) with {name}{extra} · {end_hint}"[:100]
@@ -170,13 +179,15 @@ class SessionUIManager:
         spec = self._spec_lookup()
         provider_label = spec.vendor_label if spec is not None else "the AI provider"
         disclosure_lines = f"- **Turn Privacy (`turn.v1`)**: Recorded turns are sent to {provider_label} when triggered.\n"
-        if self.disclosure_version == "live.v1":
+        if is_live_disclosure(self.disclosure_version) and not is_stored_disclosure(
+            self.disclosure_version
+        ):
             disclosure_lines = (
-                f"- **Live Privacy (`live.v1`)**: Full-duplex audio streams to {provider_label} while a window is open "
+                f"- **Live Privacy (`{self.disclosure_version}`)**: Full-duplex audio streams to {provider_label} while a window is open "
                 f"(auto-hangup after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s idle; provider session storage is OFF). "
                 f"Use `{Config.COMMAND_PREFIX}hangup` to end early.\n"
             )
-        elif self.disclosure_version == "live_stored.v1":
+        elif is_stored_disclosure(self.disclosure_version):
             retention = (
                 spec.stored_retention_notice if spec is not None else None
             ) or (
@@ -184,9 +195,22 @@ class SessionUIManager:
                 "for server-side continuity"
             )
             disclosure_lines = (
-                f"- **Live Privacy (`live_stored.v1`)**: Full-duplex audio streams to {provider_label} while a window is open, "
+                f"- **Live Privacy (`{self.disclosure_version}`)**: Full-duplex audio streams to {provider_label} while a window is open, "
                 f"and {retention}. "
                 f"Use `{Config.COMMAND_PREFIX}hangup` to end early.\n"
+            )
+
+        if is_local_disclosure(self.disclosure_version):
+            destination = (
+                f"channel {Config.TASK_CARD_CHANNEL}"
+                if Config.TASK_CARD_CHANNEL
+                else "this channel"
+            )
+            disclosure_lines += (
+                "- **Local tasks**: Pi can execute commands on the host. Requests plus up to 6 recent "
+                "user/assistant lines from this call (1,500 characters) go to Pi and its configured services. "
+                f"Results appear in {destination}. Hangup, PTT release or handoff ends voice only. "
+                f"Use `{Config.COMMAND_PREFIX}cancel` or Cancel on your card, revoke 👂 or leave voice to stop.\n"
             )
 
         stale_ptt_line = ""
@@ -217,8 +241,7 @@ class SessionUIManager:
             }:
                 last_call_line = f"- **Last call**: {phrase}.\n"
 
-        is_live_disclosure = self.disclosure_version in ("live.v1", "live_stored.v1")
-        if is_live_disclosure:
+        if is_live_disclosure(self.disclosure_version):
             ptt_line = (
                 f"- **Push-to-Talk**: React with {Config.REACTION_TRIGGER_PTT} to open a Live call "
                 f"(keep it on while talking; remove it or use `{Config.COMMAND_PREFIX}hangup` to end).\n"

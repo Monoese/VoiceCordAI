@@ -14,10 +14,10 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
 GS = ROOT / "src/bot/session/guild_session.py"
 
-GS_MAX_LOC = 665
+GS_MAX_LOC = 661
 GS_MAX_METHODS = 42
 TESTS_PRIVATE_MAX = 498
-SESSION_GETATTR_MAX = 35
+SESSION_GETATTR_MAX = 32
 
 TEST_MODULE_IMPORT = re.compile(r"^tests(\.\w+)*\.test_\w+$")
 PHASE_NAMED = re.compile(r"^test_(wave|phase)\d*")
@@ -498,6 +498,67 @@ def f(name):
         "openai-live",
         "x openai y",
     ]
+
+
+def _task_imports(source: str) -> list[int]:
+    """Ban SDK/adapter dependencies, even behind aliases or type-only branches."""
+    violations = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            targets = [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            # These two files must not use relative imports or dynamic loaders.
+            if node.level:
+                violations.append(node.lineno)
+                continue
+            targets = [f"{node.module}.{a.name}" for a in node.names]
+        elif isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id
+                in {"getattr", "__import__", "import_module", "eval", "exec"}
+                or isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"import_module", "__import__"}
+            ):
+                violations.append(node.lineno)
+            continue
+        else:
+            continue
+        if any(
+            t in {"src", "src.ai_services"} or t == root or t.startswith(root + ".")
+            for t in targets
+            for root in (
+                "src.ai_services.providers",
+                "openai",
+                "google",
+                "anthropic",
+                "mistralai",
+                "importlib",
+                "builtins",
+            )
+        ):
+            violations.append(node.lineno)
+    return violations
+
+
+def test_neutral_task_boundary():
+    for name in ("task_gateway.py", "task_cards.py"):
+        assert not _task_imports((GS.parent / name).read_text())
+    for bad in (
+        "import src.ai_services.providers.openai_live as live",
+        "from src.ai_services import providers as p",
+        "import src.ai_services as services; services.providers",
+        "from src import ai_services; ai_services.providers",
+        "from ...ai_services import providers",
+        "if TYPE_CHECKING:\n    import google.genai",
+        "import openai as api",
+        "from google import genai",
+        "from importlib import import_module as load",
+        "__import__('openai')",
+        "getattr(x, 'tool')",
+    ):
+        assert _task_imports(bad), bad
+    assert not _task_imports("from src.ai_services.interface import TaskWindowSession")
 
 
 # --- Layering: lower layers never import higher ones --------------------------------

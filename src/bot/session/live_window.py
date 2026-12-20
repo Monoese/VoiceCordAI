@@ -51,6 +51,7 @@ from src.ai_services.events import (
     DelegationFinishedEvent,
     DelegationStartedEvent,
     ToolCallRequestedEvent,
+    ToolBatchRequestedEvent,
     TranscriptDeltaEvent,
     UsageUpdatedEvent,
     WindowCloseResult,
@@ -59,9 +60,14 @@ from src.ai_services.events import (
     WindowOwner,
     WindowStartedEvent,
 )
-from src.ai_services.interface import LiveProvider, LiveWindowSession
+from src.ai_services.interface import LiveProvider, LiveWindowSession, TaskWindowSession
 from src.audio.contracts import CaptureIdentity, OutputPort, OwnerVadChanged
-from src.core.consent import ConsentGrant, ConsentRegistry, ConsentSnapshot
+from src.core.consent import (
+    is_stored_disclosure,
+    ConsentGrant,
+    ConsentRegistry,
+    ConsentSnapshot,
+)
 from src.bot.session.conversation_memory import ConversationMemory, ScopeKey
 from src.config.config import Config
 from src.exceptions import ConfigurationError
@@ -165,6 +171,7 @@ class DelegationExpiredAction:
     window_epoch: int
     delegation_id: str
     waited_s: float
+    background: bool = False
 
 
 type PolicyAction = (
@@ -183,6 +190,7 @@ class AdmissionDecision:
 class _Delegation:
     started_at: float
     response_id: str | None
+    background: bool = False
 
 
 class LiveWindowPolicy:
@@ -217,7 +225,7 @@ class LiveWindowPolicy:
         self.stored = False
         self.expires_at_mono: float | None = None
         self.usage_seconds: float | None = None
-        self.last_activity_at = now
+        self.last_voice_activity_at = self.last_activity_at = now
         self.owner_speaking = False
         self.output_busy = False
         self.pending_delegations: dict[str, _Delegation] = {}
@@ -247,8 +255,10 @@ class LiveWindowPolicy:
         """Soft handoff: ACTIVE, idle long enough, nothing pending, output idle."""
         return (
             self.state is LiveWindowState.ACTIVE
-            and self.is_quiet()
-            and now - self.last_activity_at >= self.settings.handoff_idle_s
+            and not self.owner_speaking
+            and not self.output_busy
+            and not any(not d.background for d in self.pending_delegations.values())
+            and now - self.last_voice_activity_at >= self.settings.handoff_idle_s
         )
 
     # ----------------------------------------------------------- admission
@@ -425,7 +435,7 @@ class LiveWindowPolicy:
             self.state = LiveWindowState.ACTIVE
             self.active_since = now
             self.activated = True
-            self.last_activity_at = now
+            self.last_voice_activity_at = self.last_activity_at = now
             if session_id and not self.session_id:
                 self.session_id = session_id
             return True, ()
@@ -501,11 +511,14 @@ class LiveWindowPolicy:
                 self.expires_at_mono = event.expires_at_mono
                 self.stored = event.stored
                 self._touch(now)
-            case TranscriptDeltaEvent() | ToolCallRequestedEvent():
+            case TranscriptDeltaEvent():
+                self.last_voice_activity_at = now
+                self._touch(now)
+            case ToolCallRequestedEvent() | ToolBatchRequestedEvent():
                 self._touch(now)
             case DelegationStartedEvent():
                 self.pending_delegations[event.delegation_id] = _Delegation(
-                    now, event.response_id
+                    now, event.response_id, event.background
                 )
                 self._touch(now)
             case DelegationFinishedEvent():
@@ -541,13 +554,17 @@ class LiveWindowPolicy:
             or identity.disclosure_epoch != owner.disclosure_epoch
         ):
             return False
+        self.last_voice_activity_at = now
         self.owner_speaking = speaking
         self._touch(now)
         return True
 
     def observe_output(self, output_state: str, playing_cue: bool, now: float) -> None:
         """Record output activity. Playback keeps the window alive."""
+        was_busy = self.output_busy
         self.output_busy = output_state != "idle" or playing_cue
+        if was_busy or self.output_busy:
+            self.last_voice_activity_at = now
         if self.output_busy:
             self._touch(now)
 
@@ -566,7 +583,11 @@ class LiveWindowPolicy:
             waited = now - delegation.started_at
             if waited >= s.delegation_max_wait_s:
                 del self.pending_delegations[did]
-                actions.append(DelegationExpiredAction(self.window_epoch, did, waited))
+                actions.append(
+                    DelegationExpiredAction(
+                        self.window_epoch, did, waited, delegation.background
+                    )
+                )
         quiet = self.is_quiet()
         active_since = self.active_since if self.active_since is not None else now
         expires = self.expires_at_mono
@@ -731,6 +752,39 @@ class _CaptureBinding:
     tasks: list[asyncio.Task[None]] = field(default_factory=list)
 
 
+@dataclass(slots=True, eq=False, weakref_slot=True)
+class TaskAdmission:
+    """One owner's revocable task generation, including the opening buffer."""
+
+    owner: WindowOwner
+    revoked: bool = False
+    early: list[ControlEvent] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class TaskWindow:
+    admission: TaskAdmission
+    session: TaskWindowSession
+    channel_id: int
+    window_epoch: int
+    socket_epoch: int
+    current: Callable[[], bool]
+    apply: Callable[[ControlEvent], None]
+
+    @property
+    def owner(self) -> WindowOwner:
+        return self.admission.owner
+
+
+_TASK_EVENTS = (
+    TranscriptDeltaEvent,
+    DelegationStartedEvent,
+    DelegationFinishedEvent,
+    ToolBatchRequestedEvent,
+    ToolCallRequestedEvent,
+)
+
+
 @dataclass(slots=True)
 class _WindowContext:
     epoch: int
@@ -740,6 +794,7 @@ class _WindowContext:
     plan: ContinuityPlan
     signal: AttemptCancelSignal
     capture: _CaptureBinding
+    admission: TaskAdmission
     session: LiveWindowSession | None = None
     preroll: deque[bytes] = field(default_factory=deque)
     preroll_ms: float = 0.0
@@ -752,6 +807,8 @@ class _WindowContext:
     dropped_preroll: int = 0
     gate_level: bool | None = None  # None: not gated; else quarantine flag applied.
     session_gate_level: bool | None = None
+    tasks: TaskWindow | None = None
+    early_size: int = 0
 
 
 def _covers(applied: bool | None, quarantine: bool) -> bool:
@@ -792,6 +849,9 @@ class LiveWindowRuntime:
         on_status_change: StatusCallback | None = None,
         on_busy: BusyCallback | None = None,
         on_health: HealthCallback | None = None,
+        on_task_start: Callable[[TaskAdmission], None] | None = None,
+        on_task_event: Callable[[TaskWindow, ControlEvent], None] | None = None,
+        on_task_end: Callable[[TaskWindow, CloseReason, bool], None] | None = None,
         is_member_present: Callable[[int], bool] | None = None,
     ) -> None:
         self.guild_id = guild_id
@@ -810,6 +870,10 @@ class LiveWindowRuntime:
         self._on_status_change = on_status_change
         self._on_busy = on_busy
         self._on_health = on_health
+        self._on_task_start = on_task_start
+        self._next_admission: TaskAdmission | None = None
+        self._on_task_event = on_task_event
+        self._on_task_end = on_task_end
         self._is_member_present = is_member_present
 
         self._lock = threading.RLock()
@@ -1166,9 +1230,17 @@ class LiveWindowRuntime:
         output_snap = self._output.snapshot()
         cue_playing = self._output.is_playing_cue()
         now = self._clock()
-        with self._lock:
-            self._policy.observe_output(output_snap.state, cue_playing, now)
-            decision = self._policy.request_open(owner, now, after_seq=after_seq)
+        with self._consent.publication_lock:
+            with self._lock:
+                self._policy.observe_output(output_snap.state, cue_playing, now)
+                decision = self._policy.request_open(owner, now, after_seq=after_seq)
+                pending = self._policy.pending_handoff
+            # The policy has one opening or queued successor. A duplicate
+            # trigger must not renew a revoked generation.
+            if decision.admission == "opened" or (pending and pending[0] is owner):
+                self._next_admission = TaskAdmission(owner)
+                if self._on_task_start:
+                    self._on_task_start(self._next_admission)
         if decision.admission in ("handoff", "busy"):
             logger.info(
                 "Guild %s: Live window admission=%s trigger=%s user=%s.",
@@ -1298,10 +1370,28 @@ class LiveWindowRuntime:
                         notice = BusyNotice(action.user_id, action.active_owner_user_id)
                         self._spawn(self._on_busy(notice), "live-busy")
                 case DelegationExpiredAction():
+                    if action.background:
+                        ctx = self._ctx
+                        if (
+                            ctx
+                            and ctx.epoch == action.window_epoch
+                            and ctx.tasks
+                            and self._on_task_event
+                        ):
+                            self._on_task_event(
+                                ctx.tasks,
+                                DelegationFinishedEvent(
+                                    ctx.epoch,
+                                    ctx.tasks.socket_epoch,
+                                    action.delegation_id,
+                                    None,
+                                    "expired",
+                                ),
+                            )
+                        continue
                     logger.warning(
-                        "Guild %s: Live delegation %s expired after %.1fs; cleared.",
+                        "Guild %s: Live delegation expired after %.1fs; cleared.",
                         self.guild_id,
-                        action.delegation_id,
                         action.waited_s,
                     )
                     ctx = self._ctx
@@ -1309,7 +1399,7 @@ class LiveWindowRuntime:
                         LiveHealthNotice(
                             action.window_epoch,
                             "delegation_timeout",
-                            f"{action.delegation_id} waited {action.waited_s:.1f}s",
+                            f"waited {action.waited_s:.1f}s",
                             user_id=(
                                 ctx.owner.user_id
                                 if ctx is not None and ctx.epoch == action.window_epoch
@@ -1352,7 +1442,7 @@ class LiveWindowRuntime:
 
     def _store_for(self, snap: ConsentSnapshot) -> bool:
         # Server-side storage only under a disclosure that announces it.
-        return self._store_sessions and snap.disclosure_version == "live_stored.v1"
+        return self._store_sessions and is_stored_disclosure(snap.disclosure_version)
 
     def _start_open(self, action: OpenWindowAction) -> None:
         owner = action.owner
@@ -1361,8 +1451,11 @@ class LiveWindowRuntime:
         ctx: _WindowContext | None = None
         with self._consent.publication_lock:
             snap = self._consent.snapshot
+            admission, self._next_admission = self._next_admission, None
             if (
                 self._closed
+                or admission is None
+                or admission.owner is not owner
                 or capture is None
                 or not self._grant_matches(snap, owner)
                 or (
@@ -1412,6 +1505,7 @@ class LiveWindowRuntime:
                         plan=plan,
                         signal=AttemptCancelSignal(),
                         capture=capture,
+                        admission=admission,
                     )
                     identity = CaptureIdentity(
                         guild_session_id=capture.guild_session_id,
@@ -1470,7 +1564,9 @@ class LiveWindowRuntime:
                 window_epoch=ctx.epoch,
                 continuity=ctx.plan,
                 output=self._output,
-                events=self._event_sink,
+                events=lambda event: (
+                    self._event_sink(event) if self._ctx is ctx else None
+                ),
                 owner=ctx.owner,
                 cancel_signal=ctx.signal,
                 on_ready_check=lambda: self._ready_check(ctx),
@@ -1526,6 +1622,30 @@ class LiveWindowRuntime:
                 ctx, *self._revocation_kind(ctx, ctx.owner.consent_source)
             )
             return
+        with self._consent.publication_lock:
+            if (
+                not ctx.closing
+                and not ctx.fenced
+                and isinstance(session, TaskWindowSession)
+                and ctx.capture.channel_id is not None
+            ):
+                ctx.tasks = TaskWindow(
+                    ctx.admission,
+                    session,
+                    ctx.capture.channel_id,
+                    ctx.epoch,
+                    session.socket_epoch,
+                    lambda: (
+                        self._ready_check(ctx)
+                        and not ctx.closing
+                        and ctx.session is session
+                        and self.state is LiveWindowState.ACTIVE
+                    ),
+                    self._event_sink,
+                )
+            early, ctx.admission.early = ctx.admission.early, []
+            for event in early:
+                self._handle_event(event)
         # Flush pre-roll in capture order inside this synchronous step, so no
         # live chunk can interleave ahead of it.
         preroll_count = len(ctx.preroll)
@@ -1619,6 +1739,9 @@ class LiveWindowRuntime:
         if _covers(ctx.gate_level, quarantine):
             return
         ctx.gate_level = quarantine
+        ctx.admission.early.clear()
+        if ctx.tasks and self._on_task_end:
+            self._on_task_end(ctx.tasks, reason, quarantine)
         if session is None:
             # AttemptCancelSignal.cancel is thread-safe and sets flags under its
             # own lock immediately before waking the event loop.
@@ -1682,6 +1805,7 @@ class LiveWindowRuntime:
     def _teardown_publication_fenced(self, ctx: _WindowContext) -> None:
         """Caller holds `ConsentRegistry.publication_lock` (not `_action_lock`)."""
         ctx.closing = True
+        ctx.admission.early.clear()
         ctx.preroll.clear()
         ctx.preroll_ms = 0.0
         if self._ctx is ctx:
@@ -1720,7 +1844,9 @@ class LiveWindowRuntime:
             self.guild_id,
             ctx.epoch,
             result.local_reason,
-            result.server_reason,
+            result.server_reason
+            if result.server_reason in ("expired", "content", "closed")
+            else "other",
             result.usage_seconds,
             ctx.pushed_chunks,
             ctx.pushed_bytes,
@@ -1739,9 +1865,43 @@ class LiveWindowRuntime:
 
     def _handle_event(self, event: ControlEvent) -> None:
         ctx = self._ctx
+        if ctx is None or ctx.epoch != event.window_epoch:
+            return
         now = self._clock()
-        with self._lock:
-            accepted = self._policy.on_event(event, now)
+        with self._consent.publication_lock:
+            if isinstance(event, _TASK_EVENTS):
+                if ctx.closing or not self._ready_check(ctx):
+                    return
+                session = ctx.session
+                if session is None:
+                    if ctx.admission.revoked:
+                        return
+                    ctx.early_size += len(str(event).encode(errors="replace"))
+                    if isinstance(event, ToolBatchRequestedEvent):
+                        ctx.early_size += sum(
+                            len(c.arguments_json.encode(errors="replace"))
+                            for c in event.calls
+                        )
+                    if len(ctx.admission.early) >= 64 or ctx.early_size > 32768:
+                        self._revoke_window_sync(ctx, "error", True)
+                    else:
+                        ctx.admission.early.append(event)
+                    return
+                if (
+                    session.socket_epoch != event.socket_epoch
+                    or session.window_epoch != event.window_epoch
+                    or (ctx.tasks and ctx.tasks.session is not session)
+                ):
+                    return
+            with self._lock:
+                accepted = self._policy.on_event(event, now)
+            if (
+                accepted
+                and ctx.tasks
+                and self._on_task_event
+                and isinstance(event, _TASK_EVENTS)
+            ):
+                self._on_task_event(ctx.tasks, event)
         if not accepted or ctx is None or ctx.epoch != event.window_epoch:
             return  # Stale window epoch: silently discarded.
         match event:
