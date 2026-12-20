@@ -9,6 +9,7 @@ import discord
 from discord.ext import commands
 
 from src.ai_services.interface import (
+    LocalTaskRunner,
     LiveProvider,
 )
 from src.audio.ingress import VoiceIngress
@@ -33,8 +34,10 @@ from src.bot.session.session_ui_manager import (
     wake_word_name,
 )
 from src.bot.session.turn_controller import TurnController
+from src.bot.session.task_gateway import TaskGateway
 from src.bot.state import BotStateEnum
 from src.config.config import Config
+from src.core.tasks import CancelCause
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -59,6 +62,7 @@ class LiveModeController:
         self.pump: OwnerStreamPump | None = None
         self.wake_pool: WakeWordPool | None = None
         self.runtime: LiveWindowRuntime | None = None
+        self.gateway: TaskGateway | None = None
         self._health_noticed_epochs: deque[int] = deque(maxlen=32)
         self.cued_epoch: int = 0
 
@@ -371,7 +375,22 @@ class LiveModeController:
         )
         return True
 
-    async def start_live_mode(self, provider: LiveProvider) -> bool:
+    @property
+    def has_pending_tasks(self) -> bool:
+        return bool(self.gateway and self.gateway.jobs)
+
+    def revoke_tasks_sync(
+        self, user_id: int | None = None, cause: CancelCause = "consent_revoked"
+    ) -> None:
+        if self.gateway:
+            self.gateway.revoke_tasks_sync(user_id, cause)
+
+    def cancel_task(self, user_id: int) -> bool:
+        return bool(self.gateway and self.gateway.cancel_task(user_id))
+
+    async def start_live_mode(
+        self, provider: LiveProvider, runner: LocalTaskRunner | None = None
+    ) -> bool:
         """Activate Live capture without `_action_lock`: only from connect (no status card
         yet) or switch phase 2 (`flags.switching_provider` blocks grants and PTT)."""
         if self._flags.closed:
@@ -392,7 +411,11 @@ class LiveModeController:
         await self.ensure_pcm_output_for_live()
         if self._flags.closed:
             return False
+        self.gateway = TaskGateway(self._deps, self._flags, runner)
         rt = LiveWindowRuntime(
+            on_task_start=self.gateway.on_task_start,
+            on_task_event=self.gateway.on_task_event,
+            on_task_end=self.gateway.on_task_end,
             guild_id=self._deps.guild.id,
             provider=provider,
             output=self._deps.voice.audio_playback_manager,
@@ -413,6 +436,9 @@ class LiveModeController:
         rt, self.runtime = self.runtime, None
         self._stop_live_capture_sync()
         self._deps.ui.live_status = None
+        gateway, self.gateway = self.gateway, None
+        if gateway:
+            await gateway.aclose()
         if rt is not None:
             await rt.shutdown()
 
@@ -426,16 +452,22 @@ class LiveModeController:
             await ctx.send("No active Live conversation window to hang up.")
             return
         rt.hangup("user_hangup")
+        pending = (
+            f" Tasks continue on their cards; use {Config.COMMAND_PREFIX}cancel to stop yours."
+            if self.has_pending_tasks
+            else ""
+        )
         await rt.wait_idle()
         if rt.state is LiveWindowState.STANDBY:
             await ctx.send(
                 f"Live call ended. Still listening; say '{wake_word_name()}' or add "
-                f"{Config.REACTION_TRIGGER_PTT} to start another."
+                f"{Config.REACTION_TRIGGER_PTT} to start another.{pending}"
             )
         else:
             await ctx.send("Closing the Live conversation window...")
 
     def on_member_left(self, user_id: int) -> None:
+        self.revoke_tasks_sync(user_id, "member_left")
         if self.runtime is not None:
             self.runtime.on_member_left(user_id)
 

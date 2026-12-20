@@ -1,0 +1,274 @@
+import asyncio
+import threading
+from src.bot.session import task_cards
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+import pytest
+from src.ai_services.events import DelegationStartedEvent, TranscriptDeltaEvent
+from src.bot.session.task_gateway import Transcript, amendment
+from src.bot.session.task_cards import safe_card
+from src.bot.session.live_window import LiveWindowPolicy
+from src.config.config import Config
+from tests.support.live_harness import owner
+from tests.support.fake_runner import TaskHarness
+from tests.support.call_only_provider import FunctionCall
+
+
+def test_handoff_ignores_background():
+    p = LiveWindowPolicy()
+    p.request_open(owner(), 0)
+    p.on_open_succeeded(1, 0)
+    p.on_event(DelegationStartedEvent(1, 1, "a", None, "client", 100, True), 7)
+    assert not p.is_quiet() and not p.can_handoff(7.999) and p.can_handoff(8)
+    p.observe_output("busy", False, 9)
+    p.observe_output("idle", False, 10)
+    assert not p.can_handoff(17.999) and p.can_handoff(18)
+    assert not p.tick(126)
+    assert p.tick(127)[0].background
+
+
+def test_timeline_and_escaping():
+    t = Transcript()
+    for i in range(8):
+        t.add(
+            TranscriptDeltaEvent(
+                1,
+                1,
+                "user" if i % 2 else "assistant",
+                "a" * 350,
+                i * 100,
+                i * 100 + 50,
+                str(i),
+            )
+        )
+    interval = t.reserve(2510)
+    assert t.reserve(2510) is None
+    event = TranscriptDeltaEvent(1, 1, "user", "另外，查一下", 2300, 2500, "x")
+    t.add(event)
+    t.add(event)
+    text, context = t.select(interval)
+    assert text == event.delta and amendment(text) == "follow_up"
+    assert len(context) <= 6 and sum(len(c.text) for c in context) == 1500
+    t.add(TranscriptDeltaEvent(1, 1, "user", "ambiguous", 2500, 2700))
+    assert not t.select(t.reserve(2800))[0]
+    # Silence cannot turn a stale utterance into a fresh command.
+    old = Transcript()
+    old.add(event)
+    assert old.select(old.reserve(33000)) == ("", ())
+    card = safe_card("<@2> <#33> @everyone sk-SECRET ```" + "😀" * 3000)
+    assert len(card.encode("utf-16-le")) <= 3800 and not any(
+        x in card for x in ("<@", "<#", "@everyone", "SECRET", "`")
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cause",
+    [
+        "revoke",
+        "clear",
+        "leave",
+        "cancel",
+        "cleanup",
+        "access",
+        "disclosure",
+        "button",
+        "finish",
+    ],
+)
+async def test_detached_ptt(cause, monkeypatch):
+    h = TaskHarness()
+    try:
+        window = await h.open()
+        window.request(FunctionCall("job", "run_task", {"text": "secret request"}))
+        job = await h.runner.started()
+        card = h.cards[0]
+        view = card.kwargs["view"]
+        assert "secret request" not in card.content
+        h.rt.on_ptt_removed(42)
+        h.consent.revoke_ptt_permit_sync(42)
+        await h.session.wait_quiescent()
+        assert not job.abort
+        assert not h.session.live.cancel_task(43)
+        match cause:
+            case "revoke":
+                await h.session.handle_consent_reaction(42, False)
+            case "clear":
+                h.consent.revoke_all_sync()
+            case "leave":
+                await h.session.handle_member_voice_update(
+                    h.member, h.member.voice, SimpleNamespace(channel=None)
+                )
+            case "cleanup":
+                h.session.start_cleanup()
+            case "disclosure":
+                h.consent.advance_disclosure_epoch("live.v1")
+            case "access":
+                monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {999})
+                job.progress()
+            case "button":
+                interaction = SimpleNamespace(
+                    user=h.member,
+                    guild_id=h.session.guild.id,
+                    channel_id=h.channel.id,
+                    message=card,
+                    response=SimpleNamespace(defer=AsyncMock()),
+                )
+                await view.cancel.callback(interaction)
+            case "cancel":
+                assert h.session.live.cancel_task(42)
+            case "finish":
+                await h.open(43)
+                job.finish()
+        assert bool(job.abort) == (cause != "finish")
+        await h.gateway.wait_settled()
+        if cause == "finish":
+            card.edit.assert_awaited_once()
+            assert not h.rt.session.responses
+        else:
+            card.delete.assert_awaited_once()
+            card.edit.assert_not_called()
+        assert view.is_finished() and not window.responses and not window.invalid_calls
+        if cause == "cleanup":
+            await h.session.cleanup()
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_send_race():
+    h = TaskHarness()
+    try:
+        window = await h.open()
+        h.sent.clear()
+        window.request(FunctionCall("job", "run_task", {"text": "work"}))
+        await asyncio.wait_for(h.sending.wait(), 1)
+        assert h.gateway.cancel_task(42)
+        h.sent.set()
+        await h.gateway.wait_settled()
+        assert not h.runner.jobs and not window.responses
+        h.cards[0].delete.assert_awaited_once()
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_opening_replay_and_stale_socket():
+    h = TaskHarness()
+    original = h.provider.open_window
+
+    async def opening(**kwargs):
+        session = await original(**kwargs)
+        kwargs["events"](DelegationStartedEvent(1, 99, "stale", None, "other", None))
+        session.request(FunctionCall("early", "run_task", {"text": "queued"}))
+        assert not h.gateway.jobs
+        return session
+
+    h.provider.open_window = opening
+    try:
+        window = await h.open()
+        job = await h.runner.started()
+        assert job.request.text == "queued"
+        assert list(h.rt.policy.pending_delegations) == ["early"]
+        job.finish()
+        await h.gateway.wait_settled()
+        assert not h.rt.policy.pending_delegations
+        assert window.responses[0][0].output == "Done"
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_cloud_batch():
+    h = TaskHarness(local=False)
+    try:
+        window = await h.open()
+        window.request(
+            *(
+                FunctionCall(str(i), "post_card", {"title": "card", "body": "hello"})
+                for i in range(4)
+            )
+        )
+        await h.gateway.wait_settled()
+        assert len(h.cards) == 3
+        assert len(window.responses) == 1
+        assert [r.id for r in window.responses[0]] == list("0123")
+        assert [r.output for r in window.responses[0]] == ["Posted"] * 3 + [
+            "Unavailable"
+        ]
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [False, True])
+async def test_revoke_during_render_blocks_discord_write(initial, monkeypatch):
+    h = TaskHarness()
+    entered, revoked = threading.Event(), threading.Event()
+
+    def render(text):
+        entered.set()
+        assert revoked.wait(2)
+        return safe_card(text)
+
+    def revoke():
+        if entered.wait(3):
+            h.consent.revoke_sync(42)
+            revoked.set()
+
+    thread = threading.Thread(target=revoke)
+    thread.start()
+    try:
+        h.consent.grant(42)
+        window = await h.open()
+        window.request(FunctionCall("job", "run_task", {"text": "work"}))
+        if not initial:
+            job = await h.runner.started()
+            job.finish()
+        monkeypatch.setattr(task_cards, "safe_card", render)
+        await h.gateway.wait_settled()
+        assert revoked.is_set()
+        if initial:
+            h.channel.send.assert_not_called()
+            assert not h.runner.jobs
+        else:
+            h.cards[0].edit.assert_not_called()
+            h.cards[0].delete.assert_awaited_once()
+        assert not window.responses
+    finally:
+        await h.close()
+        thread.join()
+
+
+@pytest.mark.asyncio
+async def test_slow_progress_writer_recomputes_deadline():
+    h = TaskHarness()
+    try:
+        cards = task_cards.TaskCards(h.session.deps, lambda: True)
+        assert await cards.send("started")
+        cards.next_edit = 0
+        editing, allow = asyncio.Event(), asyncio.Event()
+
+        async def blocked(**kwargs):
+            editing.set()
+            await allow.wait()
+
+        h.cards[0].edit.side_effect = blocked
+        writer = asyncio.create_task(cards.progress("working"))
+        await asyncio.wait_for(editing.wait(), 1)
+        queued = asyncio.create_task(cards.progress("checking"))
+        await asyncio.sleep(0)
+        allow.set()
+        await asyncio.wait_for(queued, 1)
+        await asyncio.sleep(0)
+        assert h.cards[0].edit.await_count == 1
+        cards.stop()
+        await writer
+    finally:
+        await h.close()
+
+
+def test_long_word_and_truncated_credentials():
+    assert task_cards.scrub("x" * 12000) == "x" * 12000
+    assert "private" not in task_cards.scrub('password="private phrase' + "x" * 12000)
+    assert "private" not in task_cards.scrub("Authorization: Bearer private")
