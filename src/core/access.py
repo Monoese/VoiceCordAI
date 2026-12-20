@@ -60,8 +60,20 @@ class AccessPolicy:
         if not self.is_restricted:
             return True
         uid = member.id if member is not None else user_id
-        if uid is not None and uid in self.allowed_user_ids:
-            return True
-        if member is not None and self.allowed_role_ids:
-            return any(role.id in self.allowed_role_ids for role in member.roles)
-        return False
+        roles = (
+            frozenset(role.id for role in member.roles)
+            if member is not None
+            and self.allowed_role_ids
+            and uid not in self.allowed_user_ids
+            else frozenset()
+        )
+        return self.allows_ids(uid, roles, action)
+
+    def allows_ids(
+        self, user_id: int | None, role_ids: frozenset[int], action: Action
+    ) -> bool:
+        return (
+            not self.is_restricted
+            or user_id in self.allowed_user_ids
+            or not self.allowed_role_ids.isdisjoint(role_ids)
+        )

@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, NamedTuple
+
+from src.core.tasks import DelegationMode, Urgency
 
 
 CloseReason = Literal[
@@ -44,6 +46,9 @@ class ProviderCapabilities(NamedTuple):
     continuity: Literal["fork", "resumption", "none"]
     continuity_locks_config: bool
     abort_semantics: Literal["clear_ack", "quarantine", "close"]
+    delegation_modes: frozenset[DelegationMode] = frozenset({"cloud"})
+    local_task_ingress: Literal["client_delegation", "tool_call", "none"] = "none"
+    tool_output_batching: Literal["step", "independent"] = "independent"
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +175,7 @@ class TranscriptDeltaEvent:
     delta: str
     start_ms: int | None
     end_ms: int | None
+    event_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +186,7 @@ class DelegationStartedEvent:
     response_id: str | None
     target: str
     offset_ms: int | None
+    background: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +208,30 @@ class ToolCallRequestedEvent:
     call_id: str
     name: str
     arguments_json: str
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    call_id: str
+    name: str
+    arguments_json: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ToolOutput:
+    call_id: str
+    output: str = field(repr=False)
+    urgency: Urgency = "when_idle"
+
+
+@dataclass(frozen=True, slots=True)
+class ToolBatchRequestedEvent:
+    window_epoch: int
+    socket_epoch: int
+    batch_id: str
+    delegation_id: str | None
+    response_id: str | None
+    calls: tuple[ToolCall, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +264,7 @@ ControlEvent = (
     | DelegationStartedEvent
     | DelegationFinishedEvent
     | ToolCallRequestedEvent
+    | ToolBatchRequestedEvent
     | UsageUpdatedEvent
     | WindowClosedEvent
     | WindowHealthEvent
