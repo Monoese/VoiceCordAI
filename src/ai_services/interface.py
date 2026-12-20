@@ -18,10 +18,12 @@ from src.ai_services.events import (
     ContinuityPlan,
     ControlEventSink,
     ProviderCapabilities,
+    ToolOutput,
     WindowCloseResult,
     WindowOwner,
 )
 from src.audio.contracts import OutputPort
+from src.core.tasks import TaskRequest, TaskResult, TaskUpdate, CancelCause
 
 
 class TurnSendResult(Enum):
@@ -246,6 +248,50 @@ class LiveWindowSession(Protocol):
     ) -> WindowCloseResult:
         """Send session.close and await finalization (bounded by timeout)."""
         ...
+
+
+type PublishCheck = Callable[[], bool]
+
+
+@runtime_checkable
+class TaskWindowSession(LiveWindowSession, Protocol):
+    async def submit_tool_outputs(
+        self,
+        batch_id: str,
+        outputs: tuple[ToolOutput, ...],
+        *,
+        can_publish: PublishCheck,
+    ) -> bool: ...
+    async def append_commentary(
+        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
+    ) -> bool: ...
+    async def append_thinking(
+        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
+    ) -> bool: ...
+    def finish_client_delegation(self, delegation_id: str) -> None: ...
+
+
+class LocalTaskHandle(Protocol):
+    @property
+    def job_id(self) -> str: ...
+    @property
+    def streaming(self) -> bool: ...
+    async def wait_streaming(self) -> bool: ...
+    async def run(self) -> TaskResult: ...
+    async def amend(self, request: TaskRequest) -> bool: ...
+    def abort_sync(self, cause: CancelCause) -> None: ...
+    async def aclose(self) -> None: ...
+
+
+class LocalTaskRunner(Protocol):
+    def reserve(
+        self,
+        request: TaskRequest,
+        *,
+        on_update: Callable[[TaskUpdate], None],
+        can_send: PublishCheck,
+    ) -> LocalTaskHandle: ...
+    async def aclose(self) -> None: ...
 
 
 @runtime_checkable

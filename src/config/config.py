@@ -11,13 +11,22 @@ validation for required settings.
 import logging
 import math
 import os
+import re
+import shutil
+from collections.abc import Callable
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 from src.exceptions import ConfigurationError
 
+_PRE_DOTENV_ENV = dict(os.environ)
 load_dotenv()
+
+DELEGATION_MODES = ("cloud", "local")
+_DEFAULT_WORKDIR = "~/.voicecordai/pi-work"
+_DEFAULT_ALLOWLIST = "PATH,HOME,USER,LOGNAME,SHELL,LANG,LC_ALL,LC_CTYPE,TERM,TMPDIR,XDG_CONFIG_HOME,XDG_DATA_HOME,XDG_CACHE_HOME"
+_CREDENTIALS = {"DISCORD_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY"}
 
 _BASE_DIR = Path(__file__).resolve().parents[2]
 _DEFAULT_SYSTEM_INSTRUCTION = (
@@ -91,6 +100,49 @@ def parse_positive_int_env(
     if value <= 0 or (max_value is not None and value > max_value):
         raise ConfigurationError(message)
     return value
+
+
+def parse_int_range_env(name: str, default: int, *, lo: int, hi: int) -> int:
+    raw = os.getenv(name, str(default)).strip()
+    if re.fullmatch(r"[0-9]{1,10}", raw) and lo <= int(raw) <= hi:
+        return int(raw)
+    raise ConfigurationError(f"{name} must be an integer between {lo} and {hi}.")
+
+
+def _card_channel() -> int | None:
+    value = os.getenv("TASK_CARD_CHANNEL", "").strip()
+    if not value:
+        return None
+    if not re.fullmatch("[0-9]{1,20}", value) or not 0 < int(value) < 2**64:
+        raise ConfigurationError("TASK_CARD_CHANNEL must be a positive Discord ID.")
+    return int(value)
+
+
+_pi_errors: list[str] = []
+
+
+def _local_setting[T](read: Callable[[], T], default: T) -> T:
+    """Snapshot once but defer errors until local execution is selected."""
+    try:
+        return read()
+    except ConfigurationError as error:
+        _pi_errors.append(error.args[0])
+        return default
+
+
+def _agent_dir() -> Path | None:
+    raw = os.getenv("PI_AGENT_DIR", "").strip()
+    return Path(raw) if raw else None
+
+
+def _workdir() -> Path:
+    try:
+        path = Path(os.getenv("PI_WORKDIR", _DEFAULT_WORKDIR)).expanduser()
+    except (RuntimeError, ValueError, KeyError):
+        raise ConfigurationError("PI_WORKDIR must be an absolute path.") from None
+    if not path.is_absolute():
+        raise ConfigurationError("PI_WORKDIR must be an absolute path.")
+    return path
 
 
 def parse_id_set_env(name: str) -> frozenset[int]:
@@ -167,6 +219,27 @@ class Config:
     AI_SERVICE_PROVIDER: str = os.getenv("AI_SERVICE_PROVIDER", "openai-live").lower()
     CHECK_LATEST_MODELS: bool = parse_bool_env("CHECK_LATEST_MODELS", True)
 
+    DELEGATION_MODE = os.getenv("DELEGATION_MODE", "cloud").strip().lower()
+    PI_COMMAND = os.getenv("PI_COMMAND", "pi")
+    PI_MODEL = os.getenv("PI_MODEL", "")
+    PI_WORKDIR = _local_setting(_workdir, Path())
+    PI_AGENT_DIR = _agent_dir()
+    PI_CLEAN_CONTEXT = _local_setting(
+        lambda: parse_bool_env("PI_CLEAN_CONTEXT", False), False
+    )
+    PI_ENV_ALLOWLIST = frozenset(
+        key.strip()
+        for key in os.getenv("PI_ENV_ALLOWLIST", _DEFAULT_ALLOWLIST).split(",")
+    )
+    PI_MAX_JOBS_PER_GUILD = _local_setting(
+        lambda: parse_int_range_env("PI_MAX_JOBS_PER_GUILD", 1, lo=1, hi=4), 1
+    )
+    PI_JOB_TIMEOUT_S = _local_setting(
+        lambda: parse_positive_float_env("PI_JOB_TIMEOUT_S", "300", max_value=1800),
+        300.0,
+    )
+    TASK_CARD_CHANNEL = _card_channel()
+
     # --- Voice & Connection Settings ---
     AI_SERVICE_CONNECTION_TIMEOUT: float = 30.0  # Timeout for AI service connections
     # Leave the voice channel after it has had no human members for this long.
@@ -239,7 +312,7 @@ class Config:
     # webrtcvad settings for end-of-speech detection
     VAD_SAMPLE_RATE: int = 16000  # Sample rate for VAD processing (Hz)
     VAD_FRAME_DURATION_MS: int = 30  # Frame duration for VAD (10, 20, or 30)
-    VAD_AGGRESSIVENESS: int = 1  # VAD aggressiveness (0-3), 1 is a good balance
+    VAD_AGGRESSIVENESS: int = parse_int_range_env("VAD_AGGRESSIVENESS", 1, lo=0, hi=3)
     VAD_GRACE_PERIOD_MS: int = parse_positive_int_env(
         "VAD_GRACE_PERIOD_MS", "3000", max_value=30000
     )
@@ -363,6 +436,124 @@ class Config:
     GEMINI_API_KEY: str | None = os.getenv("GEMINI_API_KEY")
 
     @classmethod
+    def validate_local_tasks(cls) -> None:
+        if not cls.ALLOWED_USER_IDS:
+            raise ConfigurationError("Local tasks require explicit ALLOWED_USER_IDS.")
+        cls._validate_pi()
+
+    @classmethod
+    def _validate_pi(cls) -> None:
+        if _pi_errors:
+            raise ConfigurationError(_pi_errors[0])
+        if cls.PI_AGENT_DIR is not None and not cls.PI_AGENT_DIR.is_absolute():
+            raise ConfigurationError("PI_AGENT_DIR must be an absolute path.")
+        if cls.PI_COMMAND in {".", ".."} or not re.fullmatch(
+            r"(?:[A-Za-z0-9_.+-]+|/[A-Za-z0-9_./+ -]+)", cls.PI_COMMAND
+        ):
+            raise ConfigurationError(
+                "PI_COMMAND must be an executable name or absolute path."
+            )
+        if cls.PI_MODEL and (
+            len(cls.PI_MODEL) > 200
+            or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._:/+-]*",
+                cls.PI_MODEL,
+            )
+        ):
+            raise ConfigurationError(
+                "PI_MODEL must be a provider/model identifier (max 200 characters)."
+            )
+        if cls.PI_ENV_ALLOWLIST & _CREDENTIALS or not all(
+            re.fullmatch("[A-Z_][A-Z0-9_]*", key) for key in cls.PI_ENV_ALLOWLIST
+        ):
+            raise ConfigurationError(
+                "PI_ENV_ALLOWLIST must contain only uppercase variable names, never bot credentials."
+            )
+
+    @classmethod
+    def pi_child_env(cls) -> dict[str, str]:
+        cls._validate_pi()
+        secrets = {
+            value
+            for value in (cls.DISCORD_TOKEN, cls.OPENAI_API_KEY, cls.GEMINI_API_KEY)
+            if value
+        }
+        env = {
+            k: v
+            for k, v in _PRE_DOTENV_ENV.items()
+            if k in cls.PI_ENV_ALLOWLIST
+            and v not in secrets
+            and not any(len(secret) >= 8 and secret in v for secret in secrets)
+        }
+        if not env.get("PATH") or not env.get("HOME"):
+            raise ConfigurationError(
+                "PI_ENV_ALLOWLIST and parent environment must provide PATH and HOME."
+            )
+        return env
+
+    @classmethod
+    def resolve_pi_agent_dir(cls) -> Path | None:
+        path = cls.PI_AGENT_DIR
+        if path is None:
+            return None
+        try:
+            resolved = path.resolve(strict=True)
+            base = cls.BASE_DIR.resolve()
+            info = resolved.stat()
+            if (
+                path.is_absolute()
+                and not path.is_symlink()
+                and resolved.is_dir()
+                and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077
+                and os.access(resolved, os.R_OK | os.W_OK | os.X_OK)
+                and not resolved.is_relative_to(base)
+                and not base.is_relative_to(resolved)
+                and not os.path.lexists(resolved / ".env")
+            ):
+                return resolved
+        except (OSError, ValueError, RuntimeError):
+            pass
+        raise ConfigurationError(
+            "PI_AGENT_DIR must be an existing owned private directory outside the repo without .env."
+        )
+
+    @classmethod
+    def resolve_pi_launch(cls) -> tuple[Path, Path]:
+        """Filesystem preflight. Run off-loop and only when selecting local mode."""
+        env = cls.pi_child_env()
+        exe = shutil.which(cls.PI_COMMAND, path=env["PATH"])
+        if os.name != "posix" or not exe or not Path(exe).is_absolute():
+            raise ConfigurationError(
+                "PI_COMMAND must identify an executable on a POSIX host."
+            )
+        try:
+            work = cls.PI_WORKDIR.resolve()
+            base = cls.BASE_DIR.resolve()
+            if (
+                cls.PI_WORKDIR.is_absolute()
+                and not work.is_relative_to(base)
+                and not base.is_relative_to(work)
+            ):
+                if cls.PI_WORKDIR == Path(_DEFAULT_WORKDIR).expanduser():
+                    work.parent.mkdir(mode=0o700, exist_ok=True, parents=True)
+                    work.mkdir(mode=0o700, exist_ok=True)
+                info = work.stat()
+                if (
+                    work.is_dir()
+                    and info.st_uid == os.getuid()
+                    and not info.st_mode & 0o022
+                    and os.access(work, os.R_OK | os.W_OK | os.X_OK)
+                    and not os.path.lexists(work / ".env")
+                ):
+                    return Path(exe), work
+        except (OSError, ValueError, RuntimeError):
+            pass
+        raise ConfigurationError(
+            "PI_WORKDIR must be an owned, accessible private directory outside the repo without .env."
+        )
+
+    @classmethod
     def startup_warnings(cls) -> list[str]:
         """Provider-independent warnings; provider key warnings live in the registry."""
         warnings = []
@@ -393,6 +584,10 @@ class Config:
         Raises:
             ConfigurationError: If a required configuration is missing or invalid.
         """
+        if cls.DELEGATION_MODE not in DELEGATION_MODES:
+            raise ConfigurationError("DELEGATION_MODE must be cloud or local.")
+        if cls.DELEGATION_MODE == "local":
+            cls.validate_local_tasks()
         if not cls.DISCORD_TOKEN:
             raise ConfigurationError(
                 "DISCORD_TOKEN environment variable not set or empty."

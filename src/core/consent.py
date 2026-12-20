@@ -11,7 +11,31 @@ from types import MappingProxyType
 from typing import Literal
 
 type Source = Literal["wake_word", "ptt"]
-_VERSIONS = {"turn.v1", "live.v1", "live_stored.v1"}
+DISCLOSURE_LIVE_LOCAL = "live_local.v1"
+DISCLOSURE_LIVE_STORED_LOCAL = "live_stored_local.v1"
+_LIVE = {
+    (False, False): "live.v1",
+    (True, False): "live_stored.v1",
+    (False, True): DISCLOSURE_LIVE_LOCAL,
+    (True, True): DISCLOSURE_LIVE_STORED_LOCAL,
+}
+_VERSIONS = {"turn.v1", *_LIVE.values()}
+
+
+def live_disclosure(*, stored: bool, local: bool) -> str:
+    return _LIVE[stored, local]
+
+
+def is_live_disclosure(version: str) -> bool:
+    return version in _LIVE.values()
+
+
+def is_stored_disclosure(version: str) -> bool:
+    return version in (_LIVE[True, False], _LIVE[True, True])
+
+
+def is_local_disclosure(version: str) -> bool:
+    return version in (_LIVE[False, True], _LIVE[True, True])
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +76,7 @@ class ConsentRegistry:
             raise ValueError("Unknown disclosure version")
         self.publication_lock = threading.RLock()
         self._tokens = itertools.count(1)
+        self._clear_listeners: set[Callable[[], None]] = set()
         self._listeners: set[Callable[[ConsentGrant], None]] = set()
         self._snapshot = ConsentSnapshot(
             disclosure_version, 0, MappingProxyType({}), MappingProxyType({})
@@ -76,6 +101,15 @@ class ConsentRegistry:
     def unsubscribe(self, on_revoke: Callable[[ConsentGrant], None]) -> None:
         with self.publication_lock:
             self._listeners.discard(on_revoke)
+
+    def subscribe_clear(self, callback: Callable[[], None]) -> None:
+        """Clear also invalidates detached work with no remaining capture permit."""
+        with self.publication_lock:
+            self._clear_listeners.add(callback)
+
+    def unsubscribe_clear(self, callback: Callable[[], None]) -> None:
+        with self.publication_lock:
+            self._clear_listeners.discard(callback)
 
     def _notify(self, grant: ConsentGrant) -> None:
         for listener in tuple(self._listeners):
@@ -132,6 +166,8 @@ class ConsentRegistry:
         self._snapshot = ConsentSnapshot(
             version, epoch, MappingProxyType({}), MappingProxyType({})
         )
+        for callback in tuple(self._clear_listeners):
+            callback()
         for grant in (*old.grants.values(), *old.permits.values()):
             self._notify(grant)
 
