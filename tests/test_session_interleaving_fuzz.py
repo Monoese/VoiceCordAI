@@ -20,7 +20,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.ai_services.events import TranscriptDeltaEvent, WindowStartedEvent
+from src.ai_services.events import (
+    TranscriptDeltaEvent,
+    WindowStartedEvent,
+    ToolBatchRequestedEvent,
+    ToolOutput,
+)
+from tests.ai_services.fake_live_server import FakeLiveWSServer
+from tests.support.live_windows import Window
 from src.ai_services.interface import TurnSendResult
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_window import LiveWindowState
@@ -28,6 +35,9 @@ from src.bot.state import BotStateEnum, RecordingMethod
 from src.config.config import Config
 from src.core.consent import ConsentGrant
 from tests.support import probe
+from tests.support.fake_runner import TaskHarness, ClientProvider
+from src.ai_services.registry import PROVIDERS
+from src.core.tasks import TaskResult
 from tests.support.live_harness import FakeClock, FakeProvider, chunk
 from tests.support.providers import spec, specs
 from tests.support.sessions import PCM, fake_turn_provider
@@ -693,6 +703,241 @@ async def _run_fuzz_seed(
             await asyncio.gather(*active_op_tasks, return_exceptions=True)
         if not session.is_cleaned_up:
             await session.cleanup()
+
+
+async def _task_seed(seed):
+    """Use an independent RNG so adding task schedules never drops audio coverage."""
+    rng = random.Random(seed)
+    h = TaskHarness(provider=ClientProvider(None))
+    h.provider.consent = h.consent
+    h.session.ai_coordinator.provider_specs = PROVIDERS
+    rt = h.rt
+    frozen = {}
+    silenced = {}
+    by_result = {}
+
+    def configure(handle):
+        # Capture at the synchronous abort boundary, before callbacks run.
+        card = next(c for c in h.cards if c.kwargs["view"].job_id == handle.job_id)
+
+        def record_abort():
+            # A failed amendment stops only the runner; the gateway owes a
+            # repeat notice. A later hard revoke still fences that notice.
+            if handle.abort != "runner_lost":
+                frozen.setdefault(handle.job_id, card.edit.call_count)
+
+        handle.on_abort = record_abort
+
+    h.runner.configure = configure
+    operations = [
+        "task_delegate",
+        "task_amend",
+        "task_progress",
+        "task_finish",
+        "task_cancel_cmd",
+        "task_card_button",
+        "mode_switch",
+        "release",
+        "revoke",
+        "tick",
+        "leave",
+        "open",
+        "hangup",
+    ]
+    prefixes = [
+        ["task_delegate", "task_amend", "task_amend", "task_progress", "task_finish"],
+        ["task_delegate", "handoff", "task_finish"],
+        ["task_delegate", "release", "revoke", "open", "task_finish"],
+        ["task_delegate", "release", "leave", "open", "task_finish"],
+        ["hold_write", "task_delegate", "task_cancel_cmd", "resume_write"],
+        ["task_delegate", "mode_switch", "task_card_button"],
+        ["task_delegate", "expire", "task_finish"],
+        ["race_spawn", "task_cancel_cmd", "resume_spawn"],
+        ["task_delegate", "hold_close", "task_finish", "resume_close"],
+    ]
+
+    async def spin(n):
+        for _ in range(n):
+            await asyncio.sleep(0)
+
+    def check(step):
+        tag = seed, step
+        assert len(h.gateway.jobs) <= Config.PI_MAX_JOBS_PER_GUILD, tag
+        assert len({job.principal.user_id for job in h.gateway.jobs.values()}) == len(
+            h.gateway.jobs
+        )
+        for session in h.provider.sessions:
+            assert not session.after_gate, tag
+            if session in silenced:
+                assert len(session.spoken) == silenced[session], tag
+            for text in session.spoken:
+                if text in by_result:
+                    req = by_result[text]
+                    assert (
+                        req.window_epoch == session.window_epoch
+                        and req.principal.user_id == session.owner.user_id
+                    ), tag
+        for job in h.runner.jobs:
+            if job.abort:
+                card = next(c for c in h.cards if c.kwargs["view"].job_id == job.job_id)
+                if job.abort == "runner_lost":
+                    assert all(
+                        "Please repeat" in call.kwargs["content"]
+                        for call in card.edit.call_args_list
+                    ), tag
+                else:
+                    assert card.edit.call_count == frozen[job.job_id], tag
+                assert all(job.job_id not in s.spoken for s in h.provider.sessions), tag
+        assert (
+            all(
+                h.clock() - d.started_at < 120
+                for d in rt.policy.pending_delegations.values()
+            )
+            or rt.state is not LiveWindowState.ACTIVE
+        ), tag
+
+    try:
+        prefix = ["open", *prefixes[seed % len(prefixes)]]
+        for step, op in enumerate(prefix + rng.choices(operations, k=36)):
+            scripted = step < len(prefix)
+            window = rt.session if rt.state is LiveWindowState.ACTIVE else None
+            job = h.runner.jobs[-1] if h.runner.jobs else None
+            uid = job.request.principal.user_id if job else 42
+            if op == "open" and rt.state is LiveWindowState.STANDBY:
+                h.consent.issue_ptt_permit(42)
+                rt.on_ptt_added(42)
+            elif op in {"task_delegate", "task_amend", "race_spawn"} and window:
+                if op == "race_spawn":
+
+                    def hold_spawn(handle):
+                        configure(handle)
+                        handle.start.clear()
+
+                    h.runner.configure = hold_spawn
+                window.delegate(
+                    "Also 北京" if step % 2 else "Actually 上海",
+                    late=scripted or rng.choice([True, False]),
+                )
+                if op == "race_spawn":
+                    await spin(10)
+                    assert h.runner.jobs and h.runner.jobs[-1].spawned.is_set()
+                    assert not h.runner.jobs[-1].streaming
+                    h.runner.configure = configure
+            elif op == "resume_spawn":
+                assert job.abort and not job.streaming
+                job.start.set()
+            elif op == "hold_close":
+                job.close_allowed.clear()
+            elif op == "resume_close":
+                assert job.closing.is_set() and not job.closed
+                job.close_allowed.set()
+            elif op == "task_progress" and job:
+                job.progress()
+            elif op == "task_finish" and job:
+                by_result[job.job_id] = job.request
+                job.result = TaskResult(
+                    job.job_id, "completed", job.job_id, job.job_id, 0
+                )
+                job.finish()
+            elif op == "task_cancel_cmd":
+                h.session.live.cancel_task(uid)
+            elif op == "task_card_button" and h.cards:
+                card = h.cards[-1] if scripted else rng.choice(h.cards)
+                interaction = SimpleNamespace(
+                    user=h.member,
+                    guild_id=h.session.guild.id,
+                    channel_id=h.channel.id,
+                    message=card,
+                    response=SimpleNamespace(defer=AsyncMock()),
+                )
+                await card.kwargs["view"].cancel.callback(interaction)
+            elif op == "mode_switch" and h.gateway.jobs:
+                ctx = SimpleNamespace(send=AsyncMock())
+                await h.session.switcher.set_brain(ctx, "cloud")
+                assert "background tasks" in ctx.send.await_args.args[0]
+            elif op == "release" and window:
+                before = job.abort if job else None
+                rt.on_ptt_removed(window.owner.user_id)
+                h.consent.revoke_ptt_permit_sync(window.owner.user_id)
+                assert not job or before == job.abort
+            elif op in {"revoke", "leave"}:
+                active = job and job.streaming
+                if window and window.owner.user_id == uid:
+                    silenced.setdefault(window, len(window.spoken))
+                if op == "revoke":
+                    await h.session.handle_consent_reaction(uid, False)
+                else:
+                    h.session.live.on_member_left(uid)
+                assert not active or job.abort
+            elif op == "handoff":
+                h.clock.advance(8)
+                h.consent.issue_ptt_permit(43)
+                assert rt.on_ptt_added(43) == "handoff"
+            elif op == "hangup":
+                rt.hangup()
+            elif op in {"tick", "expire"}:
+                h.clock.advance(120 if scripted else rng.uniform(0, 45))
+                rt.tick()
+            elif op == "hold_write":
+                h.sent.clear()
+            elif op == "resume_write":
+                h.sent.set()
+            if op != "race_spawn":
+                await spin(10 if scripted else rng.randrange(4))
+            if scripted and op == "task_delegate" and h.sent.is_set():
+                assert h.runner.jobs and h.runner.jobs[-1].streaming
+            if scripted and op == "task_amend":
+                assert job.amendments[-1].action == (
+                    "follow_up" if step % 2 else "steer"
+                )
+            check(step)
+    finally:
+        for handle in h.runner.jobs:
+            handle.close_allowed.set()
+        await h.close()
+    check("teardown")
+    assert h.runner.closed and not h.gateway.jobs and not h.session.deps.tasks.control
+    assert all(c.kwargs["view"].is_finished() for c in h.cards)
+    assert all(
+        c.delete.await_count == 1 for c in h.cards if c.kwargs["view"].job_id in frozen
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after", [1, 2, 3])
+async def test_parallel_gate_close_interleaving(after):
+    """Close the real uplink at each possible suspension before response.create."""
+    async with FakeLiveWSServer() as server:
+        window = Window(server)
+        session = await window.open()
+        try:
+            await server.parallel_cards(3)
+            batch = await window.wait_for(ToolBatchRequestedEvent)
+            outputs = tuple(ToolOutput(call.call_id, "posted") for call in batch.calls)
+            checks = 0
+
+            def gate():
+                nonlocal checks
+                checks += 1
+                if checks == after + 2:  # one claim check followed by one per frame
+                    session.gate_close_sync(quarantine=True)
+                return True
+
+            assert not await session.submit_tool_outputs(
+                batch.batch_id, outputs, can_publish=gate
+            )
+            await session.close("consent_revoked", quarantine=True)
+            assert window.types == ["session.start"] + [
+                "response.item.create"
+            ] * after + ["session.close"]
+        finally:
+            await window.provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_seeded_task_interleavings():
+    for seed in range(SEEDS):
+        await _task_seed(seed)
 
 
 @pytest.mark.asyncio
