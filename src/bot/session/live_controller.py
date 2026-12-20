@@ -8,6 +8,7 @@ from collections import deque
 import discord
 from discord.ext import commands
 
+from src.ai_services.harness import PiSupervisor
 from src.ai_services.interface import (
     LocalTaskRunner,
     LiveProvider,
@@ -411,6 +412,9 @@ class LiveModeController:
         await self.ensure_pcm_output_for_live()
         if self._flags.closed:
             return False
+        launch = self._deps.coordinator.active_pi_launch
+        if launch is not None and runner is None:
+            runner = PiSupervisor(launch)
         self.gateway = TaskGateway(self._deps, self._flags, runner)
         rt = LiveWindowRuntime(
             on_task_start=self.gateway.on_task_start,

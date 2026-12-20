@@ -71,9 +71,9 @@ class OpenAILiveSettings:
         mode = preferences.delegation_mode if preferences else "cloud"
         return cls(
             tools=(POST_CARD,)
-            if mode == "cloud" and Config.LIVE_BACKEND_MODEL.strip() and preferences
+            if mode == "cloud" and Config.LIVE_BACKEND_MODEL.strip()
             else (),
-            delegation_mode=preferences.delegation_mode if preferences else "cloud",
+            delegation_mode=mode,
             api_key=Config.OPENAI_API_KEY,
             model=Config.LIVE_MODEL,
             speech_eagerness=Config.LIVE_SPEECH_EAGERNESS,

@@ -170,10 +170,14 @@ async def test_cog_check_enforces_roles_and_user_ids(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["connect", "disconnect", "set", "hangup"])
+@pytest.mark.parametrize(
+    "name", ["connect", "disconnect", "set", "hangup", "brain", "settings", "help"]
+)
 async def test_every_command_runs_the_cog_check(monkeypatch, name):
     restrict(monkeypatch, roles=[ROLE])
-    bot = commands.Bot(command_prefix="/", intents=discord.Intents.none())
+    bot = commands.Bot(
+        command_prefix="/", intents=discord.Intents.none(), help_command=None
+    )
     await bot.add_cog(VoiceCog(bot, {}))
     command = bot.get_command(name)
     assert command is not None

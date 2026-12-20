@@ -19,6 +19,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from tests.support.fakes import turn_manager_factory
+from tests.support.fake_runner import FakeRunner
+from src.bot.session import live_controller
+import sys
 
 from src.ai_services.providers.gemini_live import GeminiLiveProvider, GeminiLiveSettings
 from src.ai_services.providers.openai_live import OpenAILiveProvider, OpenAILiveSettings
@@ -52,6 +55,71 @@ def _make_fake_packet(seq: int, rtp_ts: int, ssrc: int = 777) -> SimpleNamespace
         pcm=_make_discord_pcm_frame(),
         packet=SimpleNamespace(ssrc=ssrc, timestamp=rtp_ts, sequence=seq),
     )
+
+
+@pytest.mark.asyncio
+async def test_local_task_connect_and_detach_during_settle(tmp_path, monkeypatch):
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({42}))
+    monkeypatch.setattr(Config, "PI_COMMAND", sys.executable)
+    monkeypatch.setattr(Config, "PI_WORKDIR", tmp_path)
+    runner = FakeRunner()
+    monkeypatch.setattr(live_controller, "PiSupervisor", lambda launch: runner)
+    guild, voice, channel, member, _ = _make_guild_and_channel()
+    member.roles = []
+    async with FakeLiveWSServer() as server:
+
+        def config(prefs):
+            return replace(
+                OpenAILiveSettings.from_config(prefs),
+                api_key="local-only",
+                websocket_base_url=server.base_url,
+                websocket_connection_options={"proxy": None},
+            )
+
+        session = GuildSession(
+            guild,
+            MagicMock(),
+            {"openai-live": spec("openai-live", build_config=config)},
+        )
+        session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
+        session.voice_connection.current_channel = lambda: voice
+        session.voice_connection.is_connected = lambda: True
+        session.voice_connection.start_listening = MagicMock(return_value=True)
+        session.voice_connection.disconnect = AsyncMock()
+        ctx = SimpleNamespace(
+            guild=guild, channel=channel, author=member, send=AsyncMock()
+        )
+        try:
+            assert await session.initialize_session(ctx)
+            assert "Pi" in session.ui_manager.get_message_content()
+            card = SimpleNamespace(id=201, edit=AsyncMock(), delete=AsyncMock())
+            channel.send = AsyncMock(return_value=card)
+            await session.handle_pushtotalk_reaction(member.id, True, member)
+            await _wait_until(
+                lambda: session.live.runtime.state is LiveWindowState.ACTIVE
+            )
+            assert server.frames[0]["session"]["delegation"]["type"] == "client"
+            await server.delegate("d1", "查天气", 100, late=True)
+            await server.send(
+                {"type": "session.usage.updated", "usage": {"seconds": 2}}
+            )
+            await _wait_until(lambda: session.live.runtime.status.usage_seconds == 2)
+            assert not runner.jobs and session.live.has_pending_tasks
+            await session.handle_pushtotalk_reaction(member.id, False, member)
+            job = await runner.started()
+            assert job.request.text == "查天气" and not job.abort
+            job.finish()
+            await session.live.gateway.wait_settled()
+            await session.wait_quiescent()
+            card.edit.assert_awaited_once()
+            assert not any(
+                f["type"] == "session.commentary.append" for f in server.frames
+            )
+        finally:
+            await session.cleanup()
+            assert runner.closed
 
 
 @pytest.mark.asyncio
