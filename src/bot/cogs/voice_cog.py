@@ -28,6 +28,10 @@ from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
+KICK_GRACE_S = 3.0
+VOICE_CHECK_S = 1.0
+NOTICE_TIMEOUT_S = 10.0
+
 
 class VoiceCog(commands.Cog):
     """
@@ -98,6 +102,9 @@ class VoiceCog(commands.Cog):
             )
             session.on_session_lost = lambda reason, gid=guild.id, s=session: (
                 self._request_end(gid, s, reason)
+            )
+            session.on_voice_restored = lambda gid=guild.id: (
+                self._cancel_disconnect_timer(gid)
             )
             self._sessions[guild.id] = session
         return self._sessions[guild.id]
@@ -174,6 +181,22 @@ class VoiceCog(commands.Cog):
             await asyncio.wait({task})
             raise
 
+    async def _announce_and_end(
+        self, guild_id: int, session: GuildSession, reason: str, notice: str
+    ) -> None:
+        """Post why the session ends. A failed or stuck notice never keeps it alive."""
+        try:
+            async with asyncio.timeout(NOTICE_TIMEOUT_S):
+                await session.send_notice(notice)
+        except Exception as exc:
+            logger.warning(
+                "Could not post the session-ended notice for guild %s (%s).",
+                guild_id,
+                type(exc).__name__,
+            )
+        finally:
+            await self._end_session(guild_id, session, reason)
+
     def _request_end(
         self,
         guild_id: int,
@@ -188,11 +211,9 @@ class VoiceCog(commands.Cog):
                 if self._sessions.get(guild_id) is not session:
                     return
                 if notice:
-                    try:
-                        await session.send_notice(notice)
-                    except Exception:
-                        logger.warning("Failed to send session-ended notice")
-                await self._end_session(guild_id, session, reason)
+                    await self._announce_and_end(guild_id, session, reason, notice)
+                else:
+                    await self._end_session(guild_id, session, reason)
 
         task = asyncio.create_task(run())
         self._cleanup_tasks.add(task)
@@ -299,7 +320,8 @@ class VoiceCog(commands.Cog):
 
         Other members' changes go to the session so it can react when the person
         recording leaves. For the bot itself, only channel changes (moved,
-        disconnected, connected) are forwarded; mute/deafen changes are ignored.
+        disconnected, connected) are forwarded; a server mute or deafen only
+        posts a notice.
         """
         bot_user = self.bot.user
         if not member.guild or bot_user is None:
@@ -313,7 +335,11 @@ class VoiceCog(commands.Cog):
                 self._update_empty_channel_timer(member.guild)
             return
 
-        if before.channel == after.channel or not session:
+        if not session:
+            return
+        if after.channel is not None:
+            session.notices.server_restricted(after)
+        if before.channel == after.channel:
             return
 
         must_end = await session.handle_voice_connection_update(
@@ -332,8 +358,8 @@ class VoiceCog(commands.Cog):
             return
         if after.channel is None:
             self._start_disconnect_timer(member.guild, session)
-        else:
-            self._cancel_disconnect_timer(member.guild.id)
+        # The timer notices a completed reconnect itself: this event only announces
+        # the channel, before the voice handshake is done.
         self._update_empty_channel_timer(member.guild)
 
     # --- Voice-kick grace cleanup ---
@@ -361,26 +387,39 @@ class VoiceCog(commands.Cog):
     async def _end_if_still_disconnected(
         self, guild: discord.Guild, session: GuildSession
     ) -> None:
-        await asyncio.sleep(Config.EMPTY_CHANNEL_TIMEOUT_SECONDS)
+        loop = asyncio.get_running_loop()
+        timeout = Config.EMPTY_CHANNEL_TIMEOUT_SECONDS
+        started = loop.time()
+        notice = (
+            f"I lost my voice connection and couldn't rejoin within {timeout:g} s, "
+            f"so the session ended. Use `{Config.COMMAND_PREFIX}connect` to start again."
+        )
+        while (waited := loop.time() - started) < timeout:
+            await asyncio.sleep(min(VOICE_CHECK_S, timeout - waited))
+            connection = session.voice_connection
+            if session.voice_ok and connection.is_connected():
+                if self._disconnect_timers.get(guild.id) is asyncio.current_task():
+                    del self._disconnect_timers[guild.id]
+                return
+            if loop.time() - started >= KICK_GRACE_S and not connection.is_registered():
+                # discord.py keeps the client registered while it retries. Once it
+                # is gone (kicked, channel deleted), nothing will reconnect.
+                notice = (
+                    "I was disconnected from the voice channel, so the session ended. "
+                    f"Use `{Config.COMMAND_PREFIX}connect` to start again."
+                )
+                break
         async with self._session_lock(guild.id):
             if self._disconnect_timers.get(guild.id) is not asyncio.current_task():
                 return
             del self._disconnect_timers[guild.id]
-            if self._sessions.get(guild.id) is not session:
+            if self._sessions.get(guild.id) is not session or (
+                session.voice_ok and session.voice_connection.is_connected()
+            ):
                 return
-            try:
-                await session.send_notice(
-                    "I lost my voice connection and couldn't rejoin within "
-                    f"{Config.EMPTY_CHANNEL_TIMEOUT_SECONDS:g} s, so the session ended. "
-                    f"Use `{Config.COMMAND_PREFIX}connect` to start again."
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Could not post voice disconnect notice for guild %s (%s).",
-                    guild.id,
-                    type(exc).__name__,
-                )
-            await self._end_session(guild.id, session, "voice connection not restored")
+            await self._announce_and_end(
+                guild.id, session, "voice connection not restored", notice
+            )
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
@@ -482,11 +521,13 @@ class VoiceCog(commands.Cog):
                 # longer cancel the cleanup below.
                 del self._empty_channel_timers[guild.id]
                 logger.info("Leaving empty voice channel in guild %s.", guild.id)
-                await session.send_notice(
+                await self._announce_and_end(
+                    guild.id,
+                    session,
+                    "voice channel empty",
                     "Left the voice channel because it was empty. "
-                    f"Use `{Config.COMMAND_PREFIX}connect` to start a new session."
+                    f"Use `{Config.COMMAND_PREFIX}connect` to start a new session.",
                 )
-                await self._end_session(guild.id, session, "voice channel empty")
         finally:
             if self._empty_channel_timers.get(guild.id) is asyncio.current_task():
                 del self._empty_channel_timers[guild.id]
@@ -613,32 +654,65 @@ class VoiceCog(commands.Cog):
         )
 
     async def _reconcile_sessions_after_gateway_event(self, event_name: str) -> None:
-        if not self._sessions:
-            return
+        # Together, so one slow guild cannot use up another's grace period. The
+        # generation is read now: by the time a read ends, the link may be lost again.
+        await asyncio.gather(
+            *(
+                self._reconcile_session(
+                    guild_id, session, event_name, session.links.generation
+                )
+                for guild_id, session in list(self._sessions.items())
+                if not (session.is_closed or session.flags.control_lost)
+            )
+        )
+
+    async def _reconcile_session(
+        self, guild_id: int, session: GuildSession, event_name: str, generation: int
+    ) -> None:
+        reason = f"status message lost during gateway {event_name}"
+        try:
+            alive = await session.reconcile_after_gateway_reset(generation)
+        except Exception as exc:
+            log_unexpected(
+                logger,
+                "Gateway %s reconciliation failed in guild %s",
+                event_name,
+                guild_id,
+                exc=exc,
+                level=logging.ERROR,
+            )
+            # Nothing would retry, so the session would stay unverified for good.
+            session.fence_control_lost()
+            alive, reason = False, f"gateway {event_name} could not be verified"
+        if not alive and self._sessions.get(guild_id) is session:
+            self._request_end(guild_id, session, reason)
+
+    def _end_orphaned_sessions(self) -> None:
+        """READY starts a new gateway session, unlike RESUMED.
+
+        discord.py then replaces every guild and forgets every voice client, so an
+        older session can neither see its members nor get its voice events.
+        """
         for guild_id, session in list(self._sessions.items()):
-            if session.is_closed:
+            if session.is_closed or self.bot.get_guild(guild_id) is session.guild:
                 continue
-            try:
-                alive = await session.reconcile_after_gateway_reset()
-            except Exception as exc:
-                log_unexpected(
-                    logger,
-                    "Gateway %s reconciliation failed in guild %s",
-                    event_name,
-                    guild_id,
-                    exc=exc,
-                    level=logging.ERROR,
-                )
-                continue
-            if not alive and self._sessions.get(guild_id) is session:
-                self._request_end(
-                    guild_id,
-                    session,
-                    f"status message lost during gateway {event_name}",
-                )
+            session.fence_control_lost()
+            self._request_end(
+                guild_id,
+                session,
+                "gateway session was replaced",
+                "The connection to Discord was reset, so the session ended. "
+                f"Use `{Config.COMMAND_PREFIX}connect` to start again.",
+            )
+
+    @commands.Cog.listener()
+    async def on_disconnect(self) -> None:
+        for session in self._sessions.values():
+            session.links.gateway_lost()
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
+        self._end_orphaned_sessions()
         await self._reconcile_sessions_after_gateway_event("ready")
 
     @commands.Cog.listener()

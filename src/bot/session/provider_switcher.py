@@ -334,6 +334,11 @@ class ProviderSwitcher:
             if self._switch_ticket is ticket and self._handoff is None:
                 self._switch_ticket = None
 
+    def _open_gate(self) -> None:
+        """Accept reactions again. The ticket still blocks another `/set`."""
+        if not self._flags.closed and not self._flags.control_lost:
+            self._flags.switching_provider = False
+
     async def _finish_handoff(
         self,
         candidate: IRealtimeAIServiceManager | LiveProviderBase,
@@ -379,16 +384,19 @@ class ProviderSwitcher:
                     if sink is not None:
                         sink.cleanup()
                     return None
-            if disclosure_changed:
-                rebuild_ok = await self._deps.ui.finish_disclosure_rebuild(
-                    old_status_msg, rebuild_channel
-                )
             if self._flags.closed:
                 return None
             async with self._deps.lock:
                 if not capture_ok:
                     self._flags.reader_ok = False
                 await self._deps.reconcile_under_lock()
+            if disclosure_changed:
+                # Everything is ready, so a click on the new card counts at once.
+                rebuild_ok = await self._deps.ui.finish_disclosure_rebuild(
+                    old_status_msg, rebuild_channel, self._open_gate
+                )
+            if self._flags.closed:
+                return None
             if not rebuild_ok:
                 self._deps.on_ui_control_lost()
             return capture_ok, rebuild_ok

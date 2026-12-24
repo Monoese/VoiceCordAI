@@ -6,6 +6,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock
 
+import discord
 import pytest
 import pytest_asyncio
 
@@ -730,4 +731,49 @@ async def test_initialize_sink_refuses_after_close(monkeypatch):
     sink_cls.assert_not_called()
     session.voice_connection.start_listening.assert_not_called()
     assert session.turns.audio_sink is None
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["ok", "second_seed_fails"])
+async def test_click_on_the_new_card_counts_before_the_switch_command_ends(outcome):
+    """The first reaction appears while the second one is still being added."""
+    session = await make_turn_session()
+    session.voice_connection.start_listening = MagicMock(return_value=True)
+    session.voice_connection.stop_listening = MagicMock()
+    session.live.ensure_pcm_output_for_live = AsyncMock()
+    session.ai_coordinator.provider_specs.update(
+        {
+            "openai": spec("openai"),
+            "openai-live": spec("openai-live", factory=lambda **_: FakeLive()),
+        }
+    )
+    seeding, release = asyncio.Event(), asyncio.Event()
+    channel = MagicMock(id=5)
+
+    async def seed(emoji):
+        if emoji == Config.REACTION_TRIGGER_PTT:
+            seeding.set()
+            await release.wait()
+            if outcome != "ok":
+                raise discord.DiscordException("missing permission")
+
+    card = MagicMock(id=43, channel=channel, add_reaction=seed, delete=AsyncMock())
+    old = MagicMock(id=42, channel=channel, delete=AsyncMock())
+    channel.send = AsyncMock(return_value=card)
+    session.ui_manager.standby_message = old
+
+    switch = asyncio.create_task(session.set_provider(_ctx(), "openai-live"))
+    await asyncio.wait_for(seeding.wait(), 1)
+    await session.handle_consent_reaction(1, True)
+    assert session.bot_state.get_consented_user_ids() == {1}
+    second = _ctx()
+    await session.set_provider(second, "openai")
+    assert _replies(second) == [IN_PROGRESS + ". Try again in a moment."]
+
+    release.set()
+    await asyncio.wait_for(switch, 1)
+    kept = {1} if outcome == "ok" else set()
+    assert session.bot_state.get_consented_user_ids() == kept
+    assert session.flags.control_lost is (outcome != "ok")
     await session.cleanup()

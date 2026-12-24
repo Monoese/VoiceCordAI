@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from src.bot.cogs.voice_cog import VoiceCog
 from src.core.consent import ConsentRegistry
 from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.context import GLOBAL_DETECTORS
@@ -197,3 +198,20 @@ def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
         live_controller, "create_output_port", lambda *_a, **_kw: FakeOutput()
     )
     monkeypatch.setattr(gs_mod.SessionNotices, "send_notice", AsyncMock())
+
+
+def cog_sessions(cog: VoiceCog) -> dict[int, GuildSession]:
+    return cog._sessions
+
+
+def cog_disconnect_timers(cog: VoiceCog) -> dict[int, asyncio.Task]:
+    return cog._disconnect_timers
+
+
+def start_empty_channel_timer(cog: VoiceCog, guild: Any) -> asyncio.Task:
+    cog._update_empty_channel_timer(guild)
+    return cog._empty_channel_timers[guild.id]
+
+
+def cancel_disconnect_timer(cog: VoiceCog, guild_id: int) -> None:
+    cog._cancel_disconnect_timer(guild_id)

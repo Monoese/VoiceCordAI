@@ -13,6 +13,7 @@ import pytest
 import discord
 from discord.ext import commands
 
+from tests.support import probe
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
@@ -25,6 +26,9 @@ def session_mock():
     mock = AsyncMock()
     mock.fence_cleanup = MagicMock()
     mock.start_cleanup = MagicMock()
+    mock.voice_ok = False
+    mock.notices = MagicMock()
+    mock.voice_connection = MagicMock()
     return mock
 
 
@@ -35,7 +39,7 @@ async def test_connect_refuses_fast_when_voice_preflight_failed():
     await cog.connect_command.callback(cog, ctx)
     reply = ctx.send.await_args.args[0]
     assert "libopus" in reply and "brew install opus" in reply
-    assert not cog._sessions and not cog._session_locks
+    assert not probe.cog_sessions(cog) and not cog._session_locks
 
 
 @pytest.mark.asyncio
@@ -46,19 +50,20 @@ async def test_disconnect_grace_expiry_posts_notice(monkeypatch, notice_error):
     guild = MagicMock(id=123)
     session = session_mock()
     session.send_notice.side_effect = notice_error
-    cog._sessions[guild.id] = session
+    probe.cog_sessions(cog)[guild.id] = session
     cog._start_disconnect_timer(guild, session)
-    await asyncio.wait_for(cog._disconnect_timers[guild.id], 1)
+    await asyncio.wait_for(probe.cog_disconnect_timers(cog)[guild.id], 1)
     session.send_notice.assert_awaited_once()
     notice = session.send_notice.await_args.args[0]
     assert "0.01 s" in notice and f"{Config.COMMAND_PREFIX}connect" in notice
     session.cleanup.assert_awaited_once()
-    assert [call[0] for call in session.mock_calls] == [
+    calls = [call[0] for call in session.mock_calls]
+    assert [name for name in calls if "voice_connection" not in name] == [
         "send_notice",
         "start_cleanup",
         "cleanup",
     ]
-    assert guild.id not in cog._sessions
+    assert guild.id not in probe.cog_sessions(cog)
 
 
 @pytest.mark.asyncio
@@ -112,7 +117,7 @@ async def test_teardown_waits_for_initial_acquisition(stage, unload):
             release.set()
             await asyncio.wait_for(asyncio.gather(connect, end), 2)
 
-    assert guild.id not in cog._sessions and session.is_cleaned_up
+    assert guild.id not in probe.cog_sessions(cog) and session.is_cleaned_up
     client.disconnect.assert_awaited_once_with(force=True)
     # The fake remains registered and reports connected if still owned.
     assert not session.voice_connection.is_connected()
@@ -151,7 +156,7 @@ class TestVoiceCogInitialization:
         """Test that VoiceCog initializes correctly."""
         assert voice_cog.bot == mock_bot
         assert voice_cog.provider_specs == provider_specs
-        assert voice_cog._sessions == {}
+        assert probe.cog_sessions(voice_cog) == {}
         assert len(voice_cog._session_locks) == 0
 
     @pytest.mark.asyncio
@@ -170,7 +175,7 @@ class TestVoiceCogInitialization:
     async def test_cog_unload_with_no_sessions(self, voice_cog):
         """Test that cog unloading works with no active sessions."""
         await voice_cog.cog_unload()
-        assert len(voice_cog._sessions) == 0
+        assert len(probe.cog_sessions(voice_cog)) == 0
 
     @pytest.mark.asyncio
     async def test_cog_unload_with_active_sessions(self, voice_cog):
@@ -178,15 +183,15 @@ class TestVoiceCogInitialization:
         # Create mock sessions
         mock_session1 = session_mock()
         mock_session2 = session_mock()
-        voice_cog._sessions[123] = mock_session1
-        voice_cog._sessions[456] = mock_session2
+        probe.cog_sessions(voice_cog)[123] = mock_session1
+        probe.cog_sessions(voice_cog)[456] = mock_session2
 
         await voice_cog.cog_unload()
 
         # Verify cleanup was called on all sessions
         mock_session1.cleanup.assert_called_once()
         mock_session2.cleanup.assert_called_once()
-        assert len(voice_cog._sessions) == 0
+        assert len(probe.cog_sessions(voice_cog)) == 0
 
     @pytest.mark.asyncio
     async def test_cog_unload_handles_cleanup_exceptions(self, voice_cog):
@@ -194,11 +199,11 @@ class TestVoiceCogInitialization:
         # Create mock session that raises exception during cleanup
         mock_session = session_mock()
         mock_session.cleanup.side_effect = Exception("Cleanup failed")
-        voice_cog._sessions[123] = mock_session
+        probe.cog_sessions(voice_cog)[123] = mock_session
 
         # Should not raise exception
         await voice_cog.cog_unload()
-        assert len(voice_cog._sessions) == 0
+        assert len(probe.cog_sessions(voice_cog)) == 0
 
 
 class TestVoiceCogSessionManagement:
@@ -247,13 +252,13 @@ class TestVoiceCogSessionManagement:
     def test_get_or_create_session_returns_existing(self, voice_cog, mock_guild):
         """Test that _get_or_create_session returns existing session."""
         existing_session = MagicMock()
-        voice_cog._sessions[789] = existing_session
+        probe.cog_sessions(voice_cog)[789] = existing_session
 
         result = voice_cog._get_or_create_session(mock_guild)
 
         assert result == existing_session
         # Should still only have one session
-        assert len(voice_cog._sessions) == 1
+        assert len(probe.cog_sessions(voice_cog)) == 1
 
 
 class TestVoiceCogCommands:
@@ -295,7 +300,7 @@ class TestVoiceCogCommands:
         """Test connect command when already connected."""
         # Add existing session
         mock_session = MagicMock()
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
 
         await voice_cog._handle_connect_command(mock_ctx)
 
@@ -333,7 +338,7 @@ class TestVoiceCogCommands:
         # A partially connected session must release voice/AI resources
         mock_session.cleanup.assert_awaited_once()
         # Session should be removed from sessions dict
-        assert 789 not in voice_cog._sessions
+        assert 789 not in probe.cog_sessions(voice_cog)
 
     @pytest.mark.asyncio
     @patch("src.bot.cogs.voice_cog.GuildSession")
@@ -349,7 +354,7 @@ class TestVoiceCogCommands:
         await voice_cog._handle_connect_command(mock_ctx)
 
         mock_session.cleanup.assert_awaited_once()
-        assert 789 not in voice_cog._sessions
+        assert 789 not in probe.cog_sessions(voice_cog)
 
     @pytest.mark.asyncio
     @patch("src.bot.cogs.voice_cog.GuildSession")
@@ -367,7 +372,7 @@ class TestVoiceCogCommands:
             "An unexpected internal error occurred. The session will now terminate."
         )
         mock_session.cleanup.assert_called_once()
-        assert 789 not in voice_cog._sessions
+        assert 789 not in probe.cog_sessions(voice_cog)
 
     @pytest.mark.asyncio
     async def test_set_provider_command_no_session(self, voice_cog, mock_ctx):
@@ -382,7 +387,7 @@ class TestVoiceCogCommands:
     async def test_set_provider_command_success(self, voice_cog, mock_ctx):
         """Test successful set provider command."""
         mock_session = session_mock()
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
 
         await voice_cog.set_provider_command.callback(voice_cog, mock_ctx, "openai")
 
@@ -395,7 +400,7 @@ class TestVoiceCogCommands:
         """Test set provider command when StateTransitionError occurs."""
         mock_session = session_mock()
         mock_session.set_provider.side_effect = StateTransitionError("Test error")
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
 
         await voice_cog.set_provider_command.callback(voice_cog, mock_ctx, "openai")
 
@@ -403,7 +408,7 @@ class TestVoiceCogCommands:
             "An unexpected internal error occurred. The session will now terminate."
         )
         mock_session.cleanup.assert_called_once()
-        assert 789 not in voice_cog._sessions
+        assert 789 not in probe.cog_sessions(voice_cog)
 
     @pytest.mark.asyncio
     async def test_disconnect_command_no_session(self, voice_cog, mock_ctx):
@@ -418,52 +423,52 @@ class TestVoiceCogCommands:
     async def test_disconnect_command_success(self, voice_cog, mock_ctx):
         """Test successful disconnect command."""
         mock_session = session_mock()
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
 
         await voice_cog.disconnect_command.callback(voice_cog, mock_ctx)
 
         mock_session.cleanup.assert_called_once()
-        assert 789 not in voice_cog._sessions
+        assert 789 not in probe.cog_sessions(voice_cog)
 
     @pytest.mark.asyncio
     async def test_disconnect_command_state_transition_error(self, voice_cog, mock_ctx):
         """Test disconnect command when StateTransitionError occurs during cleanup."""
         mock_session = session_mock()
         mock_session.cleanup.side_effect = StateTransitionError("Test error")
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
 
         await voice_cog.disconnect_command.callback(voice_cog, mock_ctx)
 
         mock_ctx.send.assert_called_once_with(
             "An unexpected internal error occurred during cleanup. The session has been forcefully removed."
         )
-        assert 789 not in voice_cog._sessions
+        assert 789 not in probe.cog_sessions(voice_cog)
 
     @pytest.mark.asyncio
     async def test_disconnect_command_session_error(self, voice_cog, mock_ctx):
         """Test disconnect command when SessionError occurs during cleanup."""
         mock_session = session_mock()
         mock_session.cleanup.side_effect = SessionError("Test session error")
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
 
         await voice_cog.disconnect_command.callback(voice_cog, mock_ctx)
 
         # Session should still be removed
-        assert 789 not in voice_cog._sessions
+        assert 789 not in probe.cog_sessions(voice_cog)
 
     @pytest.mark.asyncio
     async def test_disconnect_command_generic_exception(self, voice_cog, mock_ctx):
         """Test disconnect command when generic exception occurs during cleanup."""
         mock_session = session_mock()
         mock_session.cleanup.side_effect = Exception("Unexpected error")
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
 
         await voice_cog.disconnect_command.callback(voice_cog, mock_ctx)
 
         mock_ctx.send.assert_called_once_with(
             "An error occurred during cleanup. The session has been forcefully removed."
         )
-        assert 789 not in voice_cog._sessions
+        assert 789 not in probe.cog_sessions(voice_cog)
 
 
 class TestVoiceCogEventHandlers:
@@ -513,7 +518,7 @@ class TestVoiceCogEventHandlers:
     ):
         """Other members' changes reach the session so it can stop their recording."""
         mock_session = session_mock()
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
         other_member = MagicMock(spec=discord.Member)
         other_member.id = 99999
         other_member.guild = mock_member.guild
@@ -558,7 +563,7 @@ class TestVoiceCogEventHandlers:
     ):
         """Test voice state update with session - bot connects."""
         mock_session = session_mock()
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
 
         before = MagicMock(spec=discord.VoiceState)
         before.channel = None
@@ -577,7 +582,7 @@ class TestVoiceCogEventHandlers:
     ):
         """Test voice state update with session - bot disconnects."""
         mock_session = session_mock()
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
 
         before = MagicMock(spec=discord.VoiceState)
         before.channel = MagicMock()
@@ -624,7 +629,7 @@ class TestVoiceCogEventHandlers:
     @pytest.mark.asyncio
     async def test_on_raw_reaction_add_and_remove_route_payload(self, voice_cog):
         mock_session = session_mock()
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
         payload = self._payload()
 
         await voice_cog.on_raw_reaction_add(payload)
@@ -641,17 +646,17 @@ class TestVoiceCogEventHandlers:
         mock_session.interaction_handler.handle_raw_reaction.side_effect = (
             StateTransitionError("Test error")
         )
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
 
         await voice_cog.on_raw_reaction_remove(self._payload())
 
         mock_session.cleanup.assert_called_once()
-        assert 789 not in voice_cog._sessions
+        assert 789 not in probe.cog_sessions(voice_cog)
 
     @pytest.mark.asyncio
     async def test_raw_clear_events_route_payload(self, voice_cog):
         mock_session = session_mock()
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
         payload = self._payload()
 
         await voice_cog.on_raw_reaction_clear(payload)
@@ -669,7 +674,7 @@ class TestVoiceCogEventHandlers:
         mock_session = session_mock()
         mock_session.is_closed = False
         mock_session.interaction_handler.handle_raw_message_delete.return_value = True
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
         channel = AsyncMock(spec=discord.TextChannel)
         voice_cog.bot.get_channel = MagicMock(return_value=channel)
 
@@ -679,7 +684,7 @@ class TestVoiceCogEventHandlers:
             789, {55}
         )
         mock_session.cleanup.assert_awaited_once()
-        assert 789 not in voice_cog._sessions
+        assert 789 not in probe.cog_sessions(voice_cog)
         channel.send.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -687,7 +692,7 @@ class TestVoiceCogEventHandlers:
         mock_session = session_mock()
         mock_session.is_closed = False
         mock_session.interaction_handler.handle_raw_message_delete.return_value = False
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
         bulk = MagicMock(guild_id=789, channel_id=66, message_ids={1, 2})
 
         await voice_cog.on_raw_bulk_message_delete(bulk)
@@ -701,7 +706,7 @@ class TestVoiceCogEventHandlers:
             mock_session.interaction_handler.handle_raw_message_delete.await_count == 1
         )
         mock_session.cleanup.assert_not_called()
-        assert 789 in voice_cog._sessions
+        assert 789 in probe.cog_sessions(voice_cog)
 
 
 class TestVoiceCogConcurrency:
@@ -752,7 +757,7 @@ class TestVoiceCogConcurrency:
             await asyncio.gather(task1, task2)
 
         assert init_calls == 1
-        assert list(voice_cog._sessions.keys()) == [789]
+        assert list(probe.cog_sessions(voice_cog).keys()) == [789]
         mock_ctx.send.assert_awaited_once()
         assert "already in a session" in mock_ctx.send.await_args.args[0]
 
@@ -760,7 +765,7 @@ class TestVoiceCogConcurrency:
     async def test_concurrent_disconnect_commands(self, voice_cog, mock_ctx):
         """Test that concurrent disconnect commands are properly serialized."""
         mock_session = session_mock()
-        voice_cog._sessions[789] = mock_session
+        probe.cog_sessions(voice_cog)[789] = mock_session
 
         # Start two concurrent disconnect tasks
         task1 = asyncio.create_task(
@@ -852,7 +857,7 @@ class TestVoiceCogAutoLeave:
     @pytest.mark.asyncio
     async def test_leaves_after_timeout_when_alone(self, voice_cog, guild):
         session = session_mock()
-        voice_cog._sessions[self.GUILD_ID] = session
+        probe.cog_sessions(voice_cog)[self.GUILD_ID] = session
         self._set_channel(guild, humans=0)
 
         with patch.object(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0.01):
@@ -861,13 +866,13 @@ class TestVoiceCogAutoLeave:
 
         session.send_notice.assert_awaited_once()
         session.cleanup.assert_awaited_once()
-        assert self.GUILD_ID not in voice_cog._sessions
+        assert self.GUILD_ID not in probe.cog_sessions(voice_cog)
         assert self.GUILD_ID not in voice_cog._empty_channel_timers
 
     @pytest.mark.asyncio
     async def test_someone_rejoining_cancels_leave(self, voice_cog, guild):
         session = session_mock()
-        voice_cog._sessions[self.GUILD_ID] = session
+        probe.cog_sessions(voice_cog)[self.GUILD_ID] = session
         self._set_channel(guild, humans=0)
 
         with patch.object(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0.05):
@@ -877,13 +882,13 @@ class TestVoiceCogAutoLeave:
             await asyncio.sleep(0.1)
 
         session.cleanup.assert_not_called()
-        assert voice_cog._sessions[self.GUILD_ID] is session
+        assert probe.cog_sessions(voice_cog)[self.GUILD_ID] is session
         assert self.GUILD_ID not in voice_cog._empty_channel_timers
 
     @pytest.mark.asyncio
     async def test_member_leaving_starts_countdown(self, voice_cog, guild):
         session = session_mock()
-        voice_cog._sessions[self.GUILD_ID] = session
+        probe.cog_sessions(voice_cog)[self.GUILD_ID] = session
         self._set_channel(guild, humans=0)
         member = MagicMock(spec=discord.Member)
         member.id = 1000
@@ -898,7 +903,7 @@ class TestVoiceCogAutoLeave:
     @pytest.mark.asyncio
     async def test_cleanup_survives_member_join(self, voice_cog, guild):
         session = session_mock()
-        voice_cog._sessions[guild.id] = session
+        probe.cog_sessions(voice_cog)[guild.id] = session
         self._set_channel(guild)
         started, release = asyncio.Event(), asyncio.Event()
 
@@ -908,31 +913,31 @@ class TestVoiceCogAutoLeave:
 
         session.cleanup.side_effect = cleanup
         with patch.object(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0):
-            voice_cog._update_empty_channel_timer(guild)
-            timer = voice_cog._empty_channel_timers[guild.id]
+            timer = probe.start_empty_channel_timer(voice_cog, guild)
             await asyncio.wait_for(started.wait(), 1)
             self._set_channel(guild, humans=1)
             voice_cog._update_empty_channel_timer(guild)
             release.set()
             await asyncio.wait_for(timer, 1)
-        assert not voice_cog._sessions
+        assert not probe.cog_sessions(voice_cog)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("reconnect", [False, True])
     async def test_voice_kick_grace(self, voice_cog, guild, reconnect):
         session = session_mock()
-        voice_cog._sessions[guild.id] = session
+        probe.cog_sessions(voice_cog)[guild.id] = session
         self._set_channel(guild, humans=1)
         bot = MagicMock(id=self.BOT_ID, guild=guild)
         connected = MagicMock(channel=guild.voice_client.channel)
         gone = MagicMock(channel=None)
-        with patch.object(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0):
+        with patch.object(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0.05):
             await voice_cog.on_voice_state_update(bot, connected, gone)
-            timer = voice_cog._disconnect_timers[guild.id]
+            timer = probe.cog_disconnect_timers(voice_cog)[guild.id]
             if reconnect:
                 await voice_cog.on_voice_state_update(bot, gone, connected)
+                session.voice_ok = True
             await asyncio.gather(timer, return_exceptions=True)
-        assert (guild.id in voice_cog._sessions) == reconnect
+        assert (guild.id in probe.cog_sessions(voice_cog)) == reconnect
         assert session.cleanup.await_count == int(not reconnect)
         await voice_cog.on_guild_remove(guild)
         session.cleanup.assert_awaited_once()

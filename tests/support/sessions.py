@@ -18,6 +18,7 @@ def fake_turn_provider():
 async def make_turn_session(manager=None):
     guild = SimpleNamespace(id=1, voice_client=None)
     session = GuildSession(guild, MagicMock(), {})
+    session.origin_channel_id = 7
     session.voice_connection.is_connected = MagicMock(return_value=True)
     session.voice_connection.current_channel = MagicMock(
         return_value=SimpleNamespace(id=7, voice_states={1: None})

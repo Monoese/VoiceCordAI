@@ -18,7 +18,7 @@ commands. Live calls can delegate background tasks to the cloud or a local Pi.
 - `src/bot/session/`: `GuildSession` routes events, owns the action lock and fans
   out revocation. Put behavior in a collaborator: `TurnController`,
   `LiveModeController` (+ `live_window.py`), `ProviderSwitcher`, `SessionNotices`,
-  `TaskGateway` / `TaskCards`.
+  `TaskGateway` / `TaskCards`, `LinkRecovery`.
 
 ## Consent and privacy
 
@@ -34,6 +34,10 @@ commands. Live calls can delegate background tasks to the cloud or a local Pi.
 
 - Authorize audio by packet arrival, not callback time. After any await, reject
   stale results: the same user may have a new grant, session or provider.
+- The gateway (reactions, commands) and the voice link fail separately. After 5 s
+  without the gateway, `LinkRecovery` suspends capture until the card's reactions
+  are re-read; only revoke entries older than that read. READY replaces the guild
+  objects, so it ends the session. A join event precedes the voice handshake.
 - Turn ends only through `_finish_recording_locked`. Keep `TurnSubmission` frozen
   and recheck its epochs and grant before upload.
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under

@@ -12,6 +12,7 @@ import pytest
 from google.genai import types
 from openai.types.realtime import RealtimeAudioConfigInput
 
+from tests.support import probe
 from src.ai_services.base_connection import BaseConnectionHandler
 from src.ai_services.interface import TurnSendResult
 from src.ai_services.providers.gemini.event_handler import (
@@ -25,6 +26,7 @@ from src.ai_services.providers.openai.connection import validate_session_updated
 from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
 from src.audio.playback import AudioPlaybackManager
 from src.bot.session.context import GLOBAL_DETECTORS
+from src.bot.session import session_ui_manager
 from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotStateEnum, RecordingMethod
 from src.config import config as config_module
@@ -520,6 +522,7 @@ def mock_session(**kwargs):
     session.send_notice = AsyncMock()
     session.is_closed = False
     session.ui_manager = SimpleNamespace(channel_id=5, parent_channel_id=4)
+    session.notices = MagicMock()
     for key, value in kwargs.items():
         setattr(session, key, value)
     return session
@@ -538,7 +541,7 @@ async def test_cog_ends_session_when_moved_to_another_channel():
     assert 1 not in cog._sessions
     session.cleanup.assert_awaited_once()
     assert "moved out" in session.send_notice.await_args.args[0]
-    assert not cog._disconnect_timers
+    assert not probe.cog_disconnect_timers(cog)
 
 
 @pytest.mark.asyncio
@@ -585,6 +588,27 @@ async def test_status_edit_loss_fails_closed(error):
     assert 1 not in cog._sessions
     assert session.is_cleaned_up
     assert message.edit.await_count == (2 if error is discord.Forbidden else 1)
+
+
+@pytest.mark.asyncio
+async def test_failed_status_edit_is_retried_without_another_event(monkeypatch):
+    monkeypatch.setattr(session_ui_manager, "EDIT_RETRY_S", 0.01)
+    session = await live()
+    message = MagicMock(delete=AsyncMock())
+    message.edit = AsyncMock(side_effect=[TimeoutError, TimeoutError, None])
+    session.ui_manager.standby_message = message
+    session.ui_manager.start()
+    session.ui_manager.schedule_update()
+    await asyncio.sleep(0.1)
+    assert message.edit.await_count == 3
+
+    message.edit.side_effect = TimeoutError
+    session.ui_manager.schedule_update()
+    await asyncio.sleep(0.005)
+    await session.cleanup()
+    edits = message.edit.await_count
+    await asyncio.sleep(0.05)
+    assert message.edit.await_count == edits
 
 
 @pytest.mark.asyncio
@@ -1170,6 +1194,7 @@ async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_messag
 
     session = await live()
     cog._sessions[session.guild.id] = session
+    bot.get_guild.return_value = session.guild
     session.on_session_lost = lambda reason: cog._request_end(
         session.guild.id, session, reason
     )

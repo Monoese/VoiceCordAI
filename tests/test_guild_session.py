@@ -15,6 +15,7 @@ import pytest
 import pytest_asyncio
 import discord
 from discord.ext import commands
+from discord.voice_state import ConnectionFlowState
 
 from src.audio.playback import AudioPlaybackManager
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
@@ -97,6 +98,7 @@ class TestGuildSessionRecordingLimits:
         self, session, user
     ):
         channel = MagicMock()
+        session.origin_channel_id = channel.id
         session.voice_connection.current_channel = MagicMock(return_value=channel)
         await self._start_ptt(session, user)
 
@@ -209,20 +211,47 @@ async def test_vad_empty_and_off_channel_users(live_session):
 
 
 @pytest.mark.asyncio
-async def test_force_disconnect_stale_voice_client():
-    client = MagicMock()
-    client.is_connected.return_value = False
-    client.disconnect = AsyncMock()
+@pytest.mark.parametrize("connected", [False, True])
+async def test_teardown_releases_the_registered_client(connected):
+    """A half-connected one is unregistered without waiting for Discord's reply."""
+    idle = MagicMock(
+        _connector=None, _runner=None, state=ConnectionFlowState.disconnected
+    )
+    client = MagicMock(_connection=idle, disconnect=AsyncMock())
+    client.is_connected.return_value = connected
     manager = VoiceConnectionManager(SimpleNamespace(voice_client=client), AsyncMock())
     manager._owned_client = client
     assert await manager.disconnect()
-    client.disconnect.assert_awaited_once_with(force=True)
+    assert client.disconnect.await_count == int(connected)
+    assert client.cleanup.call_count == int(not connected)
+
+
+@pytest.mark.asyncio
+async def test_client_replaced_while_playback_stops_is_left_alone():
+    idle = MagicMock(
+        _connector=None, _runner=None, state=ConnectionFlowState.disconnected
+    )
+    ours = MagicMock(_connection=idle, disconnect=AsyncMock())
+    guild, playback = SimpleNamespace(voice_client=ours), AsyncMock()
+
+    async def replaced():
+        guild.voice_client = MagicMock()
+
+    playback.stop.side_effect = replaced
+    manager = VoiceConnectionManager(guild, playback)
+    manager._owned_client = ours
+    assert await manager.disconnect()
+    ours.disconnect.assert_not_awaited()
+    ours.cleanup.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_disconnect_never_touches_a_client_this_session_does_not_own():
-    """X04: a superseded session's teardown must not disconnect its successor."""
-    ours, theirs = MagicMock(), MagicMock()
+    """X04: a superseded session's teardown stops its own client, not its successor."""
+    idle = MagicMock(
+        _connector=None, _runner=None, state=ConnectionFlowState.disconnected
+    )
+    ours, theirs = MagicMock(_connection=idle), MagicMock()
     ours.disconnect = AsyncMock()
     theirs.disconnect = AsyncMock()
     manager = VoiceConnectionManager(SimpleNamespace(voice_client=theirs), AsyncMock())
@@ -230,7 +259,9 @@ async def test_disconnect_never_touches_a_client_this_session_does_not_own():
     manager._owned_client = ours
     assert await manager.disconnect()
     ours.disconnect.assert_not_awaited()
+    ours.stop.assert_called_once_with()
     theirs.disconnect.assert_not_awaited()
+    theirs.stop.assert_not_called()
     assert manager._get_voice_client() is None
 
 
