@@ -66,6 +66,7 @@ class LiveModeController:
         self.gateway: TaskGateway | None = None
         self._health_noticed_epochs: deque[int] = deque(maxlen=32)
         self.cued_epoch: int = 0
+        self._open_cue_epoch: int = 0  # The call whose end cue is still due.
 
     async def ensure_pcm_output_for_live(self) -> None:
         """Live capture requires the in-process PCM OutputController."""
@@ -93,6 +94,7 @@ class LiveModeController:
                 return
             current = self._deps.bot_state.current_state
             if current in (BotStateEnum.IDLE, BotStateEnum.CONNECTION_ERROR):
+                self._open_cue_epoch = 0  # Too late for an end cue once recovered.
                 self._deps.ui.schedule_update()
                 return
             target_map = {
@@ -148,26 +150,35 @@ class LiveModeController:
                     self._deps.guild.id,
                     type(exc).__name__,
                 )
-        if (
-            Config.LIVE_READY_CUE
-            and status.state is LiveWindowState.ACTIVE
-            and status.window_epoch != self.cued_epoch
-            and not self._flags.closed
-            and not self._flags.control_lost
-        ):
-            self.cued_epoch = status.window_epoch
-            try:
-                self._deps.voice.audio_playback_manager.try_play_cue_if_idle(
-                    "start_recording"
-                )
-            except Exception as exc:
-                log_unexpected(
-                    logger,
-                    "Live ready cue failed in guild %s",
-                    self._deps.guild.id,
-                    exc=exc,
-                )
+        self._play_status_cue(status)
         self._deps.ui.schedule_update()
+
+    def _play_status_cue(self, status: LiveWindowStatus) -> None:
+        """One cue when a call is ready, one when that same call ends."""
+        if not Config.LIVE_READY_CUE or self._flags.closed or self._flags.control_lost:
+            return
+        if status.state is LiveWindowState.ACTIVE:
+            if status.window_epoch == self.cued_epoch:
+                return
+            self.cued_epoch = self._open_cue_epoch = status.window_epoch
+            cue = "live_start"
+        elif self._open_cue_epoch:
+            self._open_cue_epoch = 0
+            if status.state is LiveWindowState.OPENING:
+                return  # The next call is already starting.
+            cue = "live_end"
+        else:
+            return
+        try:
+            self._deps.voice.audio_playback_manager.overlay_cue(cue)
+        except Exception as exc:
+            log_unexpected(
+                logger,
+                "Live %s cue failed in guild %s",
+                cue,
+                self._deps.guild.id,
+                exc=exc,
+            )
 
     async def on_health(self, notice: LiveHealthNotice) -> None:
         if self._flags.closed or self._flags.control_lost:
@@ -410,6 +421,8 @@ class LiveModeController:
                 )
             self._turns.audio_sink = None
         await self.ensure_pcm_output_for_live()
+        for cue in ("live_start", "live_end"):
+            self._deps.voice.audio_playback_manager.prewarm_cue(cue)
         if self._flags.closed:
             return False
         launch = self._deps.coordinator.active_pi_launch
@@ -433,6 +446,7 @@ class LiveModeController:
         # Window epochs restart with every runtime, so neither the dedup keys nor
         # the throttle of the previous one may silence this one.
         self.cued_epoch = 0
+        self._open_cue_epoch = 0
         self._health_noticed_epochs.clear()
         self._deps.notices.notice_at.pop(("live_health",), None)
         self.runtime = rt

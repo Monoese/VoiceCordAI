@@ -760,6 +760,11 @@ async def test_failing_reader_after_hook_aborts_and_recovers():
     session.voice_connection.start_listening = MagicMock(return_value=True)
     await session.handle_pushtotalk_reaction(1, True)
     sid = session.bot_state.current_session_id
+    # A report that waited behind a restart is about the replaced reader.
+    session.deps.on_reader_stopped()
+    session.flags.reader_epoch += 1
+    await session.wait_quiescent()
+    assert session.reader_ok
     session.deps.on_reader_stopped()
     await session.wait_quiescent()
     assert not session.reader_ok

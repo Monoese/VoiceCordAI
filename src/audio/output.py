@@ -90,12 +90,22 @@ PRIMING_TIMEOUT_MS = 120.0
 TURN_HANGOVER_MS = 200.0
 LIVE_HANGOVER_MS = 400.0
 LIVE_MAX_BUFFER_MS = 300.0
+# Live models may stream silence between replies. Speech peaks far above this
+# (-48 dBFS); the hold bridges pauses between words.
+AUDIBLE_PEAK = 128
+AUDIBLE_HOLD_S = 0.8
 
 _DSP_STATE_KEY = "pcm_output"
 _MAX_TRACKED_STREAMS = 16
 _MAX_READ_ATTEMPTS = 3
 
 SourceNotify = Callable[[str, int], None]
+
+
+def _pcm_peak(pcm: bytes) -> int:
+    samples = np.frombuffer(pcm, dtype="<i2", count=len(pcm) // 2)
+    # abs() would overflow on -32768.
+    return max(int(samples.max()), -int(samples.min())) if len(samples) else 0
 
 
 def _played_ms(out_frames: int) -> int:
@@ -226,6 +236,8 @@ class PcmOutputSource(discord.AudioSource):
         self._overrun_drops = 0
         self._drain_notified = False
         self._frames_read = 0
+        self._cue = b""  # Output-format PCM mixed over whatever is playing.
+        self._cue_pos = 0
 
         # --- State owned exclusively by the read() thread ---------------------
         self._processor = RealtimeAudioProcessor()
@@ -258,10 +270,22 @@ class PcmOutputSource(discord.AudioSource):
             for _ in range(_MAX_READ_ATTEMPTS):
                 frame = self._try_read_frame()
                 if frame is not None:
-                    return frame
-            return SILENCE_FRAME
+                    return self._mix_cue(frame)
+            return self._mix_cue(SILENCE_FRAME)
         finally:
             self._read_guard.release()
+
+    def _mix_cue(self, frame: bytes) -> bytes:
+        """Add the next cue slice. Stream accounting never sees the cue."""
+        with self._lock:
+            cue = self._cue[self._cue_pos : self._cue_pos + FRAME_BYTES]
+            self._cue_pos += len(cue)
+        if not cue or not frame:
+            return frame
+        mixed = np.frombuffer(frame, dtype="<i2").astype(np.int32)
+        part = np.frombuffer(cue, dtype="<i2")
+        mixed[: len(part)] += part
+        return np.clip(mixed, -32768, 32767).astype("<i2").tobytes()
 
     def _try_read_frame(self) -> bytes | None:
         """One read attempt; None means the generation moved, so retry."""
@@ -524,10 +548,23 @@ class PcmOutputSource(discord.AudioSource):
             self._gain_ramp = int(ramp_samples)
             self._gain_seq += 1
 
+    def set_cue(self, pcm: bytes) -> None:
+        """Replace the cue mixed over the output; empty cancels it."""
+        with self._lock:
+            self._cue = pcm
+            self._cue_pos = 0
+
+    def cue_ms(self) -> float:
+        """Milliseconds of cue not yet delivered."""
+        with self._lock:
+            return (len(self._cue) - self._cue_pos) / FRAME_BYTES * FRAME_MS
+
     def close(self) -> None:
         """Permanent teardown: the next read() returns b"" so the player exits."""
         with self._lock:
             self._closed = True
+            self._cue = b""
+            self._cue_pos = 0
             self._stream = None
             self._gen += 1
 
@@ -651,6 +688,8 @@ class OutputController:
         self.barge_flushes = 0
 
         self._last_delta_at: float | None = None
+        self._audible_until: float | None = None  # When queued Live speech ends.
+        self._silence_peak = 0  # Loudest chunk judged silent, for tuning.
         self._cue_counter = 0
         self._cue_cache: dict[str, bytes] = {}
         self._cue_loads: dict[str, asyncio.Task] = {}
@@ -864,6 +903,13 @@ class OutputController:
         if self._source.queued_ms() > 0:
             self._state = "playing"
             return
+        if (cue_ms := self._source.cue_ms()) > 0:
+            self._hangover_timer.arm(
+                self._ensure_loop(),
+                cue_ms / 1000.0 + self._hangover_s(),
+                self._on_hangover,
+            )
+            return
         if self._active is not None and self._active_eos:
             if self._source.stream_drained(self._active.token):
                 self._finalize_active()
@@ -897,6 +943,7 @@ class OutputController:
         self._paused = False
         self._mounted_vc = None
         self._hangover_timer.cancel()
+        self._source.set_cue(b"")  # Never surface a cut-off cue in the next player.
         if self._closed:
             return
         if self._active is not None and self._source.queued_ms() > 0:
@@ -979,6 +1026,8 @@ class OutputController:
         self._record_played(stream_id, token, 0)
         self._active = handle
         self._active_eos = False
+        self._audible_until = None
+        self._silence_peak = 0
         self._last_profile = profile
         if self._player_running():
             self._state = "draining"
@@ -998,6 +1047,13 @@ class OutputController:
         if not accepted:
             return
         self._last_delta_at = self._now()
+        if handle.profile is OutputProfile.LIVE:
+            if (peak := _pcm_peak(pcm)) >= AUDIBLE_PEAK:
+                self._audible_until = (
+                    self._last_delta_at + self._source.queued_ms() / 1000.0
+                )
+            else:
+                self._silence_peak = max(self._silence_peak, peak)
         self._on_audio_available()
 
     def end_stream(self, handle: PlaybackStreamHandle) -> None:
@@ -1044,12 +1100,13 @@ class OutputController:
             self._hangover_timer.cancel()
             self._state = "idle"
         logger.debug(
-            "Guild %s: PCM output flushed stream=%s played_ms=%s underruns=%d overruns=%d.",
+            "Guild %s: PCM output flushed stream=%s played_ms=%s underruns=%d overruns=%d silence_peak=%d.",
             self.guild.id,
             target.stream_id,
             played,
             self._source.underrun_frames,
             self._source.overrun_drops,
+            self._silence_peak,
         )
         return played
 
@@ -1073,7 +1130,9 @@ class OutputController:
 
     def is_playing_cue(self) -> bool:
         active = self._active
-        return active is not None and active.stream_id.startswith("cue_")
+        if active is None:
+            return self._source.cue_ms() > 0
+        return active.stream_id.startswith("cue_")
 
     def snapshot(self) -> OutputStateSnapshot:
         return OutputStateSnapshot(
@@ -1082,6 +1141,17 @@ class OutputController:
             queued_ms=self._source.queued_ms(),
             last_delta_at=self._last_delta_at,
             underrun_frames=self._source.underrun_frames,
+            audible=self._audible(),
+        )
+
+    def _audible(self) -> bool | None:
+        if self._profile() is not OutputProfile.LIVE:
+            return None
+        until = self._audible_until
+        return (
+            self._active is not None
+            and until is not None
+            and self._now() < until + AUDIBLE_HOLD_S
         )
 
     # ------------------------------------------------------------------ Live barge-in
@@ -1199,9 +1269,14 @@ class OutputController:
     # ------------------------------------------------------------------ cues
     @staticmethod
     def _cue_path(cue_name: str) -> Path | None:
-        if cue_name != "start_recording":
+        path = {
+            "start_recording": Config.AUDIO_CUE_START_RECORDING,
+            "live_start": Config.AUDIO_CUE_LIVE_START,
+            "live_end": Config.AUDIO_CUE_LIVE_END,
+        }.get(cue_name)
+        if path is None:
             return None
-        base = Path(Config.AUDIO_CUE_START_RECORDING)
+        base = Path(path)
         wav = base.with_suffix(".wav")
         if wav.exists():
             return wav
@@ -1262,24 +1337,25 @@ class OutputController:
 
         task.add_done_callback(done)
 
-    def try_play_cue_if_idle(self, cue_name: str) -> bool:
-        """Play a cached cue only when no stream is active. Never replaces audio, never awaits."""
+    def overlay_cue(self, cue_name: str) -> bool:
+        """Mix a cached cue over the output. Never replaces a stream, never awaits.
+
+        A Live model starts sending audio within ~100 ms of connecting, so a cue
+        played as its own stream would be replaced before anyone hears it.
+        """
         if self._closed or self._voice_client() is None:
             return False
         pcm = self._cue_cache.get(cue_name)
         if pcm is None:
             self.prewarm_cue(cue_name)
             return False
-        if self._active is not None:
-            return False
-        self._cue_counter += 1
-        handle = self.begin(
-            f"cue_{cue_name}_{self._cue_counter}",
-            (OUTPUT_RATE, OUTPUT_CHANNELS),
-            profile=OutputProfile.TURN,
-        )
-        self.enqueue(handle, pcm)
-        self.end_stream(handle)
+        self._source.set_cue(pcm)
+        if not self._player_running():
+            if not self._start_output():
+                self._source.set_cue(b"")
+                return False
+            if self._source.queued_ms() <= 0:
+                self._enter_draining()  # Pauses again once the cue has played.
         return True
 
     async def play_cue(self, cue_name: str) -> None:

@@ -4,13 +4,23 @@ Focused regression tests for the in-repo Discord DAVE inbound receive adapter.
 
 from __future__ import annotations
 
+import struct
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import davey
+import discord
+import numpy as np
 import pytest
+from discord.ext import voice_recv
+from discord.ext.voice_recv import reader as voice_recv_reader
 from discord.ext.voice_recv import router as voice_recv_router
 
+from nacl.secret import Aead
+
+from src.audio.contracts import CaptureIdentity
 from src.audio.dave_adapter import (
     EXPECTED_DAVE_PACKAGE_VERSIONS,
     OPUS_SILENCE_FRAME,
@@ -19,6 +29,9 @@ from src.audio.dave_adapter import (
     strip_rtp_padding,
     verify_dave_receive_environment,
 )
+from src.audio.ingress import VoiceIngress
+from src.bot.session.voice_connection_manager import verify_opus_available
+from src.core.consent import ConsentRegistry
 
 
 def make_packet(
@@ -225,3 +238,203 @@ class TestDAVEPaddingAndDecryptRules:
         session2.decrypt.assert_called_once_with(
             987654321, davey.MediaType.audio, b"cipher-2"
         )
+
+
+class FakeVoiceConnection:
+    """The part of discord.py's connection state a real `AudioReader` uses."""
+
+    endpoint_ip, voice_port = "127.0.0.1", 9
+    dave_protocol_version, dave_session = 0, None
+    mode, secret_key = "aead_xchacha20_poly1305_rtpsize", bytes(32)
+
+    def __init__(self) -> None:
+        self.callbacks: list = []
+        self.socket = MagicMock()
+
+    def is_connected(self) -> bool:
+        return True
+
+    def wait(self, timeout=None) -> bool:
+        return True
+
+    def add_socket_listener(self, callback) -> None:
+        self.callbacks.append(callback)
+
+    def remove_socket_listener(self, callback) -> None:
+        self.callbacks.remove(callback)
+
+
+class FakeRecvClient(voice_recv.VoiceRecvClient):
+    def create_connection_state(self):
+        self.fake_connection = FakeVoiceConnection()
+        return self.fake_connection
+
+    def map_speaker(self, user_id: int, ssrc: int) -> None:
+        self._add_ssrc(user_id, ssrc)
+
+
+class NullSink(voice_recv.AudioSink):
+    def wants_opus(self) -> bool:
+        return True
+
+    def write(self, user, data) -> None:
+        pass
+
+    def cleanup(self) -> None:
+        pass
+
+
+@pytest.fixture
+def recv_client():
+    install_dave_receive_adapter()  # Idempotent, as in a running bot.
+    client = FakeRecvClient(MagicMock(), MagicMock())
+    yield client
+    client.stop_listening()
+
+
+def test_quick_reader_restarts_never_orphan_the_new_reader(recv_client):
+    """A provider switch stops one reader and starts the next in the same tick.
+
+    The library let the exiting router detach its successor, which then kept
+    decrypting every packet first and left all later readers deaf.
+    """
+    connection = recv_client.fake_connection
+    recv_client.listen(NullSink())
+    for _ in range(30):
+        recv_client.stop_listening()
+        stopped = threading.Event()
+        recv_client.listen(NullSink(), after=lambda _error, e=stopped: e.set())
+        time.sleep(0.003)  # Let the previous router finish exiting.
+        assert recv_client.is_listening() and not stopped.is_set()
+        assert len(connection.callbacks) == 1
+    recv_client.stop_listening()
+    assert connection.callbacks == []
+
+
+def test_failed_router_still_stops_and_reports_its_own_reader(recv_client):
+    reported: list[Exception | None] = []
+    done = threading.Event()
+
+    def after(error: Exception | None) -> None:
+        reported.append(error)
+        done.set()
+
+    def fail_once_started(router) -> None:
+        while not router.reader.active:
+            time.sleep(0.001)
+        raise ValueError("secret")
+
+    with patch.object(voice_recv_router.PacketRouter, "_do_run", fail_once_started):
+        recv_client.listen(NullSink(), after=after)
+        assert done.wait(2)
+    assert isinstance(reported[0], ValueError)
+    assert not recv_client.is_listening()
+    recv_client.listen(NullSink())  # A replacement reader can attach.
+    assert recv_client.is_listening()
+
+
+def test_refused_keepalive_does_not_spin_and_exits_on_stop(recv_client):
+    """macOS refuses `sendto` on a connected UDP socket every time."""
+    sendto = recv_client.fake_connection.socket.sendto
+    sendto.side_effect = OSError(56, "Socket is already connected")
+    keepalive = voice_recv_reader.UDPKeepAlive(recv_client)
+    keepalive.start()
+    time.sleep(0.05)
+    assert sendto.call_count == 1
+    keepalive.stop()
+    keepalive.join(1)
+    assert not keepalive.is_alive()
+
+
+def test_reader_that_fails_while_starting_is_stopped(recv_client):
+    """The library ignored a stop until its last startup line, leaving a dead reader."""
+    done = threading.Event()
+    original = voice_recv_reader.UDPKeepAlive.start
+
+    def slow_start(keepalive) -> None:
+        original(keepalive)
+        while keepalive.voice_client.pending_error.reader.error is None:
+            time.sleep(0.001)
+
+    def fail(router) -> None:
+        recv_client.pending_error = SimpleNamespace(reader=router.reader)
+        raise ValueError("secret")
+
+    with (
+        patch.object(voice_recv_router.PacketRouter, "_do_run", fail),
+        patch.object(voice_recv_reader.UDPKeepAlive, "start", slow_start),
+    ):
+        recv_client.pending_error = SimpleNamespace(reader=SimpleNamespace(error=None))
+        recv_client.listen(NullSink(), after=lambda _error: done.set())
+    assert done.wait(2)
+    assert not recv_client.is_listening()
+    assert recv_client.fake_connection.callbacks == []
+
+
+def test_reader_threads_exit_after_stop(recv_client):
+    before = threading.active_count()
+    for _ in range(30):
+        recv_client.listen(NullSink())
+        recv_client.stop_listening()
+    deadline = time.monotonic() + 3
+    while threading.active_count() > before and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert threading.active_count() <= before
+
+
+def _wire(seq: int, opus: bytes) -> bytes:
+    header = struct.pack("!BBHII", 0x80, 0x78, seq, seq * 960, 99)
+    nonce = seq.to_bytes(4, "big")
+    key = FakeVoiceConnection.secret_key
+    sealed = Aead(key).encrypt(opus, header, nonce + bytes(20)).ciphertext
+    return header + sealed + nonce
+
+
+@pytest.mark.parametrize("late_decrypt", [False, True])
+def test_audio_from_before_a_permit_never_reaches_the_owner_queue(
+    recv_client, late_decrypt
+):
+    """Neither a packet delayed in decryption nor the Opus tail may cross the grant."""
+    verify_opus_available()
+    tone = (np.sin(np.arange(960) / 9) * 12000).astype("<i2").repeat(2).tobytes()
+    loud = _wire(1, discord.opus.Encoder().encode(tone, 960))
+
+    registry = ConsentRegistry("live.v1")
+    sink = VoiceIngress(registry, reader_epoch=1)
+    member = SimpleNamespace(id=7)
+    recv_client.guild.get_member.return_value = member
+    recv_client.listen(sink)
+    recv_client.map_speaker(7, 99)
+    receive = recv_client.fake_connection.callbacks[0]
+
+    def open_owner():
+        permit = registry.issue_ptt_permit(7)
+        identity = CaptureIdentity(
+            1, 1, 1, 7, "ptt", permit.token, permit.disclosure_epoch, 0.0, 0
+        )
+        return sink.open_owner(identity)
+
+    if late_decrypt:
+        decryptor = receive.__self__.decryptor
+        decrypt, box = decryptor.decrypt_rtp, []
+
+        def during_decrypt(packet):
+            box.append(open_owner())
+            decryptor.decrypt_rtp = decrypt
+            return decrypt(packet)
+
+        decryptor.decrypt_rtp = during_decrypt
+        receive(loud)
+        queue = box[0]
+    else:
+        receive(loud)
+        time.sleep(0.01)
+        queue = open_owner()
+    for seq in range(2, 8):
+        receive(_wire(seq, OPUS_SILENCE_FRAME))
+    deadline = time.monotonic() + 2
+    while len(queue.pending) < 5 and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert len(queue.pending) >= 5
+    peaks = [np.abs(np.frombuffer(p.pcm, "<i2")).max() for p in queue.pending]
+    assert max(peaks) == 0

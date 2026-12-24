@@ -72,6 +72,7 @@ class FakeOutput:
     def __init__(self) -> None:
         self.state = "idle"
         self.cue = False
+        self.audible: bool | None = None
         self.flushes = 0
         self.vad: list[OwnerVadChanged] = []
 
@@ -97,7 +98,7 @@ class FakeOutput:
     def stream_overflowed(self, stream_id) -> bool:  # pragma: no cover
         return False
 
-    def try_play_cue_if_idle(self, cue_name: str) -> bool:
+    def overlay_cue(self, cue_name: str) -> bool:
         return False
 
     def is_playing_cue(self) -> bool:
@@ -115,7 +116,7 @@ class FakeOutput:
         self.vad.append(event)
 
     def snapshot(self) -> OutputStateSnapshot:
-        return OutputStateSnapshot(self.state, None, 0.0, None, 0)  # type: ignore[arg-type]
+        return OutputStateSnapshot(self.state, None, 0.0, None, 0, self.audible)  # type: ignore[arg-type]
 
     def start(self) -> None:  # pragma: no cover
         pass
