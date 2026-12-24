@@ -161,7 +161,7 @@ async def test_failed_or_empty_catalog_is_silent(caplog, failure, monkeypatch):
         if failure == "empty":
             return web.json_response({"data": []})
         return web.Response(
-            status=403 if failure == "http" else 200, text="secret-openai"
+            status=500 if failure == "http" else 200, text="secret-openai"
         )
 
     with caplog.at_level(logging.DEBUG):
@@ -180,3 +180,19 @@ async def test_failed_or_empty_catalog_is_silent(caplog, failure, monkeypatch):
         assert record.getMessage().startswith("Model catalog check skipped (")
         if failure == "timeout":
             assert "Timeout" in record.getMessage()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 401, 403])
+async def test_refused_key_is_reported_without_the_key(caplog, status, monkeypatch):
+    monkeypatch.setattr(Config, "GEMINI_API_KEY", None)
+
+    async def handler(_request):
+        return web.Response(status=status, text="Incorrect API key: secret-openai")
+
+    async with catalog_server(handler) as urls:
+        await check_configured_models(**urls)
+    (warning,) = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert f"HTTP {status}" in warning.getMessage()
+    assert "OPENAI_API_KEY" in warning.getMessage()
+    assert "secret-openai" not in caplog.text

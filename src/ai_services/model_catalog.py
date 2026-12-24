@@ -13,6 +13,7 @@ logger = get_logger(__name__)
 
 _SNAPSHOT = re.compile(r"-\d{4}-\d{2}-\d{2}$")
 _VERSION = re.compile(r"(?<=-)\d+(?:\.\d+)*(?=-|$)")
+_KEY_REFUSED = (400, 401, 403)  # Gemini answers 400 to an invalid key.
 
 
 def _model_parts(name: str) -> tuple[str, tuple[int, ...], str, str]:
@@ -46,6 +47,7 @@ async def _check_provider(
     base_url: str,
     headers: dict[str, str],
     configured: tuple[str, ...],
+    key_env: str,
     timeout_s: float,
 ) -> None:
     try:
@@ -59,6 +61,15 @@ async def _check_provider(
             params = {}
             while True:
                 response = await client.get(url, headers=headers, params=params)
+                if response.status_code in _KEY_REFUSED:
+                    logger.warning(
+                        "%s refused the startup model check (HTTP %d). "
+                        "Calls may fail; check %s.",
+                        provider,
+                        response.status_code,
+                        key_env,
+                    )
+                    return
                 response.raise_for_status()
                 catalog = response.json()
                 if provider == "OpenAI":
@@ -115,6 +126,7 @@ async def check_configured_models(
                 overrides.get(endpoint.vendor_label) or endpoint.base_url,
                 endpoint.auth_headers(api_key),
                 models,
+                endpoint.key_env,
                 timeout_s,
             )
             for endpoint, api_key, models in catalog_groups(specs)
