@@ -46,7 +46,10 @@ async def test_raw_names_are_escaped_in_cards_and_live_notices(raw, span, inline
         for target in (BotStateEnum.LIVE_OPENING, BotStateEnum.LIVE_ACTIVE):
             await state.set_live_state(target, user_id=1, user_name=raw)
             assert state.get_authority_user_name() == raw
-            assert span in session.ui_manager.get_message_content()
+            card = session.ui_manager.get_message_content()
+            assert span in card
+            opening = target is BotStateEnum.LIVE_OPENING
+            assert ("you can speak now" in card) is opening
 
         runtime = MagicMock()
         runtime.wait_idle = AsyncMock()
