@@ -587,15 +587,82 @@ def test_turn_overflow_keeps_contiguous_prefix(ctrl, vc, monkeypatch):
 
 def test_live_overflow_caps_depth_and_drops_oldest(ctrl, vc):
     vc.connected = False
-    h = ctrl.begin("live", (24000, 1), profile=OutputProfile.LIVE)
-    for i in range(25):  # 500 ms of 20 ms chunks, nothing read.
-        ctrl.enqueue(h, pcm_const(i + 1, 20))
-    assert ctrl.snapshot().queued_ms <= 300
-    assert ctrl.snapshot().queued_ms == pytest.approx(300)
-    assert ctrl.source.overrun_drops == 10
+    h = ctrl.begin("live", (48000, 2), profile=OutputProfile.LIVE)
+    for i in range(110):  # 2.2 s of 20 ms speech chunks, nothing read.
+        ctrl.enqueue(h, st(1000 + i, 20))
+    assert ctrl.snapshot().queued_ms == pytest.approx(2000)
+    assert ctrl.source.discarded_ms(h.token) == (0, 200)
     assert not ctrl.stream_overflowed("live")
     first = frames_of(ctrl.source.read())
-    assert first[100, 0] == 11  # Oldest 10 chunks dropped, newest kept.
+    assert first[100, 0] == 1010  # Oldest 10 chunks dropped, newest kept.
+
+
+@pytest.mark.parametrize("chunk_ms", [20, 40, 100])
+def test_live_backlog_shortens_long_pauses_but_keeps_all_speech(ctrl, vc, chunk_ms):
+    """A stall delivers its backlog at once; only the middle of a pause may go."""
+    vc.connected = False
+    h = ctrl.begin("live", (48000, 2), profile=OutputProfile.LIVE)
+
+    def send(first: int, step: int, ms: int) -> None:
+        for i in range(ms // chunk_ms):
+            ctrl.enqueue(h, st(first + step * i, chunk_ms))
+
+    send(1000, 0, 400)
+    send(1, 1, 1000)  # A pause whose chunks are told apart by their level.
+    send(2000, 0, 400)
+    send(60, 0, 200)  # A short pause between words is left alone.
+    send(3000, 0, 200)
+
+    heard = frames_of(
+        b"".join(
+            ctrl.source.read() for _ in range(int(ctrl.snapshot().queued_ms) // 20)
+        )
+    )[:, 0]
+    per_ms = 48
+    assert [np.sum(heard == v) // per_ms for v in (1000, 2000, 3000)] == [400, 400, 200]
+    assert np.sum(heard == 60) == 200 * per_ms
+    pause = heard[(heard > 0) & (heard < 60)]
+    assert 200 <= len(pause) // per_ms <= 200 + chunk_ms
+    assert pause[0] == 1 and pause[-1] == 1000 // chunk_ms  # Both edges survive.
+    skipped, dropped = ctrl.source.discarded_ms(h.token)
+    assert (skipped, dropped) == (1000 - len(pause) // per_ms, 0)
+
+
+def test_shortened_pause_of_uneven_chunks_never_eats_speech(ctrl, vc):
+    vc.connected = False
+    h = ctrl.begin("live", (48000, 2), profile=OutputProfile.LIVE)
+    for _ in range(4):
+        ctrl.enqueue(h, st(5000, 100))
+    for ms in (100, 100, 100, 20, 20, 60, 100, 20, 20, 20, 20, 20, 40):
+        ctrl.enqueue(h, st(7, ms))
+    queued = int(ctrl.snapshot().queued_ms)
+    heard = frames_of(b"".join(ctrl.source.read() for _ in range(queued // 20)))[:, 0]
+    assert np.sum(heard == 5000) == 400 * 48
+    assert 200 * 48 <= np.sum(heard == 7) <= 400 * 48
+
+
+def test_live_silence_is_not_skipped_without_a_backlog(ctrl, vc, loop):
+    h = ctrl.begin("live", (24000, 1), profile=OutputProfile.LIVE)
+    for _ in range(14):
+        ctrl.enqueue(h, pcm_const(0, 20))
+    for _ in range(50):  # 300 ms queued at most.
+        ctrl.enqueue(h, pcm_const(0, 20))
+        vc.pump(1)
+        loop.advance(0.02)
+    assert ctrl.source.discarded_ms(h.token) == (0, 0)
+
+
+def test_live_speech_counts_as_audible_until_the_backlog_has_played(ctrl, vc, loop):
+    h = ctrl.begin("live", (24000, 1), profile=OutputProfile.LIVE)
+    for _ in range(15):
+        ctrl.enqueue(h, pcm_const(9000, 100))
+    for _ in range(14):
+        ctrl.enqueue(h, pcm_const(0, 100))
+        vc.pump(5)
+        loop.advance(0.1)
+        assert ctrl.snapshot().speech_state == "playing"
+    loop.advance(1.0)
+    assert ctrl.snapshot().speech_state == "idle"
 
 
 # --------------------------------------------------------------------------- 8. Live barge-in
@@ -644,7 +711,7 @@ def test_sustained_speech_ducks_minus_12db_with_5ms_ramp(ctrl, vc, loop):
 def test_no_delta_for_200ms_after_duck_fade_flushes_but_keeps_live_handle(
     ctrl, vc, loop
 ):
-    h = _live_playing(ctrl, vc, loop, ms=300)
+    h = _live_playing(ctrl, vc, loop, ms=600)
     ctrl.on_owner_vad(vad(True, loop.now))
     loop.advance(0.121)  # Duck.
     duck_at = loop.now
@@ -667,6 +734,66 @@ def test_no_delta_for_200ms_after_duck_fade_flushes_but_keeps_live_handle(
     assert ctrl.state == "playing"
     frames = [frames_of(f)[:, 0] for f in vc.pump(3)]
     assert frames[-1][500] == 20000
+
+
+def _stream(ctrl, vc, loop, handle, value, seconds):
+    for _ in range(round(seconds * 10)):
+        ctrl.enqueue(handle, st(value, 100))
+        vc.pump(5)
+        loop.advance(0.1)
+
+
+@pytest.mark.parametrize("spoken_over_s", [0, 0.5])
+def test_interruption_flushes_backlog_although_the_model_streams_silence(
+    ctrl, vc, loop, spoken_over_s
+):
+    h = _live_playing(ctrl, vc, loop, ms=1500)
+    ctrl.on_owner_vad(vad(True, loop.now))
+    _stream(ctrl, vc, loop, h, 20000, spoken_over_s)
+    ctrl.enqueue(h, st(20000, 200))
+    _stream(ctrl, vc, loop, h, 0, 0.5)
+    assert ctrl.barge_flushes == 1
+    assert ctrl.snapshot().queued_ms <= 200
+    _stream(ctrl, vc, loop, h, 0, 0.8)
+    assert ctrl.snapshot().speech_state == "idle"
+    # The whole answer that follows is queued again, up to the normal limit.
+    ctrl.enqueue(h, st(20000, 1500))
+    assert ctrl.snapshot().queued_ms >= 1500
+
+
+def test_brief_interjection_keeps_the_queued_reply(ctrl, vc, loop):
+    """Long enough to duck, too short to mean "stop"."""
+    h = _live_playing(ctrl, vc, loop, ms=1500)
+    ctrl.on_owner_vad(vad(True, loop.now))
+    loop.advance(0.2)
+    assert ctrl.ducked
+    ctrl.on_owner_vad(vad(False, loop.now))
+    _stream(ctrl, vc, loop, h, 0, 1.0)
+    assert not ctrl.ducked and ctrl.barge_flushes == 0
+    assert ctrl.source.discarded_ms(h.token)[1] == 0
+    assert ctrl.get_played_ms("live") == 1000
+
+
+def test_talking_over_a_reply_drops_only_the_stale_backlog(ctrl, vc, loop):
+    h = _live_playing(ctrl, vc, loop, ms=1500)
+    ctrl.on_owner_vad(vad(True, loop.now))
+    _stream(ctrl, vc, loop, h, 15000, 1.0)
+    assert ctrl.ducked and ctrl.barge_flushes == 0
+    assert ctrl.snapshot().queued_ms <= 300
+    ctrl.on_owner_vad(vad(False, loop.now))
+    loop.advance(0.5)
+    assert not ctrl.ducked
+    for _ in range(12):
+        ctrl.enqueue(h, st(15000, 100))
+    assert ctrl.snapshot().queued_ms >= 1200
+
+
+def test_owner_keeps_reply_ducked_across_a_pause_in_it(ctrl, vc, loop):
+    h = _live_playing(ctrl, vc, loop, ms=100)
+    ctrl.on_owner_vad(vad(True, loop.now))
+    _stream(ctrl, vc, loop, h, 20000, 0.3)
+    _stream(ctrl, vc, loop, h, 0, 0.6)
+    assert ctrl.ducked and ctrl.barge_flushes == 0
 
 
 def test_continuous_deltas_keep_duck_at_least_300ms_then_unduck(ctrl, vc, loop):
