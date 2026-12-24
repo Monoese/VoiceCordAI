@@ -1,9 +1,11 @@
 """Root logging for VoiceCordAI, configured explicitly at startup."""
 
+import copy
 import logging
 from logging.handlers import RotatingFileHandler
 
 from src.config.config import Config, parse_log_level
+from src.utils.safe_log import describe_error
 
 
 # Libraries whose DEBUG output is noisy or can carry credentials/payloads.
@@ -32,6 +34,21 @@ _HANDLER_PREFIX = "voicecord."
 def get_logger(name: str) -> logging.Logger:
     """Return a module logger that inherits the root configuration."""
     return logging.getLogger(name)
+
+
+class _SafeFormatter(logging.Formatter):
+    """Replace tracebacks, whose exception text may be private, with type and place.
+
+    Libraries such as discord.py log exceptions from our own callbacks this way.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        if record.exc_info and not Config.LOG_PROVIDER_CONTENT:
+            exc = record.exc_info[1]
+            record = copy.copy(record)
+            record.exc_info = None
+            record.exc_text = describe_error(exc) if exc is not None else None
+        return super().format(record)
 
 
 class _DebugFilter(logging.Filter):
@@ -94,7 +111,7 @@ def configure_logging() -> None:
 def _configure_handlers(root: logging.Logger) -> None:
     console_level = parse_log_level("LOG_CONSOLE_LEVEL", Config.LOG_CONSOLE_LEVEL)
     file_level = parse_log_level("LOG_LEVEL", Config.LOG_LEVEL)
-    formatter = logging.Formatter(
+    formatter = _SafeFormatter(
         "[{asctime}.{msecs:03.0f}] [{levelname:<8}] {name}: {message}",
         "%Y-%m-%d %H:%M:%S",
         style="{",

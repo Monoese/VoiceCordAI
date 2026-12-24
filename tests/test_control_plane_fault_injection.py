@@ -71,7 +71,7 @@ async def test_connect_failure_is_redacted(voice, caplog):
     manager, _, channel = voice
     channel.connect.side_effect = RuntimeError(MARKER)
     assert not await manager.connect_to_channel(channel)
-    assert "RuntimeError, ref=" in caplog.text and MARKER not in caplog.text
+    assert "(RuntimeError at " in caplog.text and MARKER not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -129,5 +129,5 @@ async def test_shutdown_detaches_and_closes_despite_disconnect_failure(
     manager.suppress_callbacks.assert_called_once()
     manager.disconnect.assert_awaited_once()
     manager.aclose.assert_awaited_once()
-    assert "RuntimeError, ref=" in caplog.text and "ValueError, ref=" in caplog.text
+    assert "(RuntimeError at " in caplog.text and "(ValueError at " in caplog.text
     assert MARKER not in caplog.text

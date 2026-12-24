@@ -7,6 +7,7 @@ converted `log_unexpected()` path and asserts the log carries only the type name
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import re
 from unittest.mock import AsyncMock, MagicMock
@@ -14,12 +15,15 @@ from uuid import uuid4
 
 import discord
 import pytest
+from discord.ext import commands
 
+import main
 from src.ai_services.interface import IRealtimeAIServiceManager
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState
 from src.config.config import Config
+from src.utils.logger import configure_logging
 from src.utils.safe_log import log_unexpected
 from tests.support.live_harness import ALICE, make_harness
 from tests.support.call_only_provider import FunctionCall
@@ -195,4 +199,66 @@ async def test_state_listener_failure_logs_type_only(caplog):
         for _ in range(3):
             await asyncio.sleep(0)
     assert "State listener failed" in caplog.text
+    _assert_type_only(caplog)
+
+
+def _raise_marker():
+    raise RuntimeError(MARKER)
+
+
+def test_log_unexpected_names_the_place_but_not_the_text(caplog):
+    try:
+        _raise_marker()
+    except RuntimeError as exc:
+        log_unexpected(logging.getLogger("vcai.test"), "Thing failed", exc=exc)
+    assert re.search(
+        r"RuntimeError at test_privacy_logging\.py:\d+ _raise", caplog.text
+    )
+    _assert_type_only(caplog)
+
+
+@pytest.mark.parametrize("opted_in", [False, True])
+def test_library_tracebacks_are_reduced_in_both_outputs(
+    opted_in, monkeypatch, tmp_path, capsys
+):
+    """discord.py logs exceptions raised by our event handlers with their text."""
+    monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", opted_in)
+    monkeypatch.setattr(Config, "BASE_DIR", tmp_path)
+    monkeypatch.setattr(Config, "LOG_FILE", "bot.log")
+    root = logging.getLogger()
+    before, level = list(root.handlers), root.level
+    try:
+        configure_logging()
+        try:
+            _raise_marker()
+        except RuntimeError:
+            logging.getLogger("discord.client").exception("Ignoring exception")
+        for text in (capsys.readouterr().err, (tmp_path / "bot.log").read_text()):
+            assert "RuntimeError" in text and "_raise_marker" in text
+            assert (MARKER in text) is opted_in
+    finally:
+        for handler in set(root.handlers) - set(before):
+            root.removeHandler(handler)
+            handler.close()
+        root.setLevel(level)
+
+
+@pytest.mark.asyncio
+async def test_loop_and_command_errors_log_type_only(caplog):
+    asyncio.get_running_loop().set_exception_handler(main.log_loop_error)
+
+    async def fail():
+        _raise_marker()
+
+    task = asyncio.create_task(fail())
+    await asyncio.wait({task})
+    del task
+    gc.collect()
+    assert "never retrieved" in caplog.text
+    ctx = MagicMock(command="connect", cog=None)
+    ctx.command = MagicMock(__str__=lambda _: "connect")
+    ctx.command.has_error_handler.return_value = False
+    error = commands.CommandInvokeError(RuntimeError(MARKER))
+    await main.on_command_error(ctx, error)
+    assert "Unhandled command error in connect (RuntimeError" in caplog.text
     _assert_type_only(caplog)

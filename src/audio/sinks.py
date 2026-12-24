@@ -11,6 +11,7 @@ activity detection for push-to-talk and wake-word triggered interactions.
 
 import asyncio
 import inspect
+import logging
 import threading
 import time
 from typing import Any
@@ -39,6 +40,7 @@ from src.audio.wakeword_model import (
 from src.config.config import Config
 from src.core.recording import BotStateEnum, RecordingMethod, RecordingStateView
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
@@ -233,7 +235,9 @@ class ManualControlSink(voice_recv.AudioSink):
         def done(task: asyncio.Task) -> None:
             self._pending_tasks.discard(task)
             if not task.cancelled() and (error := task.exception()):
-                logger.error("Audio callback failed", exc_info=error)
+                log_unexpected(
+                    logger, "Audio callback failed", exc=error, level=logging.ERROR
+                )
 
         def start() -> None:
             if not self._closed:
@@ -327,11 +331,12 @@ class ManualControlSink(voice_recv.AudioSink):
                 self._ww_resampled_buffers[user_id] = bytearray()
                 return True
         except Exception as e:
-            logger.error(
-                "Failed to initialize wake word model for user %s: %s",
+            log_unexpected(
+                logger,
+                "Failed to initialize wake word model for user %s",
                 user_id,
-                e,
-                exc_info=True,
+                exc=e,
+                level=logging.ERROR,
             )
             return False
 
@@ -398,8 +403,12 @@ class ManualControlSink(voice_recv.AudioSink):
                 try:
                     reset_wake_word_model(model)
                 except Exception as e:
-                    logger.error(
-                        "Failed to reset wake word model for user %s: %s", user_id, e
+                    log_unexpected(
+                        logger,
+                        "Failed to reset wake word model for user %s",
+                        user_id,
+                        exc=e,
+                        level=logging.ERROR,
                     )
 
             for buffer in self._user_audio_buffers.values():
@@ -513,8 +522,11 @@ class ManualControlSink(voice_recv.AudioSink):
         except asyncio.CancelledError:
             logger.debug("ManualControlSink VAD monitor task cancelled.")
         except Exception as e:
-            logger.error(
-                "Error in ManualControlSink VAD monitor loop: %s", e, exc_info=True
+            log_unexpected(
+                logger,
+                "Error in ManualControlSink VAD monitor loop",
+                exc=e,
+                level=logging.ERROR,
             )
 
     def _resample_and_convert(self, raw_chunk: bytes, user_id: int) -> bytes:
@@ -665,8 +677,14 @@ class ManualControlSink(voice_recv.AudioSink):
                 model = self._detectors[user.id]
                 try:
                     prediction = model.predict(ww_chunk_np)
-                except Exception:
-                    logger.exception("Wake word prediction failed for user %s", user.id)
+                except Exception as exc:
+                    log_unexpected(
+                        logger,
+                        "Wake word prediction failed for user %s",
+                        user.id,
+                        exc=exc,
+                        level=logging.ERROR,
+                    )
                     return
                 logger.debug(
                     "Wake word prediction for user %s: %s", user.id, prediction
@@ -686,8 +704,14 @@ class ManualControlSink(voice_recv.AudioSink):
                     )
                     try:
                         reset_wake_word_model(model)
-                    except Exception:
-                        logger.exception("Wake word reset failed for user %s", user.id)
+                    except Exception as exc:
+                        log_unexpected(
+                            logger,
+                            "Wake word reset failed for user %s",
+                            user.id,
+                            exc=exc,
+                            level=logging.ERROR,
+                        )
                     self._user_audio_buffers[user.id].clear()
                     self._ww_resampled_buffers[user.id].clear()
                     self._audio_processor.reset_state(f"wake_word_user_{user.id}")

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import logging
 import threading
 import time
 import wave
@@ -57,6 +58,7 @@ from src.audio.processing import (
 from src.config.config import Config
 from src.exceptions import AudioProcessingError
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
@@ -426,8 +428,13 @@ class PcmOutputSource(discord.AudioSource):
         if post and self._notify is not None:
             try:
                 self._notify("drained", gen)
-            except Exception:  # pragma: no cover - never break the player thread
-                logger.exception("PcmOutputSource drain notification failed")
+            except Exception as exc:  # pragma: no cover - never break the player thread
+                log_unexpected(
+                    logger,
+                    "PCM drain notification failed",
+                    exc=exc,
+                    level=logging.ERROR,
+                )
         return pcm.tobytes()
 
     def _gain_curve(self, target: float, ramp: int, seq: int) -> np.ndarray:
@@ -887,8 +894,11 @@ class OutputController:
             try:
                 vc.play(self._source, after=self._make_after(self._player_gen))
             except Exception as exc:
-                logger.warning(
-                    "Guild %s: PCM player could not start: %s", self.guild.id, exc
+                log_unexpected(
+                    logger,
+                    "Guild %s: PCM player could not start",
+                    self.guild.id,
+                    exc=exc,
                 )
                 return False
             self._mounted = True
@@ -989,8 +999,12 @@ class OutputController:
         if player_gen != self._player_gen or not self._mounted:
             return  # Stale player.
         if error is not None:
-            logger.error(
-                "Guild %s: PCM player stopped with error: %s", self.guild.id, error
+            log_unexpected(
+                logger,
+                "Guild %s: PCM player stopped",
+                self.guild.id,
+                exc=error,
+                level=logging.ERROR,
             )
         self._mounted = False
         self._paused = False
@@ -1037,8 +1051,14 @@ class OutputController:
                     stop_playing()  # Never vc.stop(): it also kills voice_recv's reader.
                 else:
                     vc.stop()
-            except Exception:
-                logger.exception("Guild %s: stopping PCM player failed", self.guild.id)
+            except Exception as exc:
+                log_unexpected(
+                    logger,
+                    "Guild %s: stopping PCM player failed",
+                    self.guild.id,
+                    exc=exc,
+                    level=logging.ERROR,
+                )
         self._mounted = False
         self._paused = False
         self._mounted_vc = None
@@ -1411,7 +1431,9 @@ class OutputController:
                 return
             error = finished.exception()
             if error is not None:
-                logger.warning("Prewarming audio cue %r failed: %s", cue_name, error)
+                log_unexpected(
+                    logger, "Prewarming audio cue %r failed", cue_name, exc=error
+                )
             else:
                 self._cue_cache[cue_name] = finished.result()
 
@@ -1449,8 +1471,12 @@ class OutputController:
         try:
             pcm = await self._load_cue(cue_name, cue_path)
         except Exception as exc:
-            logger.error(
-                "Audio cue %r could not be loaded: %s", cue_name, exc, exc_info=True
+            log_unexpected(
+                logger,
+                "Audio cue %r could not be loaded",
+                cue_name,
+                exc=exc,
+                level=logging.ERROR,
             )
             return
         if self._closed:
