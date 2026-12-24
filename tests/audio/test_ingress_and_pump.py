@@ -624,3 +624,103 @@ async def test_offline_onnx_replay_matches_legacy_sink(monkeypatch, sink):
         legacy.cleanup()
         sink.cleanup()
         await asyncio.to_thread(pool.join, 3)
+
+
+def _latency_step(ticks):
+    return {t: [t] if t < 100 else [t - 3] for t in range(ticks) if not 100 <= t < 103}
+
+
+def _clock_drift(ticks):
+    # The sender loses one 20 ms frame every 150 ticks.
+    arrivals = {}
+    for packet in range(ticks):
+        arrivals.setdefault(packet + packet // 150, []).append(packet)
+    return arrivals
+
+
+def _forward_jump(ticks):
+    return {t: [t if t < 100 else t + 250] for t in range(ticks)}
+
+
+def _paused_clock(ticks):
+    return {t: [t if t < 100 else t - 10] for t in range(ticks) if not 100 <= t < 110}
+
+
+def _stale_burst(ticks):
+    # 100 ms of late packets arrive together with the current one.
+    arrivals = {t: [t] for t in range(ticks) if not 100 <= t < 150}
+    arrivals[150] = [*range(100, 106), 150]
+    return arrivals
+
+
+def _reordered(ticks):
+    return {t: [t ^ 1] for t in range(ticks)}
+
+
+def _stable(ticks):
+    return {t: [t] for t in range(ticks)}
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        _stable,
+        _reordered,
+        _stale_burst,
+        _latency_step,
+        _clock_drift,
+        _forward_jump,
+        _paused_clock,
+    ],
+)
+@pytest.mark.parametrize("first_ts", [0, 0xFFFFFFFF - 150 * 960])
+def test_owner_stays_audible_when_packets_leave_the_playout_window(
+    sink, scenario, first_ts
+):
+    """A sender outside the jitter window must recover, not stay silent for the call."""
+    pump = pump_for(sink)
+    ticks = 700
+    arrivals = scenario(ticks)
+    newest, lags, silent = 0, [], 0
+    for t in range(ticks):
+        for index in arrivals.get(t, ()):
+            newest = max(newest, index)
+            write(sink, index, ts=first_ts + index * 960, value=index + 1)
+        tick(pump, 1)
+        for chunk in drain(pump.chunks):
+            if t < 400:
+                continue
+            # Each frame carries its own index as a constant level.
+            level = int(np.frombuffer(chunk.pcm, "<i2")[-1])
+            if level == 0:
+                silent += 1
+            else:
+                lags.append(newest + 1 - level)
+    # One drift slip costs at most the five ticks that prove it.
+    assert silent <= (6 if scenario is _clock_drift else 0)
+    assert len(lags) >= 140
+    assert max(lags) <= 5
+
+
+def test_reanchor_needs_five_rejected_ticks_and_resets_the_filter(sink):
+    pump = pump_for(sink)
+    write(sink, 1)
+    write(sink, 2)
+    tick(pump, 4)
+    drain(pump.chunks)
+    jump = 1000
+    for i in range(4):
+        write(sink, jump + i, value=5000)
+        tick(pump, 1)
+    # DTX ticks neither count nor clear the run.
+    tick(pump, 6)
+    assert not any(any(c.pcm) for c in drain(pump.chunks))
+    write(sink, jump + 10, value=100)
+    write(sink, jump + 11, value=200)
+    tick(pump, 6)
+    heard = b"".join(c.pcm for c in drain(pump.chunks))
+    reference = RealtimeAudioProcessor().convert_sync(
+        pcm(200), DISCORD_FORMAT, OPENAI_FORMAT, "reference"
+    )
+    # Only the newest rejected packet survives, filtered from a clean state.
+    assert reference in heard
