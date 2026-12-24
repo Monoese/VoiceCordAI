@@ -49,17 +49,20 @@ class CatalogEndpoint:
 
     vendor_label: str
     base_url: str
+    key_env: str
     auth_headers: Callable[[str], dict[str, str]]
 
 
 OPENAI_CATALOG = CatalogEndpoint(
     vendor_label="OpenAI",
     base_url="https://api.openai.com/v1",
+    key_env="OPENAI_API_KEY",
     auth_headers=lambda key: {"Authorization": f"Bearer {key}"},
 )
 GEMINI_CATALOG = CatalogEndpoint(
     vendor_label="Gemini",
     base_url="https://generativelanguage.googleapis.com/v1beta",
+    key_env="GEMINI_API_KEY",
     auth_headers=lambda key: {"x-goog-api-key": key},
 )
 
