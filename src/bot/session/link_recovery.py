@@ -113,6 +113,7 @@ class LinkRecovery:
         self._expired_recording = state.current_session_id if recording else None
         self._interrupted = recording or bool(self._turns.tasks)
         self._ptt_discarded = self._ptt_recording() is not None
+        self._live.suspend_wake()
         self._live.revoke_tasks_sync(cause="voice_lost")
         if self._live.runtime is not None:
             # Not on_voice_lost(): the reader is healthy, so capture stays attached.
@@ -151,6 +152,7 @@ class LinkRecovery:
                 return
             await self._drop_expired_recording_locked()
             self._flags.control_link_down = False
+            self._live.resume_wake()
             await self._deps.reconcile_under_lock()
             interrupted, self._interrupted = self._interrupted, False
             discarded, self._ptt_discarded = self._ptt_discarded, False

@@ -128,3 +128,33 @@ def test_revoke_all_grants_sync_keeps_permits_and_epoch():
     assert registry.disclosure_epoch == epoch_before
     # Idempotent when empty
     assert registry.revoke_all_grants_sync() == ()
+
+
+@pytest.mark.parametrize("handled", [True, False])
+def test_a_raising_listener_never_skips_the_others(handled):
+    registry = ConsentRegistry()
+    wiped, fenced, errors = [], [], []
+
+    def broken(*_):
+        raise RuntimeError
+
+    for callback in (broken, lambda: wiped.append(1), lambda: wiped.append(2)):
+        registry.subscribe_clear(callback)
+    for listener in (fenced.append, broken, lambda grant: fenced.append(grant)):
+        registry.subscribe(listener)
+
+    def on_error(raised):
+        assert not registry.snapshot.grants and len(fenced) == 6  # Everyone first.
+        errors.extend(raised)
+
+    if handled:
+        registry.on_listener_error = on_error
+    grants = {registry.grant(1), registry.grant(2), registry.issue_ptt_permit(1)}
+    if handled:
+        registry.revoke_all_sync()
+        assert len(errors) == 4  # One clear callback and one listener per grant.
+    else:
+        with pytest.raises(ExceptionGroup):
+            registry.revoke_all_sync()
+    assert sorted(wiped) == [1, 2]
+    assert set(fenced) == grants and len(fenced) == 6

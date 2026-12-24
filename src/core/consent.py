@@ -5,8 +5,9 @@ from __future__ import annotations
 import itertools
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from types import MappingProxyType
 from typing import Literal
 
@@ -69,6 +70,10 @@ class ConsentRegistry:
     publication_lock also coordinates synchronous revocation listeners. They
     may only detach buffers or signal workers. Never wait for DSP or a thread
     under this lock. The router reads snapshot without acquiring it.
+
+    A failing listener never stops the others. Their errors then go to
+    on_listener_error, still under the lock, so the owner can fence everything
+    else before a new grant is issued.
     """
 
     def __init__(self, disclosure_version: str = "turn.v1"):
@@ -78,6 +83,7 @@ class ConsentRegistry:
         self._tokens = itertools.count(1)
         self._clear_listeners: set[Callable[[], None]] = set()
         self._listeners: set[Callable[[ConsentGrant], None]] = set()
+        self.on_listener_error: Callable[[Sequence[Exception]], None] | None = None
         self._snapshot = ConsentSnapshot(
             disclosure_version, 0, MappingProxyType({}), MappingProxyType({})
         )
@@ -111,9 +117,22 @@ class ConsentRegistry:
         with self.publication_lock:
             self._clear_listeners.discard(callback)
 
-    def _notify(self, grant: ConsentGrant) -> None:
-        for listener in tuple(self._listeners):
-            listener(grant)
+    def _notify(
+        self, *grants: ConsentGrant, first: Iterable[Callable[[], None]] = ()
+    ) -> None:
+        """Run `first`, then every listener for every grant, even if some raise."""
+        listeners = tuple(self._listeners)
+        errors: list[Exception] = []
+        for call in (*first, *(partial(f, g) for g in grants for f in listeners)):
+            try:
+                call()
+            except Exception as exc:
+                errors.append(exc)
+        if not errors:
+            return
+        if self.on_listener_error is None:
+            raise ExceptionGroup("Revocation listeners failed", errors)
+        self.on_listener_error(errors)
 
     def _change(
         self, user_id: int, source: Source, *, issue: bool
@@ -166,10 +185,11 @@ class ConsentRegistry:
         self._snapshot = ConsentSnapshot(
             version, epoch, MappingProxyType({}), MappingProxyType({})
         )
-        for callback in tuple(self._clear_listeners):
-            callback()
-        for grant in (*old.grants.values(), *old.permits.values()):
-            self._notify(grant)
+        self._notify(
+            *old.grants.values(),
+            *old.permits.values(),
+            first=tuple(self._clear_listeners),
+        )
 
     def revoke_all_sync(self) -> None:
         with self.publication_lock:
@@ -183,8 +203,7 @@ class ConsentRegistry:
             if not old:
                 return ()
             self._snapshot = replace(snap, grants=MappingProxyType({}))
-            for grant in old:
-                self._notify(grant)
+            self._notify(*old)
             return old
 
     def advance_disclosure_epoch(self, version: str) -> int:

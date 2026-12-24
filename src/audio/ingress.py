@@ -15,6 +15,10 @@ from src.audio.contracts import CaptureIdentity
 from src.audio.dave_adapter import PacketArrivals
 from src.core.consent import ConsentGrant, ConsentRegistry
 from src.config.config import Config
+from src.utils.logger import get_logger
+from src.utils.safe_log import attempt_all
+
+logger = get_logger(__name__)
 
 PREROLL_FRAMES = min(3000, Config.LIVE_PREROLL_MAX_MS) // 20
 
@@ -110,7 +114,7 @@ class VoiceIngress(voice_recv.AudioSink):
         self._owner: OwnerQueue | None = None
         self._on_close: set[Callable[[], None]] = set()
         self.closed = False
-        self._wake_enabled = True
+        self._wake_since: float | None = 0.0  # None while suspended.
         if min(owner_capacity, scan_capacity) <= 0:
             raise ValueError("Queue capacities must be positive")
         registry.subscribe(self._revoke)
@@ -123,17 +127,17 @@ class VoiceIngress(voice_recv.AudioSink):
     def wants_opus(self) -> bool:
         return False
 
-    @property
-    def wake_enabled(self) -> bool:
-        return self._wake_enabled
-
-    @wake_enabled.setter
-    def wake_enabled(self, enabled: bool) -> None:
+    def suspend_wake(self) -> None:
+        """Forget wake audio and accept none until resume_wake."""
         with self.registry.publication_lock, self.routing_lock:
-            self._wake_enabled = enabled
-            if not enabled:
-                for scan in self._scans.values():
-                    scan.invalidate()
+            self._wake_since = None
+            for scan in self._scans.values():
+                scan.invalidate()
+
+    def resume_wake(self) -> None:
+        """Scan again. Packets that arrived before now stay rejected."""
+        with self.registry.publication_lock, self.routing_lock:
+            self._wake_since = time.monotonic()
 
     def on_close(self, callback: Callable[[], None]) -> None:
         with self.registry.publication_lock:
@@ -261,7 +265,8 @@ class VoiceIngress(voice_recv.AudioSink):
         with self.routing_lock:
             snap = self.registry.snapshot
             owner = self._owner
-            scan = self._scans.get(uid) if self.wake_enabled else None
+            since = self._wake_since
+            scan = self._scans.get(uid) if since is not None and at >= since else None
             send_owner = (
                 owner is not None
                 and not owner.muted
@@ -307,7 +312,8 @@ class VoiceIngress(voice_recv.AudioSink):
                     self._drop_scan(queue)
             self.arrivals.close()
             self.registry.unsubscribe(self._revoke)
-            for callback in tuple(self._on_close):
-                callback()
+            attempt_all(
+                logger, "A voice reader callback failed", steps=tuple(self._on_close)
+            )
             self._on_close.clear()
             self.scan_ready.set()
