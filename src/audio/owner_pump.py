@@ -116,6 +116,7 @@ type _Frame = IngressPacket | PrerollFrame
 _PERIOD = 0.020
 _RTP_STEP = 960
 _MASK = 0xFFFFFFFF
+_REANCHOR_TICKS = 5
 
 
 class _Jitter:
@@ -128,6 +129,10 @@ class _Jitter:
         self.anchor_ts = 0
         self.anchor_slot = 0
         self.late = 0
+        self.reanchors = 0
+        self._accepted = False  # Any packet in the window since the last settle().
+        self._rejected: _Frame | None = None  # Newest one outside it.
+        self._rejected_ticks = 0
 
     def put(self, packet: _Frame) -> bool:
         switched = packet.ssrc != self.ssrc
@@ -140,11 +145,39 @@ class _Jitter:
         # comparison of absolute RTP timestamps.
         expected = self.anchor_ts + (self.slot - self.anchor_slot) * _RTP_STEP
         delta = ((packet.rtp_ts - expected + 0x80000000) & _MASK) - 0x80000000
+        if 0 <= delta <= (PREROLL_FRAMES + 64) * _RTP_STEP:
+            self.frames.setdefault(self.slot + round(delta / _RTP_STEP), packet)
+            self._accepted = True
+            return switched
         if delta < 0:
             self.late += 1
-        elif delta <= (PREROLL_FRAMES + 64) * _RTP_STEP:
-            self.frames.setdefault(self.slot + round(delta / _RTP_STEP), packet)
+        newest = self._rejected
+        if newest is None or (packet.rtp_ts - newest.rtp_ts) & _MASK < 0x80000000:
+            self._rejected = packet
         return switched
+
+    def settle(self) -> bool:
+        """Judge one tick's packets, before take(). Return True on a re-anchor.
+
+        A lasting delay, clock drift or RTP jump puts every later packet outside
+        the window, which would mute the speaker for the rest of the call. Count
+        ticks, not packets: one stale burst must not move a working anchor.
+        Ticks without packets (DTX) say nothing either way.
+        """
+        accepted, newest = self._accepted, self._rejected
+        self._accepted, self._rejected = False, None
+        if accepted:
+            self._rejected_ticks = 0
+        elif newest is not None:
+            self._rejected_ticks += 1
+            if self._rejected_ticks >= _REANCHOR_TICKS:
+                self._rejected_ticks = 0
+                self.reanchors += 1
+                self.ssrc = None
+                self.put(newest)
+                self._accepted = False
+                return True
+        return False
 
     def skip(self, skipped: int) -> None:
         self.slot += skipped
@@ -224,12 +257,13 @@ class OwnerStreamPump(threading.Thread):
 
     def gate_close_sync(self) -> None:
         """Permanently detach this capture, including all in-flight DSP."""
-        stats: tuple[int, int, int, int] | None = None
+        stats: tuple[int, int, int, int, int] | None = None
         with self._lock:
             if self._stream is not None:
                 stats = (
                     self._stream.identity.user_id,
                     self._stream.jitter.late,
+                    self._stream.jitter.reanchors,
                     self.skipped_slots,
                     self.chunks.dropped,
                 )
@@ -239,7 +273,7 @@ class OwnerStreamPump(threading.Thread):
             self.vad_events.clear()
         if stats is not None:
             logger.debug(
-                "OwnerStreamPump gate closed user=%s late=%d skipped_slots=%d dropped_chunks=%d.",
+                "OwnerStreamPump gate closed user=%s late=%d reanchors=%d skipped_slots=%d dropped_chunks=%d.",
                 *stats,
             )
 
@@ -307,6 +341,8 @@ class OwnerStreamPump(threading.Thread):
             for packet in packets:
                 if jitter.put(packet):
                     stream.processor.clear_all_states()
+        if jitter.settle():
+            stream.processor.clear_all_states()
         packet = jitter.take()
         if jitter.slot <= 0:
             return
