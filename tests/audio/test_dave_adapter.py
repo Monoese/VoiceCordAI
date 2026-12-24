@@ -4,11 +4,12 @@ Focused regression tests for the in-repo Discord DAVE inbound receive adapter.
 
 from __future__ import annotations
 
+import asyncio
 import struct
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import davey
 import discord
@@ -17,15 +18,20 @@ import pytest
 from discord.ext import voice_recv
 from discord.ext.voice_recv import reader as voice_recv_reader
 from discord.ext.voice_recv import router as voice_recv_router
+from discord.ext.voice_recv.buffer import HeapJitterBuffer
+from discord.ext.voice_recv.rtp import RTPPacket
+from discord.voice_state import ConnectionFlowState, VoiceConnectionState
 
 from nacl.secret import Aead
 
+from src.audio import dave_adapter
 from src.audio.contracts import CaptureIdentity
 from src.audio.dave_adapter import (
     EXPECTED_DAVE_PACKAGE_VERSIONS,
     OPUS_SILENCE_FRAME,
     decrypt_inbound_rtp_packet,
     install_dave_receive_adapter,
+    retire_voice_client,
     strip_rtp_padding,
     verify_dave_receive_environment,
 )
@@ -272,6 +278,30 @@ class FakeRecvClient(voice_recv.VoiceRecvClient):
     def map_speaker(self, user_id: int, ssrc: int) -> None:
         self._add_ssrc(user_id, ssrc)
 
+    def unmap_speaker(self, user_id: int) -> None:
+        self._remove_ssrc(user_id=user_id)
+
+    def speakers(self) -> dict[int, int]:
+        return dict(self._ssrc_to_id)
+
+    def router(self) -> voice_recv_router.PacketRouter:
+        return self._reader.packet_router
+
+
+class PollingConnection(VoiceConnectionState):
+    def poll_with(self, task: asyncio.Task) -> None:
+        self._runner = task
+
+
+class OrphanClient(voice_recv.VoiceRecvClient):
+    """A connected client on discord.py's real connection state machine."""
+
+    stop = MagicMock()
+
+    def create_connection_state(self):
+        self.connection = PollingConnection(self)
+        return self.connection
+
 
 class NullSink(voice_recv.AudioSink):
     def wants_opus(self) -> bool:
@@ -438,3 +468,116 @@ def test_audio_from_before_a_permit_never_reaches_the_owner_queue(
     assert len(queue.pending) >= 5
     peaks = [np.abs(np.frombuffer(p.pcm, "<i2")).max() for p in queue.pending]
     assert max(peaks) == 0
+
+
+# ------------------------------------------------------- speaker map and teardown
+def test_speaker_leaving_without_a_reader_is_forgotten(recv_client):
+    """This raised inside discord.py's voice loop and ended it silently."""
+    recv_client.map_speaker(7, 99)
+    recv_client.unmap_speaker(7)
+    assert recv_client.speakers() == {}
+
+
+def test_reused_stream_id_survives_its_previous_speaker_leaving(recv_client):
+    recv_client.listen(NullSink())
+    router = recv_client.router()
+    recv_client.map_speaker(3, 99)
+    before = router.get_decoder(99)
+    recv_client.map_speaker(1, 99)
+    after = router.get_decoder(99)
+    assert after is not before  # Person 3's buffered audio is not person 1's.
+
+    recv_client.unmap_speaker(3)
+    assert recv_client.speakers() == {99: 1}
+    assert router.get_decoder(99) is after
+
+
+def test_leaving_forgets_every_stream_id_of_that_person(recv_client):
+    """Video events may announce audio id 0, and a rejoin brings a new id."""
+    recv_client.map_speaker(7, 99)
+    recv_client.map_speaker(7, 0)
+    assert recv_client.speakers() == {99: 7}
+    recv_client.map_speaker(7, 100)
+    recv_client.map_speaker(8, 101)
+    recv_client.unmap_speaker(7)
+    assert recv_client.speakers() == {101: 8}
+
+
+def test_long_run_of_rejected_packets_is_reported_once(caplog):
+    install_dave_receive_adapter()
+    buffer = HeapJitterBuffer()
+    for seq in range(1, 6):
+        buffer.push(RTPPacket(_wire(seq, b"x")))
+        buffer.pop()
+    with caplog.at_level("WARNING"):
+        for seq in range(20_000, 20_600):
+            assert not buffer.push(RTPPacket(_wire(seq, b"x")))
+    assert len([r for r in caplog.records if "Rejected" in r.message]) == 1
+
+
+@pytest.fixture
+def orphan(monkeypatch):
+    monkeypatch.setattr(dave_adapter, "RETIRE_TIMEOUT_S", 0.05)
+
+    def build():
+        state = MagicMock(loop=asyncio.get_running_loop())
+        channel = MagicMock()
+        channel.guild.change_voice_state = AsyncMock()
+        client = OrphanClient(MagicMock(_connection=state), channel)
+        client.stop.reset_mock()
+        client.connection.state = ConnectionFlowState.connected
+        client.connection.socket = MagicMock()
+        client.connection.ws = MagicMock(close=AsyncMock())
+        client.leave = channel.guild.change_voice_state
+        client.unregister = state._remove_voice_client
+        return client
+
+    return build
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("successor", [False, True])
+@pytest.mark.parametrize("failure", [None, RuntimeError, "hang"])
+async def test_orphaned_client_stops_without_touching_a_successor(
+    orphan, successor, failure
+):
+    """READY unregisters a running client; its own disconnect() would hang 30 s."""
+    client = orphan()
+    conn, ws = client.connection, client.connection.ws
+    client.leave.side_effect = asyncio.Event().wait if failure == "hang" else failure
+
+    await asyncio.wait_for(retire_voice_client(client, leave_channel=not successor), 1)
+    assert not client.is_connected()
+    client.stop.assert_called()
+    ws.close.assert_awaited_once()  # Even if leaving the channel fails or hangs.
+    conn.socket.close.assert_called_once()
+    assert client.leave.await_count == int(not successor)
+    client.unregister.assert_not_called()
+
+    client.leave.reset_mock()
+    await retire_voice_client(client, leave_channel=True)
+    client.leave.assert_not_awaited()  # Already cleaned up, e.g. after a kick.
+
+
+@pytest.mark.asyncio
+async def test_retrying_client_never_rejoins_after_teardown(orphan):
+    """The library's retry loop survives its own disconnect() and joins again."""
+    client = orphan()
+    conn = client.connection
+    conn.state = ConnectionFlowState.disconnected
+    unwound = []
+
+    async def retry():
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await asyncio.sleep(0)
+            conn.state = ConnectionFlowState.got_both_voice_updates
+            unwound.append(True)
+
+    task = asyncio.create_task(retry())
+    await asyncio.sleep(0)
+    conn.poll_with(task)
+    await asyncio.wait_for(retire_voice_client(client, leave_channel=True), 1)
+    assert task.done() and unwound
+    assert conn.state is ConnectionFlowState.disconnected

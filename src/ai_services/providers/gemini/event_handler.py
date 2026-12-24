@@ -156,8 +156,12 @@ class GeminiEventHandlerAdapter:
             self._pending_clear_handles[stream_to_clear] = handle_to_clear
         return stream_to_clear
 
-    async def reset_for_new_socket(self) -> None:
-        """Clears per-socket turn state and stops any active or buffered playback stream."""
+    async def reset_for_new_socket(self, *, keep_finished: bool = True) -> None:
+        """Clears per-socket turn state and stops an unfinished playback stream.
+
+        A reply that was fully received plays on across a socket rotation. It keeps
+        its handle and owner, so an interruption or a withdrawal still stops it.
+        """
         active_open = bool(
             self._active_turn_id
             and self._stream_started_for_turn
@@ -169,11 +173,14 @@ class GeminiEventHandlerAdapter:
         handle_to_clear = (
             self._active_stream_handle if active_open else self._last_playback_handle
         )
-        self.owner_key = None
+        if keep_finished and not active_open and stream_to_clear is not None:
+            stream_to_clear = handle_to_clear = None
+        else:
+            self.owner_key = None
+            self._last_playback_turn_id = None
+            self._last_playback_handle = None
         self._active_turn_id = None
         self._active_stream_handle = None
-        self._last_playback_turn_id = None
-        self._last_playback_handle = None
         self._pending_clear_handles.clear()
         self._stream_started_for_turn = False
         self._turn_closed = False

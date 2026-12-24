@@ -29,6 +29,8 @@ if TYPE_CHECKING:
 class SessionFlags:
     closed: bool = False
     control_lost: bool = False
+    # Temporary: reactions cannot reach us, so nothing may be captured.
+    control_link_down: bool = False
     switching_provider: bool = False
     provider_epoch: int = 0
     voice_epoch: int = 0

@@ -27,7 +27,10 @@ from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
-type ConnectionIssue = Literal["voice", "ai", "voice_and_ai"]
+type ConnectionIssue = Literal["voice", "ai", "voice_and_ai", "control"]
+
+EDIT_RETRY_S = 2.0
+EDIT_RETRY_MAX_S = 60.0
 
 
 def wake_word_name() -> str:
@@ -70,6 +73,7 @@ class SessionUIManager:
         self.channel_id: int | None = None
         self.parent_channel_id: int | None = None
         self._updater_task: asyncio.Task[None] | None = None
+        self._edit_retry: asyncio.TimerHandle | None = None
         self.bot_state.subscribe_to_state_changes(self._on_state_change)
 
     async def _on_state_change(self, event: StateEvent) -> None:
@@ -299,6 +303,12 @@ class SessionUIManager:
                     "Reconnecting automatically..."
                 )
                 advice = f"Use {reconnect_voice}."
+            elif issue == "control":
+                details = (
+                    "Lost the control connection to Discord, so I can't see reactions. "
+                    "Nothing is recorded until it is back. Reconnecting automatically..."
+                )
+                advice = f"Use {reconnect_voice}."
             else:  # "ai" or unknown cause
                 details = (
                     "Lost the connection to the AI provider or to voice. "
@@ -335,6 +345,7 @@ class SessionUIManager:
     async def _updater_loop(self) -> None:
         """Coalesce updates even when Discord is rate limiting an in-flight edit."""
         forbidden = False
+        failures = 0
         while True:
             await self._dirty.wait()
             self._dirty.clear()
@@ -345,6 +356,7 @@ class SessionUIManager:
             try:
                 await message.edit(content=self.get_message_content())
                 forbidden = False
+                failures = 0
             except (discord.Forbidden, discord.NotFound) as exc:
                 if message is not self.standby_message or epoch != self.message_epoch:
                     continue
@@ -357,6 +369,18 @@ class SessionUIManager:
                 return
             except Exception:
                 logger.warning("Status update failed in guild %s", self.guild_id)
+                # No later event may come, so the stale card has to fix itself.
+                delay = min(EDIT_RETRY_MAX_S, EDIT_RETRY_S * 2 ** min(failures, 5))
+                failures += 1
+                self._cancel_edit_retry()
+                self._edit_retry = asyncio.get_running_loop().call_later(
+                    delay, self.schedule_update
+                )
+
+    def _cancel_edit_retry(self) -> None:
+        if self._edit_retry is not None:
+            self._edit_retry.cancel()
+            self._edit_retry = None
 
     def start(self) -> None:
         """Start the background UI updater task if it is not already running."""
@@ -366,6 +390,7 @@ class SessionUIManager:
 
     async def stop(self) -> None:
         """Stop the background UI updater task gracefully."""
+        self._cancel_edit_retry()
         if self._updater_task and not self._updater_task.done():
             self._updater_task.cancel()
             try:
@@ -376,14 +401,25 @@ class SessionUIManager:
                 self._updater_task = None
                 logger.info("UI updater task stopped for guild %s.", self.guild_id)
 
-    async def create(self, channel: discord.abc.MessageableChannel) -> bool:
-        """Creates and sends the initial standby message."""
+    async def create(
+        self,
+        channel: discord.abc.MessageableChannel,
+        on_posted: Callable[[], None] | None = None,
+    ) -> bool:
+        """Post the status message, then its two reactions.
+
+        `on_posted` runs as soon as the message is current. A reaction may arrive
+        from then on, before the second one has been added.
+        """
         self.channel_id = channel.id
         self.parent_channel_id = getattr(channel, "parent_id", None)
         try:
-            self.standby_message = await channel.send(self.get_message_content())
-            await self.standby_message.add_reaction(Config.REACTION_GRANT_CONSENT)
-            await self.standby_message.add_reaction(Config.REACTION_TRIGGER_PTT)
+            message = await channel.send(self.get_message_content())
+            self.standby_message = message
+            if on_posted is not None:
+                on_posted()
+            await message.add_reaction(Config.REACTION_GRANT_CONSENT)
+            await message.add_reaction(Config.REACTION_TRIGGER_PTT)
             return True
         except discord.DiscordException as e:
             log_unexpected(
@@ -419,7 +455,7 @@ class SessionUIManager:
             return
         try:
             await self.standby_message.channel.send(text)
-        except discord.DiscordException as e:
+        except Exception as e:  # A notice is best effort; timeouts are not Discord's.
             log_unexpected(
                 logger, "Failed to send notice in guild %s", self.guild_id, exc=e
             )
@@ -452,6 +488,7 @@ class SessionUIManager:
         self,
         old_message: discord.Message | None,
         channel: discord.abc.MessageableChannel | None,
+        on_posted: Callable[[], None] | None = None,
     ) -> bool:
         """Delete the detached message and post a fresh one with the new disclosure."""
         if old_message is not None:
@@ -468,7 +505,7 @@ class SessionUIManager:
                 )
         if channel is None:
             return True
-        return await self.create(channel)
+        return await self.create(channel, on_posted)
 
     async def rebuild_for_disclosure(self, new_version: str) -> bool:
         """Replace the status message when disclosure tier changes so prior reactions cannot carry over."""

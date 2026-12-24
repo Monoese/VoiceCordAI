@@ -16,7 +16,10 @@ from collections.abc import Callable
 import discord
 from discord.ext import voice_recv
 
-from src.audio.dave_adapter import install_dave_receive_adapter
+from src.audio.dave_adapter import (
+    install_dave_receive_adapter,
+    retire_voice_client,
+)
 from src.audio.contracts import OutputPort
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -147,10 +150,7 @@ class VoiceConnectionManager:
         self._listening_sink = None
         client = self._owned_client
         self._owned_client = None
-        if client is None or (
-            self.guild.voice_client is not None
-            and self.guild.voice_client is not client
-        ):
+        if client is None:
             return True
         try:
             if getattr(client, "is_listening", lambda: False)():
@@ -166,7 +166,18 @@ class VoiceConnectionManager:
                 logger, "Error stopping voice playback", exc=exc, level=logging.ERROR
             )
         try:
-            await client.disconnect(force=True)
+            registered = self.guild.voice_client  # Read after the awaits above.
+            if registered is client and client.is_connected():
+                await client.disconnect(force=True)
+                return True
+            # Reconnecting, kicked (already cleaned up) or orphaned by a new gateway
+            # session. discord.py's own disconnect would wait 30 s for an event that
+            # never comes, and its retry loop would then join the channel again.
+            await retire_voice_client(
+                client, leave_channel=registered is None or registered is client
+            )
+            if self.guild.voice_client is client:
+                client.cleanup()  # Unregisters by guild, so only while it is ours.
             return True
         except Exception as exc:
             log_unexpected(
@@ -235,6 +246,10 @@ class VoiceConnectionManager:
             and voice_client.is_connected()
             and voice_client.is_playing()
         )
+
+    def is_registered(self) -> bool:
+        """False once Discord dropped our client for good, e.g. after a kick."""
+        return self._get_voice_client() is not None
 
     def is_connected(self) -> bool:
         """

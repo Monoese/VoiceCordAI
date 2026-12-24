@@ -8,12 +8,14 @@ routing / Opus decoding.
 
 It also corrects reader lifecycle bugs in the pinned library (an exiting router
 stopped whichever reader was current, the UDP keepalive span whenever a send
-failed, threads could miss `stop()`), and keeps audio from before an
+failed, threads could miss `stop()`), keeps the speaker map consistent when
+people leave or Discord reuses a stream id, and keeps audio from before an
 authorization out of the first frames after it.
 """
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import importlib.metadata
 import threading
@@ -25,10 +27,13 @@ from typing import Any
 
 import davey
 import discord
+from discord.ext.voice_recv import VoiceRecvClient
+from discord.ext.voice_recv import buffer as voice_recv_buffer
 from discord.ext.voice_recv import opus as voice_recv_opus
 from discord.ext.voice_recv import reader as voice_recv_reader
 from discord.ext.voice_recv import router as voice_recv_router
 from discord.utils import MISSING
+from discord.voice_state import ConnectionFlowState
 
 from src.utils.logger import get_logger
 
@@ -45,6 +50,9 @@ _WRAPPER_SENTINEL = "_vcai_dave_adapter_installed"
 _FENCE_ATTR = "_vcai_authorized_since"
 KEEPALIVE_RETRY_S = 5.0
 STOP_POLL_S = 1.0
+RETIRE_TIMEOUT_S = 5.0
+REJECTED_ATTR = "_vcai_rejected_packets"
+REJECTED_WARN_PACKETS = 250  # About five seconds of speech.
 _receipt = threading.local()
 
 
@@ -371,6 +379,108 @@ def _wrap_decode_packet(original: Any) -> Any:
     return decode_packet
 
 
+def _forget_stream(client: VoiceRecvClient, ssrc: int) -> None:
+    del client._ssrc_to_id[ssrc]
+    if reader := client._reader:
+        reader.speaking_timer.drop_ssrc(ssrc)
+        reader.packet_router.destroy_decoder(ssrc)
+
+
+def _add_ssrc(self: VoiceRecvClient, user_id: int, ssrc: int) -> None:
+    """`VoiceRecvClient._add_ssrc` that also clears a stream id's previous speaker.
+
+    Otherwise that person leaving later would silence its new speaker, and audio
+    still buffered from them would be attributed to the new one.
+    """
+    if not ssrc:
+        return  # Video events announce 0 for somebody without audio.
+    previous = self._ssrc_to_id.get(ssrc)
+    if previous is not None and previous != user_id:
+        if self._id_to_ssrc.get(previous) == ssrc:
+            del self._id_to_ssrc[previous]
+        _forget_stream(self, ssrc)
+    self._ssrc_to_id[ssrc] = user_id
+    self._id_to_ssrc[user_id] = ssrc
+    if reader := self._reader:
+        reader.packet_router.set_user_id(ssrc, user_id)  # Accepts the id again.
+
+
+def _remove_ssrc(self: VoiceRecvClient, *, user_id: int) -> None:
+    """`VoiceRecvClient._remove_ssrc` that works while no reader is attached.
+
+    The library assumed one, so somebody leaving while the bot was connecting or
+    switching providers raised inside discord.py's voice loop and ended it. It
+    also kept earlier stream ids of the same person.
+    """
+    self._id_to_ssrc.pop(user_id, None)
+    for ssrc in [s for s, uid in self._ssrc_to_id.items() if uid == user_id]:
+        _forget_stream(self, ssrc)
+
+
+def _wrap_buffer_push(original: Any) -> Any:
+    """Report a speaker whose packets are all rejected as old.
+
+    The jitter buffer does that after a jump of over 10,000 packet numbers, and
+    can keep doing it for minutes. It has not been seen in practice yet.
+    """
+
+    @functools.wraps(original)
+    def push(self: voice_recv_buffer.HeapJitterBuffer, packet: Any) -> bool:
+        if original(self, packet):
+            setattr(self, REJECTED_ATTR, 0)
+            return True
+        rejected = getattr(self, REJECTED_ATTR, 0) + 1
+        setattr(self, REJECTED_ATTR, rejected)
+        if rejected == REJECTED_WARN_PACKETS:
+            logger.warning(
+                "Rejected %d consecutive voice packets as old (ssrc=%s); "
+                "this speaker is not being heard.",
+                rejected,
+                packet.ssrc,
+            )
+        return False
+
+    return push
+
+
+async def retire_voice_client(client: Any, *, leave_channel: bool) -> None:
+    """Stop a client that is not simply connected, in bounded time.
+
+    It may be retrying, kicked, or no longer registered with discord.py. The
+    caller unregisters it. Pass `leave_channel=False` when a newer client owns
+    the guild's voice state.
+    """
+    client.stop()
+    conn = client._connection
+    conn._socket_reader.stop()  # Its thread otherwise outlives a plain close.
+    running = [t for t in (conn._connector, conn._runner) if t and not t.done()]
+    if not running and conn.state is ConnectionFlowState.disconnected:
+        return  # Already cleaned up, e.g. after a kick.
+    for task in running:
+        task.cancel()
+    if running:
+        # They write the connection state while unwinding, so let them finish.
+        await asyncio.wait(running, timeout=RETIRE_TIMEOUT_S)
+    conn._connector = conn._runner = None
+    conn.state = ConnectionFlowState.disconnected
+    conn._expecting_disconnect = True  # Our own leave event needs no reaction.
+    closing = []
+    if conn.ws:
+        closing.append(conn.ws.close())  # Also stops its heartbeat thread.
+    if leave_channel and client.channel is not None:
+        closing.append(client.channel.guild.change_voice_state(channel=None))
+    try:
+        async with asyncio.timeout(RETIRE_TIMEOUT_S):
+            await asyncio.gather(*closing, return_exceptions=True)
+    except TimeoutError:
+        logger.warning("Timed out closing a voice client.")
+    finally:
+        conn._connected.set()  # Release threads waiting for a connection.
+        conn._connected.clear()
+        if conn.socket:
+            conn.socket.close()
+
+
 def install_dave_receive_adapter() -> None:
     """Idempotently installs the DAVE wrapper and the reader lifecycle fixes."""
     verify_dave_receive_environment()
@@ -411,4 +521,8 @@ def install_dave_receive_adapter() -> None:
         reader_cls.callback = _wrap_reader_callback(reader_cls.callback)
         decoder_cls = voice_recv_opus.PacketDecoder
         decoder_cls._decode_packet = _wrap_decode_packet(decoder_cls._decode_packet)
+        buffer_cls = voice_recv_buffer.HeapJitterBuffer
+        buffer_cls.push = _wrap_buffer_push(buffer_cls.push)
+    VoiceRecvClient._add_ssrc = _add_ssrc
+    VoiceRecvClient._remove_ssrc = _remove_ssrc
     logger.info("Installed in-repo Discord DAVE inbound receive adapter.")

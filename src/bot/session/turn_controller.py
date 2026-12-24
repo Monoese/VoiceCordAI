@@ -139,10 +139,9 @@ class TurnController:
         """Replace a stopped/cleaned sink with a fresh ManualControlSink and re-attach."""
         assert self._deps.lock.locked(), "restart_reader_locked requires _action_lock"
         old_sink = self.audio_sink
-        if old_sink is None:
-            return False
         try:
-            old_sink.cleanup()
+            if old_sink is not None:  # A `/set` during a reconnect leaves none.
+                old_sink.cleanup()
         except Exception as exc:
             log_unexpected(
                 logger,
@@ -315,6 +314,14 @@ class TurnController:
                     or self._deps.coordinator.is_live_mode is True
                 ):
                     return
+                state = self._deps.bot_state
+                if (
+                    state.current_state == BotStateEnum.RECORDING
+                    and state.authority_user_id != user_id
+                    and in_voice_channel(self._deps.voice, user_id, member)
+                ):
+                    self._deps.notices.turn_busy(user_id)
+                    return
                 await self._start_recording_locked(
                     user_id, member, RecordingMethod.PushToTalk
                 )
@@ -390,6 +397,7 @@ class TurnController:
         assert self._deps.lock.locked(), "_start_recording_locked requires _action_lock"
         if (
             self._flags.control_lost
+            or self._flags.control_link_down
             or self._deps.bot_state.current_state != BotStateEnum.STANDBY
             or not in_voice_channel(self._deps.voice, user_id, member)
         ):
@@ -488,7 +496,10 @@ class TurnController:
                 and state.is_consent_token_valid(uid, self.active_grant_token)
             )
         send_audio = (
-            send_audio and not self._flags.closed and not self._flags.control_lost
+            send_audio
+            and not self._flags.closed
+            and not self._flags.control_lost
+            and not self._flags.control_link_down
         )
         submission = self.freeze_submission() if send_audio else None
         if self.audio_sink:
@@ -566,10 +577,12 @@ class TurnController:
         if (
             self._flags.closed
             or self._flags.control_lost
+            or self._flags.control_link_down
             or submission.session_id in self.aborted
             or submission.session_id != self._deps.bot_state.current_session_id
             or submission.provider_epoch != self._flags.provider_epoch
             or submission.voice_epoch != self._flags.voice_epoch
+            or submission.channel_id is None  # Two unknown channels are not equal.
             or submission.channel_id
             != getattr(self._deps.voice.current_channel(), "id", None)
         ):

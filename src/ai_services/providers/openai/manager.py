@@ -328,4 +328,5 @@ class OpenAIRealtimeManager(BaseRealtimeManager):
             task.cancel()
         await super().disconnect()
         await self._drain_controls()
-        await self._handle_socket_reset()
+        self._resolve_commit(False)
+        await self._event_handler_adapter.reset_for_new_socket(keep_finished=False)

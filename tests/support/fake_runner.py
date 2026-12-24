@@ -182,6 +182,7 @@ class TaskHarness:
         self.voice.voice_states[43] = None
         self.member.roles = []
         self.session = s = GuildSession(guild, MagicMock(), {})
+        s.origin_channel_id = self.voice.id
         self.consent = s.consent_registry
         self.consent.advance_disclosure_epoch(
             live_disclosure(stored=False, local=local)

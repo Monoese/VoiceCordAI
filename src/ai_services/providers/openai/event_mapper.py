@@ -304,29 +304,36 @@ class OpenAIEventHandlerAdapter:
                 snapshot.stream_id, snapshot.stream_handle
             )
 
-    async def reset_for_new_socket(self) -> None:
-        """Clears per-socket response tracking and closes any orphaned playback stream."""
+    async def reset_for_new_socket(self, *, keep_finished: bool = True) -> None:
+        """Clears per-socket response tracking and closes an unfinished playback stream.
+
+        Audio that was fully received plays on across a socket rotation. It keeps its
+        handle and owner, so an interruption or a withdrawal still stops it, but not
+        its item id: the new socket has no such item to truncate.
+        """
+        active = self._active_response_stream_id is not None
         stream_id = self._active_response_stream_id or self._last_playback_stream_id
         stream_handle = (
-            self._active_response_handle
-            if self._active_response_stream_id is not None
-            else self._last_playback_handle
+            self._active_response_handle if active else self._last_playback_handle
         )
+        if keep_finished and not active and stream_id is not None:
+            stream_id = stream_handle = None
+        else:
+            self.owner_key = None
+            self._last_playback_stream_id = None
+            self._last_playback_handle = None
         self._active_response_id = None
         self._active_item_id = None
         self._active_content_index = 0
         self._active_response_stream_id = None
         self._active_response_handle = None
         self._active_received_bytes = 0
-        self._last_playback_stream_id = None
-        self._last_playback_handle = None
         self._last_playback_item_id = None
         self._last_playback_content_index = 0
         self._last_playback_received_bytes = 0
         self._pending_turn_id = None
         self._pending_create_event_id = None
         self._response_in_flight = False
-        self.owner_key = None
         self._unmatched_cancelled_without_metadata = False
         self._suppressed_response_order.clear()
         self._suppressed_response_ids.clear()

@@ -272,6 +272,7 @@ class LiveModeController:
         if (
             self._flags.closed
             or self._flags.control_lost
+            or self._flags.control_link_down
             or self.runtime is None
             or disclosure_epoch != self._deps.consent.disclosure_epoch
             or not in_voice_channel(self._deps.voice, user_id, None)
@@ -489,6 +490,12 @@ class LiveModeController:
         else:
             await ctx.send("Closing the Live conversation window...")
 
+    def on_capture_lost(self) -> None:
+        """The voice reader died: a call nobody can be heard in must not stay open."""
+        if self.runtime is not None:
+            self.revoke_tasks_sync(cause="voice_lost")
+            self.runtime.on_voice_lost()
+
     def on_member_left(self, user_id: int) -> None:
         self.revoke_tasks_sync(user_id, "member_left")
         if self.runtime is not None:
@@ -536,7 +543,9 @@ class LiveModeController:
                 return
             rt = self.runtime
             if added:
-                if not in_voice_channel(self._deps.voice, user_id, member):
+                if self._flags.control_link_down or not in_voice_channel(
+                    self._deps.voice, user_id, member
+                ):
                     return
                 if self._deps.consent.snapshot.permits.get(user_id) is None:
                     self._deps.consent.issue_ptt_permit(user_id)

@@ -89,6 +89,33 @@ class SessionNotices:
         self.spawn_notice(text)
         return True
 
+    def turn_busy(self, user_id: int) -> None:
+        """A push-to-talk press that cannot start while someone else is recorded."""
+        self.throttled_notice(
+            ("turn_busy", user_id),
+            f"{self.member_name(user_id)}: I'm recording someone else. Remove and "
+            f"re-add {Config.REACTION_TRIGGER_PTT} once they finish.",
+            20.0,
+        )
+
+    def server_restricted(self, voice: discord.VoiceState | None) -> None:
+        """Say why the bot is silent or deaf after a moderator restricted it."""
+        if voice is None or self.ui_manager.standby_message is None:
+            return
+        if voice.mute is True:
+            self.throttled_notice(
+                ("server_mute",),
+                "I'm server-muted, so nobody can hear my replies. "
+                "Unmute me, or end the session to avoid paying for unheard answers.",
+                30.0,
+            )
+        if voice.deaf is True:
+            self.throttled_notice(
+                ("server_deaf",),
+                "I'm server-deafened, so I can't hear anyone. Undeafen me to continue.",
+                30.0,
+            )
+
     async def safe_ctx_send(self, ctx: commands.Context, text: str) -> None:
         try:
             await ctx.send(text)
