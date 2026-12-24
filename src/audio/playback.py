@@ -6,6 +6,7 @@ belongs in ingress.py / owner_pump.py / wakeword.py / output.py.
 
 import asyncio
 import itertools
+import logging
 import os
 import threading
 import time
@@ -26,8 +27,8 @@ from src.audio.contracts import (
 )
 from src.audio.processing import load_audio_file
 from src.config.config import Config
-from src.exceptions import AudioProcessingError
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
@@ -330,11 +331,14 @@ class AudioPlaybackManager:
             if stream is not None:
                 try:
                     stream.cleanup_source()
-                except Exception:
-                    logger.exception(
+                except Exception as exc:
+                    log_unexpected(
+                        logger,
                         "Guild %s: failed to stop FFmpeg for stream '%s'",
                         self.guild.id,
                         stream.stream_id,
+                        exc=exc,
+                        level=logging.ERROR,
                     )
             if not task.cancelling():
                 task.cancel()
@@ -514,7 +518,9 @@ class AudioPlaybackManager:
             if self._cue_loads.get(cue_path) is finished:
                 del self._cue_loads[cue_path]
             if not finished.cancelled() and (error := finished.exception()):
-                logger.warning("Prewarming audio cue %r failed: %s", cue_name, error)
+                log_unexpected(
+                    logger, "Prewarming audio cue %r failed", cue_name, exc=error
+                )
 
         task.add_done_callback(done)
 
@@ -550,19 +556,13 @@ class AudioPlaybackManager:
             handle = await self.start_new_audio_stream(cue_stream_id, cue_format)
             await self.add_audio_chunk(pcm_data, handle=handle)
 
-        except AudioProcessingError as e:
-            logger.error(
-                "Audio processing error with cue file %s: %s",
-                cue_name,
-                e,
-                exc_info=True,
-            )
         except Exception as e:
-            logger.error(
-                "Unexpected error processing audio cue file %s: %s",
+            log_unexpected(
+                logger,
+                "Error processing audio cue file %s",
                 cue_name,
-                e,
-                exc_info=True,
+                exc=e,
+                level=logging.ERROR,
             )
         finally:
             # Signal the end of this specific cue stream so the manager can clean it up
@@ -709,10 +709,12 @@ class AudioPlaybackManager:
             try:
                 writer_fp = os.fdopen(stream.pipe_write_fd, "wb")
             except OSError as e:
-                logger.error(
-                    "Failed to open pipe writer for stream '%s': %s",
+                log_unexpected(
+                    logger,
+                    "Failed to open pipe writer for stream '%s'",
                     stream.stream_id,
-                    e,
+                    exc=e,
+                    level=logging.ERROR,
                 )
                 try:
                     os.close(stream.pipe_write_fd)
@@ -734,15 +736,25 @@ class AudioPlaybackManager:
             logger.debug("Feeder task for stream '%s' cancelled.", stream.stream_id)
         except OSError as e:
             # EPIPE is expected once an interrupt has closed the pipe reader.
-            log = logger.debug if stream.source_cleaned else logger.error
-            log(f"OS error in pipe feeder for stream '{stream.stream_id}': {e}")
+            log_unexpected(
+                logger,
+                "OS error in pipe feeder for stream '%s'",
+                stream.stream_id,
+                exc=e,
+                level=logging.DEBUG if stream.source_cleaned else logging.ERROR,
+            )
         finally:
             if writer_fp:
                 try:
                     await loop.run_in_executor(None, writer_fp.close)
                 except Exception as e:
-                    log = logger.debug if stream.source_cleaned else logger.error
-                    log(f"Error closing pipe writer for guild {self.guild.id}: {e}")
+                    log_unexpected(
+                        logger,
+                        "Error closing pipe writer for guild %s",
+                        self.guild.id,
+                        exc=e,
+                        level=logging.DEBUG if stream.source_cleaned else logging.ERROR,
+                    )
 
     async def _cleanup_playback_stream(self, stream: _PlaybackStream) -> None:
         """Safely cleans up all resources for a given _PlaybackStream instance.
@@ -787,8 +799,12 @@ class AudioPlaybackManager:
 
             def after(error: Exception | None) -> None:
                 if error:
-                    logger.error(
-                        "Playback failed for stream %s: %s", stream.stream_id, error
+                    log_unexpected(
+                        logger,
+                        "Playback failed for stream %s",
+                        stream.stream_id,
+                        exc=error,
+                        level=logging.ERROR,
                     )
                 try:
                     loop.call_soon_threadsafe(done.set)
@@ -815,11 +831,12 @@ class AudioPlaybackManager:
                 voice_client.stop_playing()
             raise
         except Exception as e:
-            logger.error(
-                "Error in playback monitor for guild %s: %s",
+            log_unexpected(
+                logger,
+                "Error in playback monitor for guild %s",
                 self.guild.id,
-                e,
-                exc_info=True,
+                exc=e,
+                level=logging.ERROR,
             )
         finally:
             await self._cleanup_playback_stream(stream)
@@ -845,7 +862,9 @@ class AudioPlaybackManager:
                 "Force terminated FFmpeg process for guild %s", self.guild.id
             )
         except Exception as e:
-            logger.error("Failed to force terminate FFmpeg process: %s", e)
+            log_unexpected(
+                logger, "Failed to force terminate FFmpeg", exc=e, level=logging.ERROR
+            )
 
     async def _manager_loop(self) -> None:
         """Main loop that manages starting and stopping playback monitors."""
@@ -872,9 +891,13 @@ class AudioPlaybackManager:
                     self._monitor_task = asyncio.create_task(
                         self._monitor_playback(stream, voice_client)
                     )
-                except Exception:
-                    logger.exception(
-                        "Guild %s: Failed to start playback", self.guild.id
+                except Exception as exc:
+                    log_unexpected(
+                        logger,
+                        "Guild %s: Failed to start playback",
+                        self.guild.id,
+                        exc=exc,
+                        level=logging.ERROR,
                     )
                     await self.clear_stream_playback()
         finally:

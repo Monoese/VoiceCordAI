@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -27,6 +28,7 @@ from src.audio.wakeword_model import (
 from src.config.config import Config
 from src.core.consent import ConsentGrant, ConsentRegistry
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
@@ -167,8 +169,13 @@ class WakeWordPool:
             for detector in retired:
                 try:
                     self._reset(detector)
-                except Exception:
-                    logger.exception("Failed to reset retired wake detector")
+                except Exception as exc:
+                    log_unexpected(
+                        logger,
+                        "Failed to reset retired wake detector",
+                        exc=exc,
+                        level=logging.ERROR,
+                    )
                 detector.model = None
             if closed:
                 return
@@ -176,9 +183,7 @@ class WakeWordPool:
                 try:
                     self._step(detector)
                 except Exception as exc:
-                    logger.warning(
-                        "Disabling failed wake detector (%s)", type(exc).__name__
-                    )
+                    log_unexpected(logger, "Disabling failed wake detector", exc=exc)
                     with self._lock:
                         if not self._current(detector):
                             continue

@@ -10,7 +10,9 @@ and events by delegating to per-guild session managers.
 """
 
 import asyncio
+import logging
 import signal
+from typing import Any
 
 import discord
 from discord.ext import commands
@@ -23,6 +25,7 @@ from src.bot.session.voice_connection_manager import verify_opus_available
 from src.audio.dave_adapter import verify_dave_receive_environment
 from src.config.config import Config
 from src.utils.logger import configure_logging, get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
@@ -55,7 +58,20 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError) 
     cmd, cog = ctx.command, ctx.cog
     if (cmd and cmd.has_error_handler()) or (cog and cog.has_error_handler()):
         return
-    logger.error("Unhandled command error in %s", cmd, exc_info=error)
+    cause = error.original if isinstance(error, commands.CommandInvokeError) else error
+    log_unexpected(
+        logger, "Unhandled command error in %s", cmd, exc=cause, level=logging.ERROR
+    )
+
+
+def log_loop_error(_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+    """asyncio's own handler prints the exception text and the failed task's repr."""
+    message = context.get("message", "Unhandled event loop error")
+    exc = context.get("exception")
+    if exc is None:
+        logger.error("asyncio: %s", message)
+    else:
+        log_unexpected(logger, "asyncio: %s", message, exc=exc, level=logging.ERROR)
 
 
 async def main() -> None:
@@ -90,6 +106,7 @@ async def main() -> None:
         logger.error("libopus preflight failed (%s): %s", type(exc).__name__, exc)
 
     loop = asyncio.get_running_loop()
+    loop.set_exception_handler(log_loop_error)
     stop_requested = asyncio.Event()
     handlers = []
     try:

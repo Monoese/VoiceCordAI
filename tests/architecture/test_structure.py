@@ -148,10 +148,14 @@ def test_tests_private_access_ratchet():
 
 # --- Privacy-logging gate (AGENTS.md invariant 2) ---------------------------------
 
-PRIVACY_SCOPE = ("src/bot", "src/ai_services")
+PRIVACY_SCOPE = ("src/bot", "src/ai_services", "src/audio", "src/core", "main.py")
 # Keyed by (relative_path, enclosing_function_qualname). Expected to stay empty;
 # any entry needs a one-line justification comment.
-PRIVACY_ALLOWLIST: set[tuple[str, str]] = set()
+PRIVACY_ALLOWLIST: set[tuple[str, str]] = {
+    # Startup preflight: our own version and library messages, before any user,
+    # credential or provider data is in use. The operator needs the exact text.
+    ("main.py", "main"),
+}
 
 _LOG_METHODS = {
     "debug",
@@ -306,7 +310,9 @@ def _privacy_sources() -> list[Path]:
     return sorted(
         p
         for scope in PRIVACY_SCOPE
-        for p in (ROOT / scope).rglob("*.py")
+        for p in (
+            [ROOT / scope] if scope.endswith(".py") else (ROOT / scope).rglob("*.py")
+        )
         if "__pycache__" not in p.parts
     )
 
@@ -320,7 +326,7 @@ def test_privacy_logging_gate():
         )
     ]
     assert not offenders, (
-        "Never log exception text in src/bot/** or src/ai_services/**; use "
+        "Never log exception text; use "
         "src.utils.safe_log.log_unexpected(logger, msg, *args, exc=exc):\n"
         + "\n".join(offenders)
     )

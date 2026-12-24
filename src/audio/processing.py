@@ -16,6 +16,7 @@ the use case, while also allowing manual strategy selection when needed.
 
 import asyncio
 import base64
+import logging
 import math
 import wave
 from abc import ABC, abstractmethod
@@ -31,6 +32,7 @@ from scipy import signal
 from src.config.config import Config
 from src.exceptions import AudioProcessingError
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
@@ -412,8 +414,10 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
         except AudioProcessingError:
             raise
         except Exception as e:
-            logger.error("Unexpected error in real-time audio processing: %s", e)
-            raise AudioProcessingError(f"Real-time audio processing error: {e}") from e
+            log_unexpected(
+                logger, "Real-time audio processing failed", exc=e, level=logging.ERROR
+            )
+            raise AudioProcessingError("Real-time audio processing failed") from e
 
     def _resample_stream(
         self,
@@ -539,8 +543,10 @@ class QualityAudioProcessor(BaseAudioProcessor):
         except AudioProcessingError:
             raise
         except Exception as e:
-            logger.error("Quality audio conversion failed: %s", e)
-            raise AudioProcessingError(f"Quality audio conversion failed: {e}") from e
+            log_unexpected(
+                logger, "Quality audio conversion failed", exc=e, level=logging.ERROR
+            )
+            raise AudioProcessingError("Quality audio conversion failed") from e
 
     def reset_state(self, state_key: str) -> None:
         """
@@ -763,8 +769,14 @@ async def load_audio_file(file_path: Path | str) -> tuple[bytes, AudioFormat]:
         return pcm_data, format_info
 
     except Exception as e:
-        logger.error("Failed to load audio file %s: %s", file_path, e)
-        raise AudioProcessingError(f"Audio file loading failed: {e}") from e
+        log_unexpected(
+            logger,
+            "Failed to load audio file %s",
+            file_path,
+            exc=e,
+            level=logging.ERROR,
+        )
+        raise AudioProcessingError("Audio file loading failed") from e
 
 
 def encode_pcm_to_base64(pcm_data: bytes | bytearray | memoryview) -> str:
