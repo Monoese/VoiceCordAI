@@ -95,7 +95,9 @@ def _configure_handlers(root: logging.Logger) -> None:
     console_level = parse_log_level("LOG_CONSOLE_LEVEL", Config.LOG_CONSOLE_LEVEL)
     file_level = parse_log_level("LOG_LEVEL", Config.LOG_LEVEL)
     formatter = logging.Formatter(
-        "[{asctime}] [{levelname:<8}] {name}: {message}", "%Y-%m-%d %H:%M:%S", style="{"
+        "[{asctime}.{msecs:03.0f}] [{levelname:<8}] {name}: {message}",
+        "%Y-%m-%d %H:%M:%S",
+        style="{",
     )
     owned = {
         name.removeprefix(_HANDLER_PREFIX): handler

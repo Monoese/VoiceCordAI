@@ -455,12 +455,16 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     assert session.notices.send_notice.await_count == 3
     assert "raw secret" not in session.notices.send_notice.call_args[0][0]
 
-    # With LOG_PROVIDER_CONTENT=True, even safe-looking error detail is withheld from Discord
-    monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", True)
-    session.notices.notice_at.clear()
-    await session.live.on_health(LiveHealthNotice(5, "error", "some_code"))
-    await flush_background(session)
-    assert "some_code" not in session.notices.send_notice.call_args[0][0]
+    # A provider's error code is shown, with the cause when we know it
+    for epoch, code, expected in (
+        (5, "some_code", "hit an error (`some_code`)"),
+        (6, "server_error", "OpenAI had a server problem (`server_error`)"),
+        (7, "error", "OpenAI gave no error code"),
+    ):
+        session.notices.notice_at.clear()
+        await session.live.on_health(LiveHealthNotice(epoch, "error", code))
+        await flush_background(session)
+        assert expected in session.notices.send_notice.call_args[0][0]
 
     # Wake-opened Live call + PTT add explains /hangup
     fake_rt = MagicMock()

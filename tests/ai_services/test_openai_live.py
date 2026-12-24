@@ -1,5 +1,6 @@
 """Wire and lifecycle tests against the installed SDK, without an API endpoint."""
 
+import re
 import asyncio
 import inspect
 import time
@@ -345,6 +346,62 @@ async def test_fresh_audio_transcript_usage_and_concurrent_close(window):
         "session.close",
     ]
     assert window.of_type(WindowClosedEvent) == [WindowClosedEvent(45, 1, first)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow", ["upgrade", "started"])
+async def test_log_shows_which_opening_step_was_slow(window, slow, caplog):
+    server = window.server
+    gate = getattr(server, f"allow_{slow}")
+    gate.clear()
+    asyncio.get_running_loop().call_later(0.2, gate.set)
+    with caplog.at_level("INFO"):
+        await window.open()
+    connect_ms, start_ms = (
+        int(re.search(rf"{step}_ms=(\d+)", caplog.text)[1])
+        for step in ("connect", "start")
+    )
+    assert (connect_ms >= 150, start_ms >= 150) == (
+        slow == "upgrade",
+        slow == "started",
+    )
+
+
+@pytest.mark.asyncio
+async def test_server_error_log_names_the_cause_but_never_the_content(window, caplog):
+    await window.open()
+    known = {
+        "code": "item_not_found",
+        "type": "invalid_request_error",
+        "param": "item.call_id",
+    }
+    no_code = {"code": None, "type": "moderation_error"}
+    odd = {"code": "Said: hello", "type": "hello there", "param": 3}
+    for fields in (known, no_code, odd):
+        await window.server.send(
+            {"type": "error", "error": {"message": "private transcript", **fields}}
+        )
+    await window.wait_for(WindowHealthEvent, 3)
+    details = [event.detail for event in window.of_type(WindowHealthEvent)]
+    assert details == ["item_not_found", "moderation_error", "error"]
+    assert (
+        "code=item_not_found type=invalid_request_error param=item.call_id"
+        in caplog.text
+    )
+    assert "code=None type=None param=None" in caplog.text
+    assert "hello" not in caplog.text and "private transcript" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_error_message_is_logged_only_when_the_operator_opted_in(window, caplog):
+    window.config = replace(window.config, log_provider_content=True)
+    await window.open()
+    await window.server.send(
+        {"type": "error", "error": {"code": None, "message": "Audio was cut off."}}
+    )
+    await window.wait_for(WindowHealthEvent, 1)
+    assert "Audio was cut off." in caplog.text
+    assert "Audio was cut off." not in repr(window.events)  # Never sent to Discord.
 
 
 @pytest.mark.asyncio

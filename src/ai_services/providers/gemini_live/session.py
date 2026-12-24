@@ -105,6 +105,7 @@ class GeminiLiveWindowSession:
     ) -> None:
         if signal.cancelled:
             return
+        began = time.monotonic()
         create_task = asyncio.create_task(
             self._interactions.create(**params, api_version=self._api_version)
         )
@@ -125,6 +126,12 @@ class GeminiLiveWindowSession:
         if not isinstance(interaction_id, str) or not interaction_id:
             raise AIConnectionError("Gemini Live create returned no interaction ID")
         self.session_id = interaction_id
+        logger.info(
+            "Gemini Live window=%s.%s created create_ms=%d.",
+            self.window_epoch,
+            self.socket_epoch,
+            (time.monotonic() - began) * 1000,
+        )
         if signal.cancelled:
             return
 
@@ -144,22 +151,31 @@ class GeminiLiveWindowSession:
 
     async def _connect(self, connect_timeout: float) -> None:
         assert self.session_id is not None
+        began = time.monotonic()
         context = self._interactions.connect(
             self.session_id, api_version=self._api_version, timeout=connect_timeout
         )
         self._conn = await self._transport.enter_async_context(context)
+        connected = time.monotonic()
+        logger.info(
+            "Gemini Live window=%s.%s socket open connect_ms=%d.",
+            self.window_epoch,
+            self.socket_epoch,
+            (connected - began) * 1000,
+        )
         async for event in self._conn.receive():
             if event.event_type in ("interaction.connected", "interaction.created"):
                 self.started = True
                 self._uplink.mark_started()
                 self._started_at = time.monotonic()
                 logger.info(
-                    "Gemini Live window=%s.%s connected interaction=%s model=%s store=%s.",
+                    "Gemini Live window=%s.%s connected interaction=%s model=%s store=%s ack_ms=%d.",
                     self.window_epoch,
                     self.socket_epoch,
                     self.session_id,
                     self._model,
                     self._stored,
+                    (self._started_at - connected) * 1000,
                 )
                 self._events(
                     WindowStartedEvent(
@@ -471,18 +487,17 @@ class GeminiLiveWindowSession:
                 self._usage(event)
             case "error":
                 error = getattr(event, "error", None)
-                detail = (
-                    _field(error, "message")
-                    if self._log_content
-                    else _field(error, "code")
-                )
-                safe_detail = detail or "error"
+                safe_detail = _field(error, "code") or "error"
                 logger.warning(
                     "Gemini Live window=%s.%s server error detail=%s.",
                     self.window_epoch,
                     self.socket_epoch,
                     safe_detail,
                 )
+                if self._log_content:
+                    logger.warning(
+                        "Gemini Live server error message: %s", _field(error, "message")
+                    )
                 self._events(WindowHealthEvent(*self._epochs, "error", safe_detail))
             case _:
                 logger.debug(

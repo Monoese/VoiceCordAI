@@ -243,10 +243,16 @@ class WakeWordPool:
             if hit and not detector.callback_pending and not self._loop.is_closed():
                 detector.callback_pending = True
                 self._loop.call_soon_threadsafe(
-                    self._deliver, detector, time.monotonic(), serial
+                    self._deliver,
+                    detector,
+                    packet.arrival_at,
+                    time.monotonic(),
+                    serial,
                 )
 
-    def _deliver(self, detector: _Detector, detected_at: float, serial: int) -> None:
+    def _deliver(
+        self, detector: _Detector, arrival_at: float, detected_at: float, serial: int
+    ) -> None:
         with self._lock:
             if not self._current(detector):
                 return
@@ -254,7 +260,12 @@ class WakeWordPool:
             if serial <= detector.queue.invalid_through:
                 return
             grant = detector.grant
-        logger.info("Wake word detected for user=%s serial=%d.", grant.user_id, serial)
+        logger.info(
+            "Wake word detected for user=%s serial=%d lag_ms=%d.",
+            grant.user_id,
+            serial,
+            (time.monotonic() - arrival_at) * 1000,  # Since its last packet arrived.
+        )
         self._on_detected(
             grant.user_id, grant.token, grant.disclosure_epoch, detected_at, serial
         )

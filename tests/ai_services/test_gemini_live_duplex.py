@@ -1,5 +1,6 @@
 """Gemini duplex contract and lifecycle tests through the installed SDK."""
 
+import re
 import asyncio
 import base64
 import json
@@ -321,6 +322,22 @@ async def test_duplex(window):
     assert len(server.of_type("interaction.complete")) == 1
     assert not server.of_type("interaction.cancel")
     assert server.connections[0].closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow", ["create", "connected"])
+async def test_log_shows_which_opening_step_was_slow(window, slow, caplog):
+    gate = getattr(window.server, f"allow_{slow}")
+    gate.clear()
+    asyncio.get_running_loop().call_later(0.2, gate.set)
+    with caplog.at_level("INFO"):
+        await window.open()
+    create_ms, connect_ms, ack_ms = (
+        int(re.search(rf"{step}_ms=(\d+)", caplog.text)[1])
+        for step in ("create", "connect", "ack")
+    )
+    assert connect_ms < 150
+    assert (create_ms >= 150, ack_ms >= 150) == (slow == "create", slow == "connected")
 
 
 async def test_interrupted_and_inline_audio(window):
