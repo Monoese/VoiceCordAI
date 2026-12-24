@@ -909,31 +909,56 @@ async def test_status_updates_coalesce_while_an_edit_is_in_flight():
     await ui.stop()
 
 
-@pytest.mark.asyncio
-async def test_sigterm_runs_full_teardown(monkeypatch):
-    """SIGTERM cancels the main task so `async with bot` closes the cog cleanly."""
-    started = asyncio.Event()
+@pytest.fixture
+def fake_bot(monkeypatch):
     bot = MagicMock()
     bot.__aenter__ = AsyncMock(return_value=bot)
     bot.__aexit__ = AsyncMock(return_value=False)
     bot.add_cog = AsyncMock()
-
-    async def start(_token):
-        started.set()
-        await asyncio.Event().wait()
-
-    bot.start = start
     monkeypatch.setattr(main_module, "bot", bot)
     monkeypatch.setattr(main_module, "check_configured_models", AsyncMock())
     monkeypatch.setattr(main_module, "configure_logging", MagicMock())
     monkeypatch.setattr(main_module, "verify_opus_available", MagicMock())
     monkeypatch.setattr(main_module, "verify_dave_receive_environment", MagicMock())
+    return bot
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+async def test_signal_closes_the_bot_while_the_gateway_is_still_read(fake_bot, sig):
+    """Discord confirms a voice leave there; without it discord.py waits 30 s."""
+    started = asyncio.Event()
+    gateway_stopped = asyncio.Event()
+
+    async def start(_token):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            gateway_stopped.set()
+
+    async def close():
+        await asyncio.sleep(0.01)
+        assert not gateway_stopped.is_set()
+
+    fake_bot.start = start
+    fake_bot.close = AsyncMock(side_effect=close)
     runner = asyncio.create_task(main_module.main())
     await asyncio.wait_for(started.wait(), 1)
-    os.kill(os.getpid(), signal.SIGTERM)
+    os.kill(os.getpid(), sig)
     await asyncio.wait_for(runner, 1)
-    bot.__aexit__.assert_awaited_once()
+    fake_bot.close.assert_awaited_once()
+    fake_bot.__aexit__.assert_awaited_once()
+    assert gateway_stopped.is_set()
     main_module.verify_opus_available.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_login_failure_still_ends_the_process_with_its_error(fake_bot):
+    fake_bot.start = AsyncMock(side_effect=discord.LoginFailure("bad token"))
+    with pytest.raises(discord.LoginFailure):
+        await asyncio.wait_for(main_module.main(), 1)
+    fake_bot.__aexit__.assert_awaited_once()
 
 
 def test_bot_never_pings_by_default():
