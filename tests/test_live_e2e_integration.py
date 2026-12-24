@@ -1402,4 +1402,4 @@ def test_live_default_provider_initializes_pcm_output_directly_and_shows_live_pt
     session.ui_manager.disclosure_version = "live.v1"
     live_copy = session.ui_manager.get_message_content()
     assert "open a Live call" in live_copy
-    assert "keep it on while talking" in live_copy
+    assert "keep it on through the reply" in live_copy

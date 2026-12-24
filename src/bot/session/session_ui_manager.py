@@ -159,7 +159,9 @@ class SessionUIManager:
             )
             src = ls.consent_source if ls is not None else None
             trigger = wake_word if src == "wake_word" else Config.REACTION_TRIGGER_PTT
-            ai_info = f"🟡 Opening Live call ({trigger}) for {name}..."[:100]
+            ai_info = (
+                f"🟡 Connecting: you can speak now, it's buffered ({trigger}) for {name}"
+            )[:100]
         elif state == BotStateEnum.LIVE_ACTIVE:
             auth_user = self.bot_state.get_authority_user_name()
             name = code_span_safe(
@@ -257,7 +259,7 @@ class SessionUIManager:
         if is_live_disclosure(self.disclosure_version):
             ptt_line = (
                 f"- **Push-to-Talk**: React with {Config.REACTION_TRIGGER_PTT} to open a Live call "
-                f"(keep it on while talking; remove it or use `{Config.COMMAND_PREFIX}hangup` to end).\n"
+                f"(keep it on through the reply; removing it or `{Config.COMMAND_PREFIX}hangup` ends the call).\n"
             )
             wake_line = (
                 f"- **Wake Word**: Say '{wake_word}' to open a Live call "
