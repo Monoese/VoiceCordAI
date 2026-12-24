@@ -47,6 +47,7 @@ from src.core.tasks import (
     TaskRequest,
     TaskUpdate,
     TaskResult,
+    NOT_STARTED,
     TranscriptLine,
     TaskAction,
 )
@@ -58,6 +59,14 @@ logger = get_logger(__name__)
 _REPEAT = "Please repeat the task. / 请再说一次任务。"
 _BUSY = "A task is already running. / 任务进行中。"
 _FAILED = "Task unavailable. Please retry. / 任务失败，请重试。"
+_UNCLEAR = (
+    "The task stopped and may have run partly. Check before repeating it. / "
+    "任务已中断，可能执行了一部分，重试前请先检查。"
+)
+# The task's own result follows and says whether anything ran.
+_NOT_CHANGED = (
+    "The change was not applied and the task was stopped. / 修改未生效，任务已停止。"
+)
 
 
 def amendment(text: str) -> TaskAction:
@@ -582,7 +591,10 @@ class TaskGateway:
     async def _ack_amendment(self, j: _Job, t: _Ticket, accepted: bool) -> None:
         if t.batch:
             await self._reply(
-                j.window, t, "Queued" if accepted else _REPEAT, lambda: self._voice(j)
+                j.window,
+                t,
+                "Queued" if accepted else _NOT_CHANGED if j.handle else _REPEAT,
+                lambda: self._voice(j),
             )
         elif accepted:
             j.window.session.finish_client_delegation(j.latest)
@@ -684,12 +696,14 @@ class TaskGateway:
                     result = TaskResult(j.id, "failed", _REPEAT, _REPEAT, 0)
             except Exception as exc:
                 log_unexpected(logger, "Local task unavailable", exc=exc)
-                result = TaskResult(j.id, "failed", None, _FAILED, 0)
+                text = _UNCLEAR if j.handle else _FAILED
+                result = TaskResult(j.id, "failed", text, text, 0)
             if j.work:  # Otherwise its cancellation is already logged.
                 logger.info(
-                    "Local task %s finished status=%s after_s=%.1f.",
+                    "Local task %s finished status=%s detail=%s after_s=%.1f.",
                     j.id[:8],
                     result.status,
+                    result.detail or None,
                     self.clock() - started_at,
                 )
             j.finishing = True
@@ -697,8 +711,11 @@ class TaskGateway:
                 if not self._allowed(j):
                     return
                 if j.pending or j.unsafe or result.job_id != j.id:
-                    result = TaskResult(j.id, "failed", _REPEAT, _REPEAT, 0)
-                await j.cards.edit(result.card_md or _FAILED, final=True)
+                    ran = j.handle and result.detail != NOT_STARTED
+                    text = _UNCLEAR if ran else _REPEAT
+                    result = TaskResult(j.id, "failed", text, text, 0)
+                if not await j.cards.finish(result.card_md or _FAILED) and j.work:
+                    logger.warning("Local task %s result not delivered.", j.id[:8])
                 if self._voice(j):
                     await self._reply(
                         j.window,

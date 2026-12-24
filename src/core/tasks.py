@@ -86,6 +86,12 @@ class TaskUpdate:
     urgency: Urgency = "silent"
 
 
+# TaskResult.detail: did the request reach the runner? Actions are never repeated
+# automatically, and only a task that did not start may be offered for a retry.
+NOT_STARTED = "not_started"
+OUTCOME_UNKNOWN = "outcome_unknown"
+
+
 @dataclass(frozen=True, slots=True)
 class TaskResult:
     job_id: str

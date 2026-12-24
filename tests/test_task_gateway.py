@@ -283,3 +283,22 @@ def test_long_word_and_truncated_credentials():
     assert task_cards.scrub("x" * 12000) == "x" * 12000
     assert "private" not in task_cards.scrub('password="private phrase' + "x" * 12000)
     assert "private" not in task_cards.scrub("Authorization: Bearer private")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failures", [1, 2])
+async def test_final_card_is_retried_once_then_reported(failures, caplog):
+    h = TaskHarness()
+    try:
+        window = await h.open()
+        window.request(FunctionCall("task", "run_task", {"text": "hello"}))
+        job = await h.runner.started()
+        card = h.cards[0]
+        card.edit.side_effect = [RuntimeError()] * failures + [None]
+        job.finish()
+        await h.gateway.wait_settled()
+        assert card.edit.await_count == 2
+        assert ("result not delivered" in caplog.text) is (failures == 2)
+        assert window.responses  # The voice reply does not depend on the card.
+    finally:
+        await h.close()

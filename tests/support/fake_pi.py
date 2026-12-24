@@ -64,6 +64,9 @@ for line in sys.stdin.buffer:
     cmd = json.loads(line)
     kind = cmd["type"]
     record(kind)
+    if kind == "prompt" and scenario == "refused":
+        emit("response", command=kind, id=cmd["id"], success=False, error="MARKER")
+        break
     if kind == "prompt":
         assert "request" in cmd["message"] and "context" in cmd["message"]
         assert (
