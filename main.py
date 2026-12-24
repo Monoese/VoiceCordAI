@@ -90,20 +90,12 @@ async def main() -> None:
         logger.error("libopus preflight failed (%s): %s", type(exc).__name__, exc)
 
     loop = asyncio.get_running_loop()
-    main_task = asyncio.current_task()
+    stop_requested = asyncio.Event()
     handlers = []
-    stopping = False
-
-    def stop() -> None:
-        nonlocal stopping
-        if not stopping and main_task is not None:
-            stopping = True
-            main_task.cancel()
-
     try:
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
-                loop.add_signal_handler(sig, stop)
+                loop.add_signal_handler(sig, stop_requested.set)
             except (NotImplementedError, RuntimeError, ValueError):
                 continue
             handlers.append(sig)
@@ -115,22 +107,28 @@ async def main() -> None:
                     voice_preflight_error=voice_preflight_error,
                 )
             )
-            catalog_task = None
+            assert Config.DISCORD_TOKEN is not None  # Checked by Config.validate().
+            running = asyncio.create_task(bot.start(Config.DISCORD_TOKEN))
+            stopping = asyncio.create_task(stop_requested.wait())
+            tasks = [running, stopping]
             if Config.CHECK_LATEST_MODELS:
-                catalog_task = asyncio.create_task(check_configured_models())
+                tasks.append(asyncio.create_task(check_configured_models()))
             try:
-                assert Config.DISCORD_TOKEN is not None  # Checked by Config.validate().
-                await bot.start(Config.DISCORD_TOKEN)
+                await asyncio.wait(
+                    (running, stopping), return_when=asyncio.FIRST_COMPLETED
+                )
+                if stop_requested.is_set():
+                    # Close before cancelling `running`: it reads the gateway, where
+                    # Discord confirms that we left voice. Without that confirmation
+                    # discord.py waits 30 s for each voice connection.
+                    logger.info("Stopping; leaving voice and closing sessions.")
+                    await bot.close()
+                else:
+                    running.result()  # Raises a login or gateway failure.
             finally:
-                if catalog_task is not None:
-                    catalog_task.cancel()
-                    await asyncio.gather(catalog_task, return_exceptions=True)
-    except asyncio.CancelledError:
-        if not stopping:
-            raise
-        # Our own signal-driven cancel: teardown already ran in `async with bot`.
-        if main_task is not None:
-            main_task.uncancel()
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
     finally:
         for sig in handlers:
             loop.remove_signal_handler(sig)
