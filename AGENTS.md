@@ -18,7 +18,7 @@ commands. Live calls can delegate background tasks to the cloud or a local Pi.
 - `src/bot/session/`: `GuildSession` routes events, owns the action lock and fans
   out revocation. Put behavior in a collaborator: `TurnController`,
   `LiveModeController` (+ `live_window.py`), `ProviderSwitcher`, `SessionNotices`,
-  `TaskGateway` / `TaskCards`, `LinkRecovery`.
+  `TaskGateway` / `TaskCards`, `LinkRecovery`, `SessionFence` (fail closed).
 
 ## Consent and privacy
 
@@ -28,16 +28,17 @@ commands. Live calls can delegate background tasks to the cloud or a local Pi.
    Never gate withdrawal on access. PTT release is not withdrawal: Turn may
    submit the recording; Live closes the window and keeps history.
 2. **Logging.** Never log credentials, user content, provider error messages or
-   exception text. For unexpected exceptions in `src/bot/` and `src/ai_services/`,
-   use only `src.utils.safe_log.log_unexpected(..., exc=exc)`. Report exception
-   types, not values.
+   exception text. For unexpected exceptions use only
+   `src.utils.safe_log.log_unexpected(..., exc=exc)`. Report exception types and
+   places, not values.
 
 - Authorize audio by packet arrival, not callback time. After any await, reject
   stale results: the same user may have a new grant, session or provider.
 - The gateway (reactions, commands) and the voice link fail separately. After 5 s
-  without the gateway, `LinkRecovery` suspends capture until the card's reactions
-  are re-read; only revoke entries older than that read. READY replaces the guild
-  objects, so it ends the session. A join event precedes the voice handshake.
+  without the gateway, `LinkRecovery` suspends capture, wake audio included, until
+  the card's reactions are re-read; only revoke entries older than that read. READY
+  replaces the guild objects, so it ends the session. A join event precedes the
+  voice handshake.
 - Turn ends only through `_finish_recording_locked`. Keep `TurnSubmission` frozen
   and recheck its epochs and grant before upload.
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under
@@ -52,6 +53,8 @@ commands. Live calls can delegate background tasks to the cloud or a local Pi.
 - A job can outlive its call. PTT release, hangup, idle close or handoff ends
   voice delivery, not the job; only the original call may hear results. Recheck
   access before execution and each publication. Cards are channel-visible.
+- Only a task whose prompt never reached Pi may invite a retry. A later failure may
+  already have acted.
 - Withdrawal, the requester leaving voice, voice loss or session end cancels
   affected jobs synchronously, even after hangup. Only the owner may `/cancel`,
   even after losing access. Local tasks require `ALLOWED_USER_IDS`; roles never

@@ -1349,3 +1349,16 @@ def test_quality_conversion_chunked_float32_preserves_length_and_bounds_memory()
     assert len(out) == 24000 * duration_s * 2
     # Must stay well below the old ~8x float64 blowup (<20 MiB vs >45 MiB for 15s).
     assert peak < 25 * 1024 * 1024
+
+
+@pytest.mark.asyncio
+async def test_slow_card_deletion_does_not_hold_the_session_teardown(monkeypatch):
+    monkeypatch.setattr(session_ui_manager, "DELETE_TIMEOUT_S", 0.02)
+    session = await live()
+    session.ui_manager.standby_message = MagicMock(
+        delete=AsyncMock(side_effect=asyncio.Event().wait)
+    )
+    session.voice_connection.disconnect = AsyncMock()
+    await asyncio.wait_for(session.cleanup(), 1)
+    session.voice_connection.disconnect.assert_awaited_once()
+    assert session.ui_manager.standby_message is None

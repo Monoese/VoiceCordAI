@@ -31,6 +31,7 @@ type ConnectionIssue = Literal["voice", "ai", "voice_and_ai", "control"]
 
 EDIT_RETRY_S = 2.0
 EDIT_RETRY_MAX_S = 60.0
+DELETE_TIMEOUT_S = 3.0
 
 
 def wake_word_name() -> str:
@@ -438,10 +439,12 @@ class SessionUIManager:
         await self.stop()
         if self.standby_message:
             try:
-                await self.standby_message.delete()
+                # Leaving voice waits for this, so a slow Discord must not hold it.
+                async with asyncio.timeout(DELETE_TIMEOUT_S):
+                    await self.standby_message.delete()
             except discord.NotFound:
                 pass  # Message was already deleted
-            except discord.DiscordException as e:
+            except (TimeoutError, discord.DiscordException) as e:
                 log_unexpected(
                     logger,
                     "Failed to delete standby message during cleanup for guild %s",
