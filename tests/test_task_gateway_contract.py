@@ -261,8 +261,10 @@ async def test_amendment_during_cold_start(transport, fail):
         if fail:
             await asyncio.wait_for(job.done.wait(), 1)
             assert job.abort == "runner_lost"
-            assert all("Please repeat" in text for text in await peer.delivered())
-            assert "Please repeat" in h.cards[0].edit.await_args.kwargs["content"]
+            replies = await peer.delivered()
+            assert any("may have run" in text for text in replies)
+            assert not any("Please repeat" in text for text in replies)
+            assert "may have run" in h.cards[0].edit.await_args.kwargs["content"]
         else:
             job.start.set()
             await wait_until(lambda: job.amendments)
@@ -391,8 +393,10 @@ async def test_rejected_steer_stops_host_work_immediately(transport):
         await peer.request("Actually Tokyo")
         await asyncio.wait_for(job.done.wait(), 1)
         assert job.abort == "runner_lost"
-        assert all("Please repeat" in text for text in await peer.delivered())
-        assert "Please repeat" in peer.h.cards[0].edit.await_args.kwargs["content"]
+        replies = await peer.delivered()
+        assert any("may have run" in text for text in replies)
+        assert not any("Please repeat" in text for text in replies)
+        assert "may have run" in peer.h.cards[0].edit.await_args.kwargs["content"]
 
 
 async def test_ptt_opening_revoke_drops_buffer_and_denies_late_calls(transport):
@@ -471,6 +475,8 @@ async def test_correction_settled_during_pi_spawn(transport, tmp_path, monkeypat
         finally:
             release.set()
         replies = await asyncio.wait_for(peer.delivered(), 2)
-        assert all("Please repeat" in text for text in replies)
+        # The prompt never reached Pi, so a retry is safe.
+        assert any("Please repeat" in text for text in replies)
+        assert not any("may have run" in text for text in replies)
         assert log.read_text().splitlines() == ["clear_queue", "abort"]
         assert not runner.jobs and not (tmp_path / "jobs" / job.id).exists()

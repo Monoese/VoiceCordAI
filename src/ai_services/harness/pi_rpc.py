@@ -13,10 +13,13 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
+from typing import Literal
 
 from src.ai_services.interface import PublishCheck
 from src.config.config import Config
 from src.core.tasks import (
+    NOT_STARTED,
+    OUTCOME_UNKNOWN,
     CancelCause,
     TaskProgress,
     TaskRequest,
@@ -26,6 +29,11 @@ from src.core.tasks import (
 
 MAX_RECORD = 8 * 1024 * 1024
 ACK_TIMEOUT_S = 15.0
+_NOT_STARTED = "The task did not start. Please retry. / 任务没有开始，请重试。"
+_UNKNOWN = (
+    "The task may have run, fully or partly. Check before repeating it. / "
+    "任务可能已经执行了全部或一部分，重试前请先检查。"
+)
 
 
 def _remove_job(path: Path) -> None:
@@ -209,6 +217,7 @@ class PiProcess:
         self._abort_at = 0.0
         self._started = False
         self._accepted = False
+        self._sent = False  # The prompt may have reached Pi, so it may have acted.
         self._settled = False
         self._ok = False
         self._answer = ""
@@ -334,6 +343,8 @@ class PiProcess:
         with self._enqueue:
             if self._aborted.is_set():
                 raise BrokenPipeError
+            if data["type"] == "prompt":
+                self._sent = True
             child.stdin.write(payload)
         async with asyncio.timeout(1):
             await child.stdin.drain()
@@ -377,6 +388,8 @@ class PiProcess:
                 )
                 if command == "prompt":
                     self._accepted = accepted
+                    if data.get("success") is False:
+                        self._sent = False  # Refused, so nothing ran.
                 elif not accepted:
                     self._uncertified = True
                 future.set_result(accepted)
@@ -486,24 +499,26 @@ class PiProcess:
             raise
         except TimeoutError:
             self.abort_sync("timeout")
-            return TaskResult(
-                self.job_id,
-                "timed_out",
-                None,
-                "Task timed out.",
-                time.monotonic() - start,
-            )
+            return self._unfinished("timed_out", start)
         except (OSError, ValueError):
             pass
         if not self._settled:
             self.abort_sync("runner_lost")
+        return self._unfinished("failed", start)
+
+    def _unfinished(
+        self, status: Literal["failed", "timed_out"], start: float
+    ) -> TaskResult:
+        text = _UNKNOWN if self._sent else _NOT_STARTED
+        if status == "timed_out":
+            text = f"Task timed out. / 任务超时。\n{text}"
         return TaskResult(
             self.job_id,
-            "failed",
-            None,
-            "Task not confirmed. Please retry. / 请重试。",
+            status,
+            text,
+            text,
             time.monotonic() - start,
-            detail="retry_needed",
+            detail=OUTCOME_UNKNOWN if self._sent else NOT_STARTED,
         )
 
     def abort_sync(self, cause: CancelCause) -> None:

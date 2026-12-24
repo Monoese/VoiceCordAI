@@ -721,8 +721,8 @@ async def _task_seed(seed):
         card = next(c for c in h.cards if c.kwargs["view"].job_id == handle.job_id)
 
         def record_abort():
-            # A failed amendment stops only the runner; the gateway owes a
-            # repeat notice. A later hard revoke still fences that notice.
+            # A failed amendment stops only the runner; the gateway owes an
+            # honest notice that it may have run. A later hard revoke still fences that notice.
             if handle.abort != "runner_lost":
                 frozen.setdefault(handle.job_id, card.edit.call_count)
 
@@ -782,7 +782,7 @@ async def _task_seed(seed):
                 card = next(c for c in h.cards if c.kwargs["view"].job_id == job.job_id)
                 if job.abort == "runner_lost":
                     assert all(
-                        "Please repeat" in call.kwargs["content"]
+                        "may have run" in call.kwargs["content"]
                         for call in card.edit.call_args_list
                     ), tag
                 else:

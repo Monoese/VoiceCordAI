@@ -12,7 +12,13 @@ import pytest
 
 from src.ai_services.harness import PiLaunch, PiSupervisor, pi_rpc
 from src.ai_services.harness.pi_rpc import _frame
-from src.core.tasks import Principal, TaskRequest, TranscriptLine
+from src.core.tasks import (
+    NOT_STARTED,
+    OUTCOME_UNKNOWN,
+    Principal,
+    TaskRequest,
+    TranscriptLine,
+)
 from tests.support.sessions import wait_until
 
 pytestmark = pytest.mark.asyncio
@@ -71,7 +77,10 @@ async def test_rpc(tmp_path, scenario, caplog):
             assert all(await asyncio.gather(*amendments))
         result = await asyncio.wait_for(run, 4)
         if scenario in {"handled", "crash", "stale"}:
-            assert result.status == "failed" and not result.spoken
+            # Pi took the prompt, so repeating it blindly could act twice.
+            assert result.status == "failed" and result.detail == OUTCOME_UNKNOWN
+            assert "Check before repeating" in result.card_md
+            assert "Please retry" not in result.card_md
         else:
             assert result.status == "completed"
             assert result.spoken == "好了。"
@@ -263,4 +272,21 @@ async def test_prompt_ack_timeout_is_not_job_deadline(tmp_path, monkeypatch):
     runner, job, *_ = build(tmp_path, "silent")
     result = await job.run()
     await runner.aclose()
-    assert result.status == "failed" and result.detail == "retry_needed"
+    assert result.status == "failed" and result.detail == OUTCOME_UNKNOWN
+
+
+@pytest.mark.parametrize("case", ["refused", "never_sent"])
+async def test_only_a_task_that_never_started_invites_a_retry(tmp_path, case):
+    runner, job, req, *_ = build(tmp_path, case)
+    if case == "never_sent":
+        await job.aclose()
+        job = runner.reserve(
+            req,
+            on_update=lambda _: None,
+            can_send=lambda: True,
+            can_prompt=lambda: False,
+        )
+    result = await asyncio.wait_for(job.run(), 5)
+    await runner.aclose()
+    assert result.status == "failed" and result.detail == NOT_STARTED
+    assert "Please retry" in result.card_md and "may have run" not in result.card_md

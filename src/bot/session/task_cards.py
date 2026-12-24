@@ -195,26 +195,32 @@ class TaskCards:
         async with self.lock:
             await self._delete()
 
-    async def edit(self, text: str, *, final: bool) -> None:
+    async def finish(self, text: str) -> bool:
+        """Show the final text. Editing is repeatable, so one failure is retried."""
+        return await self.edit(text, final=True) or await self.edit(text, final=True)
+
+    async def edit(self, text: str, *, final: bool) -> bool:
         if final:
             self.stop()
         async with self.lock:
             if (self.final and not final) or not self.message:
-                return
+                return False
             try:
                 mentions = discord.AllowedMentions.none()
                 async with asyncio.timeout(3):
                     content = await _render(text)
                     if not self.allowed() or self.final and not final:
-                        return
+                        return False
                     await self.message.edit(
                         content=content,
                         view=None if final else self.view,
                         allowed_mentions=mentions,
                         suppress=True,
                     )
+                return True
             except Exception as exc:
                 log_unexpected(logger, "Task card update failed", exc=exc)
+                return False
             finally:
                 self.next_edit = asyncio.get_running_loop().time() + 2
 
