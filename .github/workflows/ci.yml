@@ -137,6 +137,7 @@ jobs:
           bot.__aenter__ = AsyncMock(return_value=bot)
           bot.__aexit__ = AsyncMock(return_value=False)
           bot.add_cog = AsyncMock()
+          bot.close = AsyncMock()
           async def wait_forever(_token):
               print('READY_FOR_SIGTERM', flush=True)
               await asyncio.Event().wait()
