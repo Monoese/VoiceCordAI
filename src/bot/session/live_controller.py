@@ -45,6 +45,25 @@ from src.utils.safe_log import log_unexpected
 logger = get_logger(__name__)
 
 
+_BAD_COMMAND = "{vendor} rejected a command from the bot"
+_TOOL_RESULT = "a background tool result was missing"
+# Codes documented for Live sessions; no vendor publishes a full list.
+_CALL_ERRORS = {
+    "rate_limit_exceeded": "{vendor} is rate-limiting requests",
+    "slow_down": "{vendor} is rate-limiting requests",
+    "insufficient_quota": "the {vendor} account is out of quota",
+    "credit_balance_exhausted": "the {vendor} account is out of credit",
+    "server_error": "{vendor} had a server problem",
+    "server_is_overloaded": "{vendor} is overloaded",
+    "tool_outputs_required": _TOOL_RESULT,
+    "function_call_outputs_required": _TOOL_RESULT,
+    "responses_validation_failed": "{vendor} rejected the background model's settings",
+    "invalid_request_error": _BAD_COMMAND,
+    "unknown_parameter": _BAD_COMMAND,
+    "immutable_field_update": _BAD_COMMAND,
+}
+
+
 class LiveModeController:
     """Own Live capture and mirror the window runtime into session state."""
 
@@ -222,15 +241,19 @@ class LiveModeController:
         elif notice.kind == "error":
             if notice.detail == "requires_reconnection":
                 return
-            code = (
-                notice.detail
-                if not Config.LOG_PROVIDER_CONTENT
-                and isinstance(notice.detail, str)
-                and SAFE_CODE.fullmatch(notice.detail)
-                else None
+            detail = notice.detail
+            if not isinstance(detail, str) or not SAFE_CODE.fullmatch(detail):
+                detail = "error"
+            if detail == "error":
+                cause = f": {vendor} gave no error code"
+            elif reason := _CALL_ERRORS.get(detail):
+                cause = f": {reason.format(vendor=vendor)} (`{detail}`)"
+            else:
+                cause = f" (`{detail}`)"
+            text = (
+                f"The Live call hit an error{cause}. "
+                "If you didn't get an answer, please ask again."
             )
-            suffix = f" (`{code}`)" if code else ""
-            text = f"The Live call hit a provider error{suffix}."
         elif notice.kind == "eof_without_closed":
             text = "The Live connection dropped unexpectedly."
         elif notice.kind == "delegation_timeout":

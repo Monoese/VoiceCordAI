@@ -43,6 +43,9 @@ from .config import OPENAI_LIVE_CAPABILITIES, OpenAILiveSettings
 logger = get_logger(__name__)
 
 
+_SAFE_IDENTIFIER = re.compile(r"[a-z][a-z0-9_.]{0,63}")
+
+
 def _identifier(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value.strip())
 
@@ -118,6 +121,8 @@ class OpenAILiveWindowSession:
         self._started_at: float | None = None
         self._first_audio_sent = False
         self._first_audio_recv = False
+        # Local task content is never logged, not even when the operator opted in.
+        self._log_content = config.log_provider_content and routing_mode != "client"
 
     async def start(
         self,
@@ -128,6 +133,7 @@ class OpenAILiveWindowSession:
         async def connect() -> None:
             self._conn = await manager.enter()
 
+        began = time.monotonic()
         # Only the upgrade may be interrupted. Once start is in flight, keep
         # reading until started (or the provider's bounded opening deadline).
         upgrade = asyncio.create_task(connect())
@@ -144,6 +150,13 @@ class OpenAILiveWindowSession:
             return
         upgrade.result()
         assert self._conn is not None
+        connected = time.monotonic()
+        logger.info(
+            "OpenAI Live window=%s.%s socket open connect_ms=%d.",
+            self.window_epoch,
+            self.socket_epoch,
+            (connected - began) * 1000,
+        )
         # The provider builds the matching payload when it selects the socket.
         if isinstance(self._conn, AsyncForksConnection):
             await self._conn.session.start(session=cast(ForkSessionConfigParam, params))
@@ -185,10 +198,11 @@ class OpenAILiveWindowSession:
                     self._uplink.mark_started()
                     self._started_at = time.monotonic()
                     logger.info(
-                        "OpenAI Live window=%s.%s started store=%s.",
+                        "OpenAI Live window=%s.%s started store=%s start_ms=%d.",
                         self.window_epoch,
                         self.socket_epoch,
                         self._stored,
+                        (self._started_at - connected) * 1000,
                     )
                     expires_mono = (
                         time.monotonic() + (expires - time.time())
@@ -379,21 +393,28 @@ class OpenAILiveWindowSession:
 
     def _report_error(self, event: Any) -> bool:
         error = getattr(event, "error", None)
-        code = getattr(error, "code", None)
         message = getattr(error, "message", None)
-        if not _identifier(code) and not _identifier(message):
+        fields = [getattr(error, name, None) for name in ("code", "type", "param")]
+        if not any(map(_identifier, (*fields, message))):
             return False
-        safe_detail = (
-            code
-            if code in ("rate_limit_exceeded", "invalid_request_error", "server_error")
-            else "error"
+        # Identifiers only. The message may quote the conversation.
+        code, category, param = (
+            value
+            if isinstance(value, str) and _SAFE_IDENTIFIER.fullmatch(value)
+            else None
+            for value in fields
         )
+        safe_detail = code or category or "error"
         logger.warning(
-            "OpenAI Live window=%s.%s server error detail=%s.",
+            "OpenAI Live window=%s.%s server error code=%s type=%s param=%s.",
             self.window_epoch,
             self.socket_epoch,
-            safe_detail,
+            code,
+            category,
+            param,
         )
+        if self._log_content:
+            logger.warning("OpenAI Live server error message: %s", message)
         self._events(WindowHealthEvent(*self._epochs, "error", safe_detail))
         return True
 
