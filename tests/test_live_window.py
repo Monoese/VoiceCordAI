@@ -847,6 +847,33 @@ async def test_idle_blocked_by_output_and_delegation_at_runtime():
 
 
 @pytest.mark.asyncio
+async def test_streamed_silence_blocks_neither_idle_close_nor_handoff():
+    h = await make_harness()
+    await h.open_active(ALICE)
+    h.output.state, h.output.audible = "playing", False
+    for _ in range(29):
+        h.clock.advance(1.0)
+        h.rt.tick()
+    assert h.rt.state is S.ACTIVE
+    h.clock.advance(1.0)
+    h.rt.tick()
+    assert h.rt.state is S.CLOSING
+    await h.settle()
+
+    await h.open_active(ALICE)
+    bob = h.consent.grant(BOB)
+    h.output.audible = True
+    h.clock.advance(20.0)
+    h.rt.tick()
+    assert h.rt.on_wake_word_detected(BOB, bob.token) == "busy"
+    h.output.audible = False
+    h.rt.tick()
+    h.clock.advance(8.0)
+    assert h.rt.on_wake_word_detected(BOB, bob.token) == "handoff"
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_delegation_timeout_emits_health_then_idle_closes():
     h = await make_harness()
     await h.open_active(ALICE)

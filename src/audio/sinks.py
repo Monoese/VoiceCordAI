@@ -182,7 +182,9 @@ class ManualControlSink(voice_recv.AudioSink):
         super().__init__()
         self._bot_state = bot_state
         self.reader_epoch = reader_epoch
-        self.arrivals = PacketArrivals(reader_epoch)
+        self.arrivals = PacketArrivals(
+            reader_epoch, authorized_since=self._authorized_since
+        )
         self._recording_started_at = float("inf")
         self._on_wake_word_detected = on_wake_word_detected
         self._on_vad_speech_end = on_vad_speech_end
@@ -573,6 +575,11 @@ class ManualControlSink(voice_recv.AudioSink):
             frame = self._vad_resampled_buffer[:frame_bytes]
             del self._vad_resampled_buffer[:frame_bytes]
             self._vad_analyzer.process(frame)
+
+    def _authorized_since(self, _user_id: int) -> float | None:
+        """Only a recording leaves the process; `write` checks whose it is."""
+        started = self._recording_started_at
+        return None if started == float("inf") else started
 
     def write(self, user: discord.User, data: voice_recv.VoiceData):
         """

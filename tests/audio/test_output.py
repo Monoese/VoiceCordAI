@@ -873,34 +873,105 @@ def test_nb2_reset_owner_vad_allows_first_barge_in_on_new_window(guild, vc, loop
     assert ctrl._ducked is True
 
 
-def test_try_play_cue_if_idle_never_replaces_active_stream(guild, vc, loop):
+def cache_cue(ctrl: OutputController, name: str, pcm: bytes) -> None:
+    ctrl._cue_cache[name] = pcm
+
+
+def test_overlay_cue_survives_a_live_stream_starting_right_after_it(guild, vc, loop):
+    """A Live model sends audio ~80 ms after connecting; the ready cue must still be heard."""
     ctrl = OutputController(guild, loop=loop)
     ctrl.start()
-    ctrl._cue_cache["start_recording"] = (
-        np.ones(48000 * 2 * 40 // 1000, dtype=np.int16) * 1000
-    ).tobytes()
-
-    h = ctrl.begin("live-speech", (24000, 1), profile=OutputProfile.LIVE)
-    pcm_60ms = (np.ones(24000 * 60 // 1000, dtype=np.int16) * 2000).tobytes()
-    ctrl.enqueue(h, pcm_60ms)
-    assert ctrl.try_play_cue_if_idle("start_recording") is False
-    assert ctrl.snapshot().active_handle == h
-
-    ctrl.flush(h)
-    assert ctrl.snapshot().active_handle is None
-    assert ctrl.try_play_cue_if_idle("start_recording") is True
+    cache_cue(ctrl, "live_start", pcm_const(1000, 100, rate=48000, channels=2))
+    assert ctrl.overlay_cue("live_start") is True
     assert ctrl.is_playing_cue() is True
+    vc.pump(1)
 
-    # Model audio always wins and replaces the cue.
-    h2 = ctrl.begin("live-speech-2", (24000, 1), profile=OutputProfile.LIVE)
+    handle = ctrl.begin("live-1-1", (48000, 2), profile=OutputProfile.LIVE)
+    ctrl.enqueue(handle, pcm_const(2000, 200, rate=48000, channels=2))
+    assert ctrl.snapshot().active_handle == handle
+    assert ctrl.is_playing_cue() is False  # Model audio counts as speech.
+    peaks = [np.frombuffer(f, dtype="<i2").max() for f in vc.pump(8)]
+    assert peaks == [3000] * 4 + [2000] * 4  # Mixed, then the model alone.
+    assert ctrl.get_played_ms("live-1-1") == 160  # The cue is never counted.
+
+
+def test_overlay_cue_after_flush_plays_out_then_pauses(guild, vc, loop):
+    ctrl = OutputController(guild, loop=loop)
+    ctrl.start()
+    cache_cue(ctrl, "live_end", pcm_const(1000, 600, rate=48000, channels=2))
+    handle = ctrl.begin("live-1-1", (48000, 2), profile=OutputProfile.LIVE)
+    ctrl.enqueue(handle, pcm_const(2000, 200, rate=48000, channels=2))
+    ctrl.flush(handle)
+    assert ctrl.overlay_cue("live_end") is True
+    heard = 0
+    for _ in range(150):
+        heard += sum(np.frombuffer(f, dtype="<i2").max() == 1000 for f in vc.pump(1))
+        loop.advance(0.02)
+    assert heard == 30  # All 600 ms, longer than the Live hangover.
+    assert vc.is_paused() and ctrl.snapshot().state == "idle"
     assert ctrl.is_playing_cue() is False
-    assert ctrl.snapshot().active_handle == h2
 
 
-def test_try_play_cue_if_idle_requires_cached_cue(guild, vc, loop):
+def test_overlay_cue_cut_off_with_its_player_does_not_resurface(guild, vc, loop):
+    ctrl = OutputController(guild, loop=loop)
+    ctrl.start()
+    cache_cue(ctrl, "live_end", pcm_const(1000, 600, rate=48000, channels=2))
+    ctrl.overlay_cue("live_end")
+    vc.pump(1)
+    vc.finish()
+    loop.run_pending()
+    assert ctrl.source.cue_ms() == 0 and ctrl.is_playing_cue() is False
+
+
+def test_overlay_cue_requires_cached_cue(guild, vc, loop):
     ctrl = OutputController(guild, loop=loop)
     ctrl.start()
     prewarm_calls: list[str] = []
     ctrl.prewarm_cue = prewarm_calls.append  # type: ignore[method-assign]
-    assert ctrl.try_play_cue_if_idle("start_recording") is False
-    assert prewarm_calls == ["start_recording"]
+    assert ctrl.overlay_cue("live_start") is False
+    assert prewarm_calls == ["live_start"]
+
+
+@pytest.mark.parametrize(
+    "path", [Config.AUDIO_CUE_LIVE_START, Config.AUDIO_CUE_LIVE_END]
+)
+def test_bundled_live_cues_are_short_pcm(path):
+    with wave.open(str(path), "rb") as wav:
+        assert wav.getsampwidth() == 2
+        assert wav.getnframes() / wav.getframerate() < 0.5
+
+
+def test_streamed_silence_plays_but_is_not_speech(guild, vc, loop):
+    """gpt-live keeps sending audio between replies; that must not look like talking."""
+    ctrl = OutputController(guild, loop=loop)
+    ctrl.start()
+    handle = ctrl.begin("live-1-1", (24000, 1), profile=OutputProfile.LIVE)
+
+    def stream(value: int, seconds: float) -> set[str]:
+        states = set()
+        for _ in range(round(seconds * 10)):
+            ctrl.enqueue(handle, pcm_const(value, 100))
+            vc.pump(5)
+            loop.advance(0.1)
+            states.add(ctrl.snapshot().speech_state)
+        return states
+
+    assert stream(0, 5) == {"idle"}
+    assert ctrl.snapshot().state == "playing"
+    assert ctrl.get_played_ms("live-1-1") >= 4900  # Silence is still played.
+    assert stream(-32768, 1) == {"playing"}
+    assert stream(300, 1) == {"playing"}  # Quiet speech counts.
+    assert stream(20, 0.5) == {"playing"}  # A pause between words does not.
+    stream(20, 1)
+    assert stream(20, 1) == {"idle"}
+    ctrl.enqueue(handle, pcm_const(3000, 100))
+    ctrl.flush(handle)
+    assert ctrl.snapshot().speech_state == "idle"
+
+
+def test_turn_output_reports_its_player_state(guild, vc, loop):
+    ctrl = OutputController(guild, loop=loop)
+    ctrl.start()
+    handle = ctrl.begin("resp", (24000, 1))
+    ctrl.enqueue(handle, pcm_const(0, 200))
+    assert ctrl.snapshot().speech_state == ctrl.snapshot().state == "playing"

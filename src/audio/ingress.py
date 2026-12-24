@@ -99,7 +99,9 @@ class VoiceIngress(voice_recv.AudioSink):
         super().__init__()
         self.registry = registry
         self.reader_epoch = next(self._epochs) if reader_epoch is None else reader_epoch
-        self.arrivals = PacketArrivals(self.reader_epoch)
+        self.arrivals = PacketArrivals(
+            self.reader_epoch, authorized_since=self._authorized_since
+        )
         self._owner_capacity = owner_capacity
         self._scan_capacity = scan_capacity
         self.routing_lock = threading.Lock()
@@ -112,6 +114,11 @@ class VoiceIngress(voice_recv.AudioSink):
         if min(owner_capacity, scan_capacity) <= 0:
             raise ValueError("Queue capacities must be positive")
         registry.subscribe(self._revoke)
+
+    def _authorized_since(self, user_id: int) -> float | None:
+        snap = self.registry.snapshot
+        grants = snap.grants.get(user_id), snap.permits.get(user_id)
+        return max((g.granted_at for g in grants if g is not None), default=None)
 
     def wants_opus(self) -> bool:
         return False

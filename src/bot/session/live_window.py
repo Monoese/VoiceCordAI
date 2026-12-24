@@ -1232,7 +1232,7 @@ class LiveWindowRuntime:
         now = self._clock()
         with self._consent.publication_lock:
             with self._lock:
-                self._policy.observe_output(output_snap.state, cue_playing, now)
+                self._policy.observe_output(output_snap.speech_state, cue_playing, now)
                 decision = self._policy.request_open(owner, now, after_seq=after_seq)
                 pending = self._policy.pending_handoff
             # The policy has one opening or queued successor. A duplicate
@@ -1329,7 +1329,7 @@ class LiveWindowRuntime:
             exclude_key=ctx.key if ctx else None,
         )
         with self._lock:
-            self._policy.observe_output(snapshot.state, cue, now)
+            self._policy.observe_output(snapshot.speech_state, cue, now)
             actions = self._policy.tick(now)
         self._dispatch(actions)
         self._emit_status()

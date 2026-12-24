@@ -121,24 +121,33 @@ class SessionUIManager:
     def _get_status_content(self) -> str:
         """Generates the UI content for the current session status."""
         state = self.bot_state.current_state
-        state_info = "Initializing..."
         wake_word = wake_word_name()
         ls = self.live_status
+        # Two separate connections: a Live provider is attached only during a call.
+        voice_info = "🟢 In channel"
+        ai_info = "Initializing..."
 
-        if state == BotStateEnum.STANDBY:
-            if self.turn_phase == "sending":
-                state_info = "⏳ Sending your question..."
+        if state == BotStateEnum.IDLE:
+            voice_info = "Initializing..."
+        elif state == BotStateEnum.STANDBY:
+            voice_info = (
+                f"🟢 In channel, waiting for '{wake_word}' "
+                f"or {Config.REACTION_TRIGGER_PTT}"
+            )
+            if is_live_disclosure(self.disclosure_version):
+                ai_info = "⚪ Not connected, no audio is sent"
+            elif self.turn_phase == "sending":
+                ai_info = "⏳ Sending your question..."
             elif self.turn_phase == "thinking":
-                state_info = (
-                    f"⏳ Thinking... ({Config.REACTION_TRIGGER_PTT} interrupts)"
-                )
+                ai_info = f"⏳ Thinking... ({Config.REACTION_TRIGGER_PTT} interrupts)"
             else:
-                state_info = "Listening for wake word or Push-to-Talk..."
+                ai_info = "🟢 Connected, audio is sent after you finish"
         elif state == BotStateEnum.RECORDING:
             auth_user = self.bot_state.get_authority_user_name()
             # Inside a code span: markdown cannot render, only a backtick escapes it.
             name = code_span_safe(str(auth_user or self.bot_state.authority_user_id))
-            state_info = f"🔴 Recording {name}..."[:100]
+            voice_info = f"🔴 Recording {name}..."[:100]
+            ai_info = "🟢 Connected, audio is sent after you finish"
         elif state == BotStateEnum.LIVE_OPENING:
             auth_user = self.bot_state.get_authority_user_name()
             name = code_span_safe(
@@ -146,7 +155,7 @@ class SessionUIManager:
             )
             src = ls.consent_source if ls is not None else None
             trigger = wake_word if src == "wake_word" else Config.REACTION_TRIGGER_PTT
-            state_info = f"🟡 Opening Live call ({trigger}) for {name}..."[:100]
+            ai_info = f"🟡 Opening Live call ({trigger}) for {name}..."[:100]
         elif state == BotStateEnum.LIVE_ACTIVE:
             auth_user = self.bot_state.get_authority_user_name()
             name = code_span_safe(
@@ -172,9 +181,9 @@ class SessionUIManager:
                     )
                 if parts:
                     extra = f" ({', '.join(parts)})"
-            state_info = f"🟢 Live ({trigger}) with {name}{extra} · {end_hint}"[:100]
+            ai_info = f"🟢 Live ({trigger}) with {name}{extra} · {end_hint}"[:100]
         elif state == BotStateEnum.LIVE_CLOSING:
-            state_info = "🟠 Closing Live window..."
+            ai_info = "🟠 Closing Live window..."
 
         spec = self._spec_lookup()
         provider_label = spec.vendor_label if spec is not None else "the AI provider"
@@ -266,7 +275,8 @@ class SessionUIManager:
             f"{last_call_line}"
             f"---\n"
             f"### Status\n"
-            f"- **State**: `{state_info}`\n"
+            f"- **Voice**: `{voice_info}`\n"
+            f"- **AI**: `{ai_info}`\n"
             f"- **Consented Users for Wake Word**: "
         )
 

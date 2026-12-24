@@ -116,7 +116,7 @@ async def test_turn_phase_overlay_sending_thinking_then_cleared(monkeypatch):
     # Playback starting clears the thinking overlay automatically.
     session.voice_connection.is_playing = MagicMock(return_value=True)
     await wait_until(lambda: session.ui_manager.turn_phase is None, limit_s=2.0)
-    assert "Listening for wake word" in session.ui_manager.get_message_content()
+    assert "waiting for 'Alexa'" in session.ui_manager.get_message_content()
     await session.cleanup()
 
 
@@ -571,7 +571,7 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
 
         session.ui_manager.create = _wrapped_create  # type: ignore[method-assign]
         assert isinstance(session.audio_playback_manager, OutputController)
-        session.audio_playback_manager._cue_cache["start_recording"] = (
+        session.audio_playback_manager._cue_cache["live_start"] = (
             np.ones(48000 * 2 * 40 // 1000, dtype=np.int16) * 1000
         ).tobytes()
 
@@ -602,7 +602,7 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             assert session.live.cued_epoch == 1
             assert session.audio_playback_manager.is_playing_cue() is True
             active_card = session.ui_manager.get_message_content()
-            assert f"Live ({Config.REACTION_TRIGGER_PTT})" in active_card
+            assert f"**AI**: `🟢 Live ({Config.REACTION_TRIGGER_PTT})" in active_card
             assert f"remove {Config.REACTION_TRIGGER_PTT}" in active_card
 
             # Verify wake-opened card copy and STANDBY truthful stale tip.
@@ -644,6 +644,9 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
                 last_close_opened=True,
             )
             standby_card = session.ui_manager.get_message_content()
+            # Being in the channel is not being connected to the provider.
+            assert "**Voice**: `🟢 In channel, waiting" in standby_card
+            assert "**AI**: `⚪ Not connected" in standby_card
             assert "ended after" in standby_card and "of silence" in standby_card
 
             # Verify CONNECTION_ERROR card mentions auto-reconnect + /set + provider line.

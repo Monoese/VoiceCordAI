@@ -44,6 +44,13 @@ class OutputStateSnapshot:
     queued_ms: float
     last_delta_at: float | None
     underrun_frames: int
+    # Live only: False while the stream carries silence. None means unknown.
+    audible: bool | None = None
+
+    @property
+    def speech_state(self) -> str:
+        """`state`, except that playing silence counts as idle."""
+        return "idle" if self.audible is False else self.state
 
 
 @dataclass(frozen=True)
@@ -107,7 +114,7 @@ class OutputPort(Protocol):
 
     def stream_overflowed(self, stream_id: str) -> bool: ...
 
-    def try_play_cue_if_idle(self, cue_name: str) -> bool: ...
+    def overlay_cue(self, cue_name: str) -> bool: ...
 
     def reset_owner_vad(self) -> None: ...
 

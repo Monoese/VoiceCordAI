@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock
 
@@ -587,11 +588,30 @@ async def test_new_live_runtime_cues_and_reports_failures_again(monkeypatch):
     try:
         for runtime in (1, 2):
             assert await session.live.start_live_mode(FakeLive())
+            output.overlay_cue.reset_mock()
             for _ in range(2):  # Still deduplicated within one runtime.
                 await session.live.on_status_change(active)
                 await session.live.on_health(failed)
             await flush_background(session)
-            assert output.try_play_cue_if_idle.call_count == runtime
+            output.overlay_cue.assert_called_once_with("live_start")
+            for state in (LiveWindowState.CLOSING, LiveWindowState.STANDBY):
+                await session.live.on_status_change(replace(active, state=state))
+            assert [c.args for c in output.overlay_cue.call_args_list] == [
+                ("live_start",),
+                ("live_end",),
+            ]
+            # A call that never became ready ends silently.
+            for state in (LiveWindowState.OPENING, LiveWindowState.CLOSING):
+                await session.live.on_status_change(
+                    replace(active, state=state, window_epoch=2)
+                )
+            assert output.overlay_cue.call_count == 2
+            # An end missed during a voice drop is not played into the next call.
+            await session.live.on_status_change(replace(active, window_epoch=3))
+            await session.live.on_status_change(
+                replace(active, state=LiveWindowState.OPENING, window_epoch=4)
+            )
+            assert output.overlay_cue.call_count == 3
             assert session.notices.send_notice.await_count == runtime
             await session.live.teardown_live_mode()
     finally:

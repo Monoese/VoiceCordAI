@@ -5,6 +5,11 @@ Installs a narrow, idempotent wrapper around `PacketRouter.feed_rtp` so inbound
 RTP payloads are validated for RFC 3550 padding and decrypted with the live
 `discord.py` DAVE session immediately after transport decryption and before
 routing / Opus decoding.
+
+It also corrects reader lifecycle bugs in the pinned library (an exiting router
+stopped whichever reader was current, the UDP keepalive span whenever a send
+failed, threads could miss `stop()`), and keeps audio from before an
+authorization out of the first frames after it.
 """
 
 from __future__ import annotations
@@ -14,11 +19,16 @@ import importlib.metadata
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 import davey
+import discord
+from discord.ext.voice_recv import opus as voice_recv_opus
+from discord.ext.voice_recv import reader as voice_recv_reader
 from discord.ext.voice_recv import router as voice_recv_router
+from discord.utils import MISSING
 
 from src.utils.logger import get_logger
 
@@ -32,6 +42,10 @@ EXPECTED_DAVE_PACKAGE_VERSIONS: dict[str, str] = {
 
 OPUS_SILENCE_FRAME: bytes = b"\xf8\xff\xfe"
 _WRAPPER_SENTINEL = "_vcai_dave_adapter_installed"
+_FENCE_ATTR = "_vcai_authorized_since"
+KEEPALIVE_RETRY_S = 5.0
+STOP_POLL_S = 1.0
+_receipt = threading.local()
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,8 +62,16 @@ class PacketArrivals:
     FEC packet must never inherit another packet's arrival or attribution.
     """
 
-    def __init__(self, reader_epoch: int, capacity: int = 2048):
+    def __init__(
+        self,
+        reader_epoch: int,
+        capacity: int = 2048,
+        *,
+        authorized_since: Callable[[int], float | None] | None = None,
+    ):
+        """`authorized_since(user_id)` is when that user's current capture began."""
         self.reader_epoch = reader_epoch
+        self._authorized_since = authorized_since
         self._capacity = capacity
         self._entries: OrderedDict[tuple[int, int, int], tuple[Any, PacketArrival]] = (
             OrderedDict()
@@ -76,6 +98,17 @@ class PacketArrivals:
                 return None
             del self._entries[key]
             return entry[1]
+
+    def authorization_started(self, packet: Any) -> float | None:
+        """When the authorization covering `packet` began; None if none does."""
+        if self._authorized_since is None:
+            return None
+        with self._lock:
+            entry = self._entries.get((packet.ssrc, packet.sequence, packet.timestamp))
+        if entry is None or entry[0] is not packet:
+            return None
+        since = self._authorized_since(entry[1].user_id)
+        return since if since is not None and entry[1].arrival_at >= since else None
 
     def close(self) -> None:
         with self._lock:
@@ -212,8 +245,134 @@ def decrypt_inbound_rtp_packet(packet: Any, voice_client: Any) -> bool:
     return True
 
 
+class _BoundedEvent(threading.Event):
+    """An event whose unbounded wait still wakes up to re-check a stop flag.
+
+    The library signals `stop()` with a set-then-clear pulse that a thread can
+    miss, which left it, its reader and its sink alive forever.
+    """
+
+    def wait(self, timeout: float | None = None) -> bool:
+        return super().wait(STOP_POLL_S if timeout is None else timeout)
+
+
+def _forget_reader(client: Any, reader: Any) -> None:
+    if client._reader is reader:
+        client._reader = MISSING
+
+
+def _stop_failed_reader(reader: Any, exc: Exception) -> None:
+    """Stop only `reader`; its client drops it on the loop, where readers change."""
+    logger.error("Voice reader thread failed (%s).", type(exc).__name__)
+    reader.error = exc
+    reader.stop()
+    try:
+        reader.voice_client.client.loop.call_soon_threadsafe(
+            _forget_reader, reader.voice_client, reader
+        )
+    except RuntimeError:
+        pass  # Loop closed during shutdown.
+
+
+def _run_router(self: voice_recv_router.PacketRouter) -> None:
+    """`PacketRouter.run` that stops only the reader it belongs to.
+
+    The library calls `voice_client.stop_listening()` on every exit. After a
+    quick stop-then-listen that hits the successor while it is starting: the
+    client forgets a reader that keeps running and can never be stopped. It then
+    decrypts every packet first, and DAVE rejects the second decryption, so all
+    later readers go deaf.
+    """
+    try:
+        self._do_run()
+    except Exception as exc:  # noqa: BLE001
+        _stop_failed_reader(self.reader, exc)
+    finally:
+        self.waiter.clear()
+
+
+def _run_event_router(self: voice_recv_router.SinkEventRouter) -> None:
+    """`SinkEventRouter.run` with the same owner-only stop."""
+    try:
+        self._do_run()
+    except Exception as exc:  # noqa: BLE001
+        _stop_failed_reader(self.reader, exc)
+
+
+def _run_keepalive(self: voice_recv_reader.UDPKeepAlive) -> None:
+    """`UDPKeepAlive.run` that waits after a failed send and exits on `stop()`.
+
+    macOS always refuses `sendto` on Discord's connected UDP socket, so the
+    library's immediate retry kept one CPU core busy per reader.
+    """
+    while not self._end_thread.is_set():
+        delay = KEEPALIVE_RETRY_S
+        if self.voice_client.is_connected():
+            conn = self.voice_client._connection
+            try:
+                conn.socket.sendto(
+                    self.counter.to_bytes(8, "big"),
+                    (conn.endpoint_ip, conn.voice_port),
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            else:
+                self.counter += 1
+                delay = self.delay
+        self._end_thread.wait(delay)
+
+
+def _wrap_reader_start(original: Any) -> Any:
+    @functools.wraps(original)
+    def start(self: voice_recv_reader.AudioReader) -> None:
+        self.speaking_timer.speaking_timer_event = _BoundedEvent()
+        self.packet_router.waiter._ready = _BoundedEvent()
+        try:
+            original(self)
+        except BaseException:
+            self.active = True  # `stop()` ignores a half-started reader otherwise.
+            self.stop()
+            raise
+        if self.error is not None:
+            self.stop()  # A thread failed before `active` was set.
+
+    return start
+
+
+def _wrap_reader_callback(original: Any) -> Any:
+    @functools.wraps(original)
+    def callback(self: voice_recv_reader.AudioReader, packet_data: bytes) -> None:
+        _receipt.at = time.monotonic()  # Before decryption can delay the packet.
+        try:
+            original(self, packet_data)
+        finally:
+            _receipt.at = None
+
+    return callback
+
+
+def _wrap_decode_packet(original: Any) -> Any:
+    """Decode the first packet of each authorization with a fresh Opus decoder.
+
+    Opus carries state between frames, so earlier unauthorized speech would
+    otherwise remain audible at the start of the first authorized frame.
+    """
+
+    @functools.wraps(original)
+    def decode_packet(self: voice_recv_opus.PacketDecoder, packet: Any) -> Any:
+        arrivals = getattr(self.sink, "arrivals", None)
+        if isinstance(arrivals, PacketArrivals):
+            since = arrivals.authorization_started(packet)
+            if since is not None and since != getattr(self, _FENCE_ATTR, None):
+                self._decoder = discord.opus.Decoder()
+                setattr(self, _FENCE_ATTR, since)
+        return original(self, packet)
+
+    return decode_packet
+
+
 def install_dave_receive_adapter() -> None:
-    """Idempotently installs the narrow DAVE wrapper on `PacketRouter.feed_rtp`."""
+    """Idempotently installs the DAVE wrapper and the reader lifecycle fixes."""
     verify_dave_receive_environment()
 
     original_feed_rtp = voice_recv_router.PacketRouter.feed_rtp
@@ -222,7 +381,7 @@ def install_dave_receive_adapter() -> None:
 
     @functools.wraps(original_feed_rtp)
     def wrapped_feed_rtp(self: voice_recv_router.PacketRouter, packet: Any) -> None:
-        arrival_at = time.monotonic()
+        arrival_at = getattr(_receipt, "at", None) or time.monotonic()
         reader = getattr(self, "reader", None)
         voice_client = getattr(reader, "voice_client", None)
         arrivals = getattr(getattr(self, "sink", None), "arrivals", None)
@@ -243,4 +402,13 @@ def install_dave_receive_adapter() -> None:
 
     setattr(wrapped_feed_rtp, _WRAPPER_SENTINEL, True)
     voice_recv_router.PacketRouter.feed_rtp = wrapped_feed_rtp
+    voice_recv_router.PacketRouter.run = _run_router
+    voice_recv_router.SinkEventRouter.run = _run_event_router
+    voice_recv_reader.UDPKeepAlive.run = _run_keepalive
+    reader_cls = voice_recv_reader.AudioReader
+    if not hasattr(reader_cls.start, "__wrapped__"):
+        reader_cls.start = _wrap_reader_start(reader_cls.start)
+        reader_cls.callback = _wrap_reader_callback(reader_cls.callback)
+        decoder_cls = voice_recv_opus.PacketDecoder
+        decoder_cls._decode_packet = _wrap_decode_packet(decoder_cls._decode_packet)
     logger.info("Installed in-repo Discord DAVE inbound receive adapter.")

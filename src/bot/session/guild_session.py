@@ -354,15 +354,14 @@ class GuildSession:
         """Called on the loop thread when the owned voice reader exits."""
         if self.flags.closed or self.flags.control_lost:
             return
-        self.task_registry.spawn(self._handle_reader_lost())
+        self.task_registry.spawn(self._handle_reader_lost(self.flags.reader_epoch))
 
-    async def _handle_reader_lost(self) -> None:
+    async def _handle_reader_lost(self, reader_epoch: int) -> None:
         async with self._action_lock:
-            if self.flags.closed or self.flags.control_lost or not self.flags.reader_ok:
+            stale = not self.flags.reader_ok or reader_epoch != self.flags.reader_epoch
+            if self.flags.closed or self.flags.control_lost or stale:
                 return
-            logger.error(
-                "Voice reader stopped unexpectedly in guild %s.", self.guild.id
-            )
+            logger.error("Voice reader stopped in guild %s.", self.guild.id)
             self.flags.reader_ok = False
             await self._reconcile_locked()
         await self.send_notice(
