@@ -1,6 +1,7 @@
 """One socket's Responses steps. Only the reader and serialized submitter mutate this."""
 
 import secrets
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -11,6 +12,9 @@ from src.ai_services.events import (
     ToolCall,
     ToolOutput,
 )
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 
 @dataclass(slots=True)
@@ -20,6 +24,7 @@ class _Step:
     positions: dict[int, str] = field(default_factory=dict)
     batch_id: str | None = None
     claimed: bool = False
+    started_at: float = field(default_factory=time.monotonic)
 
 
 class ResponseSteps:
@@ -58,6 +63,12 @@ class ResponseSteps:
 
     def _finish(self, key: str, status: str, summary: str | None = None) -> None:
         response = self.active[key].response_id
+        logger.info(
+            "OpenAI Live window=%s.%s delegation finished status=%s after_ms=%d.",
+            *self.epochs,
+            status,
+            (time.monotonic() - self.active[key].started_at) * 1000,
+        )
         self._retire(key)
         self.emit(DelegationFinishedEvent(*self.epochs, key, response, status, summary))
 
@@ -184,7 +195,8 @@ class ResponseSteps:
             or self.steps >= 512
         ):
             return False
+        started_at = self.active[key].started_at
         self._retire(key)
         self.steps += 1
-        self.active[key] = _Step(None)
+        self.active[key] = _Step(None, started_at=started_at)
         return True

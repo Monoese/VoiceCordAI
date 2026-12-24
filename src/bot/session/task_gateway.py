@@ -318,6 +318,7 @@ class TaskGateway:
         if not j.work:
             return
         j.work = j.voice = False
+        logger.info("Local task %s cancelled cause=%s.", j.id[:8], cause)
         self._reply_rights.pop(j.window, None)
         self.jobs.pop(j.principal.user_id, None)
         if j.handle:
@@ -493,6 +494,7 @@ class TaskGateway:
             )
             j.cards = TaskCards(self.deps, lambda: self._allowed(j))
             self.jobs[p.user_id] = j
+            logger.info("Local task %s started guild=%s.", j.id[:8], p.guild_id)
             if t.batch:
                 w.apply(
                     DelegationStartedEvent(
@@ -670,6 +672,7 @@ class TaskGateway:
 
     async def _run(self, j: _Job) -> None:
         t = j.root
+        started_at = self.clock()
         try:
             try:
                 async with j.serial:
@@ -682,6 +685,13 @@ class TaskGateway:
             except Exception as exc:
                 log_unexpected(logger, "Local task unavailable", exc=exc)
                 result = TaskResult(j.id, "failed", None, _FAILED, 0)
+            if j.work:  # Otherwise its cancellation is already logged.
+                logger.info(
+                    "Local task %s finished status=%s after_s=%.1f.",
+                    j.id[:8],
+                    result.status,
+                    self.clock() - started_at,
+                )
             j.finishing = True
             async with j.serial:
                 if not self._allowed(j):

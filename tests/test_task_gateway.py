@@ -14,6 +14,10 @@ from tests.support.fake_runner import TaskHarness
 from tests.support.call_only_provider import FunctionCall
 
 
+def _task_log(caplog) -> list[str]:
+    return [m for m in caplog.messages if m.startswith("Local task ")]
+
+
 def test_handoff_ignores_background():
     p = LiveWindowPolicy()
     p.request_open(owner(), 0)
@@ -76,7 +80,8 @@ def test_timeline_and_escaping():
         "finish",
     ],
 )
-async def test_detached_ptt(cause, monkeypatch):
+async def test_detached_ptt(cause, monkeypatch, caplog):
+    caplog.set_level("INFO")
     h = TaskHarness()
     try:
         window = await h.open()
@@ -128,6 +133,12 @@ async def test_detached_ptt(cause, monkeypatch):
         else:
             card.delete.assert_awaited_once()
             card.edit.assert_not_called()
+        outcome = (
+            "finished status=completed" if cause == "finish" else "cancelled cause="
+        )
+        started, ended = _task_log(caplog)
+        assert " started " in started and outcome in ended
+        assert "secret request" not in caplog.text
         assert view.is_finished() and not window.responses and not window.invalid_calls
         if cause == "cleanup":
             await h.session.cleanup()

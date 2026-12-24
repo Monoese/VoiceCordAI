@@ -69,6 +69,7 @@ from src.core.consent import (
     ConsentSnapshot,
 )
 from src.bot.session.conversation_memory import ConversationMemory, ScopeKey
+from src.bot.session.notices import SAFE_CODE
 from src.config.config import Config
 from src.exceptions import ConfigurationError
 from src.utils.logger import get_logger
@@ -805,6 +806,7 @@ class _WindowContext:
     pushed_chunks: int = 0
     pushed_bytes: int = 0
     dropped_preroll: int = 0
+    health_errors: int = 0
     gate_level: bool | None = None  # None: not gated; else quarantine flag applied.
     session_gate_level: bool | None = None
     tasks: TaskWindow | None = None
@@ -814,6 +816,13 @@ class _WindowContext:
 def _covers(applied: bool | None, quarantine: bool) -> bool:
     """True if a gate already applied at `applied` subsumes a `quarantine` request."""
     return applied is not None and (applied or not quarantine)
+
+
+def _loggable_reason(reason: str | None) -> str:
+    """The provider's close reason, unless it is not shaped like an identifier."""
+    if reason is None:
+        return "none"
+    return reason if SAFE_CODE.fullmatch(reason) else "other"
 
 
 def _plan_has_history(plan: ContinuityPlan) -> bool:
@@ -1840,17 +1849,16 @@ class LiveWindowRuntime:
         self._reset_output_owner_vad()
         logger.info(
             "Guild %s: Live window %s settled reason=%s server=%s usage=%s "
-            "pushed_chunks=%d pushed_bytes=%d dropped_preroll=%d error=%s.",
+            "pushed_chunks=%d pushed_bytes=%d dropped_preroll=%d health_errors=%d error=%s.",
             self.guild_id,
             ctx.epoch,
             result.local_reason,
-            result.server_reason
-            if result.server_reason in ("expired", "content", "closed")
-            else "other",
+            _loggable_reason(result.server_reason),
             result.usage_seconds,
             ctx.pushed_chunks,
             ctx.pushed_bytes,
             ctx.dropped_preroll,
+            ctx.health_errors,
             result.error,
         )
         self._dispatch(actions)
@@ -1912,6 +1920,8 @@ class LiveWindowRuntime:
                             ctx.key, event.role, event.delta, now=now
                         )
             case WindowHealthEvent():
+                if event.kind != "unknown_event":
+                    ctx.health_errors += 1
                 logger.log(
                     logging.DEBUG if event.kind == "unknown_event" else logging.WARNING,
                     "Guild %s: Live health %s: %s",

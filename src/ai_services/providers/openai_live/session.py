@@ -414,7 +414,7 @@ class OpenAILiveWindowSession:
             param,
         )
         if self._log_content:
-            logger.warning("OpenAI Live server error message: %s", message)
+            logger.debug("OpenAI Live server error message: %s", message)
         self._events(WindowHealthEvent(*self._epochs, "error", safe_detail))
         return True
 

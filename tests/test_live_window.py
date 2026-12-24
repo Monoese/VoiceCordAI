@@ -1008,6 +1008,29 @@ async def test_server_initiated_close_settles_and_content_wipes():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason,logged",
+    [("connection_lost", "connection_lost"), ("he said: hi", "other"), (None, "none")],
+)
+async def test_settled_log_names_the_server_reason_and_counts_errors(
+    reason, logged, caplog
+):
+    caplog.set_level(logging.INFO)
+    h = await make_harness()
+    await h.open_active(ALICE)
+    epoch = h.rt.window_epoch
+    h.emit(WindowHealthEvent(epoch, 1, "error", "server_error"))
+    h.emit(WindowHealthEvent(epoch, 1, "unknown_event", "x"))
+    h.emit(
+        WindowClosedEvent(epoch, 1, closed_result("disconnect", server_reason=reason))
+    )
+    await h.settle()
+    (line,) = [m for m in caplog.messages if "settled" in m]
+    assert f"server={logged} " in line and "health_errors=1 " in line
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_health_and_usage_events_are_forwarded():
     h = await make_harness()
     await h.open_active(ALICE)

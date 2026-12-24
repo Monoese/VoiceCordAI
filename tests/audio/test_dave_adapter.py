@@ -181,6 +181,25 @@ class TestDAVEPaddingAndDecryptRules:
         assert decrypt_inbound_rtp_packet(pkt, vc) is False
         session.decrypt.assert_not_called()
 
+    def test_bandwidth_probes_are_dropped_without_a_log_line(self, caplog):
+        caplog.set_level("DEBUG")
+        vc = make_voice_client(protocol_version=1, dave_session=MagicMock())
+        probe = make_packet(b"\x00\x00\x03", padding=True)
+        assert decrypt_inbound_rtp_packet(probe, vc) is False
+        assert not caplog.records
+        for malformed in (b"\x01\x00", b"\x01\x09", b""):
+            packet = make_packet(malformed, padding=True)
+            assert decrypt_inbound_rtp_packet(packet, vc) is False
+        assert len(caplog.records) == 3
+
+    def test_decryption_failure_logs_only_the_exception_type(self, caplog):
+        caplog.set_level("DEBUG")
+        session = MagicMock(ready=True)
+        session.decrypt.side_effect = ValueError("SECRETMARKER")
+        vc = make_voice_client(dave_session=session, ssrc_to_id={12345: 7})
+        assert decrypt_inbound_rtp_packet(make_packet(b"ciphertext"), vc) is False
+        assert "ValueError" in caplog.text and "SECRETMARKER" not in caplog.text
+
     def test_negotiated_dave_with_no_session_dropped(self):
         vc = make_voice_client(protocol_version=1, dave_session=None)
         pkt = make_packet(b"ciphertext")

@@ -154,6 +154,7 @@ class LinkRecovery:
             await self._deps.reconcile_under_lock()
             interrupted, self._interrupted = self._interrupted, False
             discarded, self._ptt_discarded = self._ptt_discarded, False
+        logger.info("Gateway verified in guild %s.", self._deps.guild.id)
         if interrupted:
             await self._deps.notices.gateway_reset(False, discarded)
 
@@ -298,6 +299,15 @@ class LinkRecovery:
     def restore_capture_locked(self) -> bool:
         """Reattach or restart capture on a connected client. True if restarted."""
         assert self._deps.lock.locked(), "restore_capture_locked requires _action_lock"
+        restarted = self._restore_capture()
+        logger.info(
+            "Voice connected again in guild %s; capture restarted=%s.",
+            self._deps.guild.id,
+            restarted,
+        )
+        return restarted
+
+    def _restore_capture(self) -> bool:
         if self._live.runtime is not None:
             return self._live.restore_capture_locked()
         if self._deps.coordinator.is_live_mode:
@@ -350,6 +360,11 @@ class LinkRecovery:
                     self._on_voice_restored()
                 await self._deps.restore_detectors()
                 return
+            logger.warning(
+                "Voice did not reconnect within %gs in guild %s.",
+                Config.EMPTY_CHANNEL_TIMEOUT_SECONDS,
+                self._deps.guild.id,
+            )
         except Exception as exc:
             log_unexpected(
                 logger,

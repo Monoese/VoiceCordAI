@@ -394,6 +394,7 @@ async def test_server_error_log_names_the_cause_but_never_the_content(window, ca
 
 @pytest.mark.asyncio
 async def test_error_message_is_logged_only_when_the_operator_opted_in(window, caplog):
+    caplog.set_level("DEBUG")
     window.config = replace(window.config, log_provider_content=True)
     await window.open()
     await window.server.send(
@@ -861,7 +862,8 @@ async def test_settings_and_validation(window):
 
 
 @pytest.mark.parametrize("call_id,index", [("b", 0), ("a", 1)])
-def test_conflicting_explicit_positions_retire_entire_step(call_id, index):
+def test_conflicting_explicit_positions_retire_entire_step(call_id, index, caplog):
+    caplog.set_level("INFO")
     events = []
     steps = ResponseSteps((1, 1), events.append)
     assert steps.start("d", "r")
@@ -890,3 +892,4 @@ def test_conflicting_explicit_positions_retire_entire_step(call_id, index):
     )
     assert len(events) == 1 and isinstance(events[0], DelegationFinishedEvent)
     assert events[0].status == "failed"
+    assert "window=1.1 delegation finished status=failed after_ms=" in caplog.text

@@ -441,7 +441,10 @@ async def test_card_replaced_while_listing_reactions_is_read_again():
 # --------------------------------------------------------------- voice link
 @pytest.mark.asyncio
 @pytest.mark.parametrize("live", [False, True])
-async def test_session_recovers_when_the_join_precedes_the_handshake(live, short_grace):
+async def test_session_recovers_when_the_join_precedes_the_handshake(
+    live, short_grace, caplog
+):
+    caplog.set_level("INFO")
     if live:
         session, provider = await live_session()
     else:
@@ -453,6 +456,7 @@ async def test_session_recovers_when_the_join_precedes_the_handshake(live, short
 
     set_voice(session, connected=True)
     await wait_until(lambda: session.bot_state.current_state is BotStateEnum.STANDBY)
+    assert "Voice connected again" in caplog.text
 
     if live:
         await open_call(session, provider)
