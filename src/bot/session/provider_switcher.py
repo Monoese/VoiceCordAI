@@ -290,6 +290,12 @@ class ProviderSwitcher:
                 elif dispose is not None:
                     await coord.dispose_manager(dispose)
             if not promoted:
+                logger.info(
+                    "Provider switch to %s cancelled in guild %s: %s.",
+                    provider_name,
+                    self._deps.guild.id,
+                    cancel_reason or "session ended",
+                )
                 if cancel_reason is not None and not self._flags.closed:
                     await ctx.send(
                         f"Provider switch cancelled: {cancel_reason}. "
@@ -399,6 +405,15 @@ class ProviderSwitcher:
                 return None
             if not rebuild_ok:
                 self._deps.on_ui_control_lost()
+            logger.info(
+                "Provider switched to %s in guild %s: disclosure_changed=%s "
+                "capture_ok=%s card_ok=%s.",
+                self._deps.bot_state.active_ai_provider_name,
+                self._deps.guild.id,
+                disclosure_changed,
+                capture_ok,
+                rebuild_ok,
+            )
             return capture_ok, rebuild_ok
         except asyncio.CancelledError:
             # Cancellation from inside a dependency, not the shielded command.

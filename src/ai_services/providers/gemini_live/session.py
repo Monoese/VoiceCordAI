@@ -495,7 +495,7 @@ class GeminiLiveWindowSession:
                     safe_detail,
                 )
                 if self._log_content:
-                    logger.warning(
+                    logger.debug(
                         "Gemini Live server error message: %s", _field(error, "message")
                     )
                 self._events(WindowHealthEvent(*self._epochs, "error", safe_detail))

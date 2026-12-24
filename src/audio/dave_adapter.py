@@ -186,11 +186,12 @@ def decrypt_inbound_rtp_packet(packet: Any, voice_client: Any) -> bool:
     if not isinstance(raw_payload, (bytes, bytearray)):
         return False
 
-    payload = strip_rtp_padding(
-        bytes(raw_payload), bool(getattr(packet, "padding", False))
-    )
+    has_padding = bool(getattr(packet, "padding", False))
+    payload = strip_rtp_padding(bytes(raw_payload), has_padding)
     if payload is None:
-        logger.debug("Dropping RTP packet with empty or malformed padding.")
+        # Discord sends padding-only packets all the time to probe bandwidth.
+        if not (has_padding and raw_payload and raw_payload[-1] == len(raw_payload)):
+            logger.debug("Dropping empty RTP packet or one with malformed padding.")
         return False
 
     packet.decrypted_data = payload
@@ -239,10 +240,10 @@ def decrypt_inbound_rtp_packet(packet: Any, voice_client: Any) -> bool:
         decrypted = dave_session.decrypt(user_id, davey.MediaType.audio, payload)
     except Exception as exc:  # noqa: BLE001
         logger.debug(
-            "Dropping RTP packet: DAVE decryption failed for user %s (ssrc=%s): %s",
+            "Dropping RTP packet: DAVE decryption failed for user %s (ssrc=%s, %s).",
             user_id,
             ssrc,
-            exc,
+            type(exc).__name__,
         )
         return False
 

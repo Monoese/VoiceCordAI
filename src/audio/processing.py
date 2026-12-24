@@ -390,7 +390,6 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
 
         try:
             if source_format == target_format:
-                logger.debug("No conversion needed: %s", source_format)
                 return audio_data
 
             _check_widths(source_format, target_format)
@@ -403,14 +402,6 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
                     frames,
                     source_format.sample_rate,
                     target_format.sample_rate,
-                    state_key,
-                )
-                logger.debug(
-                    "Resampled %dHz -> %dHz: %d -> %d frames [state_key: %s]",
-                    source_format.sample_rate,
-                    target_format.sample_rate,
-                    len(audio_data) // (source_format.channels * 2),
-                    len(frames),
                     state_key,
                 )
 
@@ -467,15 +458,10 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
         """
         if state_key in self._resample_states:
             del self._resample_states[state_key]
-            logger.debug("Reset real-time processing state for: %s", state_key)
 
     def clear_all_states(self) -> None:
         """Clear all resampling states."""
-        state_count = len(self._resample_states)
         self._resample_states.clear()
-        logger.debug(
-            "Cleared all real-time processing states (%s contexts)", state_count
-        )
 
 
 class QualityAudioProcessor(BaseAudioProcessor):
@@ -529,7 +515,6 @@ class QualityAudioProcessor(BaseAudioProcessor):
 
         try:
             if source_format == target_format:
-                logger.debug("No conversion needed: %s", source_format)
                 return audio_data
 
             _check_widths(source_format, target_format)

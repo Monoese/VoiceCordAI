@@ -47,7 +47,7 @@ bot: commands.Bot = commands.Bot(
 @bot.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
     if isinstance(error, commands.CommandNotFound):
-        logger.debug("Ignoring unknown command: %s", getattr(ctx, "invoked_with", "?"))
+        logger.debug("Ignoring unknown command.")  # Its name is user content.
         return
     if isinstance(error, commands.CheckFailure):
         logger.debug("Ignoring command that failed its checks: %s", ctx.command)

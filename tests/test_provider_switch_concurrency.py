@@ -471,7 +471,10 @@ async def test_cancelled_turn_load_cannot_leave_untracked_detector(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_at", ["dispose", "rebuild", "dispose_then_cleanup"])
-async def test_cancel_after_live_promotion_finishes_capture_and_disclosure(cancel_at):
+async def test_cancel_after_live_promotion_finishes_capture_and_disclosure(
+    cancel_at, caplog
+):
+    caplog.set_level("INFO")
     old = fake_turn_provider()
     session = await make_turn_session(old)
     session.voice_connection.start_listening = MagicMock(return_value=True)
@@ -524,6 +527,8 @@ async def test_cancel_after_live_promotion_finishes_capture_and_disclosure(cance
             await waiter
         release.set()
         await asyncio.wait_for(session.wait_quiescent(), 1)
+        assert "Provider switched to openai-live" in caplog.text
+        assert "disclosure_changed=True capture_ok=True card_ok=True" in caplog.text
         assert session.turns.audio_sink is None
         assert session.live.runtime.provider is candidate
         assert session.live.ingress is not None
