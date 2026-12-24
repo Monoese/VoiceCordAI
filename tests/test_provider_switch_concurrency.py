@@ -13,11 +13,17 @@ from tests.support.fakes import FakeTurnManager
 from src.bot.session import live_controller, turn_controller
 from src.bot.state import BotStateEnum
 from src.audio import sinks, wakeword
+from src.config.config import Config
 from src.bot.session.context import GLOBAL_DETECTORS
-from src.bot.session.live_window import LiveWindowState
+from src.bot.session.live_window import (
+    LiveHealthNotice,
+    LiveWindowState,
+    LiveWindowStatus,
+)
 from tests.support.sessions import (
     drain_turns,
     fake_turn_provider,
+    flush_background,
     make_turn_session,
     make_guild_and_channel,
     wait_until,
@@ -552,6 +558,44 @@ async def test_live_worker_load_failure_releases_budget_and_allows_retry(monkeyp
     finally:
         await session.cleanup()
         await asyncio.to_thread(pool.join, 1)
+
+
+@pytest.mark.asyncio
+async def test_new_live_runtime_cues_and_reports_failures_again(monkeypatch):
+    """Epochs restart per runtime: the old one's first call must not mute the new one's."""
+    monkeypatch.setattr(Config, "LIVE_READY_CUE", True)
+    session = await make_turn_session()
+    session.voice_connection.start_listening = MagicMock(return_value=True)
+    session.voice_connection.stop_listening = MagicMock()
+    output = MagicMock()
+    session.live.ensure_pcm_output_for_live = AsyncMock()
+    session.voice_connection.audio_playback_manager = output
+    active = LiveWindowStatus(
+        state=LiveWindowState.ACTIVE,
+        owner_user_id=1,
+        owner_user_name="Alice",
+        consent_source="ptt",
+        session_id="s1",
+        usage_seconds=None,
+        pending_delegations=0,
+        stored=False,
+        disclosure_version="live.v1",
+        stale_ptt_hint=False,
+        window_epoch=1,
+    )
+    failed = LiveHealthNotice(1, "open_failed", "auth", user_id=1)
+    try:
+        for runtime in (1, 2):
+            assert await session.live.start_live_mode(FakeLive())
+            for _ in range(2):  # Still deduplicated within one runtime.
+                await session.live.on_status_change(active)
+                await session.live.on_health(failed)
+            await flush_background(session)
+            assert output.try_play_cue_if_idle.call_count == runtime
+            assert session.notices.send_notice.await_count == runtime
+            await session.live.teardown_live_mode()
+    finally:
+        await session.cleanup()
 
 
 @pytest.mark.asyncio

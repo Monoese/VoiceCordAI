@@ -430,6 +430,11 @@ class LiveModeController:
             on_health=self.on_health,
             is_member_present=lambda uid: in_voice_channel(self._deps.voice, uid, None),
         )
+        # Window epochs restart with every runtime, so neither the dedup keys nor
+        # the throttle of the previous one may silence this one.
+        self.cued_epoch = 0
+        self._health_noticed_epochs.clear()
+        self._deps.notices.notice_at.pop(("live_health",), None)
         self.runtime = rt
         if not self._start_live_capture():
             await self.teardown_live_mode()
