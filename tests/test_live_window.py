@@ -26,6 +26,7 @@ from src.ai_services.events import (
     WindowHealthEvent,
     WindowStartedEvent,
 )
+from src.audio.contracts import OutputProfile, PlaybackStreamHandle
 from src.bot.session.live_window import (
     BusyNotice,
     CloseWindowAction,
@@ -1563,3 +1564,61 @@ async def test_unknown_health_events_only_log_at_debug(caplog):
         assert len(h.health) == 10
     finally:
         await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "trigger", ["withdraw", "bystander", "left", "hangup", "disconnect", "nothing"]
+)
+async def test_reply_after_a_server_close_stays_revocable(trigger):
+    h = await make_harness()
+    h.consent.grant(BOB)
+    session = await h.open_active(ALICE)
+    tail = PlaybackStreamHandle("reply", 7, (24000, 1), OutputProfile.LIVE)
+    h.output.active_handle = tail
+    h.emit(
+        WindowClosedEvent(
+            h.rt.window_epoch,
+            1,
+            closed_result("expired", session_id=session.session_id),
+        )
+    )
+    await h.settle()
+    assert h.rt.state is S.STANDBY and not h.output.flushed  # Allowed to finish.
+
+    match trigger:
+        case "withdraw":
+            h.consent.revoke_sync(ALICE)
+        case "bystander":
+            h.consent.revoke_sync(BOB)
+        case "left":
+            h.rt.on_member_left(BOB)
+            assert not h.output.flushed
+            h.rt.on_member_left(ALICE)
+        case "hangup":
+            h.rt.hangup("voice_lost")
+        case "disconnect":
+            h.rt.on_disconnect()
+    await h.settle()
+    assert h.output.flushed == ([] if trigger == "nothing" else [tail])
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ptt_release_stops_a_reply_that_outlived_its_call():
+    h = await make_harness()
+    h.consent.issue_ptt_permit(ALICE)
+    assert h.rt.on_ptt_added(ALICE) == "opened"
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    tail = PlaybackStreamHandle("reply", 7, (24000, 1), OutputProfile.LIVE)
+    h.output.active_handle = tail
+    h.emit(WindowClosedEvent(h.rt.window_epoch, 1, closed_result("expired")))
+    await h.settle()
+    h.consent.issue_ptt_permit(BOB)
+    h.consent.revoke_ptt_permit_sync(BOB)  # Someone else's press changes nothing.
+    assert not h.output.flushed
+    h.consent.revoke_ptt_permit_sync(ALICE)
+    assert h.output.flushed == [tail]
+    await h.rt.shutdown()

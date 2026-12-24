@@ -306,6 +306,14 @@ class LiveModeController:
             user_id, grant_token, user_name=name, after_seq=serial
         )
 
+    def suspend_wake(self) -> None:
+        if self.ingress is not None:
+            self.ingress.suspend_wake()
+
+    def resume_wake(self) -> None:
+        if self.ingress is not None:
+            self.ingress.resume_wake()
+
     def _stop_live_capture_sync(self) -> None:
         pump, self.pump = self.pump, None
         pool, self.wake_pool = self.wake_pool, None
@@ -372,6 +380,8 @@ class LiveModeController:
             self.budget.release(self._deps.guild.id, user_id)
             self._deps.tasks.spawn(self._deps.notices.detector_failed_notice())
 
+        if self._flags.control_link_down:
+            ingress.suspend_wake()  # A replacement reader inherits the suspension.
         wake_pool = WakeWordPool(
             ingress, on_detected=self.on_wake_detected, on_detector_failed=on_failed
         )

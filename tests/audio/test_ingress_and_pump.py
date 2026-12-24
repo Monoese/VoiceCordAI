@@ -129,7 +129,7 @@ def test_router_p99_and_reader_queue_isolation(monkeypatch, sink):
     assert owner.pending[-1] is scan.pending[-1][1]
     assert owner.pending.pop().seq == scan.pending[-1][1].seq == 999
     assert scan.dropped == 1000 - scan.pending.maxlen
-    sink.wake_enabled = False
+    sink.suspend_wake()
     write(sink, 1000, value=1)
     assert owner.pending[-1].seq == 1000 and not scan.pending
     sink.cleanup()
@@ -562,8 +562,8 @@ async def test_disabling_scan_invalidates_a_pending_loop_callback(monkeypatch, s
         for seq in range(1, 5):
             write(sink, seq)
         assert await asyncio.to_thread(scheduled.wait, 3)
-        sink.wake_enabled = False
-        sink.wake_enabled = True
+        sink.suspend_wake()
+        sink.resume_wake()
         deliver, *args = loop.call_soon_threadsafe.call_args.args
         deliver(*args)
         callback.assert_not_called()

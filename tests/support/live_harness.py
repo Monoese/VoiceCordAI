@@ -18,6 +18,7 @@ from src.ai_services.events import (
     WindowStartedEvent,
 )
 from src.audio.contracts import (
+    PlaybackStreamHandle,
     CaptureIdentity,
     OutputStateSnapshot,
     OwnerVadChanged,
@@ -74,6 +75,8 @@ class FakeOutput:
         self.cue = False
         self.audible: bool | None = None
         self.flushes = 0
+        self.active_handle: PlaybackStreamHandle | None = None
+        self.flushed: list[PlaybackStreamHandle | None] = []
         self.vad: list[OwnerVadChanged] = []
 
     def begin(self, stream_id, response_format, *, profile=None):  # pragma: no cover
@@ -90,6 +93,7 @@ class FakeOutput:
 
     def flush(self, handle=None) -> int | None:
         self.flushes += 1
+        self.flushed.append(handle)
         return None
 
     def get_played_ms(self, stream_id) -> int | None:  # pragma: no cover
@@ -116,7 +120,9 @@ class FakeOutput:
         self.vad.append(event)
 
     def snapshot(self) -> OutputStateSnapshot:
-        return OutputStateSnapshot(self.state, None, 0.0, None, 0, self.audible)  # type: ignore[arg-type]
+        return OutputStateSnapshot(
+            self.state, self.active_handle, 0.0, None, 0, self.audible
+        )  # type: ignore[arg-type]
 
     def start(self) -> None:  # pragma: no cover
         pass

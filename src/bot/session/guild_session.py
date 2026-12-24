@@ -15,6 +15,7 @@ from src.audio.playback import AudioPlaybackManager
 from src.bot.session import context
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.session.conversation_memory import ConversationMemory
+from src.bot.session.fence import SessionFence
 from src.bot.session.interaction_handler import InteractionHandler
 from src.bot.session.link_recovery import LinkRecovery
 from src.bot.session.live_controller import LiveModeController
@@ -102,6 +103,13 @@ class GuildSession:
         )
         self.turns = TurnController(self.deps, self.flags, self.budget)
         self.live = LiveModeController(self.deps, self.flags, self.budget, self.turns)
+        self.fence = SessionFence(
+            self.deps,
+            self.flags,
+            self.live,
+            revoke_all_sync=lambda: self._revoke_sync(all_turns=True),
+            request_end=self._request_end,
+        )
         self.switcher = ProviderSwitcher(
             self.deps, self.flags, self.turns, self.live, revoke_sync=self._revoke_sync
         )
@@ -162,10 +170,12 @@ class GuildSession:
         """Revoke immediately, even while initial resource acquisition is pending."""
         if not self.flags.closed:
             self.flags.closed = True
-            self.links.close()
-            self.live.revoke_tasks_sync(cause="session_ended")
-            self.consent_registry.revoke_all_sync()
-            self.turns.release_detector_reservations()
+            self.fence.run(
+                self.links.close,
+                lambda: self.live.revoke_tasks_sync(cause="session_ended"),
+                self.consent_registry.revoke_all_sync,
+                self.turns.release_detector_reservations,
+            )
 
     def start_cleanup(self) -> asyncio.Task:
         """Start or reuse the owned teardown after initialization exits."""
@@ -300,7 +310,7 @@ class GuildSession:
             )
             if self.live.runtime is not None:
                 self.live.runtime.on_channel_moved()
-            self._fence_session_sync()
+            self.fence.close_sync()
             async with self._action_lock:
                 self.flags.voice_epoch += 1
                 self.flags.voice_ok = False
@@ -326,31 +336,6 @@ class GuildSession:
             await self.deps.restore_detectors()
         return False
 
-    def _fence_session_sync(self) -> None:
-        """Synchronously mute and invalidate everything before the session ends."""
-        if self.flags.closed or self.flags.control_lost:
-            return
-        self.flags.control_lost = True
-        self.live.revoke_tasks_sync(cause="control_lost")
-        self.consent_registry.revoke_all_sync()
-        if self.live.runtime is not None:
-            self.live.runtime.on_disconnect()
-        self._revoke_sync(all_turns=True)
-        coordinator = self.ai_coordinator
-        self.task_registry.track_control(
-            coordinator.cancel_for_manager(coordinator.active_ai_service_manager)
-        )
-        try:
-            self.voice_connection.stop_playback()
-        except Exception as exc:
-            log_unexpected(
-                logger,
-                "Failed to stop playback in guild %s",
-                self.guild.id,
-                exc=exc,
-                level=logging.ERROR,
-            )
-
     def _request_end(self, reason: str) -> None:
         callback = self.on_session_lost
         if callback is not None and not self.flags.closed:
@@ -361,12 +346,12 @@ class GuildSession:
         if self.flags.closed or self.flags.control_lost:
             return
         logger.warning("Lost the status message in guild %s.", self.guild.id)
-        self._fence_session_sync()
+        self.fence.close_sync()
         self._request_end("status message unavailable")
 
     def fence_control_lost(self) -> None:
         """Control plane (channel, thread or guild) disappeared."""
-        self._fence_session_sync()
+        self.fence.close_sync()
 
     def _on_reader_stopped(self) -> None:
         """Called on the loop thread when the owned voice reader exits."""
@@ -415,8 +400,10 @@ class GuildSession:
             self._pending_grants.pop(user_id, None)
             self.consent_registry.revoke_sync(user_id)
 
-        self.live.revoke_tasks_sync(user_id)
-        self.turns.revoke_sync(user_id, all_turns=all_turns)
+        self.fence.run(
+            lambda: self.live.revoke_tasks_sync(user_id),
+            lambda: self.turns.revoke_sync(user_id, all_turns=all_turns),
+        )
         return users
 
     async def handle_consent_reaction(
@@ -480,7 +467,7 @@ class GuildSession:
         """Fail closed immediately, including PTT and any stalled terminal write."""
         if self.flags.closed or self.flags.control_lost:
             return False
-        self._fence_session_sync()
+        self.fence.close_sync()
         self.ui_manager.forget_message()
         async with self._action_lock:
             await self.turns.discard_recording_locked(BotStateEnum.STANDBY)

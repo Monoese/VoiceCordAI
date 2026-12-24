@@ -15,6 +15,7 @@ from src.bot.session.live_window import LiveWindowState
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.support import probe
+from tests.support.ingress import write
 from tests.support.live_harness import FakeOutput, FakeProvider
 from tests.support.sessions import (
     PCM,
@@ -682,4 +683,76 @@ async def test_server_mute_and_deafen_are_explained_once():
     texts = [c.args[0] for c in session.notices.send_notice.await_args_list]
     assert len(texts) == 2 and "muted" in texts[0] and "deafened" in texts[1]
     session.ui_manager.standby_message = None
+    await session.cleanup()
+
+
+# ------------------------------------------------- wake audio while suspended
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replaced_reader", [False, True])
+async def test_wake_audio_from_a_suspension_never_opens_a_call(
+    short_grace, replaced_reader
+):
+    session, provider = await live_session()
+    Card(session, ear={1})
+    grant = session.consent_registry.grant(1)
+    live = session.live
+    if not replaced_reader:
+        scan = live.ingress.add_scan(grant)
+        write(live.ingress, 1)
+        assert scan.pending
+    session.links.gateway_lost()
+    await wait_until(lambda: session.flags.control_link_down)
+    await session.wait_quiescent()
+    if replaced_reader:
+        session.flags.reader_ok = False
+        async with session.deps.lock:
+            assert live.restore_capture_locked()
+        scan = live.ingress.add_scan(grant)
+    assert not scan.pending
+    held = scan.serial + 1
+    for seq in range(2, 18):
+        write(live.ingress, seq)
+    late = time.monotonic()  # Arrived now, decoded only after the resume.
+
+    assert await session.reconcile_after_gateway_reset()
+    assert session.consent_registry.snapshot.grants[1] is grant
+    write(live.ingress, 18, at=late)
+    assert not scan.pending
+    live.on_wake_detected(1, grant.token, grant.disclosure_epoch, late, held)
+    await asyncio.sleep(0.02)
+    assert not any(s.pushes for s in provider.sessions)
+
+    write(live.ingress, 19)
+    assert len(scan.pending) == 1  # Listening again.
+    await session.cleanup()
+
+
+# ---------------------------------------------------- withdrawal that breaks
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", [False, True])
+async def test_a_broken_revocation_listener_ends_the_session(ending):
+    session, provider = await live_session()
+    ended = []
+    session.on_session_lost = ended.append
+    session.consent_registry.grant(1)
+    call = await open_call(session, provider)
+
+    def broken(*_):
+        raise RuntimeError
+
+    # The runtime's own listener fails before it closes the call's gate.
+    session.deps.memory.clear_user = broken
+    session.consent_registry.subscribe_clear(broken)
+
+    if ending:
+        session.fence_cleanup()
+    else:
+        await session.handle_consent_reaction(1, False)
+        assert ended == ["consent withdrawal did not complete"]
+        # Teardown is only queued; nothing may be granted in the meantime.
+        await session.handle_consent_reaction(1, True)
+        await session.handle_pushtotalk_reaction(1, True)
+    assert call.gated and session.flags.control_lost
+    assert not session.consent_registry.snapshot.grants
+    assert not session.consent_registry.snapshot.permits
     await session.cleanup()
