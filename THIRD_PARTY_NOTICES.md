@@ -17,14 +17,41 @@ MIT License and remain subject to their upstream terms.
 
 ---
 
-## 2. Runtime Feature-Extraction Models (`openwakeword==0.4.0`)
+## 2. Bundled Feature-Extraction Models (`assets/openwakeword/`)
 
-At runtime, VoiceCordAI loads ONNX models from the installed `openwakeword==0.4.0` package (**Apache License 2.0**, Copyright David Scripka). `src/audio/wakeword_model.py` follows that package's streaming inference:
+Three ONNX files that every wake word shares, redistributed unmodified from
+`openwakeword==0.4.0` ([openWakeWord](https://github.com/dscripka/openWakeWord),
+Copyright David Scripka, **Apache License 2.0**; full text in
+`assets/openwakeword/LICENSE`). `src/audio/wakeword_model.py` follows that package's
+streaming inference.
 
-- **`resources/models/melspectrogram.onnx`**
-  - Fixed-parameter ONNX export of PyTorch's `torchaudio.transforms.MelSpectrogram` distributed in [openWakeWord](https://github.com/dscripka/openWakeWord) under **Apache-2.0**.
-- **`resources/models/embedding_model.onnx`**
-  - Re-implementation of Google's TFHub `speech_embedding/1` feature extractor distributed in [openWakeWord](https://github.com/dscripka/openWakeWord) under **Apache-2.0**.
-- **`resources/models/silero_vad.onnx`**
-  - Voice activity detection from [Silero VAD](https://github.com/snakers4/silero-vad) under **MIT**.
-- **Note on additional files inside the `openwakeword` wheel:** The upstream `openwakeword==0.4.0` distribution also ships other pre-trained wake-word `.onnx` weights (licensed under **CC BY-NC-SA 4.0**). VoiceCordAI does **not** load them.
+- **`melspectrogram.onnx`** (Apache-2.0): ONNX export of `torchaudio.transforms.MelSpectrogram`.
+  - **SHA-256:** `ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f`
+- **`embedding_model.onnx`** (Apache-2.0): re-implementation of Google's TFHub `speech_embedding/1`.
+  - **SHA-256:** `ba754db3cd768a524c655ea90655ee5e6055a43b8dfd29366a11e93716ae9e51`
+- **`silero_vad.onnx`** (MIT): voice activity detection from [Silero VAD](https://github.com/snakers4/silero-vad).
+  - **SHA-256:** `a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28`
+
+Silero VAD license:
+
+> MIT License
+> 
+> Copyright (c) 2020-present Silero Team
+> 
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+> 
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+> 
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.

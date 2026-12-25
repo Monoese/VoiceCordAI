@@ -1,6 +1,7 @@
 """Streaming wake-word scores from openWakeWord's ONNX networks.
 
-Only the package's model files are used. Its own `Model` loads every network once
+`assets/openwakeword` holds the three networks every wake word shares. The package
+itself is only a development dependency: its own `Model` loads every network once
 per speaker (about 75 MB each) and imports SciPy and scikit-learn for training.
 The networks keep no state, so all speakers share them; each `WakeWordModel` holds
 only its own few buffers. The scores equal those of `Model.predict`.
@@ -10,7 +11,6 @@ from __future__ import annotations
 
 from collections import deque
 from functools import lru_cache
-from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -20,6 +20,7 @@ import onnxruntime as ort
 from src.config.config import Config
 from src.exceptions import ConfigurationError
 
+_SHARED = Config.BASE_DIR / "assets/openwakeword"
 WINDOW = 1280  # One score per 80 ms at 16 kHz.
 _OVERLAP = 480  # Samples of the previous window that the mel frames reach into.
 _MEL_FRAMES = 76  # Mel frames behind one feature vector.
@@ -59,18 +60,14 @@ def _run(session: ort.InferenceSession, **inputs: np.ndarray) -> Any:
 
 @lru_cache(maxsize=1)
 def _load(word_path: Path) -> _Networks:
-    spec = find_spec("openwakeword")  # Locates the package without importing it.
-    if spec is None or spec.origin is None:
-        raise ConfigurationError("The openwakeword package is not installed.")
-    resources = Path(spec.origin).parent / "resources" / "models"
     word = _session(word_path)
     source, scores = word.get_inputs()[0], word.get_outputs()[0]
     if scores.shape[1] != 1:
         raise ConfigurationError("The wake-word model must detect exactly one word.")
     networks = _Networks(
-        _session(resources / "melspectrogram.onnx"),
-        _session(resources / "embedding_model.onnx"),
-        _session(resources / "silero_vad.onnx"),
+        _session(_SHARED / "melspectrogram.onnx"),
+        _session(_SHARED / "embedding_model.onnx"),
+        _session(_SHARED / "silero_vad.onnx"),
         word,
         source.name,
         np.empty(0),

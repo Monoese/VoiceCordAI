@@ -1363,7 +1363,6 @@ dependencies = [
     { name = "numpy" },
     { name = "onnxruntime" },
     { name = "openai" },
-    { name = "openwakeword" },
     { name = "pynacl" },
     { name = "python-dotenv" },
     { name = "webrtcvad-wheels" },
@@ -1372,6 +1371,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "openwakeword" },
     { name = "pip-audit" },
     { name = "pyright", extra = ["nodejs"] },
     { name = "pytest" },
@@ -1390,7 +1390,6 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.5.5" },
     { name = "onnxruntime", specifier = ">=1.32.0" },
     { name = "openai", specifier = ">=3.65.0" },
-    { name = "openwakeword", specifier = "==0.4.0" },
     { name = "pynacl", specifier = "==1.5.0" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
     { name = "webrtcvad-wheels", specifier = ">=2.0.14.post1" },
@@ -1399,6 +1398,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "openwakeword", specifier = "==0.4.0" },
     { name = "pip-audit", specifier = ">=2.10.1" },
     { name = "pyright", extras = ["nodejs"], specifier = "==1.1.414" },
     { name = "pytest", specifier = ">=9.2.0" },
