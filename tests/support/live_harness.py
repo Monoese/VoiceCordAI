@@ -152,6 +152,8 @@ class FakePump:
     ) -> None:
         if after_seq is not None and self.reject_after_seq:
             raise ValueError("Invalid wake boundary")
+        if self.identity is not None:
+            self.gate_close_sync()
         self.identity = identity
         self.activations.append((identity, after_seq))
 
@@ -251,6 +253,7 @@ class FakeSession:
         self.close_calls.append((reason, quarantine))
         self.gated = True
         await asyncio.sleep(0)
+        await self.provider.may_close.wait()
         if quarantine:
             self.provider.tainted.add(self.session_id)
         return WindowCloseResult(
@@ -306,6 +309,8 @@ class FakeProvider(LiveProviderBase):
         self.sessions: list[FakeSession] = []
         self.return_despite_cancel = False
         self.fp = "fp-v1"
+        self.may_close = asyncio.Event()  # Cleared by tests of a slow close.
+        self.may_close.set()
         self.violations: list[str] = []
         self.tainted: set[str | None] = set()
         self._ids = 0
