@@ -19,10 +19,12 @@ MIT License and remain subject to their upstream terms.
 
 ## 2. Runtime Feature-Extraction Models (`openwakeword==0.4.0`)
 
-At runtime, VoiceCordAI invokes the installed `openwakeword==0.4.0` package (whose Python source code is licensed under the **Apache License 2.0**, Copyright David Scripka), which loads its bundled ONNX audio feature-extraction backbone models:
+At runtime, VoiceCordAI loads ONNX models from the installed `openwakeword==0.4.0` package (**Apache License 2.0**, Copyright David Scripka). `src/audio/wakeword_model.py` follows that package's streaming inference:
 
 - **`resources/models/melspectrogram.onnx`**
   - Fixed-parameter ONNX export of PyTorch's `torchaudio.transforms.MelSpectrogram` distributed in [openWakeWord](https://github.com/dscripka/openWakeWord) under **Apache-2.0**.
 - **`resources/models/embedding_model.onnx`**
   - Re-implementation of Google's TFHub `speech_embedding/1` feature extractor distributed in [openWakeWord](https://github.com/dscripka/openWakeWord) under **Apache-2.0**.
-- **Note on additional files inside the `openwakeword` wheel:** The upstream `openwakeword==0.4.0` distribution also ships other pre-trained wake-word `.onnx` weights (licensed under **CC BY-NC-SA 4.0**) and `silero_vad.onnx` (MIT, [Silero VAD](https://github.com/snakers4/silero-vad)). VoiceCordAI does **not** load those additional wake-word weights or Silero VAD in its default configuration.
+- **`resources/models/silero_vad.onnx`**
+  - Voice activity detection from [Silero VAD](https://github.com/snakers4/silero-vad) under **MIT**.
+- **Note on additional files inside the `openwakeword` wheel:** The upstream `openwakeword==0.4.0` distribution also ships other pre-trained wake-word `.onnx` weights (licensed under **CC BY-NC-SA 4.0**). VoiceCordAI does **not** load them.

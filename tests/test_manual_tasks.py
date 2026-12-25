@@ -13,7 +13,7 @@ from src.ai_services.events import (
     DelegationStartedEvent,
     ReplyFinishedEvent,
 )
-from src.ai_services.providers.openai_realtime import OpenAIRealtimeProvider
+from src.ai_services.providers.openai_realtime.provider import OpenAIRealtimeProvider
 from src.bot.session.live_policy import LiveWindowPolicy
 from src.bot.session.live_policy import LiveWindowState as S
 from src.config.config import Config

@@ -8,6 +8,9 @@ names.
 
 Layering: this module imports the provider packages, which import
 `src.config`. `src.config` must never import this module.
+
+A vendor SDK takes up to 50 MB and a quarter of a second to import, so a
+provider's code is loaded only at startup, and only when its key is set.
 """
 
 from __future__ import annotations
@@ -20,11 +23,8 @@ from typing import Any
 
 from src.ai_services.interface import LiveProvider
 from src.ai_services.providers.gemini_live.config import GeminiLiveSettings
-from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
 from src.ai_services.providers.openai_live.config import OpenAILiveSettings
-from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
 from src.ai_services.providers.openai_realtime.config import OpenAIRealtimeSettings
-from src.ai_services.providers.openai_realtime.provider import OpenAIRealtimeProvider
 from src.audio.contracts import OutputPort
 from src.config.config import Config
 from src.exceptions import ConfigurationError
@@ -68,6 +68,7 @@ class ProviderSpec:
     factory: Callable[
         ..., LiveProvider
     ]  # factory(audio_playback_manager=..., service_config=...)
+    load: Callable[[], object]  # Imports the vendor SDK. Blocks.
     build_config: Callable[
         [SessionPreferences | None], Any
     ]  # typed frozen settings, built fresh on every call
@@ -94,13 +95,34 @@ class ProviderSpec:
         return bool((self.api_key() or "").strip())
 
 
+def _openai_realtime() -> type[LiveProvider]:
+    from src.ai_services.providers.openai_realtime.provider import (
+        OpenAIRealtimeProvider,
+    )
+
+    return OpenAIRealtimeProvider
+
+
+def _openai_live() -> type[LiveProvider]:
+    from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
+
+    return OpenAILiveProvider
+
+
+def _gemini_live() -> type[LiveProvider]:
+    from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
+
+    return GeminiLiveProvider
+
+
 OPENAI = ProviderSpec(
     name="openai",
     vendor_label="OpenAI",
     key_env="OPENAI_API_KEY",
     model_env="OPENAI_REALTIME_MODEL_NAME",
     api_key=lambda: Config.OPENAI_API_KEY,
-    factory=OpenAIRealtimeProvider,
+    factory=lambda **kwargs: _openai_realtime()(**kwargs),
+    load=_openai_realtime,
     build_config=OpenAIRealtimeSettings.from_config,
     validate=lambda preferences=None: OpenAIRealtimeSettings.from_config(
         preferences
@@ -117,7 +139,8 @@ OPENAI_LIVE = ProviderSpec(
     key_env="OPENAI_API_KEY",
     model_env="LIVE_MODEL",
     api_key=lambda: Config.OPENAI_API_KEY,
-    factory=OpenAILiveProvider,
+    factory=lambda **kwargs: _openai_live()(**kwargs),
+    load=_openai_live,
     build_config=OpenAILiveSettings.from_config,
     validate=lambda preferences=None: OpenAILiveSettings.from_config(
         preferences
@@ -136,7 +159,8 @@ GEMINI = ProviderSpec(
     key_env="GEMINI_API_KEY",
     model_env="GEMINI_REALTIME_MODEL_NAME",
     api_key=lambda: Config.GEMINI_API_KEY,
-    factory=GeminiLiveProvider,
+    factory=lambda **kwargs: _gemini_live()(**kwargs),
+    load=_gemini_live,
     build_config=GeminiLiveSettings.from_gemini_config,
     validate=lambda preferences=None: GeminiLiveSettings.from_gemini_config(
         preferences
@@ -153,7 +177,8 @@ GEMINI_LIVE = ProviderSpec(
     key_env="GEMINI_API_KEY",
     model_env="GEMINI_LIVE_MODEL",
     api_key=lambda: Config.GEMINI_API_KEY,
-    factory=GeminiLiveProvider,
+    factory=lambda **kwargs: _gemini_live()(**kwargs),
+    load=_gemini_live,
     build_config=GeminiLiveSettings.from_config,
     validate=lambda preferences=None: GeminiLiveSettings.from_config(
         preferences
@@ -181,6 +206,13 @@ def get_spec(
 def usable_provider_names(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> list[str]:
     """Providers whose API key is set, in registry order."""
     return [name for name, spec in specs.items() if spec.is_usable()]
+
+
+def load_usable_providers(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> None:
+    """Import now what `/set` may need later, not in the middle of a call."""
+    for spec in specs.values():
+        if spec.is_usable():
+            spec.load()
 
 
 def validate_selected_provider(

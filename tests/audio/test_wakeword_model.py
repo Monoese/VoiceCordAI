@@ -1,87 +1,103 @@
-"""The real openWakeWord model: offline loading, streaming steps and full resets."""
+"""Wake-word scoring with the real ONNX networks, checked against openWakeWord."""
 
 import numpy as np
 import pytest
 from openwakeword.model import Model
 
 from src.audio import wakeword_model
+from src.audio.wakeword_model import WINDOW, WakeWordModel
 from src.config.config import Config
+from src.exceptions import ConfigurationError
+
+NAME = Config.WAKE_WORD_MODEL_PATH.stem
 
 
-def _load_real_model():
-    kwargs = wakeword_model.build_wake_word_model_kwargs(
-        str(Config.WAKE_WORD_MODEL_PATH)
+def windows(count, seed=7, level=8000):
+    rng = np.random.default_rng(seed)
+    return [rng.integers(-level, level, WINDOW, dtype=np.int16) for _ in range(count)]
+
+
+@pytest.fixture
+def raw_scores(monkeypatch):
+    """Noise never passes the voice check, which would hide every score."""
+    monkeypatch.setattr(Config, "WAKE_WORD_VAD_THRESHOLD", 0.0)
+
+
+def fresh():
+    return WakeWordModel(Config.WAKE_WORD_MODEL_PATH)
+
+
+@pytest.mark.parametrize("level", [30, 8000])
+def test_scores_equal_the_reference_implementation(raw_scores, level):
+    reference = Model(
+        wakeword_model_paths=[str(Config.WAKE_WORD_MODEL_PATH)], vad_threshold=0.5
     )
-    assert kwargs["vad_threshold"] == Config.WAKE_WORD_VAD_THRESHOLD
-    model = Model(**kwargs)
-    wakeword_model.snapshot_wake_word_model(model)
-    return model
+    reference.vad_threshold = 1e-9  # Still computed, but never decides.
+    model = fresh()
+    seen = []
+    for samples in windows(24, level=level):
+        seen.append(model.score(samples))
+        assert seen[-1] == pytest.approx(reference.predict(samples)[NAME], abs=1e-6)
+        voice = reference.vad.prediction_buffer[-1]
+        assert model._voice[-1] == pytest.approx(voice, abs=1e-6)
+    assert seen[:5] == [0.0] * 5  # Not trusted yet.
+    assert all(seen[5:])
 
 
-class _CountingSession:
-    def __init__(self, session):
-        self._session = session
-        self.calls = 0
-
-    def run(self, *args, **kwargs):
-        self.calls += 1
-        return self._session.run(*args, **kwargs)
-
-
-def test_one_scan_window_advances_the_model_one_feature_step():
-    model = _load_real_model()
-    embeddings = _CountingSession(model.preprocessor.embedding_model)
-    model.preprocessor.embedding_model = embeddings
-    rng = np.random.default_rng(7)
-    samples = Config.WAKE_WORD_CHUNK_SIZE // 2
-    assert samples == 1280  # 80 ms at 16 kHz.
-    for step in range(1, 4):
-        scores = model.predict(rng.integers(-3000, 3000, samples, dtype=np.int16))
-        assert Config.WAKE_WORD_MODEL_PATH.stem in scores
-        assert model.preprocessor.accumulated_samples == 0
-        assert embeddings.calls == step  # Exactly one new feature per call.
+def test_silence_before_the_first_word_counts_as_no_voice(monkeypatch):
+    samples = windows(12)
+    monkeypatch.setattr(Config, "WAKE_WORD_VAD_THRESHOLD", 0.0)
+    model = fresh()
+    assert any(model.score(s) for s in samples)
+    monkeypatch.setattr(Config, "WAKE_WORD_VAD_THRESHOLD", 1.0)
+    model.reset()
+    assert not any(model.score(s) for s in samples)
 
 
-def test_full_reset_matches_freshly_loaded_model():
-    fresh = _load_real_model()
-    used = _load_real_model()
-    rng = np.random.default_rng(11)
-    for _ in range(6):
-        used.predict(rng.integers(-8000, 8000, size=1280, dtype=np.int16))
-    used.predict(rng.integers(-8000, 8000, size=640, dtype=np.int16))
-    pre = used.preprocessor
-    assert pre.accumulated_samples == 640
-    assert len(used.vad.prediction_buffer) == 7
-    assert np.any(used.vad._h != 0)
-
-    wakeword_model.reset_wake_word_model(used)
-
-    assert pre.accumulated_samples == 0
-    assert len(pre.raw_data_buffer) == 0
-    assert not used.prediction_buffer
-    assert len(used.vad.prediction_buffer) == 0
-    assert not np.any(used.vad._h) and not np.any(used.vad._c)
-    np.testing.assert_array_equal(
-        pre.melspectrogram_buffer, fresh.preprocessor.melspectrogram_buffer
-    )
-    np.testing.assert_array_equal(pre.feature_buffer, fresh.preprocessor.feature_buffer)
-
-    # The reset model now behaves exactly like a fresh one on the same audio.
-    for _ in range(8):
-        chunk = rng.integers(-8000, 8000, size=1280, dtype=np.int16)
-        a, b = used.predict(chunk), fresh.predict(chunk)
-        assert a.keys() == b.keys()
-        for name in a:
-            assert a[name] == pytest.approx(b[name], abs=1e-6)
+def test_the_voice_check_looks_at_the_time_before_the_score_peaks(
+    raw_scores, monkeypatch
+):
+    model = fresh()
+    for samples in windows(10):
+        model.score(samples)
+    monkeypatch.setattr(Config, "WAKE_WORD_VAD_THRESHOLD", 0.5)
+    for at, heard in ((0, False), (1, True), (3, True), (4, False)):
+        voice = [0.0] * 7  # The last seven windows. Scoring one more drops the first.
+        voice[at] = 0.9
+        model._voice.extend(voice)
+        assert bool(model.score(np.zeros(WINDOW, np.int16))) is heard
 
 
-def test_full_reset_without_snapshot_rebuilds_initial_state():
-    fresh = _load_real_model()
-    used = _load_real_model()
-    delattr(used, wakeword_model.INITIAL_STATE_ATTR)
-    used.predict(np.full(1280, 4000, dtype=np.int16))
-    wakeword_model.reset_wake_word_model(used)
-    np.testing.assert_allclose(
-        used.preprocessor.feature_buffer, fresh.preprocessor.feature_buffer, atol=1e-5
-    )
-    assert used.preprocessor.accumulated_samples == 0
+def test_a_reset_forgets_everything(raw_scores):
+    used, new = fresh(), fresh()
+    for samples in windows(9, seed=11):
+        used.score(samples)
+    used.reset()
+    for samples in windows(9, seed=12):
+        assert used.score(samples) == new.score(samples)
+
+
+def test_speakers_share_the_networks_but_no_audio(raw_scores):
+    alone = fresh()
+    expected = [alone.score(samples) for samples in windows(9, seed=1)]
+    first, second = fresh(), fresh()
+    assert first._nets is second._nets  # Loading them again costs about 75 MB.
+    mixed = []
+    for mine, other in zip(windows(9, seed=1), windows(9, seed=2), strict=True):
+        mixed.append(first.score(mine))
+        second.score(other)
+    assert mixed == expected
+
+
+def test_only_whole_windows_of_16_bit_samples_are_scored():
+    model = fresh()
+    for samples in (np.zeros(WINDOW - 1, np.int16), np.zeros(WINDOW, np.float32)):
+        with pytest.raises(ValueError):
+            model.score(samples)
+
+
+def test_a_model_for_several_words_is_refused():
+    folder = wakeword_model.find_spec("openwakeword").submodule_search_locations[0]
+    path = Config.BASE_DIR / folder / "resources/models/timer_v0.1.onnx"
+    with pytest.raises(ConfigurationError, match="exactly one word"):
+        WakeWordModel(path)

@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 
-from src.ai_services.providers.openai_live import OpenAILiveProvider, OpenAILiveSettings
+from src.ai_services.providers.openai_live.config import OpenAILiveSettings
+from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
 from src.audio.output import OutputController
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_policy import LiveWindowState

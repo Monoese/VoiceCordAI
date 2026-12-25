@@ -6,10 +6,8 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 from src.ai_services.events import AttemptCancelSignal, TranscriptDeltaEvent
-from src.ai_services.providers.openai_realtime import (
-    OpenAIRealtimeProvider,
-    OpenAIRealtimeSettings,
-)
+from src.ai_services.providers.openai_realtime.config import OpenAIRealtimeSettings
+from src.ai_services.providers.openai_realtime.provider import OpenAIRealtimeProvider
 from src.audio.contracts import OutputPort, PlaybackStreamHandle
 from src.config.config import Config
 from tests.ai_services.fake_openai_realtime_server import RealtimeServer

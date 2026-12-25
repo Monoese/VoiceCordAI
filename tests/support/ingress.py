@@ -5,16 +5,12 @@ from __future__ import annotations
 import struct
 import threading
 import time
-from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock
-
-import numpy as np
 
 from discord.ext.voice_recv.rtp import RTPPacket
 
 from src.audio.contracts import CaptureIdentity
-from src.config.config import Config
 
 
 def rtp(seq: int, ts: int | None = None, ssrc: int = 7) -> RTPPacket:
@@ -59,7 +55,7 @@ def identity(sink, grant, seq: int = 0) -> CaptureIdentity:
 
 
 class BlockingModel:
-    """Mirror the state left behind by openwakeword 0.4's partial reset."""
+    """A wake model that hears the word in every window and can hang in one."""
 
     def __init__(self, block_call):
         self.block_call = block_call
@@ -68,30 +64,11 @@ class BlockingModel:
         self.samples = []
         self.threads = []
         self.reset = Mock()
-        self.preprocessor = SimpleNamespace(
-            raw_data_buffer=deque(),
-            accumulated_samples=0,
-            feature_buffer=np.zeros(3),
-            melspectrogram_buffer=np.ones(3),
-        )
-        self.vad = SimpleNamespace(prediction_buffer=deque(), reset_states=Mock())
 
-    def predict(self, samples):
+    def score(self, samples):
         self.samples.append(samples.copy())
         self.threads.append(threading.get_ident())
-        self.preprocessor.raw_data_buffer.append(1)
-        self.preprocessor.accumulated_samples = 1280
-        self.preprocessor.feature_buffer.fill(7)
-        self.preprocessor.melspectrogram_buffer.fill(8)
-        self.vad.prediction_buffer.append(1)
         if len(self.samples) == self.block_call:
             self.entered.set()
             self.resume.wait(5)
-        return {Config.WAKE_WORD_MODEL_PATH.stem: 1.0}
-
-    def assert_reset(self):
-        assert self.reset.called and self.vad.reset_states.called
-        assert not self.preprocessor.raw_data_buffer and not self.vad.prediction_buffer
-        assert self.preprocessor.accumulated_samples == 0
-        assert not np.any(self.preprocessor.feature_buffer)
-        assert np.all(self.preprocessor.melspectrogram_buffer == 1)
+        return 1.0

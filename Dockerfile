@@ -43,16 +43,14 @@ RUN test -w /app/logs \
 # and bundled ONNX wake-word model (1,280-sample / 2,560-byte 80 ms frame) as UID 10001.
 RUN DISCORD_TOKEN=build_smoke_check python -c "\
 import numpy as np; \
-from openwakeword.model import Model; \
 from src.audio.dave_adapter import verify_dave_receive_environment; \
-from src.audio.wakeword_model import build_wake_word_model_kwargs; \
+from src.audio.wakeword_model import WINDOW, WakeWordModel; \
 from src.bot.session.voice_connection_manager import verify_opus_available; \
 from src.config.config import Config; \
 verify_dave_receive_environment(); \
 verify_opus_available(); \
-m = Model(**build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH))); \
-p = m.predict(np.zeros(Config.WAKE_WORD_CHUNK_SIZE // 2, dtype=np.int16)); \
-assert Config.WAKE_WORD_MODEL_PATH.stem in p"
+m = WakeWordModel(Config.WAKE_WORD_MODEL_PATH); \
+assert m.score(np.zeros(WINDOW, dtype=np.int16)) == 0"
 
 # Environment variables must be provided at runtime via:
 #   docker run --env-file .env <image>

@@ -18,6 +18,7 @@ from src.ai_services.registry import (
     PROVIDERS,
     catalog_groups,
     get_spec,
+    load_usable_providers,
     usable_provider_names,
     validate_selected_provider,
 )
@@ -84,7 +85,8 @@ def test_spec_metadata(
     assert provider.vendor_label == vendor
     assert provider.key_env == key_env
     assert provider.model_env == model_env
-    assert provider.factory is factory
+    assert provider.load() is factory
+    assert isinstance(provider.create(Mock()), factory)
     assert (
         provider.catalog is not None and provider.catalog.vendor_label == catalog_vendor
     )
@@ -95,6 +97,18 @@ def test_spec_metadata(
         )
     else:
         assert provider.stored_retention_notice is None
+
+
+def test_only_providers_with_a_key_are_loaded_at_startup():
+    loaded = []
+
+    def item(name, key):
+        return spec(name, api_key=lambda: key, load=lambda: loaded.append(name))
+
+    load_usable_providers(
+        specs(item("openai", "k"), item("gemini", " "), item("gemini-live", None))
+    )
+    assert loaded == ["openai"]
 
 
 def test_registry_order_and_immutability():

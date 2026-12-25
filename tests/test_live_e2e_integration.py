@@ -23,8 +23,10 @@ from tests.support.fake_runner import FakeRunner
 from src.bot.session import live_controller
 import sys
 
-from src.ai_services.providers.gemini_live import GeminiLiveProvider, GeminiLiveSettings
-from src.ai_services.providers.openai_live import OpenAILiveProvider, OpenAILiveSettings
+from src.ai_services.providers.gemini_live.config import GeminiLiveSettings
+from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
+from src.ai_services.providers.openai_live.config import OpenAILiveSettings
+from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
 from src.audio.output import OutputController
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.guild_session import GuildSession
@@ -1178,7 +1180,7 @@ def test_main_registers_gemini_live_and_validates_lazily(monkeypatch):
 
     assert "gemini-live" in main_module.provider_specs
     gemini_live = main_module.provider_specs["gemini-live"]
-    assert gemini_live.factory is GeminiLiveProvider
+    assert gemini_live.load() is GeminiLiveProvider
     assert gemini_live.build_config().model == Config.GEMINI_LIVE_MODEL
 
     monkeypatch.setattr(Config, "GEMINI_API_KEY", None)

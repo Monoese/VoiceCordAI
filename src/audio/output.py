@@ -49,9 +49,8 @@ from src.audio.contracts import (
 from src.audio.processing import (
     DISCORD_FORMAT,
     AudioFormat,
-    QualityAudioProcessor,
     RealtimeAudioProcessor,
-    _resample_ratio,
+    resample_ratio,
 )
 from src.config.config import Config
 from src.exceptions import AudioProcessingError
@@ -149,7 +148,7 @@ class _SourceStream:
         self.token = token
         self.format = audio_format
         self.frame_bytes = audio_format.channels * audio_format.sample_width
-        self.ratio = _resample_ratio(audio_format.sample_rate, OUTPUT_RATE)
+        self.ratio = resample_ratio(audio_format.sample_rate, OUTPUT_RATE)
         self.profile = profile
         self.max_bytes = max(self.frame_bytes, max_bytes - max_bytes % self.frame_bytes)
         self.chunks: deque[bytes] = deque()
@@ -695,8 +694,8 @@ def _read_wav_pcm(path: Path) -> tuple[bytes, AudioFormat]:
 
 
 def _to_output_format(pcm: bytes, audio_format: AudioFormat) -> bytes:
-    """One-shot conversion of a cue to 48 kHz stereo (never the read-thread DSP)."""
-    return QualityAudioProcessor().convert_sync(pcm, audio_format, OUTPUT_FORMAT)
+    """Convert a whole cue to 48 kHz stereo, away from the read thread."""
+    return RealtimeAudioProcessor().convert_sync(pcm, audio_format, OUTPUT_FORMAT)
 
 
 class OutputController:
