@@ -349,7 +349,7 @@ async def test_cross_vendor_switch_rebuilds_card_and_releases_detector():
 async def test_late_loader_failure_cannot_evict_its_replacement(monkeypatch, change):
     entered, release = threading.Event(), threading.Event()
 
-    def load(**_kwargs):
+    def load(_path):
         if entered.is_set():
             return MagicMock()
         entered.set()
@@ -357,9 +357,7 @@ async def test_late_loader_failure_cannot_evict_its_replacement(monkeypatch, cha
         raise RuntimeError("load failed")
 
     model = MagicMock(side_effect=load)
-    monkeypatch.setattr(wakeword, "Model", model)
-    monkeypatch.setattr(wakeword, "snapshot_wake_word_model", lambda _: None)
-    monkeypatch.setattr(wakeword, "reset_wake_word_model", lambda _: None)
+    monkeypatch.setattr(wakeword, "WakeWordModel", model)
     session, _provider = await live_session()
     old = session.live.wake_pool
     try:
@@ -461,8 +459,7 @@ async def test_cancel_after_live_promotion_finishes_capture_and_disclosure(
 async def test_live_worker_load_failure_releases_budget_and_allows_retry(monkeypatch):
     session = await make_session()
     model = MagicMock(side_effect=[RuntimeError("load failed"), MagicMock()])
-    monkeypatch.setattr(wakeword, "Model", model)
-    monkeypatch.setattr(wakeword, "snapshot_wake_word_model", lambda _: None)
+    monkeypatch.setattr(wakeword, "WakeWordModel", model)
     assert await session.live.start_live_mode(FakeLive())
     pool = session.live.wake_pool
     try:

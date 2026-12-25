@@ -1,4 +1,4 @@
-"""Offline architecture ratchets: AST and filesystem checks only, no network.
+"""Offline architecture ratchets, from the source and one import of the app.
 
 Ratchet constants only ever go down. When a change shrinks a metric, lower the
 constant in the same commit; never raise one to make a change pass.
@@ -7,7 +7,10 @@ constant in the same commit; never raise one to make a change pass.
 from __future__ import annotations
 
 import ast
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,7 +19,7 @@ GS = ROOT / "src/bot/session/guild_session.py"
 
 GS_MAX_LOC = 474
 GS_MAX_METHODS = 34
-TESTS_PRIVATE_MAX = 147
+TESTS_PRIVATE_MAX = 139
 SESSION_GETATTR_MAX = 26
 
 TEST_MODULE_IMPORT = re.compile(r"^tests(\.\w+)*\.test_\w+$")
@@ -745,3 +748,21 @@ class S:
         "b_locked",
         "c_locked",
     ]
+
+
+def test_startup_loads_no_unused_heavy_libraries():
+    """SciPy and scikit-learn cost 85 MB, and each vendor SDK up to 50 MB."""
+    script = (
+        "import sys, main; print([m for m in ('scipy', 'sklearn', 'openwakeword', "
+        "'openai', 'google.genai') if m in sys.modules])"
+    )
+    env = os.environ | {"DISCORD_TOKEN": "test", "PYTHON_DOTENV_DISABLED": "1"}
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "[]"

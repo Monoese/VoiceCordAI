@@ -190,10 +190,8 @@ async def test_failed_status_edit_is_retried_without_another_event(monkeypatch):
 @pytest.fixture
 def wake_models(monkeypatch):
     """Cheap wake-word models. A test may make a load fail."""
-    model = MagicMock(side_effect=lambda **_: MagicMock())
-    monkeypatch.setattr(wakeword, "Model", model)
-    monkeypatch.setattr(wakeword, "snapshot_wake_word_model", lambda _: None)
-    monkeypatch.setattr(wakeword, "reset_wake_word_model", lambda _: None)
+    model = MagicMock(side_effect=lambda _: MagicMock())
+    monkeypatch.setattr(wakeword, "WakeWordModel", model)
     return model
 
 

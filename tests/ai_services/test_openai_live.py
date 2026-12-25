@@ -30,7 +30,7 @@ from src.ai_services.events import (
     WindowStartedEvent,
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession
-from src.ai_services.providers.openai_live import (
+from src.ai_services.providers.openai_live.provider import (
     LiveWindowOpenCancelledError,
     OpenAILiveProvider,
 )

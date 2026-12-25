@@ -32,11 +32,13 @@ from src.ai_services.interface import (
     TaskWindowSession,
 )
 from src.ai_services.local_tools import NO_RESULT
-from src.ai_services.providers.gemini_live import (
+from src.ai_services.providers.gemini_live.config import (
     GEMINI_LIVE_1_CAPABILITIES,
+    GeminiLiveSettings,
+)
+from src.ai_services.providers.gemini_live.provider import (
     GeminiLiveOpenCancelledError,
     GeminiLiveProvider,
-    GeminiLiveSettings,
 )
 from src.ai_services.providers.gemini_live import turn_session
 from src.ai_services.providers.gemini_live.config import build_create_params

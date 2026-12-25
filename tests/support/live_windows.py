@@ -11,7 +11,7 @@ from src.ai_services.events import (
     ContinuityPlan,
     WindowOwner,
 )
-from src.ai_services.providers.openai_live import OpenAILiveProvider
+from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
 from src.audio.contracts import OutputPort, PlaybackStreamHandle
 from tests.support.providers import openai_live_settings
 

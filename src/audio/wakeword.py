@@ -11,7 +11,6 @@ from dataclasses import dataclass, field
 from weakref import WeakKeyDictionary
 
 import numpy as np
-from openwakeword.model import Model
 
 from src.audio.ingress import IngressPacket, PrerollFrame, ScanQueue, VoiceIngress
 from src.audio.processing import (
@@ -20,11 +19,7 @@ from src.audio.processing import (
     WAKE_WORD_FORMAT,
     RealtimeAudioProcessor,
 )
-from src.audio.wakeword_model import (
-    build_wake_word_model_kwargs,
-    reset_wake_word_model,
-    snapshot_wake_word_model,
-)
+from src.audio.wakeword_model import WakeWordModel
 from src.config.config import Config
 from src.core.consent import ConsentGrant, ConsentRegistry
 from src.utils.logger import get_logger
@@ -36,7 +31,7 @@ logger = get_logger(__name__)
 @dataclass(slots=True)
 class _Detector:
     queue: ScanQueue
-    model: Model | None = None
+    model: WakeWordModel | None = None
     window: bytearray = field(default_factory=bytearray)
     last_serial: int = 0
     ssrc: int | None = None
@@ -153,7 +148,7 @@ class WakeWordPool:
         self._processor.reset_state(f"wake-{detector.grant.token}")
         self._processor.reset_state(f"ring-{detector.grant.token}")
         if detector.model is not None:
-            reset_wake_word_model(detector.model)
+            detector.model.reset()
 
     def _run(self) -> None:
         # Clear before inspecting all queues. Any later push sets the event
@@ -209,10 +204,7 @@ class WakeWordPool:
             if not self._current(detector):
                 return
         if detector.model is None:
-            detector.model = Model(
-                **build_wake_word_model_kwargs(str(Config.WAKE_WORD_MODEL_PATH))
-            )
-            snapshot_wake_word_model(detector.model)
+            detector.model = WakeWordModel(Config.WAKE_WORD_MODEL_PATH)
 
         queue = detector.queue
         with self.ingress.routing_lock:
@@ -299,12 +291,7 @@ class WakeWordPool:
         samples = np.frombuffer(bytes(detector.window), dtype="<i2")
         detector.window.clear()
         assert detector.model is not None  # Loaded by _step on this worker.
-        prediction = detector.model.predict(samples)
-        assert isinstance(prediction, dict)  # timing=False returns predictions only.
-        hit = (
-            prediction.get(Config.WAKE_WORD_MODEL_PATH.stem, 0)
-            > Config.WAKE_WORD_THRESHOLD
-        )
+        hit = detector.model.score(samples) > Config.WAKE_WORD_THRESHOLD
         if hit:
             self._reset(detector)
         return frame, hit

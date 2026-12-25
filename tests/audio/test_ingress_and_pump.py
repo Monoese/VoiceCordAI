@@ -24,7 +24,6 @@ from src.audio.processing import (
     RealtimeAudioProcessor,
 )
 from src.audio.wakeword import WakeWordPool
-from src.audio.wakeword_model import build_wake_word_model_kwargs
 from src.core.consent import ConsentRegistry
 from src.config.config import Config
 from tests.support.ingress import (
@@ -115,7 +114,7 @@ def test_router_p99_and_reader_queue_isolation(monkeypatch, sink):
     def forbidden(*args, **kwargs):
         pytest.fail("DSP on router thread")
 
-    monkeypatch.setattr(wakeword.Model, "predict", forbidden)
+    monkeypatch.setattr(wakeword.WakeWordModel, "score", forbidden)
     monkeypatch.setattr(RealtimeAudioProcessor, "convert_sync", forbidden)
     grant = sink.registry.grant(1)
     old = VoiceIngress(sink.registry)
@@ -316,7 +315,7 @@ async def test_wake_worker_budget_full_windows_and_atomic_prefix_splice(
     monkeypatch, sink
 ):
     model = BlockingModel(2)
-    monkeypatch.setattr(wakeword, "Model", lambda **kwargs: model)
+    monkeypatch.setattr(wakeword, "WakeWordModel", lambda _: model)
     monkeypatch.setattr(Config, "MAX_WAKE_WORD_DETECTORS_PER_GUILD", 1)
     loop_thread = threading.get_ident()
     hits = asyncio.Queue()
@@ -343,7 +342,7 @@ async def test_wake_worker_budget_full_windows_and_atomic_prefix_splice(
             4,
         )
         assert at >= grant.granted_at
-        model.assert_reset()
+        assert model.reset.called
         for seq in range(5, 10):
             write(sink, seq)
         assert await asyncio.to_thread(model.entered.wait, 3)
@@ -381,13 +380,13 @@ async def test_wake_worker_budget_full_windows_and_atomic_prefix_splice(
         pool.close()
         await asyncio.to_thread(pool.join, 3)
     assert not pool._thread.is_alive() and hits.empty()
-    model.assert_reset()
+    assert model.reset.called
 
 
 @pytest.mark.asyncio
 async def test_overload_drops_stale_prediction_and_resets_features(monkeypatch):
     model = BlockingModel(1)
-    monkeypatch.setattr(wakeword, "Model", lambda **kwargs: model)
+    monkeypatch.setattr(wakeword, "WakeWordModel", lambda _: model)
     sink = VoiceIngress(ConsentRegistry(), scan_capacity=4)
     hits = asyncio.Queue()
     pool = WakeWordPool(sink, lambda *args: hits.put_nowait(args))
@@ -404,7 +403,7 @@ async def test_overload_drops_stale_prediction_and_resets_features(monkeypatch):
         hit = await asyncio.wait_for(hits.get(), 3)
         assert hit[-1] == 20 and hits.empty()
         assert model.reset.call_count >= 2
-        model.assert_reset()
+        assert model.reset.called
         history = pool.preroll(1, grant.token, after_seq=0)
         assert [f.serial for f in history] == [17, 18, 19, 20]
         sink.registry.advance_disclosure_epoch("live_stored.v1")
@@ -419,7 +418,7 @@ async def test_overload_drops_stale_prediction_and_resets_features(monkeypatch):
 @pytest.mark.asyncio
 async def test_revoke_during_onnx_cannot_publish_even_after_regrant(monkeypatch, sink):
     model = BlockingModel(1)
-    monkeypatch.setattr(wakeword, "Model", lambda **kwargs: model)
+    monkeypatch.setattr(wakeword, "WakeWordModel", lambda _: model)
     callback = Mock()
     pool = WakeWordPool(sink, callback)
     grant = sink.registry.grant(1)
@@ -441,7 +440,7 @@ async def test_revoke_during_onnx_cannot_publish_even_after_regrant(monkeypatch,
         pool.close()
         await asyncio.to_thread(pool.join, 3)
     callback.assert_not_called()
-    model.assert_reset()
+    assert model.reset.called
 
 
 def test_bounded_per_grant_preroll_and_ptt_isolation(sink):
@@ -489,7 +488,7 @@ def test_first_packet_after_a_stall(sink):
 @pytest.mark.asyncio
 async def test_overlapping_readers_share_detector_budget(monkeypatch, sink):
     monkeypatch.setattr(Config, "MAX_WAKE_WORD_DETECTORS_PER_GUILD", 1)
-    monkeypatch.setattr(wakeword, "Model", lambda **kwargs: BlockingModel(0))
+    monkeypatch.setattr(wakeword, "WakeWordModel", lambda _: BlockingModel(0))
     replacement = VoiceIngress(sink.registry)
     first = WakeWordPool(sink, Mock())
     second = WakeWordPool(replacement, Mock())
@@ -511,7 +510,7 @@ async def test_overlapping_readers_share_detector_budget(monkeypatch, sink):
 @pytest.mark.asyncio
 async def test_disabling_scan_invalidates_a_pending_loop_callback(monkeypatch, sink):
     model = BlockingModel(0)
-    monkeypatch.setattr(wakeword, "Model", lambda **kwargs: model)
+    monkeypatch.setattr(wakeword, "WakeWordModel", lambda _: model)
     scheduled = threading.Event()
     loop = Mock()
     loop.is_closed.return_value = False
@@ -547,7 +546,7 @@ async def test_offline_onnx_replay_matches_a_direct_scan(monkeypatch, sink):
     ]
     results = []
     complete = threading.Event()
-    predict = wakeword.Model.predict
+    predict = wakeword.WakeWordModel.score
 
     def compare(model, samples):
         score = predict(model, samples)
@@ -556,19 +555,19 @@ async def test_offline_onnx_replay_matches_a_direct_scan(monkeypatch, sink):
             complete.set()
         return score
 
-    monkeypatch.setattr(wakeword.Model, "predict", compare)
+    monkeypatch.setattr(wakeword.WakeWordModel, "score", compare)
     user = SimpleNamespace(id=1)
     pool = WakeWordPool(sink, Mock())
     try:
         path = Config.WAKE_WORD_MODEL_PATH
-        model = wakeword.Model(**build_wake_word_model_kwargs(str(path)))
+        model = wakeword.WakeWordModel(path)
         resampler = RealtimeAudioProcessor()
         scan = b"".join(
             resampler.convert_sync(frame, DISCORD_FORMAT, WAKE_WORD_FORMAT, "1")
             for frame in frames
         )
         for at in range(0, len(scan) - 2559, 2560):
-            model.predict(np.frombuffer(scan[at : at + 2560], dtype=np.int16))
+            model.score(np.frombuffer(scan[at : at + 2560], dtype=np.int16))
         assert len(results) == 6
         grant = sink.registry.grant(1)
         assert pool.add_user(1, grant.token)

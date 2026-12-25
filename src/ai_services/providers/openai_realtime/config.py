@@ -1,14 +1,9 @@
 """OpenAI Realtime conversation settings, frozen per provider."""
 
-from dataclasses import dataclass, field
-from typing import Any, Self, cast
+from __future__ import annotations
 
-from openai.types.realtime import (
-    ConversationItemCreateEventParam,
-    RealtimeAudioFormatsParam,
-    RealtimeFunctionToolParam,
-    RealtimeSessionCreateRequestParam,
-)
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Self, cast
 
 from src.ai_services.events import ContinuityMessage, ProviderCapabilities
 from src.ai_services.local_tools import RUN_LOCAL_TASK
@@ -17,6 +12,13 @@ from src.core.preferences import SessionPreferences
 from src.core.tasks import DelegationMode
 from src.exceptions import AIConnectionError, ConfigurationError
 
+if TYPE_CHECKING:
+    from openai.types.realtime import (
+        ConversationItemCreateEventParam,
+        RealtimeAudioFormatsParam,
+        RealtimeFunctionToolParam,
+        RealtimeSessionCreateRequestParam,
+    )
 
 OPENAI_REALTIME_CAPABILITIES = ProviderCapabilities(
     input_format=(24000, 1),
@@ -81,7 +83,7 @@ class OpenAIRealtimeSettings:
             },
         }
         if self.delegation_mode == "local":
-            params["tools"] = [cast(RealtimeFunctionToolParam, RUN_LOCAL_TASK)]
+            params["tools"] = [cast("RealtimeFunctionToolParam", RUN_LOCAL_TASK)]
         return params
 
 

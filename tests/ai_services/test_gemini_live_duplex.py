@@ -33,7 +33,7 @@ from src.ai_services.events import (
 from src.ai_services.interface import LiveProvider, LiveWindowSession
 from src.ai_services.local_tools import NO_RESULT
 from src.ai_services.providers.gemini_live import session as duplex_session
-from src.ai_services.providers.gemini_live import (
+from src.ai_services.providers.gemini_live.provider import (
     GeminiLiveOpenCancelledError,
     GeminiLiveProvider,
 )

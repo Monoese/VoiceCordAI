@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager, AsyncExitStack
 from dataclasses import replace
 from unittest.mock import MagicMock
 
-from src.ai_services.providers.openai_live import OpenAILiveProvider
+from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
 from src.ai_services.local_tools import POST_CARD
 from tests.ai_services.fake_live_server import FakeLiveWSServer
 from tests.support.fake_runner import TaskHarness

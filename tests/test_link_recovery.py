@@ -557,7 +557,7 @@ async def test_wake_audio_from_a_suspension_never_opens_a_call(
 ):
     # Every scan "hears" the wake word; the first one is still running at the loss.
     model = BlockingModel(0 if replaced_reader else 1)
-    monkeypatch.setattr(wakeword, "Model", lambda **_: model)
+    monkeypatch.setattr(wakeword, "WakeWordModel", lambda _: model)
     session, provider = await live_session()
     Card(session, ear={1})
     grant = session.consent_registry.grant(1)
