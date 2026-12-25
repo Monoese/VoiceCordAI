@@ -29,7 +29,7 @@ from src.ai_services.events import (
     WindowOwner,
     WindowStartedEvent,
 )
-from src.ai_services.interface import LiveProvider, LiveWindowSession, is_live_provider
+from src.ai_services.interface import LiveProvider, LiveWindowSession
 from src.ai_services.providers.gemini_live import (
     GeminiLiveOpenCancelledError,
     GeminiLiveProvider,
@@ -179,7 +179,7 @@ async def test_sdk_contract(window):
 async def test_config_and_readiness(window):
     config = window.config
     provider = GeminiLiveProvider(window.output, config)
-    assert is_live_provider(provider) and isinstance(provider, LiveProvider)
+    assert isinstance(provider, LiveProvider) and isinstance(provider, LiveProvider)
     assert provider.processing_audio_format == (16000, 1)
     assert provider.response_audio_format == (24000, 1)
     provider.validate_ready()

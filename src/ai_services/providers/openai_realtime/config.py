@@ -16,16 +16,11 @@ from src.exceptions import AIConnectionError, ConfigurationError
 
 
 OPENAI_REALTIME_CAPABILITIES = ProviderCapabilities(
-    modes=frozenset({"live_window"}),
     input_format=(24000, 1),
     output_format=(24000, 1),
-    billing="per_token",
     turn_boundaries=True,
     interruption_signal="server_event",
-    output_pacing="burst",
     continuity="none",
-    continuity_locks_config=False,
-    abort_semantics="close",
     manual_turns=True,
 )
 
@@ -49,9 +44,7 @@ class OpenAIRealtimeSettings:
             voice=Config.LIVE_VOICE,
             instructions=Config.SYSTEM_INSTRUCTION,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
-            start_timeout_s=min(
-                Config.LIVE_START_TIMEOUT_S, Config.OPENAI_SESSION_SETUP_TIMEOUT
-            ),
+            start_timeout_s=Config.LIVE_START_TIMEOUT_S,
             request_timeout_s=Config.OPENAI_REQUEST_TIMEOUT,
         )
 

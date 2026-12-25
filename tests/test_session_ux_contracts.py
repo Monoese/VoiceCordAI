@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
 
-from tests.support.fakes import FakeTurnManager, turn_manager_factory
-
-from src.ai_services.interface import TurnSendResult
 from src.ai_services.providers.openai_live import OpenAILiveProvider, OpenAILiveSettings
 from src.audio.output import OutputController
 from src.bot.session.guild_session import GuildSession
@@ -20,178 +16,16 @@ from src.bot.session.live_window import BusyNotice, LiveHealthNotice, LiveWindow
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.ai_services.fake_live_server import FakeLiveWSServer
-from tests.support.sessions import (
-    drain_turns as drain,
-    fake_turn_provider as provider,
-    flush_background,
-    make_guild_and_channel,
-    make_turn_session as live,
-    wait_until,
-)
+from tests.support.live_sessions import live_session, open_call, session_on_fakes
+from tests.support.sessions import make_guild_and_channel, make_session, wait_until
 from tests.support.providers import spec
-
-
-@pytest.mark.asyncio
-async def test_empty_ptt_release_posts_throttled_notice():
-    """#16: empty Turn PTT posts throttled notice once per 30 s; empty wake-word stays silent."""
-    mgr = provider()
-    session = await live(mgr)
-    session.turns.audio_sink.stop_and_get_audio = MagicMock(return_value=b"")
-
-    await session.handle_pushtotalk_reaction(1, True)
-    await session.handle_pushtotalk_reaction(1, False)
-    await flush_background(session)
-    assert session.notices.send_notice.await_count == 1
-    assert "didn't receive any audio" in session.notices.send_notice.call_args[0][0]
-
-    # Second empty PTT within 30 s is throttled.
-    await session.handle_pushtotalk_reaction(1, True)
-    await session.handle_pushtotalk_reaction(1, False)
-    await flush_background(session)
-    assert session.notices.send_notice.await_count == 1
-
-    # Wake-word empty recording stays quiet.
-    token = await session.bot_state.grant_consent(2)
-    await session.on_wake_word_detected(SimpleNamespace(id=2, name="Bob"), token)
-    sid = session.bot_state.current_session_id
-    await session.on_vad_speech_end(sid, speech_detected=True)
-    await flush_background(session)
-    assert session.notices.send_notice.await_count == 1
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_recording_limit_autosend_posts_notice(monkeypatch):
-    """#17: hitting MAX_RECORDING_SECONDS posts a notice with re-add instructions for PTT."""
-    monkeypatch.setattr(Config, "MAX_RECORDING_SECONDS", 0.02)
-    mgr = provider()
-    session = await live(mgr)
-    session.turns.audio_processor.convert = AsyncMock(return_value=bytes(9600))
-
-    await session.handle_pushtotalk_reaction(1, True)
-    await asyncio.sleep(0.06)
-    await drain(session)
-    assert any(
-        "limit and was sent" in call.args[0]
-        for call in session.notices.send_notice.await_args_list
-    )
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_turn_phase_overlay_sending_thinking_then_cleared(monkeypatch):
-    """#18: Turn-phase overlay shows sending -> thinking -> cleared on playback, and watcher stays out of the background task registry."""
-    monkeypatch.setattr(Config, "TURN_REPLY_WAIT_S", 5.0)
-    send_gate = asyncio.Event()
-    send_started = asyncio.Event()
-    mgr = provider()
-
-    async def slow_send(*_args, **_kwargs):
-        send_started.set()
-        await send_gate.wait()
-        return TurnSendResult.SENT
-
-    mgr.send_audio_turn = AsyncMock(side_effect=slow_send)
-    session = await live(mgr)
-    session.turns.audio_processor.convert = AsyncMock(return_value=bytes(9600))
-    session.voice_connection.is_playing = MagicMock(return_value=False)
-
-    await session.handle_pushtotalk_reaction(1, True)
-    await session.handle_pushtotalk_reaction(1, False)
-    await asyncio.wait_for(send_started.wait(), 2.0)
-    assert session.ui_manager.turn_phase == "sending"
-    assert "Sending" in session.ui_manager.get_message_content()
-
-    send_gate.set()
-    await drain(session)
-    assert session.ui_manager.turn_phase == "thinking"
-    assert "Thinking" in session.ui_manager.get_message_content()
-    assert session.turns.turn_phase_task is not None
-    assert session.turns.turn_phase_task not in session.task_registry.background
-
-    # Playback starting clears the thinking overlay automatically.
-    session.voice_connection.is_playing = MagicMock(return_value=True)
-    await wait_until(lambda: session.ui_manager.turn_phase is None, limit_s=2.0)
-    assert "waiting for 'Alexa'" in session.ui_manager.get_message_content()
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_turn_error_callback_notifies_with_safe_code_only():
-    """#19: on_turn_error formats friendly codes, sanitizes unsafe strings, and throttles."""
-    mgr = provider()
-    session = await live(mgr)
-
-    session.ai_coordinator.on_turn_error("insufficient_quota")
-    session.ai_coordinator.on_turn_error("insufficient_quota")
-    await flush_background(session)
-    assert session.notices.send_notice.await_count == 1
-    assert "out of quota" in session.notices.send_notice.call_args[0][0]
-
-    session.ai_coordinator.on_turn_error("bad code with spaces <@1>")
-    await flush_background(session)
-    assert session.notices.send_notice.await_count == 2
-    last_msg = session.notices.send_notice.call_args[0][0]
-    assert "<@1>" not in last_msg
-    assert "`error`" in last_msg
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_set_provider_cancel_reason_is_reported():
-    """#20: set_provider actually sends 'Provider switch cancelled: ...' instead of hitting unreachable dead code."""
-    mgr1 = provider()
-    stage_entered = asyncio.Event()
-    stage_release = asyncio.Event()
-
-    class _SlowCandidate(FakeTurnManager):
-        processing_audio_format = (24000, 1)
-        response_audio_format = (24000, 1)
-
-        def __init__(self, audio_playback_manager, service_config):
-            self._connected = False
-            self.aclose = AsyncMock()
-            self.disconnect = AsyncMock()
-            self.suppress_callbacks = MagicMock()
-
-        async def connect(self, on_connect, on_disconnect):
-            stage_entered.set()
-            await stage_release.wait()
-            self._connected = True
-            return True
-
-        def is_connected(self):
-            return self._connected
-
-    session = await live(mgr1)
-    session.ai_coordinator.provider_specs["gemini"] = spec(
-        "gemini", factory=_SlowCandidate
-    )
-    ctx = MagicMock()
-    ctx.send = AsyncMock()
-
-    switch_task = asyncio.create_task(session.set_provider(ctx, "gemini"))
-    await asyncio.wait_for(stage_entered.wait(), 2.0)
-    # Start a Turn recording while candidate connects -> must cancel switch with explicit reason!
-    await session.handle_pushtotalk_reaction(1, True)
-    stage_release.set()
-    await switch_task
-
-    ctx.send.assert_awaited()
-    msg = ctx.send.call_args[0][0]
-    assert (
-        "Provider switch cancelled: a recording or Live window started while connecting"
-        in msg
-    )
-    assert session.ai_coordinator.active_ai_service_manager is mgr1
-    await session.cleanup()
 
 
 @pytest.mark.asyncio
 async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
     monkeypatch,
 ):
-    """#21: Turn -> Live switch reply informs users about consent/history reset and links the new status card."""
+    """#21: a cross-vendor switch reply informs users about consent/history reset and links the new status card."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
     monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
 
@@ -210,51 +44,30 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
 
     text_channel.send = AsyncMock(side_effect=_send_with_jump)
 
-    async with FakeLiveWSServer() as server:
-        live_cfg = OpenAILiveSettings(
-            api_key="local-only",
-            model="gpt-live-1.2",
-            voice="marin",
-            backend_model="gpt-6-luna",
-            backend_reasoning_effort="low",
-            enable_web_search=False,
-            websocket_base_url=server.base_url,
-            websocket_connection_options={"proxy": None, "close_timeout": 1},
-        )
-        session = GuildSession(
-            guild=guild,
-            bot=bot,
-            provider_specs={
-                "openai": spec("openai", factory=turn_manager_factory),
-                "openai-live": spec("openai-live", OpenAILiveProvider, live_cfg),
-            },
-        )
-        session.voice_connection._owned_client = vc
-        session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
-        session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
-        session.voice_connection.disconnect = AsyncMock()
-        ctx = MagicMock(
-            guild=guild, channel=text_channel, author=member, send=AsyncMock()
-        )
+    session = session_on_fakes(guild, bot, "openai", "gemini-live")
+    session.voice_connection._owned_client = vc
+    session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
+    session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
+    session.voice_connection.disconnect = AsyncMock()
+    ctx = MagicMock(guild=guild, channel=text_channel, author=member, send=AsyncMock())
 
-        try:
-            assert await session.initialize_session(ctx) is True
-            await session.set_provider(ctx, "openai-live")
-            reply = ctx.send.call_args[0][0]
-            assert "OPENAI-LIVE" in reply
-            assert "consent" in reply.lower()
-            assert "reset" in reply.lower()
-            assert "https://discord.com/channels/" in reply
-        finally:
-            await session.cleanup()
+    try:
+        assert await session.initialize_session(ctx) is True
+        await session.set_provider(ctx, "gemini-live")
+        reply = ctx.send.call_args[0][0]
+        assert "GEMINI-LIVE" in reply
+        assert "consent" in reply.lower()
+        assert "reset" in reply.lower()
+        assert "https://discord.com/channels/" in reply
+    finally:
+        await session.cleanup()
 
 
 @pytest.mark.asyncio
 async def test_bulk_consent_clear_keeps_unrelated_live_ptt_permit():
     """#22: clearing only the 👂 reaction group revokes wake grants without killing unrelated Live PTT permits."""
-    mgr = provider()
-    session = await live(mgr)
-    await session.bot_state.grant_consent(2)
+    session = await make_session()
+    session.consent_registry.grant(2)
     p1 = session.consent_registry.issue_ptt_permit(1)
 
     await session.handle_reactions_cleared("consent")
@@ -374,10 +187,8 @@ async def test_bulk_consent_clear_closes_history_tainted_ptt_window(monkeypatch)
 @pytest.mark.asyncio
 async def test_gateway_reconcile_normalizes_variation_selector_and_enumeration_failure():
     """#24 & #25: reconcile normalizes '🎙' (without variation selector) and fails closed on user-enumeration errors."""
-    mgr = provider()
-    session = await live(mgr)
-    await session.handle_pushtotalk_reaction(1, True)
-    assert session.bot_state.current_state is BotStateEnum.RECORDING
+    session, provider = await live_session()
+    await open_call(session, provider)
 
     async def _users_one():
         yield SimpleNamespace(id=1)
@@ -389,11 +200,12 @@ async def test_gateway_reconcile_normalizes_variation_selector_and_enumeration_f
     session.ui_manager.fetch_status_message = AsyncMock(return_value=fake_msg)
 
     assert await session.reconcile_after_gateway_reset() is True
-    # Recording MUST survive because normalized '🎙' matches '🎙️'.
-    assert session.bot_state.current_state is BotStateEnum.RECORDING
+    # The call MUST survive because normalized '🎙' matches '🎙️'.
+    assert session.live.runtime.state is LiveWindowState.ACTIVE
+    assert set(session.consent_registry.snapshot.permits) == {1}
 
     # Now test enumeration error -> fails closed on consent and mentions PTT re-add.
-    await session.bot_state.grant_consent(2)
+    session.consent_registry.grant(2)
 
     async def _broken_users():
         raise RuntimeError("discord http 500")
@@ -414,20 +226,19 @@ async def test_gateway_reconcile_normalizes_variation_selector_and_enumeration_f
 async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     """#26, #27, #28: self-busy suppressed, other-busy throttled, open_failed/error health safe, wake+PTT explains /hangup."""
     monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
-    mgr = provider()
-    session = await live(mgr)
+    session = await make_session()
     session.ai_coordinator.provider_specs["openai-live"] = spec("openai-live")
     await session.bot_state.set_active_ai_provider_name("openai-live")
 
     # Self-busy suppressed
     await session.live.on_busy(BusyNotice(1, 1))
-    await flush_background(session)
+    await session.wait_quiescent()
     assert session.notices.send_notice.await_count == 0
 
     # Other-busy throttled and explains ~8s quiet handoff
     await session.live.on_busy(BusyNotice(2, 1))
     await session.live.on_busy(BusyNotice(2, 1))
-    await flush_background(session)
+    await session.wait_quiescent()
     assert session.notices.send_notice.await_count == 1
     busy_text = session.notices.send_notice.call_args[0][0]
     assert "frees up after" in busy_text
@@ -436,7 +247,7 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     # open_failed deduped per epoch and names OPENAI_API_KEY + ref
     await session.live.on_health(LiveHealthNotice(3, "open_failed", "auth", user_id=1))
     await session.live.on_health(LiveHealthNotice(3, "open_failed", "auth", user_id=1))
-    await flush_background(session)
+    await session.wait_quiescent()
     assert session.notices.send_notice.await_count == 2
     err_text = session.notices.send_notice.call_args[0][0]
     assert "OPENAI_API_KEY" in err_text
@@ -447,7 +258,7 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     await session.live.on_health(
         LiveHealthNotice(4, "error", "raw secret message with spaces")
     )
-    await flush_background(session)
+    await session.wait_quiescent()
     assert session.notices.send_notice.await_count == 3
     assert "raw secret" not in session.notices.send_notice.call_args[0][0]
 
@@ -459,7 +270,7 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     ):
         session.notices.notice_at.clear()
         await session.live.on_health(LiveHealthNotice(epoch, "error", code))
-        await flush_background(session)
+        await session.wait_quiescent()
         assert expected in session.notices.send_notice.call_args[0][0]
 
     # Wake-opened Live call + PTT add explains /hangup
@@ -482,7 +293,7 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     await session.handle_pushtotalk_reaction(
         1, True, SimpleNamespace(id=1, display_name="Alice")
     )
-    await flush_background(session)
+    await session.wait_quiescent()
     assert "hangup" in session.notices.send_notice.call_args[0][0].lower()
     session.live.runtime = None
     await session.cleanup()
@@ -503,11 +314,11 @@ async def test_initialize_session_permission_preflight_and_create_failure():
     )
     bot = MagicMock(user=SimpleNamespace(id=9999))
     session = GuildSession(guild=guild, bot=bot, provider_specs={})
-    session.ai_coordinator.ensure_connected = AsyncMock(return_value=True)
+    session.ai_coordinator.ensure_ready = AsyncMock(return_value=True)
     ctx = MagicMock(guild=guild, channel=text_channel, author=member, send=AsyncMock())
 
     assert await session.initialize_session(ctx) is False
-    session.ai_coordinator.ensure_connected.assert_not_awaited()
+    session.ai_coordinator.ensure_ready.assert_not_awaited()
     assert "Add Reactions" in ctx.send.call_args[0][0]
 
     # Now permissions pass, but ui_manager.create fails -> posts clear permission hint.
@@ -649,11 +460,10 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             assert "**AI**: `⚪ Not connected" in standby_card
             assert "ended after" in standby_card and "of silence" in standby_card
 
-            # Verify CONNECTION_ERROR card mentions auto-reconnect + /set + provider line.
+            # Verify CONNECTION_ERROR card mentions auto-reconnect + provider line.
             await session.bot_state.set_state(BotStateEnum.CONNECTION_ERROR)
             err_card = session.ui_manager.get_message_content()
             assert "Reconnecting automatically" in err_card
-            assert "set openai-live" in err_card
             assert "OPENAI-LIVE" in err_card
         finally:
             await session.cleanup()

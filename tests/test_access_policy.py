@@ -11,11 +11,10 @@ from discord.ext import commands
 import main as main_module
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.context import current_access_policy, may_interact
-from src.bot.state import BotStateEnum
 from src.config.config import Config, parse_id_set_env
 from src.core.access import AccessPolicy, Action
 from src.exceptions import ConfigurationError
-from tests.support.sessions import make_turn_session
+from tests.support.live_sessions import live_session
 
 ROLE = 500
 OTHER_ROLE = 501
@@ -210,7 +209,7 @@ async def test_no_private_message_still_gets_a_reply():
 
 
 async def _reaction_session(members: dict[int, SimpleNamespace]):
-    session = await make_turn_session()
+    session, _ = await live_session()
     session.guild.get_member = members.get
     session.guild.name = "AccessGuild"
     session.voice_connection.current_channel.return_value = SimpleNamespace(
@@ -242,7 +241,7 @@ async def test_reactions_from_unauthorized_users_are_ignored(monkeypatch):
     await handler.handle_raw_reaction(raw(2, Config.REACTION_TRIGGER_PTT), True)
     await session.wait_quiescent()
     assert session.bot_state.get_consented_user_ids() == set()
-    assert session.bot_state.current_state is BotStateEnum.STANDBY
+    assert not session.consent_registry.snapshot.permits
     await session.cleanup()
 
 
@@ -258,8 +257,7 @@ async def test_reactions_from_authorized_users_pass(monkeypatch):
     await handler.handle_raw_reaction(raw(3, Config.REACTION_GRANT_CONSENT), True)
     assert session.bot_state.get_consented_user_ids() == {2, 3}
     await handler.handle_raw_reaction(raw(3, Config.REACTION_TRIGGER_PTT), True)
-    assert session.bot_state.current_state is BotStateEnum.RECORDING
-    assert session.bot_state.authority_user_id == 3
+    assert set(session.consent_registry.snapshot.permits) == {3}
     await session.cleanup()
 
 
@@ -269,13 +267,13 @@ async def test_removals_are_never_gated(monkeypatch):
     handler = session.interaction_handler
     await handler.handle_raw_reaction(raw(2, Config.REACTION_GRANT_CONSENT), True)
     await handler.handle_raw_reaction(raw(2, Config.REACTION_TRIGGER_PTT), True)
-    assert session.bot_state.current_state is BotStateEnum.RECORDING
+    assert set(session.consent_registry.snapshot.permits) == {2}
 
     restrict(monkeypatch, roles=[ROLE])  # user 2 is now outside the policy
     await handler.handle_raw_reaction(raw(2, Config.REACTION_TRIGGER_PTT), False)
     await handler.handle_raw_reaction(raw(2, Config.REACTION_GRANT_CONSENT), False)
     await session.wait_quiescent()
-    assert session.bot_state.current_state is not BotStateEnum.RECORDING
+    assert not session.consent_registry.snapshot.permits
     assert session.bot_state.get_consented_user_ids() == set()
     await session.cleanup()
 
@@ -287,7 +285,7 @@ async def test_guild_session_guards_direct_grants(monkeypatch):
     await session.handle_consent_reaction(2, True)
     await session.handle_pushtotalk_reaction(2, True, member=None)
     assert session.bot_state.get_consented_user_ids() == set()
-    assert session.bot_state.current_state is BotStateEnum.STANDBY
+    assert not session.consent_registry.snapshot.permits
     await session.handle_consent_reaction(3, True)
     assert session.bot_state.get_consented_user_ids() == {3}
     await session.cleanup()
@@ -297,7 +295,7 @@ async def test_guild_session_guards_direct_grants(monkeypatch):
 
 
 async def _cog_with_session(members):
-    """Register a ready Turn session through the public `/connect` command."""
+    """Register a ready session through the public `/connect` command."""
     session = await _reaction_session(members)
     session.initialize_session = AsyncMock(return_value=True)
     cog = VoiceCog(MagicMock(), {})
@@ -309,35 +307,18 @@ async def _cog_with_session(members):
 
 
 @pytest.mark.asyncio
-async def test_role_removal_revokes_wake_consent_and_turn_ptt(monkeypatch):
+async def test_role_removal_revokes_wake_consent_and_push_to_talk(monkeypatch):
     restrict(monkeypatch, roles=[ROLE])
     before, after = member(2, ROLE), member(2, OTHER_ROLE)
     cog, session = await _cog_with_session({2: before})
     await session.handle_consent_reaction(2, True)
     await session.handle_pushtotalk_reaction(2, True, member=None)
-    assert session.bot_state.current_state is BotStateEnum.RECORDING
+    assert set(session.consent_registry.snapshot.permits) == {2}
 
     await cog.on_member_update(before, after)  # type: ignore[arg-type]
     await session.wait_quiescent()
     assert session.bot_state.get_consented_user_ids() == set()
-    assert session.bot_state.current_state is not BotStateEnum.RECORDING
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_role_removal_revokes_live_ptt_permit(monkeypatch):
-    restrict(monkeypatch, roles=[ROLE])
-    before, after = member(2, ROLE), member(2)
-    cog, session = await _cog_with_session({2: before})
-    runtime = MagicMock()
-    session.live.runtime = runtime
-    session.consent_registry.issue_ptt_permit(2)
-    assert 2 in session.consent_registry.snapshot.permits
-
-    await cog.on_member_update(before, after)  # type: ignore[arg-type]
-    runtime.on_ptt_removed.assert_called_once_with(2)
-    assert 2 not in session.consent_registry.snapshot.permits
-    session.live.runtime = None
+    assert not session.consent_registry.snapshot.permits
     await session.cleanup()
 
 

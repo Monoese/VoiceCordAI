@@ -39,42 +39,17 @@ def install_live_runtime(session: GuildSession, rt: Any) -> None:
     session.live.runtime = rt
 
 
-def sink(session: GuildSession) -> Any:
-    return session.turns.audio_sink
-
-
-def install_sink(session: GuildSession, audio_sink: Any) -> None:
-    session.turns.audio_sink = audio_sink
-
-
 def resident_detectors(session: GuildSession) -> set[int]:
     return session.budget.resident
 
 
-def turn_tasks(session: GuildSession) -> dict[int, tuple[Any, asyncio.Task]]:
-    return session.turns.tasks
-
-
-def uploading_sessions(session: GuildSession) -> set[int]:
-    return session.turns.uploading
-
-
 def pending_tasks(session: GuildSession) -> set[asyncio.Task]:
-    tasks: set[asyncio.Task] = {
-        *session.task_registry.background,
-        *(task for _sub, task in session.turns.tasks.values()),
-        *session.task_registry.control,
-    }
-    tasks.discard(session.turns.recording_timer)  # type: ignore[arg-type]
+    tasks = {*session.task_registry.background, *session.task_registry.control}
     return {t for t in tasks if not t.done()}
 
 
 def conversation_memory(session: GuildSession) -> ConversationMemory:
     return session.conversation_memory
-
-
-def audio_processor(session: GuildSession) -> Any:
-    return session.turns.audio_processor
 
 
 def global_detectors() -> set[tuple[int, int]]:
@@ -83,6 +58,11 @@ def global_detectors() -> set[tuple[int, int]]:
 
 def live_pump(session: GuildSession) -> Any:
     return session.live.pump
+
+
+def pretend_speech(session: GuildSession) -> None:
+    """The caller's silent test audio counts as speech from here on."""
+    session.live.pump._stream.speech_windows = 99
 
 
 def install_live_pump(session: GuildSession, pump: Any) -> None:
@@ -101,55 +81,9 @@ def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
     """
     from unittest.mock import AsyncMock
 
-    from src.bot.session import (
-        guild_session as gs_mod,
-        live_controller,
-        turn_controller,
-    )
+    from src.bot.session import guild_session as gs_mod, live_controller
     from src.bot.session.live_window import LiveWindowRuntime as RealLiveWindowRuntime
     from tests.support.live_harness import FakeOutput, FakePump
-    from tests.support.sessions import PCM
-
-    class _FastManualSink:
-        def __init__(self, **_kwargs: Any) -> None:
-            self._closed = False
-            self._detectors: dict[int, int | None] = {}
-
-        def start_recording(self, session_id: int) -> None:
-            pass
-
-        def enable_vad(self, enabled: bool) -> None:
-            pass
-
-        def stop_and_get_audio(self, session_id: int | None = None) -> bytes:
-            return PCM
-
-        def abort_recording(self, session_id: int | None = None) -> None:
-            pass
-
-        def add_user(
-            self, user_id: int, token: int | None = None, *, retired=None
-        ) -> bool:
-            if self._closed or (retired is not None and retired.is_set()):
-                return False
-            self._detectors[user_id] = token
-            return True
-
-        def has_user(self, user_id, expected_token=None):
-            return user_id in self._detectors and (
-                expected_token is None or self._detectors[user_id] == expected_token
-            )
-
-        def remove_user(self, user_id: int, expected_token=None) -> None:
-            if expected_token is None or self._detectors.get(user_id) == expected_token:
-                self._detectors.pop(user_id, None)
-
-        def clear_all_users(self) -> None:
-            self._detectors.clear()
-
-        def cleanup(self) -> None:
-            self._closed = True
-            self._detectors.clear()
 
     class _FastWakeWordPool:
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
@@ -189,14 +123,10 @@ def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
             kwargs.setdefault("tick_interval_s", None)
             super().__init__(*args, **kwargs)
 
-    monkeypatch.setattr(turn_controller, "ManualControlSink", _FastManualSink)
     monkeypatch.setattr(live_controller, "WakeWordPool", _FastWakeWordPool)
     monkeypatch.setattr(live_controller, "OwnerStreamPump", _FastOwnerPump)
     monkeypatch.setattr(live_controller, "LiveWindowRuntime", _DeterministicLiveRuntime)
-    monkeypatch.setattr(gs_mod, "create_output_port", lambda *_a, **_kw: FakeOutput())
-    monkeypatch.setattr(
-        live_controller, "create_output_port", lambda *_a, **_kw: FakeOutput()
-    )
+    monkeypatch.setattr(gs_mod, "OutputController", lambda *_a, **_kw: FakeOutput())
     monkeypatch.setattr(gs_mod.SessionNotices, "send_notice", AsyncMock())
 
 

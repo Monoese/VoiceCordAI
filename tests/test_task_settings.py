@@ -3,8 +3,6 @@ from pathlib import Path
 
 import pytest
 
-from src.ai_services.providers.gemini_live.config import GEMINI_LIVE_CAPABILITIES
-from src.ai_services.providers.openai_live.config import OPENAI_LIVE_CAPABILITIES
 from src.ai_services.registry import (
     OPENAI_LIVE,
     GEMINI_LIVE,
@@ -24,11 +22,7 @@ from src.exceptions import ConfigurationError
 
 def test_capabilities_and_modes(monkeypatch):
     assert config.DELEGATION_MODES == DELEGATION_MODES
-    for spec, caps in [
-        (OPENAI_LIVE, OPENAI_LIVE_CAPABILITIES),
-        (GEMINI_LIVE, GEMINI_LIVE_CAPABILITIES),
-    ]:
-        assert spec.supported_delegation_modes == caps.delegation_modes
+    assert OPENAI_LIVE.supported_delegation_modes == {"cloud", "local"}
     monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
     with pytest.raises(ConfigurationError, match="DELEGATION_MODE"):
         validate_selected_provider(GEMINI_LIVE.name)

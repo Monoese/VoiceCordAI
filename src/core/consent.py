@@ -20,15 +20,11 @@ _LIVE = {
     (False, True): DISCLOSURE_LIVE_LOCAL,
     (True, True): DISCLOSURE_LIVE_STORED_LOCAL,
 }
-_VERSIONS = {"turn.v1", *_LIVE.values()}
+_VERSIONS = frozenset(_LIVE.values())
 
 
 def live_disclosure(*, stored: bool, local: bool) -> str:
     return _LIVE[stored, local]
-
-
-def is_live_disclosure(version: str) -> bool:
-    return version in _LIVE.values()
 
 
 def is_stored_disclosure(version: str) -> bool:
@@ -76,7 +72,7 @@ class ConsentRegistry:
     else before a new grant is issued.
     """
 
-    def __init__(self, disclosure_version: str = "turn.v1"):
+    def __init__(self, disclosure_version: str = "live.v1"):
         if disclosure_version not in _VERSIONS:
             raise ValueError("Unknown disclosure version")
         self.publication_lock = threading.RLock()

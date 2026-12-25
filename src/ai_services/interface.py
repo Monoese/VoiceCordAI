@@ -1,16 +1,8 @@
-"""
-Defines the IRealtimeAIServiceManager abstract base class (ABC).
+"""What the session code expects from an AI provider and its open windows."""
 
-This interface specifies the contract for real-time AI service managers,
-allowing the bot to interact with different AI services (like OpenAI, Gemini)
-through a common set of methods.
-"""
-
-import asyncio
 from abc import ABC, abstractmethod
-from enum import Enum
-from typing import Protocol, TypeGuard, runtime_checkable
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
+from typing import Protocol, runtime_checkable
 
 from src.ai_services.events import (
     AttemptCancelSignal,
@@ -24,199 +16,6 @@ from src.ai_services.events import (
 )
 from src.audio.contracts import OutputPort
 from src.core.tasks import TaskRequest, TaskResult, TaskUpdate, CancelCause
-
-
-class TurnSendResult(Enum):
-    """Outcome of submitting one recorded turn.
-
-    Only SENT is truthy, so callers that only care about success can keep
-    using the result as a bool, while callers that must tell a deliberate
-    abort (e.g. consent revoked mid-upload) from a provider failure can
-    compare against ABORTED / FAILED.
-    """
-
-    SENT = "sent"
-    ABORTED = "aborted"
-    FAILED = "failed"
-
-    def __bool__(self) -> bool:
-        return self is TurnSendResult.SENT
-
-
-ShouldAbort = Callable[[], bool] | None
-
-
-class TurnProviderSettings(Protocol):
-    """What every Turn manager reads from its typed, frozen settings object."""
-
-    @property
-    def api_key(self) -> str | None: ...
-
-    @property
-    def model_name(self) -> str: ...
-
-    @property
-    def connection_timeout(self) -> float: ...
-
-    @property
-    def processing_audio_format(self) -> tuple[int, int]: ...
-
-    @property
-    def response_audio_format(self) -> tuple[int, int]: ...
-
-
-class IRealtimeAIServiceManager(ABC):
-    """
-    Abstract Base Class for a real-time AI service manager.
-
-    This interface defines the common methods that VoiceCog will use to interact
-    with an underlying AI service for voice chat functionalities, including
-    connection management, sending audio/text, and controlling responses.
-
-    It also defines properties for retrieving service-specific audio formats.
-    """
-
-    def __init__(
-        self,
-        audio_playback_manager: OutputPort,
-        service_config: TurnProviderSettings,
-    ) -> None:
-        """
-        Initializes the AI service manager.
-
-        Args:
-            audio_playback_manager: An OutputPort implementation for handling audio playback.
-            service_config: The provider's frozen settings (for example
-                `OpenAIRealtimeSettings`), built fresh for this manager.
-        """
-        self._audio_playback_manager: OutputPort = audio_playback_manager
-        self._service_config: TurnProviderSettings = service_config
-        self._processing_audio_format: tuple[int, int] = (
-            service_config.processing_audio_format
-        )
-        self._response_audio_format: tuple[int, int] = (
-            service_config.response_audio_format
-        )
-
-    @property
-    def processing_audio_format(self) -> tuple[int, int]:
-        """
-        Returns the audio format required by the AI service for processing input audio.
-
-        Returns:
-            A tuple containing (frame_rate: int, channels: int).
-        """
-        return self._processing_audio_format
-
-    @property
-    def response_audio_format(self) -> tuple[int, int]:
-        """
-        Returns the audio format of the response audio from the AI service.
-
-        This is used to correctly configure the playback system (e.g., FFmpeg)
-        to handle the audio stream received from the service.
-
-        Returns:
-            A tuple containing (frame_rate: int, channels: int).
-        """
-        return self._response_audio_format
-
-    @abstractmethod
-    async def connect(
-        self,
-        on_connect: Callable[[], Awaitable[None]],
-        on_disconnect: Callable[[], Awaitable[None]],
-    ) -> bool:
-        """
-        Establishes a connection to the real-time AI service and initializes the session.
-
-        Implementations should handle all necessary setup, including authentication
-        and sending any initial configuration or session parameters derived from
-        `self._service_config`.
-
-        Args:
-            on_connect: An async callback to be invoked upon successful connection.
-            on_disconnect: An async callback to be invoked upon disconnection.
-
-        Returns:
-            True if the connection and session setup were successful, False otherwise.
-        """
-        pass
-
-    @abstractmethod
-    async def disconnect(self) -> None:
-        """
-        Closes the connection to the AI service and cleans up any associated resources.
-
-        Implementations should ensure that all tasks related to the connection are
-        properly terminated.
-
-        Returns:
-            None.
-        """
-        pass
-
-    @abstractmethod
-    def is_connected(self) -> bool:
-        """
-        Checks if the manager is currently connected to the AI service.
-
-        Implementations should provide the logic to accurately report the
-        connection status of the underlying service.
-
-        Returns:
-            True if connected, False otherwise.
-        """
-        pass
-
-    @abstractmethod
-    async def cancel_ongoing_response(self) -> bool:
-        """
-        Attempts to cancel any AI response that is currently being generated or streamed.
-
-        Implementations should send the appropriate cancellation command to the AI service.
-        For services where a direct client-side cancellation API is not available or limited,
-        this method should perform a best-effort cancellation (e.g., stop local playback,
-        cease sending further data if applicable).
-
-        Returns:
-            True if cancellation was successfully requested (or best-effort initiated),
-            False otherwise.
-        """
-        pass
-
-    @abstractmethod
-    async def send_audio_turn(
-        self,
-        audio_data: bytes,
-        should_abort: ShouldAbort = None,
-        *,
-        owner_key: object = None,
-    ) -> TurnSendResult:
-        """Submit a whole turn on one socket, quarantining ambiguous writes."""
-
-    def set_turn_error_listener(self, listener: Callable[[str], None] | None) -> None:
-        """Optionally report deferred provider errors."""
-        return None
-
-    def suppress_owner(self, owner_key: object = None) -> asyncio.Task[bool] | None:
-        """Suppress this owner, falling back to cancelling the current response."""
-        return asyncio.create_task(self.cancel_ongoing_response())
-
-    def is_replacing_socket(self) -> bool:
-        return False
-
-    def suppress_callbacks(self) -> None:
-        """Suppresses stale lifecycle/audio callbacks when switching or shutting down."""
-        return None
-
-    async def wait_for_quarantine_reconnect(self) -> bool:
-        """Waits briefly if the manager is replacing a quarantined socket."""
-        return self.is_connected()
-
-    async def aclose(self) -> None:
-        """Releases client resources once the manager is torn down for good."""
-        return None
 
 
 @runtime_checkable
@@ -313,42 +112,8 @@ class LocalTaskRunner(Protocol):
     async def aclose(self) -> None: ...
 
 
-@runtime_checkable
-class LiveProvider(Protocol):
-    """On-demand full-duplex Live provider (disconnected while STANDBY = $0 idle)."""
-
-    @property
-    def capabilities(self) -> ProviderCapabilities: ...
-
-    @property
-    def processing_audio_format(self) -> tuple[int, int]: ...
-
-    @property
-    def response_audio_format(self) -> tuple[int, int]: ...
-
-    def config_fingerprint(self) -> str: ...
-
-    def validate_ready(self) -> None: ...
-
-    async def open_window(
-        self,
-        *,
-        window_epoch: int,
-        continuity: ContinuityPlan,
-        output: OutputPort,
-        events: ControlEventSink,
-        owner: WindowOwner,
-        cancel_signal: AttemptCancelSignal,
-        on_ready_check: Callable[[], bool] | None = None,
-    ) -> LiveWindowSession: ...
-
-    def suppress_callbacks(self) -> None: ...
-
-    async def aclose(self) -> None: ...
-
-
-class LiveProviderBase(ABC):
-    """Nominal provider contract for lifecycle management and mode selection."""
+class LiveProvider(ABC):
+    """An AI service. Disconnected, and free of charge, while no window is open."""
 
     @property
     @abstractmethod
@@ -388,7 +153,3 @@ class LiveProviderBase(ABC):
     async def aclose(self) -> None:
         """Optionally release client resources."""
         return None
-
-
-def is_live_provider(provider: object) -> TypeGuard[LiveProviderBase]:
-    return isinstance(provider, LiveProviderBase)

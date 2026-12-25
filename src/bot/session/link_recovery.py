@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 import discord
 
-from src.bot.state import BotStateEnum, RecordingMethod
+from src.bot.state import BotStateEnum
 from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from src.bot.session.context import SessionDeps, SessionFlags
     from src.bot.session.fence import SessionFence
     from src.bot.session.live_controller import LiveModeController
-    from src.bot.session.turn_controller import TurnController
     from src.core.consent import ConsentSnapshot
 
 logger = get_logger(__name__)
@@ -39,12 +38,11 @@ class LinkRecovery:
         self,
         deps: SessionDeps,
         flags: SessionFlags,
-        turns: TurnController,
         live: LiveModeController,
         fence: SessionFence,
         *,
         revoke_sync: Callable[[int], set[int]],
-        evict_detectors: Callable[[set[int]], tuple[asyncio.Future, ...]],
+        evict_detectors: Callable[[set[int]], None],
         read_reactions: Callable[
             [discord.Message], Awaitable[tuple[set[int], set[int]]]
         ],
@@ -53,7 +51,6 @@ class LinkRecovery:
     ) -> None:
         self._deps = deps
         self._flags = flags
-        self._turns = turns
         self._live = live
         self._fence = fence
         self._revoke_sync = revoke_sync
@@ -65,8 +62,6 @@ class LinkRecovery:
         self._grace: asyncio.TimerHandle | None = None
         self._readded: set[int] = set()  # 👂 seen since the current re-read began.
         self._interrupted = False
-        self._ptt_discarded = False
-        self._expired_recording: int | None = None
         self._waiter: asyncio.Task[None] | None = None
         self._waiter_epoch = -1
 
@@ -111,17 +106,11 @@ class LinkRecovery:
             self._deps.guild.id,
         )
         self._flags.control_link_down = True
-        state = self._deps.bot_state
-        recording = state.current_state == BotStateEnum.RECORDING
-        # Named now, so it is dropped even if the link is verified before we get the lock.
-        self._expired_recording = state.current_session_id if recording else None
-        self._interrupted = recording or bool(self._turns.tasks)
-        self._ptt_discarded = self._ptt_recording() is not None
+        self._interrupted = False
         self._fence.require(
             self._live.suspend_wake,
             lambda: self._live.revoke_tasks_sync(cause="voice_lost"),
             self._hang_up,
-            lambda: self._turns.revoke_sync(None, all_turns=True),
         )
         self._deps.tasks.spawn(self._settle_suspension())
 
@@ -134,19 +123,7 @@ class LinkRecovery:
         async with self._deps.lock:
             if self._ended or not self._flags.control_link_down:
                 return
-            await self._drop_expired_recording_locked()
             await self._deps.reconcile_under_lock()
-
-    async def _drop_expired_recording_locked(self) -> None:
-        assert self._deps.lock.locked(), "requires _action_lock"
-        expired, self._expired_recording = self._expired_recording, None
-        state = self._deps.bot_state
-        if (
-            expired is not None
-            and state.current_state == BotStateEnum.RECORDING
-            and state.current_session_id == expired
-        ):
-            await self._turns.discard_recording_locked(BotStateEnum.CONNECTION_ERROR)
 
     async def _gateway_verified(self, generation: int) -> None:
         if generation != self._generation:
@@ -159,26 +136,13 @@ class LinkRecovery:
         async with self._deps.lock:
             if self._ended or generation != self._generation:
                 return
-            await self._drop_expired_recording_locked()
             self._flags.control_link_down = False
             self._live.resume_wake()
-            self._turns.resume_wake()
             await self._deps.reconcile_under_lock()
             interrupted, self._interrupted = self._interrupted, False
-            discarded, self._ptt_discarded = self._ptt_discarded, False
         logger.info("Gateway verified in guild %s.", self._deps.guild.id)
         if interrupted:
-            await self._deps.notices.gateway_reset(False, discarded)
-
-    def _ptt_recording(self) -> int | None:
-        """The running push-to-talk recording's session id, if there is one."""
-        state = self._deps.bot_state
-        if (
-            state.current_state == BotStateEnum.RECORDING
-            and state.recording_method == RecordingMethod.PushToTalk
-        ):
-            return state.current_session_id
-        return None
+            await self._deps.notices.gateway_reset(False)
 
     async def reconcile(self, generation: int | None = None) -> bool:
         """Re-read the card's reactions after READY/RESUME. False if control was lost.
@@ -201,7 +165,7 @@ class LinkRecovery:
         self._readded.add(user_id)
 
     async def _reread_card(self) -> bool | None:
-        """Act only on grants and recordings that existed before the read began.
+        """Act only on grants and presses that existed before the read began.
 
         Reactions keep arriving while the REST calls run, so anything newer than
         the read is already known to be right. None if the card was replaced.
@@ -212,7 +176,6 @@ class LinkRecovery:
         card = ui.message_epoch
         self._readded.clear()
         before = self._deps.consent.snapshot
-        recording = self._ptt_recording()
         try:
             message = await ui.fetch_status_message()
         except (discord.NotFound, discord.Forbidden):
@@ -227,7 +190,7 @@ class LinkRecovery:
                 "Could not fetch the status message in guild %s; failing closed.",
                 self._deps.guild.id,
             )
-            return await self._fail_closed(before, recording)
+            return await self._fail_closed(before)
         if ui.message_epoch != card:
             return None
         if message is None:
@@ -241,41 +204,29 @@ class LinkRecovery:
                 "Could not read status reactions in guild %s; failing closed.",
                 self._deps.guild.id,
             )
-            return await self._fail_closed(before, recording)
+            return await self._fail_closed(before)
         if ui.message_epoch != card:
             return None
-        outcome = await self._withdraw(
+        outcome = self._withdraw(
             before,
-            recording,
             grants=before.grants.keys() - consenting,
             holding=holding,
         )
         return outcome is not None
 
-    async def _fail_closed(
-        self, before: ConsentSnapshot, recording: int | None
-    ) -> bool:
-        """Discard every grant, permit and recording we could not verify."""
-        outcome = await self._withdraw(
-            before, recording, grants=set(before.grants), holding=set()
-        )
-        if outcome is None:
+    async def _fail_closed(self, before: ConsentSnapshot) -> bool:
+        """Discard every grant and permit we could not verify."""
+        revoked = self._withdraw(before, grants=set(before.grants), holding=set())
+        if revoked is None:
             return False
-        revoked, discarded = outcome
-        discarded |= self._ptt_discarded
-        if revoked or discarded or before.permits:
-            self._interrupted = self._ptt_discarded = False
-            await self._deps.notices.gateway_reset(revoked, discarded)
+        if revoked or before.permits:
+            self._interrupted = False
+            await self._deps.notices.gateway_reset(revoked)
         return True
 
-    async def _withdraw(
-        self,
-        before: ConsentSnapshot,
-        recording: int | None,
-        *,
-        grants: set[int],
-        holding: set[int],
-    ) -> tuple[bool, bool] | None:
+    def _withdraw(
+        self, before: ConsentSnapshot, *, grants: set[int], holding: set[int]
+    ) -> bool | None:
         """Revoke unchanged entries of `before`. None if the session has ended."""
         now = self._deps.consent.snapshot
         revoked = {
@@ -290,50 +241,28 @@ class LinkRecovery:
             and now.permits.get(uid) == permit
             and not self._live.answers(uid)  # Released on purpose.
         }
-        wake_sid = self._deps.bot_state.current_session_id
         for uid in revoked:
             self._revoke_sync(uid)
         for uid in released:
             self._live.abort_push_to_talk(uid)
-        evictions = self._evict_detectors(revoked)
-        discarded = False
-        async with self._deps.lock:
-            if self._ended:
-                return None
-            state = self._deps.bot_state
-            if state.current_session_id == wake_sid:
-                for uid in revoked:
-                    await self._turns.abort_wake_recording_locked(uid)
-            if (
-                recording is not None
-                and self._ptt_recording() == recording
-                and state.authority_user_id not in holding
-            ):
-                await self._turns.discard_recording_locked(BotStateEnum.STANDBY)
-                discarded = True
-            if revoked or released or discarded:
-                self._deps.ui.schedule_update()
-        await asyncio.gather(*evictions)
-        return bool(revoked), discarded
+        self._evict_detectors(revoked)
+        if self._ended:
+            return None
+        if revoked or released:
+            self._deps.ui.schedule_update()
+        return bool(revoked)
 
     # --------------------------------------------------------------- voice
     def restore_capture_locked(self) -> bool:
         """Reattach or restart capture on a connected client. True if restarted."""
         assert self._deps.lock.locked(), "restore_capture_locked requires _action_lock"
-        restarted = self._restore_capture()
+        restarted = self._live.restore_capture_locked()
         logger.info(
             "Voice connected again in guild %s; capture restarted=%s.",
             self._deps.guild.id,
             restarted,
         )
         return restarted
-
-    def _restore_capture(self) -> bool:
-        if self._live.runtime is not None:
-            return self._live.restore_capture_locked()
-        if self._deps.coordinator.is_live_mode:
-            return False  # Live capture failed to start; never open a Turn reader.
-        return not self._flags.reader_ok and self._turns.restart_reader_locked()
 
     def watch_voice(self) -> None:
         """Discord reports the join before the voice handshake is complete.
@@ -379,7 +308,7 @@ class LinkRecovery:
                     self.restore_capture_locked()
                     await self._deps.reconcile_under_lock()
                     self._on_voice_restored()
-                await self._deps.restore_detectors()
+                self._deps.restore_detectors()
                 return
             logger.warning(
                 "Voice did not reconnect within %gs in guild %s.",

@@ -1,17 +1,11 @@
-"""Shared audio contracts frozen ahead of Phase 1b (PCM output) and Phase 2 (ingress).
-
-Keeping these types in a zero-dependency module decouples:
-- AI provider adapters from concrete playback backends (FFmpeg vs in-process PCM),
-- Ingress pumps/wake-word workers from OutputController and provider SDKs,
-- Phase 1b and Phase 2 parallel development lanes.
-"""
+"""Audio types shared by capture, playback and the AI providers. No dependencies."""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal, Protocol, TypeIs, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 
 class OutputProfile(Enum):
@@ -78,21 +72,11 @@ class UtteranceEnd:
 
 @dataclass(frozen=True)
 class OwnerVadChanged:
-    """Monotonic VAD transition for the active window/turn owner."""
+    """Monotonic VAD transition for the active window owner."""
 
     identity: CaptureIdentity
     speaking: bool
     observed_at: float
-
-
-@dataclass(frozen=True)
-class PlaybackIdentity:
-    """Immutable ownership epochs for provider-emitted playback streams."""
-
-    provider_epoch: int
-    window_epoch: int
-    socket_epoch: int
-    stream_token: int
 
 
 @runtime_checkable
@@ -128,9 +112,7 @@ class OutputPort(Protocol):
 
     def is_playing_cue(self) -> bool: ...
 
-    def prewarm_cue(self, cue_name: str = "start_recording") -> None: ...
-
-    def play_cue(self, cue_name: str) -> Awaitable[None]: ...
+    def prewarm_cue(self, cue_name: str) -> None: ...
 
     def on_owner_vad(self, event: OwnerVadChanged) -> None: ...
 
@@ -139,44 +121,3 @@ class OutputPort(Protocol):
     def start(self) -> None: ...
 
     def stop(self) -> Awaitable[None]: ...
-
-
-class LegacyPlayback(Protocol):
-    """Async Turn playback API used by adapters without a synchronous output port."""
-
-    async def start_new_audio_stream(
-        self, stream_id: str, response_format: tuple[int, int]
-    ) -> PlaybackStreamHandle | None: ...
-
-    async def add_audio_chunk(
-        self, audio_chunk: bytes, *, handle: PlaybackStreamHandle | None = None
-    ) -> None: ...
-
-    async def end_audio_stream(
-        self, stream_id_override: str, *, handle: PlaybackStreamHandle | None = None
-    ) -> None: ...
-
-
-@runtime_checkable
-class SupportsStreamClear(Protocol):
-    async def clear_stream_playback(
-        self, stream_id: str, *, handle: PlaybackStreamHandle | None = None
-    ) -> int | None: ...
-
-
-@runtime_checkable
-class SupportsStreamTiming(Protocol):
-    def get_stream_played_ms(self, stream_id: str) -> int | None: ...
-
-
-@runtime_checkable
-class SupportsPlayedMs(Protocol):
-    def get_played_ms(self, stream_id: str) -> int | None: ...
-
-
-type TurnOutput = OutputPort | LegacyPlayback
-
-
-def is_sync_output_port(port: TurnOutput) -> TypeIs[OutputPort]:
-    # Dynamically generated attributes alone do not guarantee synchronous playback.
-    return isinstance(port, OutputPort) and callable(getattr(type(port), "begin", None))

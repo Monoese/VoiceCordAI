@@ -9,7 +9,7 @@ from typing import Any
 from google import genai
 from google.genai.types import HttpOptionsDict
 
-from src.ai_services.interface import LiveProviderBase
+from src.ai_services.interface import LiveProvider
 from src.ai_services.events import (
     AttemptCancelSignal,
     ContinuityPlan,
@@ -40,7 +40,7 @@ class GeminiLiveOpenCancelledError(AIConnectionError):
         self.result = result
 
 
-class GeminiLiveProvider(LiveProviderBase):
+class GeminiLiveProvider(LiveProvider):
     def __init__(
         self, audio_playback_manager: OutputPort, service_config: GeminiLiveSettings
     ) -> None:

@@ -14,10 +14,10 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
 GS = ROOT / "src/bot/session/guild_session.py"
 
-GS_MAX_LOC = 577
-GS_MAX_METHODS = 40
-TESTS_PRIVATE_MAX = 450
-SESSION_GETATTR_MAX = 32
+GS_MAX_LOC = 474
+GS_MAX_METHODS = 34
+TESTS_PRIVATE_MAX = 147
+SESSION_GETATTR_MAX = 26
 
 TEST_MODULE_IMPORT = re.compile(r"^tests(\.\w+)*\.test_\w+$")
 PHASE_NAMED = re.compile(r"^test_(wave|phase)\d*")
@@ -675,11 +675,9 @@ def test_layering_detects_violations():
         "def f():\n"
         "    from src.bot import state\n"
     )
-    assert len(_layering_violations(source, "src.audio.sinks")) == 3
-    assert _layering_violations("from ..bot import state\n", "src.audio.sinks")
-    assert _layering_violations(
-        "from src.utils.logger import x\n", "src.core.recording"
-    )
+    assert len(_layering_violations(source, "src.audio.ingress")) == 3
+    assert _layering_violations("from ..bot import state\n", "src.audio.ingress")
+    assert _layering_violations("from src.utils.logger import x\n", "src.core.consent")
     assert _layering_violations("from src.utils.logger import x\n", "src.config.config")
     assert _layering_violations("from src.audio import x\n", "src.utils.logger")
     assert not _layering_violations("from .state_validator import V\n", "src.bot.state")

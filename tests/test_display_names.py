@@ -7,9 +7,9 @@ import pytest
 
 from src.bot.session.live_window import BusyNotice, LiveHealthNotice
 from src.bot.session.notices import code_span_safe, escape_inline, member_display_name
-from src.bot.state import BotStateEnum, RecordingMethod
+from src.bot.state import BotStateEnum
 from tests.support import probe
-from tests.support.sessions import make_turn_session
+from tests.support.sessions import make_session
 
 
 def test_name_fallbacks_and_truncation():
@@ -33,16 +33,11 @@ def test_name_fallbacks_and_truncation():
 )
 async def test_raw_names_are_escaped_in_cards_and_live_notices(raw, span, inline):
     assert escape_inline(raw) == inline
-    session = await make_turn_session()
+    session = await make_session()
     member = SimpleNamespace(display_name=raw, id=1)
     session.guild.get_member = lambda uid: member if uid == 1 else None
     state = session.bot_state
     try:
-        await state.start_recording(
-            method=RecordingMethod.PushToTalk, user_id=1, user_name=raw
-        )
-        assert span in session.ui_manager.get_message_content()
-        await state.set_state(BotStateEnum.STANDBY)
         for target in (BotStateEnum.LIVE_OPENING, BotStateEnum.LIVE_ACTIVE):
             await state.set_live_state(target, user_id=1, user_name=raw)
             assert state.get_authority_user_name() == raw

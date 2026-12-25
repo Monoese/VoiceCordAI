@@ -81,7 +81,6 @@ class OwnerQueue:
     started_at: float
     pending: deque[IngressPacket]
     prefix: tuple[PrerollFrame | IngressPacket, ...]
-    muted: bool
     ended_at: float = math.inf  # The speaker let go; send nothing newer.
 
 
@@ -188,7 +187,6 @@ class VoiceIngress(voice_recv.AudioSink):
         identity: CaptureIdentity,
         *,
         after_seq: int | None = None,
-        muted: bool = False,
     ) -> OwnerQueue:
         """after_seq opts into wake audio strictly after the detection window.
 
@@ -237,7 +235,6 @@ class VoiceIngress(voice_recv.AudioSink):
                 max(identity.captured_at, grant.granted_at),
                 deque(maxlen=self._owner_capacity),
                 prefix,
-                muted,
             )
             return self._owner
 
@@ -273,7 +270,6 @@ class VoiceIngress(voice_recv.AudioSink):
             scan = self._scans.get(uid) if since is not None and at >= since else None
             send_owner = (
                 owner is not None
-                and not owner.muted
                 and owner.grant.user_id == uid
                 and owner.started_at <= at <= owner.ended_at
                 and snap.get(uid, owner.grant.source) is owner.grant

@@ -37,7 +37,7 @@ def test_disclosure_epoch_atomically_replaces_both_maps():
     revoked = []
     registry.subscribe(revoked.append)
     for epoch, version in enumerate(
-        ("live.v1", "live_stored.v1", "live.v1", "turn.v1"), 1
+        ("live.v1", "live_stored.v1", "live.v1", "live_local.v1"), 1
     ):
         wake = registry.grant(9)
         ptt = registry.issue_ptt_permit(9)
@@ -96,7 +96,7 @@ def test_concurrent_disclosure_snapshots_are_self_consistent():
         for i in range(500):
             registry.grant(4)
             registry.issue_ptt_permit(4)
-            registry.advance_disclosure_epoch("live.v1" if i % 2 else "turn.v1")
+            registry.advance_disclosure_epoch("live.v1" if i % 2 else "live_stored.v1")
 
     writer = threading.Thread(target=write)
     writer.start()

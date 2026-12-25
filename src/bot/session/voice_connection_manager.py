@@ -229,23 +229,8 @@ class VoiceConnectionManager:
             return False
 
     def stop_playback(self) -> None:
-        """Stops any ongoing or paused audio playback without affecting audio reception."""
-        voice_client = self._get_voice_client()
-        if voice_client and (
-            voice_client.is_playing()
-            or getattr(voice_client, "is_paused", lambda: False)()
-        ):
-            voice_client.stop_playing()
-            logger.info("Stopped audio playback.")
-
-    def is_playing(self) -> bool:
-        """True while the owned Discord voice client is actively playing audio."""
-        voice_client = self._get_voice_client()
-        return bool(
-            voice_client is not None
-            and voice_client.is_connected()
-            and voice_client.is_playing()
-        )
+        """Drop whatever is playing. The voice client keeps its audio source."""
+        self.audio_playback_manager.flush()
 
     def is_registered(self) -> bool:
         """False once Discord dropped our client for good, e.g. after a kick."""
@@ -261,7 +246,7 @@ class VoiceConnectionManager:
         voice_client = self._get_voice_client()
         return voice_client is not None and voice_client.is_connected()
 
-    def current_channel(self) -> discord.abc.Connectable | None:
+    def current_channel(self) -> discord.VoiceChannel | discord.StageChannel | None:
         """Returns the voice channel the bot is connected to, if any."""
         voice_client = self._get_voice_client()
         if voice_client is None or not voice_client.is_connected():

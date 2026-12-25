@@ -56,14 +56,6 @@ class TranscriptLine:
 
 
 @dataclass(frozen=True, slots=True)
-class TaskOrigin:
-    provider_epoch: int
-    voice_epoch: int
-    window_epoch: int
-    socket_epoch: int
-
-
-@dataclass(frozen=True, slots=True)
 class TaskRequest:
     job_id: str
     principal: Principal

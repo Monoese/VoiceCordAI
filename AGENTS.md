@@ -1,8 +1,9 @@
 # AGENTS.md
 
 VoiceCordAI is a Python 3.13 Discord voice bot managed with `uv`. OpenAI and
-Gemini each offer Turn (record a request, send it, play the reply) and Live
-(full duplex, one caller at a time). `/set <provider>` switches at runtime.
+Gemini each offer a manual model (`openai`, `gemini`: releasing push-to-talk asks,
+then the answer plays) and a full-duplex one (`openai-live`, `gemini-live`). All
+four stream over one pipeline, one caller at a time. `/set <provider>` switches.
 Commands use the configurable `COMMAND_PREFIX` (default `/`), not Discord slash
 commands. Live calls can delegate background tasks to the cloud or a local Pi.
 
@@ -16,8 +17,8 @@ commands. Live calls can delegate background tasks to the cloud or a local Pi.
 - `src/ai_services/`: provider managers. `registry.py` (`ProviderSpec`) defines
   provider identity and capabilities; `harness/pi_rpc.py` supervises Pi.
 - `src/bot/session/`: `GuildSession` routes events, owns the action lock and fans
-  out revocation. Put behavior in a collaborator: `TurnController`,
-  `LiveModeController` (+ `live_window.py`, `live_policy.py`), `ProviderSwitcher`, `SessionNotices`,
+  out revocation. Put behavior in a collaborator: `LiveModeController`
+  (+ `live_window.py`, `live_policy.py`), `ProviderSwitcher`, `SessionNotices`,
   `TaskGateway` / `TaskCards`, `LinkRecovery`, `SessionFence` (fail closed).
 
 ## Consent and privacy
@@ -25,8 +26,8 @@ commands. Live calls can delegate background tasks to the cloud or a local Pi.
 1. **Consent.** Unconsented audio must never leave the process. On withdrawal,
    synchronously fence affected capture and publication and wipe affected memory
    (including shared history) before any await (`gate_close_sync` for Live).
-   Never gate withdrawal on access. PTT release is not withdrawal: Turn may
-   submit the recording; Live closes the window and keeps history.
+   Never gate withdrawal on access. PTT release is not withdrawal: a manual window
+   asks and answers, a duplex one closes; both keep history.
 2. **Logging.** Never log credentials, user content, provider error messages or
    exception text. For unexpected exceptions use only
    `src.utils.safe_log.log_unexpected(..., exc=exc)`. Report exception types and
@@ -42,12 +43,15 @@ commands. Live calls can delegate background tasks to the cloud or a local Pi.
   the card's reactions are re-read; only revoke entries older than that read. READY
   replaces the guild objects, so it ends the session. A join event precedes the
   voice handshake.
-- Turn ends only through `_finish_recording_locked`. Keep `TurnSubmission` frozen
-  and recheck its epochs and grant before upload.
+- One manual press is one window. Release seals capture and queues `UtteranceEnd`;
+  the permit stays until that window has settled (`retire_permit`), so a later
+  withdrawal still reaches it. A new press replaces the answer to the last one.
+- History keeps a question once its transcript arrives, and an answer only as far
+  as it was played (`heard_reply.py`).
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under
   `publication_lock` with the exact grant. Take that lock before the policy lock.
-- A vendor or disclosure change resets consent, history and the status card,
-  even between two Turn providers. Stage the candidate off-lock, revalidate
+- A vendor or disclosure change resets consent, history and the status card; any
+  other switch only clears history. Stage the candidate off-lock, revalidate
   epochs before promotion, and finish a committed handoff even if `/set` is
   cancelled.
 
@@ -79,20 +83,18 @@ commands. Live calls can delegate background tasks to the cloud or a local Pi.
   Build provider settings at manager creation, not at import.
 - Use declared interfaces and `ProviderSpec` capabilities: no `getattr` probes on
   `src/` types and no provider-name branches outside `ai_services` and `config`.
-- Legacy Turn audio (`sinks.py`, `playback.py`, `processing.py`) is bug-fix only.
-  Verify DAVE and Linux ONNX before changing pinned voice or wake-word dependencies.
+- Verify DAVE and Linux ONNX before changing pinned voice or wake-word dependencies.
 
 ## Verification and delivery
 
 - Tests stay offline: loopback fakes, `monkeypatch` for `Config`, shared builders
   in `tests/support/`. Prefer public collaborators (`session.live.runtime`); the
   invariant, ingress-consent and fuzz suites reach internals only via `probe.py`.
-- Settle session work with `session.wait_quiescent()`. It skips the recording
-  timer and turn-phase watcher; keep other long-lived pollers out of
-  `TaskRegistry.background`.
+- Settle session work with `session.wait_quiescent()`. Keep long-lived pollers out
+  of `TaskRegistry.background`.
 - For consent or lifecycle changes, test the race (e.g. revoke then re-grant
-  while work is pending), not just the end state. Raise `VCAI_FUZZ_SEEDS` for
-  deeper interleavings.
+  while work is pending), not just the end state. Raise `VCAI_FUZZ_SEEDS`
+  for deeper interleavings; `VCAI_FUZZ_START` splits a run into parallel parts.
 - `tests/architecture/` holds ratchets: lower a limit when its metric shrinks,
   never raise one to pass.
 

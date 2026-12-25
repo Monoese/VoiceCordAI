@@ -15,7 +15,6 @@ from src.core.access import AccessPolicy, Action
 if TYPE_CHECKING:
     from discord.ext import commands
 
-    from src.ai_services.interface import IRealtimeAIServiceManager
     from src.bot.session.ai_service_coordinator import AIServiceCoordinator
     from src.bot.session.conversation_memory import ConversationMemory
     from src.bot.session.notices import SessionNotices
@@ -37,7 +36,6 @@ class SessionFlags:
     reader_epoch: int = 0
     voice_ok: bool = True
     reader_ok: bool = True
-    ai_ok: bool = True
 
 
 class TaskRegistry:
@@ -109,34 +107,23 @@ class SessionDeps:
     tasks: TaskRegistry
     on_reader_stopped: Callable[[], None]
     reconcile_under_lock: Callable[[], Awaitable[None]]
-    ensure_detector: Callable[[int], Awaitable[None]]
-    on_ai_connect: Callable[[IRealtimeAIServiceManager | None], Awaitable[None]]
-    on_ai_disconnect: Callable[[IRealtimeAIServiceManager | None], Awaitable[None]]
+    ensure_detector: Callable[[int], None]
     on_ui_control_lost: Callable[[], None]
 
-    async def restore_detectors(self) -> None:
-        await asyncio.gather(
-            *(
-                self.ensure_detector(uid)
-                for uid in self.bot_state.get_consented_user_ids()
-            )
-        )
+    def restore_detectors(self) -> None:
+        for user_id in self.bot_state.get_consented_user_ids():
+            self.ensure_detector(user_id)
 
 
 def in_voice_channel(
     connection: VoiceConnectionManager,
     user_id: int,
-    member: discord.Member | discord.User | None,
 ) -> bool:
     """True if `user_id` is in the bot's current voice channel."""
     channel = connection.current_channel()
     if channel is None:
         return False
-    states = getattr(channel, "voice_states", None)
-    if isinstance(states, dict):
-        return user_id in states
-    voice = getattr(member, "voice", None)
-    return voice is not None and getattr(voice, "channel", None) == channel
+    return user_id in channel.voice_states
 
 
 def current_access_policy() -> AccessPolicy:

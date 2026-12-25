@@ -16,8 +16,9 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any
 
+from src.ai_services.interface import LiveProvider
 from src.ai_services.providers.gemini_live.config import GeminiLiveSettings
 from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
 from src.ai_services.providers.openai_live.config import OpenAILiveSettings
@@ -29,8 +30,6 @@ from src.config.config import Config
 from src.exceptions import ConfigurationError
 from src.core.preferences import SessionPreferences
 from src.core.tasks import DelegationMode, parse_delegation_mode
-
-ProviderMode = Literal["turn", "live"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,13 +61,12 @@ class ProviderSpec:
     """Everything the bot knows about one provider, read at call time."""
 
     name: str
-    mode: ProviderMode
     vendor_label: str  # user-facing copy, e.g. "Google Gemini"
     key_env: str
     model_env: str
     api_key: Callable[[], str | None]
     factory: Callable[
-        ..., Any
+        ..., LiveProvider
     ]  # factory(audio_playback_manager=..., service_config=...)
     build_config: Callable[
         [SessionPreferences | None], Any
@@ -76,7 +74,6 @@ class ProviderSpec:
     validate: Callable[
         [SessionPreferences | None], None
     ]  # raises ConfigurationError; offline
-    min_turn_ms: int | None
     catalog_models: Callable[[], tuple[str, ...]]
     catalog: CatalogEndpoint | None
     stored_retention_notice: str | None  # stored Live card copy
@@ -89,7 +86,7 @@ class ProviderSpec:
 
     def create(
         self, output: OutputPort, preferences: SessionPreferences | None = None
-    ) -> Any:
+    ) -> LiveProvider:
         """Build a new manager with settings read from `Config` now."""
         if preferences and (
             preferences.provider_name != self.name
@@ -106,7 +103,6 @@ class ProviderSpec:
 
 OPENAI = ProviderSpec(
     name="openai",
-    mode="live",
     vendor_label="OpenAI",
     key_env="OPENAI_API_KEY",
     model_env="OPENAI_REALTIME_MODEL_NAME",
@@ -117,7 +113,6 @@ OPENAI = ProviderSpec(
         preferences
     ).validate(),
     manual_turns=True,
-    min_turn_ms=None,
     catalog_models=lambda: (Config.OPENAI_REALTIME_MODEL_NAME,),
     catalog=OPENAI_CATALOG,
     stored_retention_notice=None,
@@ -125,7 +120,6 @@ OPENAI = ProviderSpec(
 
 OPENAI_LIVE = ProviderSpec(
     name="openai-live",
-    mode="live",
     vendor_label="OpenAI",
     key_env="OPENAI_API_KEY",
     model_env="LIVE_MODEL",
@@ -136,7 +130,6 @@ OPENAI_LIVE = ProviderSpec(
         preferences
     ).validate(),
     supported_delegation_modes=frozenset({"cloud", "local"}),
-    min_turn_ms=None,
     catalog_models=lambda: (Config.LIVE_MODEL, Config.LIVE_BACKEND_MODEL),
     catalog=OPENAI_CATALOG,
     stored_retention_notice=(
@@ -147,7 +140,6 @@ OPENAI_LIVE = ProviderSpec(
 
 GEMINI = ProviderSpec(
     name="gemini",
-    mode="live",
     vendor_label="Google Gemini",
     key_env="GEMINI_API_KEY",
     model_env="GEMINI_REALTIME_MODEL_NAME",
@@ -158,7 +150,6 @@ GEMINI = ProviderSpec(
         GeminiLiveSettings.from_gemini_config().validate()
     ),
     manual_turns=True,
-    min_turn_ms=None,
     catalog_models=lambda: (Config.GEMINI_REALTIME_MODEL_NAME,),
     catalog=GEMINI_CATALOG,
     stored_retention_notice=None,
@@ -166,7 +157,6 @@ GEMINI = ProviderSpec(
 
 GEMINI_LIVE = ProviderSpec(
     name="gemini-live",
-    mode="live",
     vendor_label="Google Gemini",
     key_env="GEMINI_API_KEY",
     model_env="GEMINI_LIVE_MODEL",
@@ -174,7 +164,6 @@ GEMINI_LIVE = ProviderSpec(
     factory=GeminiLiveProvider,
     build_config=lambda preferences=None: GeminiLiveSettings.from_config(),
     validate=lambda preferences=None: GeminiLiveSettings.from_config().validate(),
-    min_turn_ms=None,
     catalog_models=lambda: (Config.GEMINI_LIVE_MODEL,),
     catalog=GEMINI_CATALOG,
     stored_retention_notice=(

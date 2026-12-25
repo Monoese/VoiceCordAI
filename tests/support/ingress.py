@@ -44,13 +44,6 @@ def write(
     )
 
 
-def write_turn(sink, user, data) -> None:
-    """Simulate the receive adapter's packet attribution for Turn marker frames."""
-    packet = rtp(1)
-    sink.arrivals.record(packet, user.id, time.monotonic())
-    sink.write(user, SimpleNamespace(packet=packet, pcm=data.pcm))
-
-
 def identity(sink, grant, seq: int = 0) -> CaptureIdentity:
     return CaptureIdentity(
         10,

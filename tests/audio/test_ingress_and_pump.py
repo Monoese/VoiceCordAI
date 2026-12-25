@@ -17,8 +17,14 @@ from src.audio.contracts import UtteranceEnd
 from src.audio.dave_adapter import PacketArrivals, install_dave_receive_adapter
 from src.audio.ingress import PREROLL_FRAMES, VoiceIngress
 from src.audio.owner_pump import CoalescedAsyncQueue, OwnerChunk, OwnerStreamPump
-from src.audio.processing import DISCORD_FORMAT, OPENAI_FORMAT, RealtimeAudioProcessor
+from src.audio.processing import (
+    DISCORD_FORMAT,
+    OPENAI_FORMAT,
+    WAKE_WORD_FORMAT,
+    RealtimeAudioProcessor,
+)
 from src.audio.wakeword import WakeWordPool
+from src.audio.wakeword_model import build_wake_word_model_kwargs
 from src.core.consent import ConsentRegistry
 from src.config.config import Config
 from tests.support.ingress import (
@@ -27,7 +33,6 @@ from tests.support.ingress import (
     pcm,
     rtp,
     write,
-    write_turn,
 )
 
 
@@ -204,7 +209,7 @@ def test_ssrc_switch_resets_anchor_and_filter(sink):
     )
 
 
-def test_gate_discards_half_and_stops_silence_mute_keeps_clock(sink):
+def test_gate_discards_half_and_stops_silence(sink):
     pump = pump_for(sink)
     write(sink, 1)
     tick(pump, 3)
@@ -217,12 +222,6 @@ def test_gate_discards_half_and_stops_silence_mute_keeps_clock(sink):
     pump.activate(identity(sink, grant))
     tick(pump, 4)
     assert pump.chunks.get_nowait().pcm == bytes(1920)
-    pump.set_muted_sync(True)
-    write(sink, 3, uid=2)
-    assert not pump._stream.queue.pending
-    tick(pump, 6)
-    assert [c.pcm for c in drain(pump.chunks)] == [bytes(1920)] * 3
-    pump.set_muted_sync(False)
     write(sink, 4, uid=2)
     tick(pump, 4)
     assert any(any(c.pcm) for c in drain(pump.chunks))
@@ -477,7 +476,7 @@ def test_absolute_deadline_skips_stalled_slots(monkeypatch, sink):
     assert wait.call_args.args[0] == pytest.approx(0.014)
 
 
-def test_first_packet_after_stall_and_mid_chunk_mute(sink):
+def test_first_packet_after_a_stall(sink):
     pump = pump_for(sink)
     write(sink, 1)
     pump._tick(skipped=50)
@@ -485,11 +484,6 @@ def test_first_packet_after_stall_and_mid_chunk_mute(sink):
     assert pump._stream.half and any(pump._stream.half)
     first = pump.chunks.get_nowait()
     assert first.pcm == bytes(1920)
-    pump.set_muted_sync(True)
-    tick(pump, 1)
-    muted = pump.chunks.get_nowait()
-    assert muted.identity.seq == first.identity.seq + 1
-    assert muted.pcm == bytes(1920)
 
 
 @pytest.mark.asyncio
@@ -544,16 +538,9 @@ async def test_disabling_scan_invalidates_a_pending_loop_callback(monkeypatch, s
 
 
 @pytest.mark.asyncio
-async def test_offline_onnx_replay_matches_legacy_sink(monkeypatch, sink):
-    from src.audio.sinks import ManualControlSink
-    from src.bot.state import BotState, BotStateEnum
-
+async def test_offline_onnx_replay_matches_a_direct_scan(monkeypatch, sink):
     # Compare actual model input and predictions, including post-warmup
-    # windows, with the legacy 40 ms resampling path on the same PCM.
-    state = BotState()
-    await state.set_state(BotStateEnum.STANDBY)
-    await state.grant_consent(1)
-    legacy = ManualControlSink(state, {1}, Mock(), Mock())
+    # windows, with resampling and scanning the same PCM frame by frame.
     rng = np.random.default_rng(17)
     frames = [
         rng.integers(-5000, 5000, 1920, dtype=np.int16).tobytes() for _ in range(24)
@@ -573,8 +560,15 @@ async def test_offline_onnx_replay_matches_legacy_sink(monkeypatch, sink):
     user = SimpleNamespace(id=1)
     pool = WakeWordPool(sink, Mock())
     try:
-        for frame in frames:
-            write_turn(legacy, user, SimpleNamespace(pcm=frame))
+        path = Config.WAKE_WORD_MODEL_PATH
+        model = wakeword.Model(**build_wake_word_model_kwargs(str(path)))
+        resampler = RealtimeAudioProcessor()
+        scan = b"".join(
+            resampler.convert_sync(frame, DISCORD_FORMAT, WAKE_WORD_FORMAT, "1")
+            for frame in frames
+        )
+        for at in range(0, len(scan) - 2559, 2560):
+            model.predict(np.frombuffer(scan[at : at + 2560], dtype=np.int16))
         assert len(results) == 6
         grant = sink.registry.grant(1)
         assert pool.add_user(1, grant.token)
@@ -589,7 +583,6 @@ async def test_offline_onnx_replay_matches_legacy_sink(monkeypatch, sink):
             assert old_pcm == new_pcm
             assert new_score == pytest.approx(old_score, abs=1e-6)
     finally:
-        legacy.cleanup()
         sink.cleanup()
         await asyncio.to_thread(pool.join, 3)
 

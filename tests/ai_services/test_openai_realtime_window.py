@@ -146,12 +146,7 @@ async def test_manual_wire_history_and_one_answer(window):
     assert isinstance(session, ManualTurnSession)
     caps = window.provider.capabilities
     assert caps.manual_turns and caps.input_format == caps.output_format == (24000, 1)
-    assert (
-        caps.billing,
-        caps.output_pacing,
-        caps.continuity,
-        caps.interruption_signal,
-    ) == ("per_token", "burst", "none", "server_event")
+    assert (caps.continuity, caps.interruption_signal) == ("none", "server_event")
     assert window.of(WindowStartedEvent) == [
         WindowStartedEvent(17, 1, "sess_test", None, False, "gpt-realtime-2.1-mini")
     ]

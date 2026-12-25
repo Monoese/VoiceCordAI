@@ -278,7 +278,7 @@ class TaskGateway:
             or cast(discord.abc.Snowflake, channel).id != p.voice_channel_id
             or p.guild_id != self.deps.guild.id
             or self.deps.consent.disclosure_epoch != p.disclosure_epoch
-            or not in_voice_channel(self.deps.voice, p.user_id, None)
+            or not in_voice_channel(self.deps.voice, p.user_id)
         ):
             return False
         current = replace(p, role_ids=self._roles(p.user_id))

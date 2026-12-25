@@ -18,7 +18,7 @@ import pytest
 from discord.ext import commands
 
 import main
-from src.ai_services.interface import IRealtimeAIServiceManager
+from src.ai_services.interface import LiveProvider
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState
@@ -156,17 +156,15 @@ async def test_live_status_callback_failure_logs_type_only(caplog):
 
 @pytest.mark.asyncio
 async def test_dispose_manager_failure_logs_type_only(caplog):
-    manager = MagicMock(spec=IRealtimeAIServiceManager)
-    manager.disconnect = AsyncMock(side_effect=RuntimeError(MARKER))
+    manager = MagicMock(spec=LiveProvider)
     manager.aclose = AsyncMock(side_effect=RuntimeError(MARKER))
     coord = AIServiceCoordinator(BotState(), MagicMock(), {}, guild_id=1)
     with caplog.at_level(
         logging.DEBUG, logger="src.bot.session.ai_service_coordinator"
     ):
         await coord.dispose_manager(manager, "openai")
-    manager.disconnect.assert_awaited_once()
     manager.aclose.assert_awaited_once()
-    assert "Error disconnecting 'openai'" in caplog.text
+    assert "Error closing 'openai' client" in caplog.text
     _assert_type_only(caplog)
 
 
@@ -190,7 +188,7 @@ async def test_send_notice_discord_error_logs_type_only(caplog):
 async def test_state_listener_failure_logs_type_only(caplog):
     state = BotState()
 
-    async def failing_listener(_event):
+    async def failing_listener():
         raise RuntimeError(MARKER)
 
     state.subscribe_to_state_changes(failing_listener)

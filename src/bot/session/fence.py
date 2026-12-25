@@ -25,13 +25,11 @@ class SessionFence:
         flags: SessionFlags,
         live: LiveModeController,
         *,
-        revoke_all_sync: Callable[[], object],
         request_end: Callable[[str], None],
     ) -> None:
         self._deps = deps
         self._flags = flags
         self._live = live
-        self._revoke_all_sync = revoke_all_sync
         self._request_end = request_end
         deps.consent.on_listener_error = self._on_revocation_failed
 
@@ -54,15 +52,10 @@ class SessionFence:
     def _close_sync(self) -> None:
         self._flags.control_lost = True  # First: refuses new grants, stops recursion.
         deps, runtime = self._deps, self._live.runtime
-        ai = deps.coordinator
         self.run(
             lambda: self._live.revoke_tasks_sync(cause="control_lost"),
             deps.consent.revoke_all_sync,
             runtime.on_disconnect if runtime is not None else lambda: None,
-            self._revoke_all_sync,
-            lambda: deps.tasks.track_control(
-                ai.cancel_for_manager(ai.active_ai_service_manager)
-            ),
             deps.voice.stop_playback,
         )
 

@@ -28,6 +28,18 @@ _DEFAULT_WORKDIR = "~/.voicecordai/pi-work"
 _DEFAULT_ALLOWLIST = "PATH,HOME,USER,LOGNAME,SHELL,LANG,LC_ALL,LC_CTYPE,TERM,TMPDIR,XDG_CONFIG_HOME,XDG_DATA_HOME,XDG_CACHE_HOME"
 _CREDENTIALS = {"DISCORD_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY"}
 
+# Settings of the removed record-then-send pipeline.
+_REMOVED = (
+    "AUDIO_OUTPUT_BACKEND",
+    "GEMINI_REQUEST_TIMEOUT",
+    "GEMINI_SESSION_SETUP_TIMEOUT",
+    "MAX_RECORDING_SECONDS",
+    "OPENAI_SESSION_SETUP_TIMEOUT",
+    "VAD_GRACE_PERIOD_MS",
+    "VAD_NO_SPEECH_TIMEOUT_MS",
+    "VAD_SILENCE_TIMEOUT_MS",
+)
+
 _BASE_DIR = Path(__file__).resolve().parents[2]
 _DEFAULT_SYSTEM_INSTRUCTION = (
     "You are a friendly voice assistant in a Discord voice channel. "
@@ -166,10 +178,6 @@ def parse_id_set_env(name: str) -> frozenset[int]:
     return frozenset(ids)
 
 
-# Backward-compatible private alias.
-_parse_positive_float_env = parse_positive_float_env
-
-
 def samples_for_ms(sample_rate: int, duration_ms: int) -> int:
     """Samples per channel in `duration_ms` of audio at `sample_rate`."""
     samples, remainder = divmod(sample_rate * duration_ms, 1000)
@@ -241,7 +249,6 @@ class Config:
     TASK_CARD_CHANNEL = _card_channel()
 
     # --- Voice & Connection Settings ---
-    AI_SERVICE_CONNECTION_TIMEOUT: float = 30.0  # Timeout for AI service connections
     # Leave the voice channel after it has had no human members for this long.
     EMPTY_CHANNEL_TIMEOUT_SECONDS: float = parse_positive_float_env(
         "EMPTY_CHANNEL_TIMEOUT_SECONDS", "300"
@@ -258,16 +265,12 @@ class Config:
     ALLOWED_USER_IDS: frozenset[int] = parse_id_set_env("ALLOWED_USER_IDS")
 
     # --- Audio Cue Paths ---
-    AUDIO_CUE_START_RECORDING: Path = BASE_DIR / "assets/audio_cues/start_recording.mp3"
     AUDIO_CUE_LIVE_START: Path = BASE_DIR / "assets/audio_cues/live_start.wav"
     AUDIO_CUE_LIVE_END: Path = BASE_DIR / "assets/audio_cues/live_end.wav"
 
     # --- Audio Processing Settings ---
     # General Audio
     SAMPLE_WIDTH: int = 2  # Sample width in bytes (e.g., 2 for 16-bit audio)
-    FFMPEG_PCM_FORMAT: str = (
-        "s16le"  # FFmpeg format string for PCM data (signed 16-bit little-endian)
-    )
 
     # Discord Audio Format (for audio received from and sent to Discord)
     DISCORD_AUDIO_FRAME_RATE: int = 48000  # Samples per second, per channel
@@ -279,26 +282,9 @@ class Config:
     # 80 ms of 16 kHz mono s16 PCM: 2560 bytes = 1280 samples, the window
     # openWakeWord advances its features by on each predict() call.
     WAKE_WORD_CHUNK_SIZE: int = bytes_for_ms(16000, 1, 80)
-    # 40 ms of 48 kHz stereo s16 PCM fed to each streaming resample step.
-    VAD_PROCESSING_CHUNK: int = bytes_for_ms(48000, 2, 40)
 
-    # Longest single recording before it is ended and sent automatically.
-    # Also unsticks wake-word recordings where VAD never detects speech.
-    # Capped so a stuck push-to-talk cannot grow the buffer without bound.
-    MAX_RECORDING_SECONDS_LIMIT: float = 600.0
-    MAX_RECORDING_SECONDS: float = parse_positive_float_env(
-        "MAX_RECORDING_SECONDS", "120", max_value=MAX_RECORDING_SECONDS_LIMIT
-    )
-
-    # Audio output backend: "ffmpeg" (legacy per-turn subprocess) or "pcm" (in-process ring buffer)
-    AUDIO_OUTPUT_BACKEND: str = os.getenv("AUDIO_OUTPUT_BACKEND", "ffmpeg").lower()
-
-    # Audio playback and processing constants
-    AUDIO_PLAYBACK_QUEUE_SIZE: int = 1000  # Max audio chunks in playback queue
-    # Most unplayed audio buffered per playback stream. Beyond this (or the
-    # chunk limit) later chunks are dropped, keeping a contiguous prefix.
+    # Most unplayed audio per stream. More is dropped, keeping a contiguous prefix.
     AUDIO_PLAYBACK_MAX_BUFFERED_SECONDS: float = 300.0
-    FFMPEG_PROCESS_CLEANUP_TIMEOUT: float = 2.0  # Seconds to wait for FFmpeg cleanup
 
     # --- Wake Word & VAD Settings ---
     # openWakeWord settings
@@ -311,21 +297,9 @@ class Config:
     WAKE_WORD_VAD_THRESHOLD: float = 0.5
     WAKE_WORD_SAMPLE_RATE: int = 16000  # Sample rate for wake word model (Hz)
 
-    # webrtcvad settings for end-of-speech detection
+    # webrtcvad settings for detecting the speaker
     VAD_SAMPLE_RATE: int = 16000  # Sample rate for VAD processing (Hz)
-    VAD_FRAME_DURATION_MS: int = 30  # Frame duration for VAD (10, 20, or 30)
     VAD_AGGRESSIVENESS: int = parse_int_range_env("VAD_AGGRESSIVENESS", 1, lo=0, hi=3)
-    VAD_GRACE_PERIOD_MS: int = parse_positive_int_env(
-        "VAD_GRACE_PERIOD_MS", "3000", max_value=30000
-    )
-    VAD_MIN_SPEECH_DURATION_MS: int = 250  # Min speech to trigger recording stop
-    VAD_SILENCE_TIMEOUT_MS: int = parse_positive_int_env(
-        "VAD_SILENCE_TIMEOUT_MS", "1000", max_value=30000
-    )
-    # End a wake-word recording that never contained speech after this long.
-    VAD_NO_SPEECH_TIMEOUT_MS: int = parse_positive_int_env(
-        "VAD_NO_SPEECH_TIMEOUT_MS", "8000", max_value=60000
-    )
 
     # --- Live Conversation Window Settings ---
     SYSTEM_INSTRUCTION: str = os.getenv(
@@ -376,14 +350,11 @@ class Config:
         "LIVE_BARGE_UNDUCK_MS", "300", max_value=5000
     )
 
-    # --- Turn provider settings (read by the *Settings.from_config() builders) ---
+    # --- openai and gemini ---
     OPENAI_REALTIME_MODEL_NAME: str = os.getenv(
         "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-2.1-mini"
     )
     # Bounded wait for the initial socket handshake and session.updated validation.
-    OPENAI_SESSION_SETUP_TIMEOUT: float = parse_positive_float_env(
-        "OPENAI_SESSION_SETUP_TIMEOUT", "10.0"
-    )
     # Bounded wait for individual outbound Realtime operations (append/commit/create/cancel).
     OPENAI_REQUEST_TIMEOUT: float = parse_positive_float_env(
         "OPENAI_REQUEST_TIMEOUT", "10.0"
@@ -394,14 +365,6 @@ class Config:
     GEMINI_ENABLE_GOOGLE_SEARCH: bool = parse_bool_env(
         "GEMINI_ENABLE_GOOGLE_SEARCH", True
     )
-    # Bounded timeouts for socket open and outbound send operations.
-    GEMINI_SESSION_SETUP_TIMEOUT: float = parse_positive_float_env(
-        "GEMINI_SESSION_SETUP_TIMEOUT", "10.0"
-    )
-    GEMINI_REQUEST_TIMEOUT: float = parse_positive_float_env(
-        "GEMINI_REQUEST_TIMEOUT", "10.0"
-    )
-
     # --- Gemini Live Duplex Window Settings ---
     GEMINI_LIVE_MODEL: str = os.getenv(
         "GEMINI_LIVE_MODEL", "gemini-live-duplex-1"
@@ -410,8 +373,6 @@ class Config:
     GEMINI_LIVE_ENABLE_GOOGLE_SEARCH: bool = parse_bool_env(
         "GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", True
     )
-
-    TURN_REPLY_WAIT_S: float = 30.0
 
     # Each openWakeWord detector holds several ONNX sessions; bound the total.
     MAX_WAKE_WORD_DETECTORS_PER_GUILD: int = parse_positive_int_env(
@@ -559,6 +520,8 @@ class Config:
     def startup_warnings(cls) -> list[str]:
         """Provider-independent warnings; provider key warnings live in the registry."""
         warnings = []
+        if unused := [name for name in _REMOVED if os.getenv(name)]:
+            warnings.append(f"No longer used, please remove: {', '.join(unused)}.")
         budget_ms = cls.LIVE_START_TIMEOUT_S * 1000
         timeout_settings = "LIVE_START_TIMEOUT_S"
         if cls.LIVE_STORE_SESSIONS:
@@ -604,10 +567,6 @@ class Config:
                 "REACTION_GRANT_CONSENT and REACTION_TRIGGER_PTT must be distinct."
             )
 
-        if cls.AUDIO_OUTPUT_BACKEND not in ("ffmpeg", "pcm"):
-            raise ConfigurationError(
-                f"AUDIO_OUTPUT_BACKEND must be 'ffmpeg' or 'pcm', got {cls.AUDIO_OUTPUT_BACKEND!r}."
-            )
         if cls.LIVE_SPEECH_EAGERNESS not in {"", "low", "medium", "high"}:
             raise ConfigurationError(
                 "LIVE_SPEECH_EAGERNESS must be empty, low, medium or high."
@@ -638,8 +597,6 @@ class Config:
             raise ConfigurationError(
                 "VAD_AGGRESSIVENESS must be an integer from 0 to 3."
             )
-        if cls.VAD_FRAME_DURATION_MS not in (10, 20, 30):
-            raise ConfigurationError("VAD_FRAME_DURATION_MS must be 10, 20, or 30.")
         if not (0.0 <= cls.WAKE_WORD_THRESHOLD <= 1.0):
             raise ConfigurationError("WAKE_WORD_THRESHOLD must be between 0.0 and 1.0.")
         if not (0.0 <= cls.WAKE_WORD_VAD_THRESHOLD <= 1.0):
@@ -647,7 +604,6 @@ class Config:
                 "WAKE_WORD_VAD_THRESHOLD must be between 0.0 and 1.0."
             )
         for name in (
-            "VAD_NO_SPEECH_TIMEOUT_MS",
             "MAX_WAKE_WORD_DETECTORS_PER_GUILD",
             "MAX_WAKE_WORD_DETECTORS_GLOBAL",
         ):

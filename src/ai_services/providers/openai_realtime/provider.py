@@ -16,7 +16,7 @@ from src.ai_services.events import (
     ProviderCapabilities,
     WindowOwner,
 )
-from src.ai_services.interface import LiveProviderBase
+from src.ai_services.interface import LiveProvider
 from src.audio.contracts import OutputPort
 from src.exceptions import AIConnectionError, ConfigurationError
 
@@ -24,7 +24,7 @@ from .config import OPENAI_REALTIME_CAPABILITIES, OpenAIRealtimeSettings
 from .session import OpenAIRealtimeWindowSession
 
 
-class OpenAIRealtimeProvider(LiveProviderBase):
+class OpenAIRealtimeProvider(LiveProvider):
     capabilities: ProviderCapabilities = OPENAI_REALTIME_CAPABILITIES
     processing_audio_format: tuple[int, int] = capabilities.input_format
     response_audio_format: tuple[int, int] = capabilities.output_format

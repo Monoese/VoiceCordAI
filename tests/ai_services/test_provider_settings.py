@@ -9,12 +9,9 @@ from __future__ import annotations
 
 import dataclasses
 from types import MappingProxyType
-from unittest.mock import MagicMock, patch
 
 import pytest
 
-from src.ai_services.providers.gemini.config import GeminiRealtimeSettings
-from src.ai_services.providers.gemini.manager import GeminiRealtimeManager
 from src.ai_services.providers.gemini_live.config import (
     GeminiLiveSettings,
     build_create_params,
@@ -22,11 +19,7 @@ from src.ai_services.providers.gemini_live.config import (
 from src.ai_services.providers.gemini_live.config import (
     compute_config_fingerprint as gemini_fingerprint,
 )
-from src.ai_services.providers.openai.config import (
-    OPENAI_SERVICE_INITIAL_SESSION_DATA,
-    OpenAIRealtimeSettings,
-)
-from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
+from src.ai_services.providers.openai_realtime.config import OpenAIRealtimeSettings
 from src.ai_services.providers.openai_live.config import (
     OpenAILiveSettings,
     build_delegation_param,
@@ -37,7 +30,7 @@ from src.ai_services.providers.openai_live.config import (
 from src.ai_services.events import ContinuityPlan
 from src.ai_services.local_tools import POST_CARD
 from src.config.config import Config
-from src.exceptions import AIAuthenticationError, AIModelError, ConfigurationError
+from src.exceptions import ConfigurationError
 
 LOOKUP_TOOL = {"type": "function", "name": "lookup"}
 
@@ -132,7 +125,6 @@ def test_fingerprints_ignore_secrets_and_transport():
     "settings_cls",
     [
         OpenAIRealtimeSettings,
-        GeminiRealtimeSettings,
         OpenAILiveSettings,
         GeminiLiveSettings,
     ],
@@ -144,40 +136,24 @@ def test_settings_are_frozen_and_fresh_per_call(settings_cls):
         first.api_key = "mutated"
 
 
-def test_turn_settings_nested_payloads_are_not_shared():
-    first, second = (
-        OpenAIRealtimeSettings.from_config(),
-        OpenAIRealtimeSettings.from_config(),
-    )
-    first.initial_session_data["audio"]["input"]["turn_detection"] = {
-        "type": "server_vad"
-    }
-    assert second.initial_session_data == OPENAI_SERVICE_INITIAL_SESSION_DATA
-    assert (
-        OPENAI_SERVICE_INITIAL_SESSION_DATA["audio"]["input"]["turn_detection"] is None
-    )
-    g1, g2 = GeminiRealtimeSettings.from_config(), GeminiRealtimeSettings.from_config()
-    assert g1.live_connect_config is not g2.live_connect_config
-
-
 def test_from_config_reads_config_at_call_time(monkeypatch):
     monkeypatch.setattr(Config, "OPENAI_API_KEY", "o-new")
     monkeypatch.setattr(Config, "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-new")
     monkeypatch.setattr(Config, "OPENAI_REQUEST_TIMEOUT", 3.5)
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "g-new")
-    monkeypatch.setattr(Config, "GEMINI_ENABLE_GOOGLE_SEARCH", False)
+    monkeypatch.setattr(Config, "GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", False)
     monkeypatch.setattr(Config, "LIVE_MODEL", "gpt-live-new")
     monkeypatch.setattr(Config, "GEMINI_LIVE_VOICE", "Puck")
     openai = OpenAIRealtimeSettings.from_config()
-    assert (openai.api_key, openai.model_name, openai.request_timeout) == (
+    assert (openai.api_key, openai.model, openai.request_timeout_s) == (
         "o-new",
         "gpt-realtime-new",
         3.5,
     )
-    gemini = GeminiRealtimeSettings.from_config()
-    assert gemini.api_key == "g-new" and "tools" not in gemini.live_connect_config
     assert OpenAILiveSettings.from_config().model == "gpt-live-new"
-    assert GeminiLiveSettings.from_config().voice == "Puck"
+    gemini = GeminiLiveSettings.from_config()
+    assert (gemini.api_key, gemini.voice) == ("g-new", "Puck")
+    assert not gemini.enable_google_search
 
 
 def test_openai_live_validate_rules():
@@ -212,33 +188,3 @@ def test_delegation_and_create_params_take_settings():
     assert params["model"] == "gemini-live-duplex-1"
     assert params["system_instruction"] == "Be brief."
     assert params["tools"] == [{"type": "google_search"}]
-
-
-@pytest.mark.parametrize(
-    "manager_cls, settings_cls, patch_target, fmt",
-    [
-        (
-            OpenAIRealtimeManager,
-            OpenAIRealtimeSettings,
-            "src.ai_services.providers.openai.manager.AsyncOpenAI",
-            ((24000, 1), (24000, 1)),
-        ),
-        (
-            GeminiRealtimeManager,
-            GeminiRealtimeSettings,
-            "src.ai_services.providers.gemini.manager.genai.Client",
-            ((16000, 1), (24000, 1)),
-        ),
-    ],
-)
-def test_turn_managers_read_typed_settings(
-    manager_cls, settings_cls, patch_target, fmt
-):
-    settings = dataclasses.replace(settings_cls.from_config(), api_key="local-only")
-    with patch(patch_target):
-        manager = manager_cls(MagicMock(), settings)
-    assert (manager.processing_audio_format, manager.response_audio_format) == fmt
-    with patch(patch_target), pytest.raises(AIAuthenticationError):
-        manager_cls(MagicMock(), dataclasses.replace(settings, api_key=""))
-    with patch(patch_target), pytest.raises(AIModelError):
-        manager_cls(MagicMock(), dataclasses.replace(settings, model_name=""))

@@ -1,11 +1,10 @@
 """Call-only, non-blocking function transport. No client delegation API on its wire."""
 
-import copy
 from dataclasses import dataclass
 import json
 
 from src.ai_services.events import ToolBatchRequestedEvent, ToolCall
-from tests.support.live_harness import FakeProvider, FakeSession, LIVE_CAPS
+from tests.support.live_harness import FakeProvider, FakeSession
 
 
 @dataclass(frozen=True)
@@ -78,12 +77,6 @@ class CallOnlySession(FakeSession):
 
 
 class CallOnlyProvider(FakeProvider):
-    capabilities = copy.replace(
-        LIVE_CAPS,
-        delegation_modes=frozenset({"cloud", "local"}),
-        local_task_ingress="tool_call",
-    )
-
     async def open_window(self, **kwargs):
         self.calls.append(kwargs)
         session = CallOnlySession(

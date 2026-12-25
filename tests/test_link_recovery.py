@@ -8,38 +8,23 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 
-from src.audio import sinks, wakeword
+from src.audio import wakeword
 from src.bot.cogs import voice_cog
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session import link_recovery
-from src.bot.session.live_policy import LiveWindowState
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.support import probe
 from tests.support.ingress import BlockingModel, write
-from tests.support.live_sessions import Card, live_session
-from tests.support.sessions import (
-    PCM,
-    fake_turn_provider,
-    make_turn_session,
-    wait_until,
-)
+from tests.support.live_harness import MANUAL_CAPS
+from tests.support.live_sessions import Card, ask, live_session, open_call
+from tests.support.sessions import make_session, wait_until
 
 
 @pytest.fixture
 def short_grace(monkeypatch):
     monkeypatch.setattr(link_recovery, "GATEWAY_GRACE_S", 0.02)
     monkeypatch.setattr(link_recovery, "VOICE_POLL_S", 0.01)
-
-
-async def open_call(session, provider, uid=1):
-    await session.handle_pushtotalk_reaction(uid, True)
-    await wait_until(lambda: provider.pending)
-    provider.resolve_all()
-    runtime = session.live.runtime
-    await wait_until(lambda: runtime.state is LiveWindowState.ACTIVE)
-    await session.wait_quiescent()
-    return provider.sessions[-1]
 
 
 def set_voice(session, *, connected: bool) -> None:
@@ -144,42 +129,37 @@ async def test_stalled_reread_does_not_extend_the_grace_period(short_grace):
 
 
 @pytest.mark.asyncio
-async def test_gateway_outage_discards_the_turn_and_stops_uploads(short_grace):
-    manager = fake_turn_provider()
-    session = await make_turn_session(manager)
-    Card(session, mic={1})
-    converting = asyncio.Event()
-
-    async def convert(**_):
-        await converting.wait()
-        return PCM
-
-    session.turns.audio_processor.convert = convert
-    await session.handle_pushtotalk_reaction(1, True)
-    await session.handle_pushtotalk_reaction(1, False)
-    await session.handle_pushtotalk_reaction(1, True)
+@pytest.mark.parametrize("answering", [False, True])
+async def test_gateway_outage_drops_a_press_in_any_phase(short_grace, answering):
+    """A question cut off is never asked, and an asked one is not answered."""
+    session, provider = await live_session(MANUAL_CAPS)
+    card = Card(session, mic={1})
+    call = await open_call(session, provider)
+    if answering:
+        card.mic.clear()
+        await ask(session, call)
 
     session.links.gateway_lost()
-    await wait_until(
-        lambda: session.bot_state.current_state is BotStateEnum.CONNECTION_ERROR
-    )
-    converting.set()
+    await wait_until(lambda: call.gated)
+    await session.wait_quiescent()
+    assert session.bot_state.current_state is BotStateEnum.CONNECTION_ERROR
     await session.handle_pushtotalk_reaction(1, False)
     await session.wait_quiescent()
+    assert (call.ended_after is not None) is answering
 
-    manager.send_audio_turn.assert_not_awaited()
     assert await session.reconcile_after_gateway_reset()
-    assert "discarded, not sent" in session.notices.send_notice.await_args.args[0]
+    session.notices.send_notice.assert_awaited_once()
+    assert not provider.violations
     await session.cleanup()
 
 
 @pytest.mark.asyncio
-async def test_recording_from_before_the_outage_is_dropped_in_any_order(short_grace):
+async def test_a_call_from_before_the_outage_is_dropped_in_any_order(short_grace):
     """A finished re-read may win the lock before the suspension settles."""
-    manager = fake_turn_provider()
-    session = await make_turn_session(manager)
+    session, provider = await live_session()
     Card(session, mic={1})  # The read sees the button still held.
     fetch = session.ui_manager.fetch_status_message
+    call = await open_call(session, provider)
 
     async def fetch_as_the_grace_expires():
         message = await fetch()
@@ -192,48 +172,17 @@ async def test_recording_from_before_the_outage_is_dropped_in_any_order(short_gr
         return message
 
     session.ui_manager.fetch_status_message = fetch_as_the_grace_expires
-    await session.handle_pushtotalk_reaction(1, True)
     session.links.gateway_lost()
     assert await session.reconcile_after_gateway_reset()
+    await session.wait_quiescent()
+    assert call.gated
     assert session.bot_state.current_state is BotStateEnum.STANDBY
-
-    await session.handle_pushtotalk_reaction(1, False)
-    await session.wait_quiescent()
-    manager.send_audio_turn.assert_not_awaited()
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_upload_pending_before_the_outage_stays_cancelled(short_grace):
-    manager = fake_turn_provider()
-    session = await make_turn_session(manager)
-    Card(session)
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def convert(**_):
-        entered.set()
-        try:
-            await release.wait()
-        except asyncio.CancelledError:
-            pass  # A conversion thread cannot be interrupted either.
-        return PCM
-
-    session.turns.audio_processor.convert = convert
-    await session.handle_pushtotalk_reaction(1, True)
-    await session.handle_pushtotalk_reaction(1, False)
-    await entered.wait()
-    session.links.gateway_lost()
-    await wait_until(lambda: session.flags.control_link_down)
-    assert await session.reconcile_after_gateway_reset()
-    release.set()
-    await session.wait_quiescent()
-    manager.send_audio_turn.assert_not_awaited()
     await session.cleanup()
 
 
 @pytest.mark.asyncio
 async def test_failed_notice_does_not_leave_the_session_suspended(short_grace):
-    session = await make_turn_session()
+    session = await make_session()
     await session.handle_consent_reaction(1, True)
     card = Card(session)
     card.error = TimeoutError()
@@ -254,7 +203,7 @@ async def test_failed_notice_does_not_leave_the_session_suspended(short_grace):
 @pytest.mark.asyncio
 async def test_old_resume_cannot_vouch_for_a_newer_loss(short_grace):
     """Every server is read at once, each against the loss that was current then."""
-    first, second = await make_turn_session(), await make_turn_session()
+    first, second = await make_session(), await make_session()
     slow, card = Card(first), Card(second)
     slow.release.clear()
     card.release.clear()
@@ -280,7 +229,7 @@ async def test_old_resume_cannot_vouch_for_a_newer_loss(short_grace):
 
 @pytest.mark.asyncio
 async def test_loss_right_after_a_resume_is_not_covered_by_it(short_grace):
-    session = await make_turn_session()
+    session = await make_session()
     Card(session)
     cog = cog_for(session)
     await cog.on_disconnect()
@@ -294,7 +243,7 @@ async def test_loss_right_after_a_resume_is_not_covered_by_it(short_grace):
 
 @pytest.mark.asyncio
 async def test_session_that_cannot_be_verified_ends():
-    session = await make_turn_session()
+    session = await make_session()
     session.voice_connection.disconnect = AsyncMock()
     session.links.reconcile = AsyncMock(side_effect=RuntimeError("bug"))
     cog = cog_for(session)
@@ -307,7 +256,7 @@ async def test_session_that_cannot_be_verified_ends():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fails", [False, True])
 async def test_reaction_added_during_the_read_is_kept(fails):
-    session = await make_turn_session()
+    session, provider = await live_session()
     session.voice_connection.current_channel.return_value.voice_states[2] = None
     await session.handle_consent_reaction(2, True)  # Removed while we were blind.
     card = Card(session)
@@ -317,12 +266,12 @@ async def test_reaction_added_during_the_read_is_kept(fails):
     reread = asyncio.create_task(session.reconcile_after_gateway_reset())
     await card.reading.wait()
     await session.handle_consent_reaction(1, True)
-    await session.handle_pushtotalk_reaction(1, True)
+    call = await open_call(session, provider)
     card.release.set()
 
     assert await reread
     assert session.bot_state.get_consented_user_ids() == {1}
-    assert session.bot_state.current_state is BotStateEnum.RECORDING
+    assert not call.gated
     await session.cleanup()
 
 
@@ -356,12 +305,12 @@ async def test_regrant_and_new_press_during_the_read_survive():
     [None, RuntimeError("503"), discord.NotFound(MagicMock(status=404), "gone")],
 )
 async def test_answer_for_a_replaced_card_is_ignored(error):
-    session = await make_turn_session()
+    session = await make_session()
     old = Card(session)
     old.release.clear()
     reread = asyncio.create_task(session.reconcile_after_gateway_reset())
     await old.reading.wait()
-    session.ui_manager.detach_for_disclosure("turn.v1")
+    session.ui_manager.detach_for_disclosure("live.v1")
     Card(session, ear={1})
     await session.handle_consent_reaction(1, True)
     old.error = error
@@ -375,12 +324,12 @@ async def test_answer_for_a_replaced_card_is_ignored(error):
 
 @pytest.mark.asyncio
 async def test_card_replaced_while_listing_reactions_is_read_again():
-    session = await make_turn_session()
+    session = await make_session()
     old = Card(session)
     old.finish_listing.clear()
     reread = asyncio.create_task(session.reconcile_after_gateway_reset())
     await old.listing.wait()
-    session.ui_manager.detach_for_disclosure("turn.v1")
+    session.ui_manager.detach_for_disclosure("live.v1")
     new = Card(session)
     old.finish_listing.set()
 
@@ -391,51 +340,33 @@ async def test_card_replaced_while_listing_reactions_is_read_again():
 
 # --------------------------------------------------------------- voice link
 @pytest.mark.asyncio
-@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize("reader", ["alive", "dead", "missing"])
 async def test_session_recovers_when_the_join_precedes_the_handshake(
-    live, short_grace, caplog
+    reader, short_grace, caplog
 ):
     caplog.set_level("INFO")
-    if live:
-        session, provider = await live_session()
-    else:
-        session, provider = await make_turn_session(), None
+    session, provider = await live_session()
     set_voice(session, connected=False)
     await session.handle_voice_connection_update(7, None)
+    if reader == "dead":
+        session.flags.reader_ok = False
+    elif reader == "missing":  # `/set` while voice reconnects: nothing to attach to.
+        session.voice_connection.start_listening.return_value = False
+        assert not session.live._start_live_capture()
+        session.voice_connection.start_listening.return_value = True
     await session.handle_voice_connection_update(None, 7)
     assert session.bot_state.current_state is BotStateEnum.CONNECTION_ERROR
 
     set_voice(session, connected=True)
     await wait_until(lambda: session.bot_state.current_state is BotStateEnum.STANDBY)
     assert "Voice connected again" in caplog.text
-
-    if live:
-        await open_call(session, provider)
-    else:
-        await session.handle_pushtotalk_reaction(1, True)
-        assert session.bot_state.current_state is BotStateEnum.RECORDING
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_reader_missing_after_a_switch_is_created_on_reconnect(short_grace):
-    """`/set` to a Turn provider while voice reconnects has nothing to attach to."""
-    session = await make_turn_session()
-    session.voice_connection.start_listening = MagicMock(return_value=True)
-    session.turns.audio_sink = None
-    session.flags.reader_ok = False
-    set_voice(session, connected=False)
-    async with probe.action_lock(session):
-        await session.deps.reconcile_under_lock()
-    set_voice(session, connected=True)
-    await wait_until(lambda: session.bot_state.current_state is BotStateEnum.STANDBY)
-    assert session.turns.audio_sink is not None
+    await open_call(session, provider)
     await session.cleanup()
 
 
 @pytest.mark.asyncio
 async def test_voice_return_does_not_lift_a_gateway_suspension(short_grace):
-    session = await make_turn_session()
+    session = await make_session()
     Card(session)
     set_voice(session, connected=False)
     await session.handle_voice_connection_update(7, None)
@@ -467,14 +398,13 @@ async def test_owner_leaving_during_a_voice_migration_ends_the_call():
 
 
 @pytest.mark.asyncio
-async def test_turn_released_without_a_known_channel_is_not_sent():
-    manager = fake_turn_provider()
-    session = await make_turn_session(manager)
-    await session.handle_pushtotalk_reaction(1, True)
+async def test_press_released_without_a_known_channel_is_not_answered():
+    session, provider = await live_session(MANUAL_CAPS)
+    call = await open_call(session, provider)
     set_voice(session, connected=False)
     await session.handle_pushtotalk_reaction(1, False)
-    await session.wait_quiescent()
-    manager.send_audio_turn.assert_not_awaited()
+    await wait_until(lambda: call.gated)
+    assert call.ended_after is None and not provider.violations
     await session.cleanup()
 
 
@@ -492,23 +422,6 @@ async def test_dead_reader_ends_the_call_and_refuses_new_ones():
 
     assert len(provider.calls) == 1
     session.notices.send_notice.assert_awaited_once()
-    await session.cleanup()
-
-
-# ----------------------------------------------------------------- notices
-@pytest.mark.asyncio
-async def test_second_speaker_is_told_why_push_to_talk_did_nothing():
-    session = await make_turn_session()
-    session.guild.get_member = lambda _uid: SimpleNamespace(display_name="Bob")
-    session.voice_connection.current_channel.return_value.voice_states[2] = None
-    await session.handle_pushtotalk_reaction(1, True)
-    for added in (True, False, True):
-        await session.handle_pushtotalk_reaction(2, added)
-    await session.wait_quiescent()
-
-    assert session.bot_state.authority_user_id == 1
-    session.notices.send_notice.assert_awaited_once()
-    assert "Bob" in session.notices.send_notice.await_args.args[0]
     await session.cleanup()
 
 
@@ -545,7 +458,7 @@ async def test_kick_ends_the_session_soon_but_a_retry_keeps_its_deadline(
 ):
     monkeypatch.setattr(voice_cog, "KICK_GRACE_S", 0.02)
     monkeypatch.setattr(voice_cog, "VOICE_CHECK_S", 0.01)
-    session = await make_turn_session()
+    session = await make_session()
     set_voice(session, connected=False)
     session.voice_connection.is_registered = MagicMock(return_value=retrying)
     session.voice_connection.disconnect = AsyncMock()
@@ -574,7 +487,7 @@ async def test_kick_ends_the_session_soon_but_a_retry_keeps_its_deadline(
 @pytest.mark.asyncio
 async def test_second_voice_loss_gets_its_own_deadline(short_grace, monkeypatch):
     monkeypatch.setattr(voice_cog, "VOICE_CHECK_S", 60)  # Too slow to notice itself.
-    session = await make_turn_session()
+    session = await make_session()
     cog = cog_for(session)
     timers = probe.cog_disconnect_timers(cog)
     session.on_voice_restored = lambda: probe.cancel_disconnect_timer(cog, 1)
@@ -599,7 +512,7 @@ async def test_second_voice_loss_gets_its_own_deadline(short_grace, monkeypatch)
 async def test_empty_channel_exit_survives_a_stuck_notice(monkeypatch):
     monkeypatch.setattr(voice_cog, "NOTICE_TIMEOUT_S", 0.02)
     monkeypatch.setattr(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0)
-    session = await make_turn_session()
+    session = await make_session()
 
     async def stuck(_text):
         await asyncio.Event().wait()
@@ -618,7 +531,7 @@ async def test_empty_channel_exit_survives_a_stuck_notice(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_server_mute_and_deafen_are_explained_once():
-    session = await make_turn_session()
+    session = await make_session()
     session.ui_manager.standby_message = MagicMock()
     cog = cog_for(session)
     member = SimpleNamespace(id=99, guild=session.guild)
@@ -687,42 +600,13 @@ async def test_wake_audio_from_a_suspension_never_opens_a_call(
 
 
 @pytest.mark.asyncio
-async def test_turn_wake_ignores_packets_that_arrived_before_the_resume(
-    short_grace, monkeypatch
-):
-    model = BlockingModel(0)
-    monkeypatch.setattr(sinks, "Model", lambda **_: model)
-    session = await make_turn_session()
-    session.voice_connection.start_listening = MagicMock(return_value=True)
-    session.voice_connection.audio_playback_manager.play_cue = AsyncMock()
-    Card(session, ear={1})
-    assert await session.turns.initialize_sink()
-    await session.handle_consent_reaction(1, True)
-    sink = session.turns.audio_sink
-    write(sink, 1)  # Half a window from before the outage.
-    session.links.gateway_lost()
-    await wait_until(lambda: session.flags.control_link_down)
-    await session.wait_quiescent()
-    late = time.monotonic()
-    assert await session.reconcile_after_gateway_reset()
-    for seq in range(2, 10):
-        write(sink, seq, at=late)
-    for seq in range(10, 13):
-        write(sink, seq)
-    assert not model.samples
-    write(sink, 13)
-    assert len(model.samples) == 1
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("on_card", [False, True])
 @pytest.mark.parametrize("when", ["before", "suspended", "during_read"])
 async def test_a_consent_click_around_an_outage_follows_the_card(
     short_grace, when, on_card
 ):
     """The re-read sees every earlier click, even while an action holds the lock."""
-    session = await make_turn_session()
+    session = await make_session()
     card = Card(session, ear={1} if on_card else ())
     card.release.clear()
     if when == "suspended":  # Discord replays missed events before RESUMED.
@@ -750,23 +634,6 @@ async def test_a_consent_click_around_an_outage_follows_the_card(
     # A click newer than the read is right whatever the read says.
     kept = on_card or when == "during_read"
     assert (1 in session.consent_registry.snapshot.grants) is kept
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_a_sent_turn_is_not_answered_during_an_outage(short_grace):
-    manager = fake_turn_provider()
-    session = await make_turn_session(manager)
-    Card(session, mic={1})
-    await session.handle_pushtotalk_reaction(1, True)
-    await session.handle_pushtotalk_reaction(1, False)
-    await session.wait_quiescent()
-    manager.send_audio_turn.assert_awaited_once()
-    manager.suppress_owner.reset_mock()
-
-    session.links.gateway_lost()
-    await wait_until(lambda: session.flags.control_link_down)
-    manager.suppress_owner.assert_called_once()
     await session.cleanup()
 
 
@@ -817,23 +684,9 @@ async def test_a_broken_step_never_leaves_a_suspended_call_open(short_grace, ste
 
 
 @pytest.mark.asyncio
-async def test_a_reply_that_cannot_be_suppressed_ends_the_session():
-    session = await make_turn_session()
-    ended = []
-    session.on_session_lost = ended.append
-    session.consent_registry.grant(1)
-    session.turns.revoke_sync = MagicMock(side_effect=RuntimeError)
-    await session.handle_consent_reaction(1, False)
-    session.voice_connection.stop_playback.assert_called()
-    await session.handle_consent_reaction(2, True)
-    assert len(ended) == 1 and not session.consent_registry.snapshot.grants
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
 async def test_a_lit_reaction_added_again_during_the_read_is_kept():
     """Removed during the outage, unseen, and added again while we were reading."""
-    session = await make_turn_session()
+    session = await make_session()
     await session.handle_consent_reaction(1, True)
     await session.handle_consent_reaction(2, True)
     card = Card(session)

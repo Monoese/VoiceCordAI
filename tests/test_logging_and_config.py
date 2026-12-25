@@ -17,7 +17,6 @@ import main
 from src.ai_services import registry
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.state import BotState
-from src.config import config as config_module
 from src.config.config import (
     Config,
     bytes_for_ms,
@@ -57,7 +56,7 @@ def test_imports_do_not_configure_logging(tmp_path):
         import logging
         from pathlib import Path
         import src.utils.logger
-        import src.audio.sinks
+        import src.audio.wakeword
         import main
 
         assert main.Config.AI_SERVICE_PROVIDER == "openai-live"
@@ -237,7 +236,7 @@ def test_invalid_log_level(monkeypatch, name, value):
 
 
 @pytest.mark.parametrize(
-    "name", ["MAX_RECORDING_SECONDS", "EMPTY_CHANNEL_TIMEOUT_SECONDS"]
+    "name", ["LIVE_START_TIMEOUT_S", "EMPTY_CHANNEL_TIMEOUT_SECONDS"]
 )
 @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "abc"])
 def test_invalid_duration(name, value):
@@ -433,6 +432,16 @@ def test_startup_warnings_for_missing_default_key(monkeypatch):
     assert "LIVE_PREROLL_MAX_MS" in registry.startup_warnings()[1]
 
 
+def test_settings_of_the_old_turn_pipeline_are_named_at_startup(monkeypatch):
+    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
+    monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 60_000)
+    monkeypatch.setenv("AUDIO_OUTPUT_BACKEND", "ffmpeg")
+    monkeypatch.setenv("MAX_RECORDING_SECONDS", "60")
+    (warning,) = Config.startup_warnings()
+    assert "AUDIO_OUTPUT_BACKEND, MAX_RECORDING_SECONDS" in warning
+    assert "ffmpeg" not in warning  # Names only, never values.
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("initial", [True, False])
 async def test_coordinator_config_error_names_env_var_without_secret(
@@ -447,14 +456,9 @@ async def test_coordinator_config_error_names_env_var_without_secret(
     )
     ctx = AsyncMock()
     if initial:
-        assert not await coordinator.ensure_connected(ctx, AsyncMock(), AsyncMock())
+        assert not await coordinator.ensure_ready(ctx)
     else:
-        assert (
-            await coordinator.prepare_candidate_provider(
-                "openai", ctx, True, AsyncMock(), AsyncMock()
-            )
-            is None
-        )
+        assert await coordinator.prepare_candidate_provider("openai", ctx, True) is None
     text = ctx.send.await_args.args[0]
     assert "OPENAI_API_KEY" in text and "ref" in text
     assert ("AI_SERVICE_PROVIDER=gemini" if initial else "set gemini") in text
@@ -478,32 +482,13 @@ async def test_live_missing_key_offers_usable_provider(
     coordinator = AIServiceCoordinator(BotState(), Mock(), providers, 1)
     ctx = AsyncMock()
     if initial:
-        assert not await coordinator.ensure_connected(ctx, AsyncMock(), AsyncMock())
+        assert not await coordinator.ensure_ready(ctx)
         suggestion = f"AI_SERVICE_PROVIDER={alternative}"
     else:
-        assert (
-            await coordinator.prepare_candidate_provider(
-                provider, ctx, True, AsyncMock(), AsyncMock()
-            )
-            is None
-        )
+        assert await coordinator.prepare_candidate_provider(provider, ctx, True) is None
         suggestion = f"{Config.COMMAND_PREFIX}set {alternative}"
     text = ctx.send.await_args.args[0]
     assert key in text and suggestion in text
-
-
-def test_turn_error_listener_only_forwards_active_manager():
-    coordinator = AIServiceCoordinator(BotState(), Mock(), {}, 1)
-    manager = Mock()
-    coordinator._guard_callbacks(manager, AsyncMock(), AsyncMock())
-    listener = manager.set_turn_error_listener.call_args.args[0]
-    coordinator.on_turn_error = Mock()
-    listener("candidate")
-    coordinator.active_ai_service_manager = manager
-    listener("active")
-    coordinator.active_ai_service_manager = Mock()
-    listener("stale")
-    coordinator.on_turn_error.assert_called_once_with("active")
 
 
 @pytest.mark.asyncio
@@ -597,24 +582,6 @@ def test_parse_positive_float_env_accepts_bounds_and_default(monkeypatch):
     assert parse_positive_float_env("VOICECORD_TEST_FLOAT", "2.5") == 2.5
     monkeypatch.setenv("VOICECORD_TEST_FLOAT", "600")
     assert parse_positive_float_env("VOICECORD_TEST_FLOAT", "1", max_value=600.0) == 600
-    assert config_module._parse_positive_float_env is parse_positive_float_env
-
-
-def test_max_recording_seconds_is_capped():
-    run_python(
-        """
-        from src.exceptions import ConfigurationError
-        try:
-            from src.config.config import Config
-        except ConfigurationError as exc:
-            assert "MAX_RECORDING_SECONDS" in str(exc) and "600" in str(exc)
-        else:
-            raise AssertionError("Expected ConfigurationError")
-        """,
-        Config.BASE_DIR,
-        MAX_RECORDING_SECONDS="601",
-    )
-    assert Config.MAX_RECORDING_SECONDS <= Config.MAX_RECORDING_SECONDS_LIMIT == 600.0
 
 
 def test_chunk_sizes_are_derived_from_formats():
@@ -623,13 +590,11 @@ def test_chunk_sizes_are_derived_from_formats():
     assert Config.DISCORD_CHUNK_SIZE == 3840
     assert Config.WAKE_WORD_CHUNK_SIZE == 2560
     assert Config.WAKE_WORD_CHUNK_SIZE // Config.SAMPLE_WIDTH == 1280
-    assert Config.VAD_PROCESSING_CHUNK == 7680
     with pytest.raises(ValueError):
         samples_for_ms(44100, 1)  # 44.1 samples is not a whole sample
 
 
 def test_explicit_session_limits_have_defaults():
-    assert Config.VAD_NO_SPEECH_TIMEOUT_MS == 8000
     assert Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD == 10
     assert Config.MAX_WAKE_WORD_DETECTORS_GLOBAL == 25
     assert isinstance(Config.LOG_PROVIDER_CONTENT, bool)
@@ -638,7 +603,6 @@ def test_explicit_session_limits_have_defaults():
 @pytest.mark.parametrize(
     "name",
     [
-        "VAD_NO_SPEECH_TIMEOUT_MS",
         "MAX_WAKE_WORD_DETECTORS_PER_GUILD",
         "MAX_WAKE_WORD_DETECTORS_GLOBAL",
     ],

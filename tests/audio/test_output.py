@@ -35,9 +35,7 @@ from src.audio.output import (
     SILENCE_FRAME,
     OutputController,
     PcmOutputSource,
-    create_output_port,
 )
-from src.audio.playback import AudioPlaybackManager
 from src.audio.processing import AudioFormat, RealtimeAudioProcessor
 from src.config.config import Config
 
@@ -241,15 +239,6 @@ def drive(loop: FakeLoop, vc: FakeVoiceClient, frames: int) -> list[bytes]:
 # --------------------------------------------------------------------------- 1. contract
 def test_output_controller_implements_output_port(guild, loop):
     assert isinstance(OutputController(guild, loop=loop), OutputPort)
-
-
-def test_create_output_port_selects_backend(guild, monkeypatch):
-    assert isinstance(create_output_port(guild, "pcm"), OutputController)
-    assert isinstance(create_output_port(guild, "ffmpeg"), AudioPlaybackManager)
-    monkeypatch.setattr(Config, "AUDIO_OUTPUT_BACKEND", "pcm")
-    assert isinstance(create_output_port(guild), OutputController)
-    with pytest.raises(ValueError):
-        create_output_port(guild, "bogus")
 
 
 def test_source_is_pcm_and_never_blocks_on_underrun():
@@ -852,68 +841,27 @@ def _write_wav(path, rate=24000, ms=100, value=6000):
 
 
 @pytest.mark.asyncio
-async def test_wav_cue_plays_without_ffmpeg_as_high_priority_stream(
+async def test_a_cue_file_is_loaded_once_and_mixed_over_the_reply(
     guild, vc, tmp_path, monkeypatch
 ):
-    _write_wav(tmp_path / "start_recording.wav")
-    monkeypatch.setattr(
-        Config, "AUDIO_CUE_START_RECORDING", tmp_path / "start_recording.mp3"
-    )
-
-    async def no_ffmpeg(*_a, **_k):
-        raise AssertionError("FFmpeg/pydub must not be used when a .wav exists")
-
-    monkeypatch.setattr(output_mod, "load_audio_file", no_ffmpeg)
+    _write_wav(tmp_path / "cue.wav")
+    monkeypatch.setattr(Config, "AUDIO_CUE_LIVE_START", tmp_path / "cue.wav")
     ctrl = OutputController(guild)
     ctrl.start()
-    ctrl.prewarm_cue("start_recording")
-    for _ in range(50):
-        if "start_recording" in ctrl._cue_cache:
-            break
-        await asyncio.sleep(0.01)
-    assert (
-        len(ctrl._cue_cache["start_recording"]) == 4800 * 2 * 2
-    )  # 100 ms @ 48k stereo
-
     resp = ctrl.begin("resp", (24000, 1))
-    ctrl.enqueue(resp, pcm_const(1000, 100))
-    await ctrl.play_cue("start_recording")
-    assert ctrl.is_playing_cue()
-    assert ctrl.snapshot().active_handle.stream_id == "cue_start_recording_1"
-    assert (
-        ctrl.enqueue(resp, pcm_const(1, 20)) is None
-        and ctrl.snapshot().queued_ms == 100
-    )
+    ctrl.enqueue(resp, pcm_const(1000, 200))
+    assert not ctrl.overlay_cue("live_start")  # Not decoded yet: loads it.
+    await asyncio.gather(*ctrl._cue_loads.values())
+    (tmp_path / "cue.wav").unlink()
+    assert len(ctrl._cue_cache["live_start"]) == 4800 * 2 * 2  # 100 ms, 48k stereo.
+    assert ctrl.overlay_cue("live_start") and ctrl.source.cue_ms() == 100
     frames = [frames_of(f) for f in vc.pump(6)]
-    assert (
-        abs(frames[2][500, 0] - 6000) <= 10 and frames[2][500, 1] == frames[2][500, 0]
-    )
-    await asyncio.sleep(0)
-    assert not ctrl.is_playing_cue()
-    assert ctrl.get_played_ms("cue_start_recording_1") == 100
-    assert ctrl.get_played_ms("resp") == 0
+    assert abs(frames[2][500, 0] - 7000) <= 10
+    assert frames[2][500, 1] == frames[2][500, 0]
+    assert ctrl.source.cue_ms() == 0
+    assert ctrl.get_played_ms("resp") == 120
     await ctrl.stop()
     assert "stop" not in vc.calls
-
-
-@pytest.mark.asyncio
-async def test_mp3_cue_falls_back_to_load_audio_file(guild, vc, tmp_path, monkeypatch):
-    mp3 = tmp_path / "start_recording.mp3"
-    mp3.write_bytes(b"fake")
-    monkeypatch.setattr(Config, "AUDIO_CUE_START_RECORDING", mp3)
-    calls = []
-
-    async def fake_load(path):
-        calls.append(path)
-        return pcm_const(500, 40, rate=24000), AudioFormat(24000, 1, 2)
-
-    monkeypatch.setattr(output_mod, "load_audio_file", fake_load)
-    ctrl = OutputController(guild)
-    await ctrl.play_cue("start_recording")
-    await ctrl.play_cue("start_recording")  # Cached: decoded once.
-    assert calls == [mp3]
-    assert ctrl.snapshot().active_handle.stream_id == "cue_start_recording_2"
-    await ctrl.stop()
 
 
 @pytest.mark.asyncio

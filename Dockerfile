@@ -1,5 +1,5 @@
 # VoiceCordAI Docker Image
-# Packages Python 3.13 runtime (managed by uv) and FFmpeg in container userspace
+# Packages Python 3.13 runtime (managed by uv) and libopus in container userspace
 
 FROM python:3.13-slim
 
@@ -12,10 +12,9 @@ ENV PYTHONUNBUFFERED=1 \
 # Install uv binary from official image
 COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /bin/uv
 
-# Install system dependencies
-# - FFmpeg: Required for audio decoding/playback and pulls libopus0 for Discord voice
+# libopus0 encodes and decodes Discord voice
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
+    libopus0 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

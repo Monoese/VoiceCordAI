@@ -9,7 +9,7 @@ from typing import Any, cast
 from openai import AsyncOpenAI
 from openai.types.websocket_connection_options import WebSocketConnectionOptions
 
-from src.ai_services.interface import LiveProviderBase
+from src.ai_services.interface import LiveProvider
 from src.ai_services.events import (
     AttemptCancelSignal,
     ContinuityPlan,
@@ -45,7 +45,7 @@ class LiveWindowOpenCancelledError(AIConnectionError):
         self.result = result
 
 
-class OpenAILiveProvider(LiveProviderBase):
+class OpenAILiveProvider(LiveProvider):
     capabilities: ProviderCapabilities = OPENAI_LIVE_CAPABILITIES
     processing_audio_format: tuple[int, int] = capabilities.input_format
     response_audio_format: tuple[int, int] = capabilities.output_format

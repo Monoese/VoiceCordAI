@@ -4,18 +4,13 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-from tests.support.fakes import FakeTurnManager
 from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotStateEnum
-
-PCM = bytes(9600)  # 200 ms, 24 kHz mono
-
-
-def fake_turn_provider():
-    return FakeTurnManager()
+from tests.support.live_harness import FakeOutput, FakeProvider
 
 
-async def make_turn_session(manager=None):
+async def make_session(provider=None) -> GuildSession:
+    """A connected session in STANDBY whose capture has not been started."""
     guild = SimpleNamespace(id=1, voice_client=None)
     session = GuildSession(guild, MagicMock(), {})
     session.origin_channel_id = 7
@@ -24,22 +19,21 @@ async def make_turn_session(manager=None):
         return_value=SimpleNamespace(id=7, voice_states={1: None})
     )
     session.voice_connection.stop_playback = MagicMock()
-    session.ai_coordinator.active_ai_service_manager = manager or fake_turn_provider()
-    session.turns.audio_processor.convert = AsyncMock(return_value=PCM)
+    session.voice_connection.start_listening = MagicMock(return_value=True)
+    session.voice_connection.stop_listening = MagicMock()
+    session.voice_connection.audio_playback_manager = FakeOutput()
+    session.ai_coordinator.active_ai_service_manager = provider or FakeProvider(
+        session.consent_registry
+    )
     session.send_notice = session.notices.send_notice = AsyncMock()
-    session.turns.audio_sink = MagicMock()
-    session.turns.audio_sink.stop_and_get_audio.return_value = PCM
     await session.bot_state.set_state(BotStateEnum.STANDBY)
     await session.bot_state.set_active_ai_provider_name("openai")
     return session
 
 
-async def drain_turns(session: GuildSession) -> None:
-    await session.wait_quiescent()
-
-
-async def flush_background(session: GuildSession) -> None:
-    await session.wait_quiescent()
+def grant_token(session: GuildSession, user_id: int) -> int | None:
+    grant = session.consent_registry.snapshot.grants.get(user_id)
+    return None if grant is None else grant.token
 
 
 def make_guild_and_channel(
