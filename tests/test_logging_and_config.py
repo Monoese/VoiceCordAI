@@ -256,6 +256,29 @@ def test_invalid_duration(name, value):
     )
 
 
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"LIVE_START_TIMEOUT_S": "abc"},
+        {"AI_SERVICE_PROVIDER": "nope"},
+        {"DISCORD_TOKEN": ""},
+    ],
+    ids=lambda s: next(iter(s)),
+)
+def test_a_wrong_setting_stops_the_bot_with_one_clear_line(setting):
+    result = subprocess.run(
+        [sys.executable, "-B", "main.py"],
+        cwd=Config.BASE_DIR,
+        env=os.environ | {"PYTHON_DOTENV_DISABLED": "1", "LOG_FILE": ""} | setting,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 78
+    (line,) = result.stderr.splitlines()
+    assert "Configuration error: " in line and next(iter(setting)) in line
+
+
 @pytest.mark.asyncio
 async def test_main_configures_logging_before_startup(monkeypatch, caplog):
     configure = Mock()

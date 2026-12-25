@@ -276,7 +276,7 @@ class Config:
     # 20 ms of 48 kHz stereo s16 PCM (one Discord frame): 3840 bytes.
     DISCORD_CHUNK_SIZE: int = bytes_for_ms(48000, 2, 20)
     # 80 ms of 16 kHz mono s16 PCM: 2560 bytes = 1280 samples, the window
-    # openWakeWord advances its features by on each predict() call.
+    # openWakeWord scores at a time.
     WAKE_WORD_CHUNK_SIZE: int = bytes_for_ms(16000, 1, 80)
 
     # Most unplayed audio per stream. More is dropped, keeping a contiguous prefix.
@@ -289,7 +289,7 @@ class Config:
         BASE_DIR / "assets/wakeword_models/alexa_v0.1.onnx",
     )
     WAKE_WORD_THRESHOLD: float = 0.5  # Confidence threshold for detection
-    # VAD inside openWakeWord to improve ww accuracy.
+    # A wake word counts only if Silero VAD also heard a voice.
     WAKE_WORD_VAD_THRESHOLD: float = 0.5
     WAKE_WORD_SAMPLE_RATE: int = 16000  # Sample rate for wake word model (Hz)
 
@@ -336,22 +336,16 @@ class Config:
     LIVE_CONTEXT_TTL_S: float = parse_positive_float_env(
         "LIVE_CONTEXT_TTL_S", "1800", max_value=86400.0
     )
-    LIVE_BARGE_MIN_SPEECH_MS: int = parse_positive_int_env(
-        "LIVE_BARGE_MIN_SPEECH_MS", "120", max_value=2000
-    )
-    LIVE_BARGE_FLUSH_MS: int = parse_positive_int_env(
-        "LIVE_BARGE_FLUSH_MS", "200", max_value=5000
-    )
-    LIVE_BARGE_UNDUCK_MS: int = parse_positive_int_env(
-        "LIVE_BARGE_UNDUCK_MS", "300", max_value=5000
-    )
+    # Interruption: duck playback, then drop it if the owner keeps talking.
+    LIVE_BARGE_MIN_SPEECH_MS: int = 120
+    LIVE_BARGE_FLUSH_MS: int = 200
+    LIVE_BARGE_UNDUCK_MS: int = 300
 
     # --- openai and gemini ---
     OPENAI_REALTIME_MODEL_NAME: str = os.getenv(
         "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-2.1-mini"
     )
-    # Bounded wait for the initial socket handshake and session.updated validation.
-    # Bounded wait for individual outbound Realtime operations (append/commit/create/cancel).
+    # Bounded wait for the server to accept a finished push-to-talk question.
     OPENAI_REQUEST_TIMEOUT: float = parse_positive_float_env(
         "OPENAI_REQUEST_TIMEOUT", "10.0"
     )
@@ -370,7 +364,7 @@ class Config:
         "GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", True
     )
 
-    # Each openWakeWord detector holds several ONNX sessions; bound the total.
+    # Each user listened to costs about 5 MB and 1-2 % of one core.
     MAX_WAKE_WORD_DETECTORS_PER_GUILD: int = parse_positive_int_env(
         "MAX_WAKE_WORD_DETECTORS_PER_GUILD", "10", max_value=1000
     )
@@ -509,7 +503,8 @@ class Config:
         except (OSError, ValueError, RuntimeError):
             pass
         raise ConfigurationError(
-            "PI_WORKDIR must be an owned, accessible private directory outside the repo without .env."
+            "PI_WORKDIR must be a directory outside the repo that the bot's user owns, "
+            "that nobody else can write to (chmod 700), and that has no .env."
         )
 
     @classmethod

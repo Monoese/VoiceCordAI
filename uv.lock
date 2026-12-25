@@ -1355,7 +1355,6 @@ name = "voicecordai"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "audioop-lts" },
     { name = "davey" },
     { name = "discord-ext-voice-recv" },
     { name = "discord-py", extra = ["voice"] },
@@ -1383,7 +1382,6 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "audioop-lts", marker = "python_full_version >= '3.13'", specifier = ">=0.2.2" },
     { name = "davey", specifier = "==0.1.7" },
     { name = "discord-ext-voice-recv", specifier = "==0.5.2a179" },
     { name = "discord-py", extras = ["voice"], specifier = "==2.7.1" },

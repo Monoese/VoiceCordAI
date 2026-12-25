@@ -135,8 +135,8 @@ Common settings in `.env` (boolean flags accept `1/0`, `true/false`, `yes/no`, `
 | --- | --- | --- |
 | `AI_SERVICE_PROVIDER` | `openai-live` | Startup mode (`openai-live`, `gemini-live`, `gemini`, `openai`) |
 | `ALLOWED_ROLE_IDS` / `ALLOWED_USER_IDS` | *(empty = open)* | Comma-separated Discord role or user IDs allowed to control/use the bot |
-| `LIVE_MODEL` / `LIVE_VOICE` | `gpt-live-1.2` / `marin` | OpenAI Live model and voice (`LIVE_SPEECH_EAGERNESS`: `low`/`medium`/`high`) |
-| `GEMINI_LIVE_MODEL` / `GEMINI_LIVE_VOICE` | `gemini-live-duplex-1` / `Kore` | Gemini Live model and voice |
+| `LIVE_MODEL` / `LIVE_VOICE` | `gpt-live-1.2` / `marin` | OpenAI Live model, and the voice of both OpenAI modes (`LIVE_SPEECH_EAGERNESS`: `low`/`medium`/`high`) |
+| `GEMINI_LIVE_MODEL` / `GEMINI_LIVE_VOICE` | `gemini-live-duplex-1` / `Kore` | Gemini Live model, and the voice of both Gemini modes |
 | `SYSTEM_INSTRUCTION` | *(short spoken prompt)* | Spoken reply style (set empty `SYSTEM_INSTRUCTION=` to disable) |
 | `COMMAND_PREFIX` | `/` | Prefix for chat commands |
 
@@ -155,6 +155,7 @@ See [`.env.example`](.env.example) for the complete annotated list, including:
 
 ## Troubleshooting
 
+- **Exits with status 78:** a setting is wrong or missing, the Discord token was rejected, or **Message Content Intent** is off. The last line says which. Under systemd, `RestartPreventExitStatus=78` avoids pointless restarts.
 - **Bot ignores `/connect`:** verify **Message Content Intent** is enabled in the Discord Developer Portal, check `COMMAND_PREFIX`, and check `ALLOWED_ROLE_IDS` / `ALLOWED_USER_IDS` (unauthorized users are ignored silently).
 - **No sound / `libopus` errors:** install it (`brew install opus` on macOS, `libopus0` on Debian and Ubuntu), or use Docker.
 - **"API key is missing" with Gemini only:** set `AI_SERVICE_PROVIDER=gemini-live` (or `gemini`) in `.env` and restart.

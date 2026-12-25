@@ -3,20 +3,20 @@
 import asyncio
 import os
 from collections.abc import Callable
-from itertools import count
 from typing import Any, cast
 
 from openai import AsyncOpenAI
 from openai.types.websocket_connection_options import WebSocketConnectionOptions
 
-from src.ai_services.interface import LiveProvider
+from src.ai_services.providers.window_provider import (
+    WindowOpenCancelledError,
+    WindowProvider,
+)
 from src.ai_services.events import (
     AttemptCancelSignal,
     ContinuityPlan,
-    ControlEvent,
     ControlEventSink,
     ProviderCapabilities,
-    WindowCloseResult,
     WindowOwner,
 )
 from src.audio.contracts import OutputPort
@@ -37,28 +37,15 @@ from .session import OpenAILiveWindowSession
 _EPHEMERAL_SAFETY_HMAC_KEY = os.urandom(32)
 
 
-class LiveWindowOpenCancelledError(AIConnectionError):
-    """Activation was revoked. The remote attempt has already settled."""
-
-    def __init__(self, result: WindowCloseResult) -> None:
-        super().__init__("Live window opening cancelled")
-        self.result = result
-
-
-class OpenAILiveProvider(LiveProvider):
+class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
     capabilities: ProviderCapabilities = OPENAI_LIVE_CAPABILITIES
     processing_audio_format: tuple[int, int] = capabilities.input_format
     response_audio_format: tuple[int, int] = capabilities.output_format
 
     def __init__(self, service_config: OpenAILiveSettings) -> None:
+        super().__init__()
         # Frozen settings; nested containers are copied where they are handed out.
         self._config = service_config
-        self._socket_epoch = count(1)
-        self._sessions: set[OpenAILiveWindowSession] = set()
-        self._opening: dict[
-            asyncio.Task[OpenAILiveWindowSession], AttemptCancelSignal
-        ] = {}
-        self._suppressed = False
         # Defer client construction so validate_ready can report missing credentials
         # as a ConfigurationError even if the process has no default API key.
         self._client: AsyncOpenAI | None = None
@@ -142,47 +129,18 @@ class OpenAILiveProvider(LiveProvider):
                 websocket_base_url=self._config.websocket_base_url,
             )
 
-        def emit(event: ControlEvent) -> None:
-            if not self._suppressed:
-                events(event)
-
-        # Even Task.cancel() must not tear down a potentially billable session.start.
-        attempt = asyncio.create_task(
+        return await self._open_shielded(
             self._open(
                 window_epoch,
                 continuity,
                 output,
-                emit,
+                self._unless_suppressed(events),
                 owner,
                 cancel_signal,
                 on_ready_check,
-            )
+            ),
+            cancel_signal,
         )
-        self._opening[attempt] = cancel_signal
-        try:
-            session = await asyncio.shield(attempt)
-            # Cancellation can also arrive while the shield schedules our wakeup.
-            if cancel_signal.cancelled:
-                result = await session.close(
-                    cancel_signal.reason or "open_cancelled",
-                    quarantine=cancel_signal.quarantine,
-                )
-                raise LiveWindowOpenCancelledError(result)
-            session.activate()
-            return session
-        except asyncio.CancelledError:
-            cancel_signal.cancel()
-            try:
-                session = await asyncio.shield(attempt)
-            except Exception:
-                pass  # The attempt cleaned up its transport before raising.
-            else:
-                await session.close(
-                    "open_cancelled", quarantine=cancel_signal.quarantine
-                )
-            raise
-        finally:
-            self._opening.pop(attempt, None)
 
     async def _open(
         self,
@@ -259,23 +217,14 @@ class OpenAILiveProvider(LiveProvider):
                 result = await session.close(
                     signal.reason or "open_cancelled", quarantine=signal.quarantine
                 )
-                raise LiveWindowOpenCancelledError(result)
+                raise WindowOpenCancelledError(result)
 
             self._sessions.add(session)
             return session
 
-    def suppress_callbacks(self) -> None:
-        self._suppressed = True
-        for signal in self._opening.values():
-            signal.cancel("disconnect")
-        for session in self._sessions:
-            session.gate_close_sync()
-
     async def aclose(self) -> None:
-        self.suppress_callbacks()
-        await asyncio.gather(*self._opening, return_exceptions=True)
         try:
-            await asyncio.gather(*(s.close("disconnect") for s in self._sessions))
+            await self._close_windows()
         finally:
             if self._client is not None:
                 await self._client.close()

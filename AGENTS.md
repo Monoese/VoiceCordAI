@@ -16,7 +16,9 @@ also to the cloud.
 - `src/audio/`: capture, wake word, playback. `dave_adapter.py` is the only seam
   over the voice-receive and DAVE libraries.
 - `src/ai_services/`: provider managers. `registry.py` (`ProviderSpec`) defines
-  provider identity and capabilities; `harness/pi_rpc.py` supervises Pi.
+  provider identity and loads a vendor's SDK only when it is usable;
+  `providers/window_provider.py` holds how all of them open and shut down;
+  `harness/pi_rpc.py` supervises Pi.
 - `src/bot/session/`: `GuildSession` routes events, owns the action lock and fans
   out revocation. Put behavior in a collaborator: `LiveModeController`
   (+ `live_window.py`, `live_policy.py`), `ProviderSwitcher`, `SessionNotices`,

@@ -38,7 +38,7 @@ def _rel(path: Path) -> str:
 def test_bot_session_getattr_ratchet():
     count = sum(
         1
-        for path in GS.parent.rglob("*.py")
+        for path in GS.parents[1].rglob("*.py")
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)

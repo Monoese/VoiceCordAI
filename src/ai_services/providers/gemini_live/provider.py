@@ -3,17 +3,18 @@
 import asyncio
 from collections.abc import Callable
 from functools import partial
-from itertools import count
 from typing import Any
 
 from google import genai
 from google.genai.types import HttpOptionsDict
 
-from src.ai_services.interface import LiveProvider
+from src.ai_services.providers.window_provider import (
+    WindowOpenCancelledError,
+    WindowProvider,
+)
 from src.ai_services.events import (
     AttemptCancelSignal,
     ContinuityPlan,
-    ControlEvent,
     ControlEventSink,
     ProviderCapabilities,
     WindowCloseResult,
@@ -34,24 +35,13 @@ from .turn_session import GeminiTurnSession
 logger = get_logger(__name__)
 
 
-class GeminiLiveOpenCancelledError(AIConnectionError):
-    def __init__(self, result: WindowCloseResult) -> None:
-        super().__init__("Gemini Live window opening cancelled")
-        self.result = result
-
-
-class GeminiLiveProvider(LiveProvider):
+class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
     def __init__(self, service_config: GeminiLiveSettings) -> None:
+        super().__init__()
         # Frozen settings; nested containers are copied where they are handed out.
         self._config = service_config
         self._client: genai.Client | None = None
-        self._socket_epoch = count(1)
-        self._sessions: set[GeminiLiveWindowSession] = set()
-        self._opening: dict[
-            asyncio.Task[GeminiLiveWindowSession], AttemptCancelSignal
-        ] = {}
         self._reapers: set[asyncio.Task[None]] = set()
-        self._suppressed = False
 
     @property
     def capabilities(self) -> ProviderCapabilities:
@@ -104,43 +94,23 @@ class GeminiLiveProvider(LiveProvider):
                 api_key=self._config.api_key, http_options=options
             )
 
-        def emit(event: ControlEvent) -> None:
-            if not self._suppressed:
-                events(event)
-
-        # Never interrupt create before we have the ID needed to cancel it.
-        attempt = asyncio.create_task(
+        return await self._open_shielded(
             self._open(
                 window_epoch,
                 continuity,
                 output,
-                emit,
+                self._unless_suppressed(events),
                 owner,
                 cancel_signal,
                 on_ready_check,
-            )
+            ),
+            cancel_signal,
         )
-        self._opening[attempt] = cancel_signal
-        try:
-            session = await asyncio.shield(attempt)
-            # A signal may arrive while the shield schedules our wakeup.
-            if cancel_signal.cancelled:
-                raise GeminiLiveOpenCancelledError(
-                    await session.cancel_open(cancel_signal)
-                )
-            session.activate()
-            return session
-        except asyncio.CancelledError:
-            cancel_signal.cancel()
-            try:
-                session = await asyncio.shield(attempt)
-            except Exception:
-                pass  # The attempt already cleaned up.
-            else:
-                await session.cancel_open(cancel_signal)
-            raise
-        finally:
-            self._opening.pop(attempt, None)
+
+    async def _cancel_opened(
+        self, session: GeminiLiveWindowSession, signal: AttemptCancelSignal
+    ) -> WindowCloseResult:
+        return await session.cancel_open(signal)
 
     async def _open(
         self,
@@ -203,7 +173,9 @@ class GeminiLiveProvider(LiveProvider):
                     await session.close("error", quarantine=True)
                     raise
             if signal.cancelled:
-                raise GeminiLiveOpenCancelledError(await session.cancel_open(signal))
+                raise WindowOpenCancelledError(
+                    await self._cancel_opened(session, signal)
+                )
             self._sessions.add(session)
             return session
 
@@ -239,21 +211,9 @@ class GeminiLiveProvider(LiveProvider):
         self._reapers.add(task)
         task.add_done_callback(self._reapers.discard)
 
-    def suppress_callbacks(self) -> None:
-        self._suppressed = True
-        for signal in self._opening.values():
-            signal.cancel("disconnect")
-        for session in self._sessions:
-            session.gate_close_sync()
-
     async def aclose(self) -> None:
-        self.suppress_callbacks()
-        await asyncio.gather(*list(self._opening), return_exceptions=True)
         try:
-            await asyncio.gather(
-                *(session.close("disconnect") for session in list(self._sessions)),
-                return_exceptions=True,
-            )
+            await self._close_windows()
             if self._reapers:
                 close_timeout = self._config.close_timeout_s
                 try:

@@ -32,12 +32,12 @@ from src.ai_services.interface import (
     TaskWindowSession,
 )
 from src.ai_services.local_tools import NO_RESULT
+from src.ai_services.providers.window_provider import WindowOpenCancelledError
 from src.ai_services.providers.gemini_live.config import (
     GEMINI_LIVE_1_CAPABILITIES,
     GeminiLiveSettings,
 )
 from src.ai_services.providers.gemini_live.provider import (
-    GeminiLiveOpenCancelledError,
     GeminiLiveProvider,
 )
 from src.ai_services.providers.gemini_live import turn_session
@@ -1116,7 +1116,7 @@ async def test_withdrawal_before_the_request_starts_keeps_history_here(window):
         await asyncio.sleep(0)
     assert request_waits() and not window.server.creates
     window.signal.cancel("consent_revoked", quarantine=True)
-    with pytest.raises(GeminiLiveOpenCancelledError):
+    with pytest.raises(WindowOpenCancelledError):
         await asyncio.wait_for(opening, 3)
     assert not window.server.creates and not window.server.cancels
 
@@ -1149,9 +1149,7 @@ async def test_cancelled_open(window, stage):
         window.signal.cancel(quarantine=True)
 
     expected = (
-        asyncio.CancelledError
-        if stage == "task_cancel"
-        else GeminiLiveOpenCancelledError
+        asyncio.CancelledError if stage == "task_cancel" else WindowOpenCancelledError
     )
     with pytest.raises(expected) as exc:
         await asyncio.wait_for(opening, 3)

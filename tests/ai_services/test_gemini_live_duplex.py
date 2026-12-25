@@ -32,9 +32,9 @@ from src.ai_services.events import (
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession
 from src.ai_services.local_tools import NO_RESULT
+from src.ai_services.providers.window_provider import WindowOpenCancelledError
 from src.ai_services.providers.gemini_live import session as duplex_session
 from src.ai_services.providers.gemini_live.provider import (
-    GeminiLiveOpenCancelledError,
     GeminiLiveProvider,
 )
 from src.ai_services.providers.gemini_live.config import (
@@ -407,9 +407,7 @@ async def test_open_cancellation(window, stage):
         await server.wait_for("interaction.connect")
         window.signal.cancel(quarantine=True)
     expected = (
-        asyncio.CancelledError
-        if stage == "task_cancel"
-        else GeminiLiveOpenCancelledError
+        asyncio.CancelledError if stage == "task_cancel" else WindowOpenCancelledError
     )
     with pytest.raises(expected) as exc:
         await asyncio.wait_for(opening, 3)
@@ -598,7 +596,7 @@ async def test_cancelled_resumption_never_opens_fresh(window):
     opening = asyncio.create_task(window.open(FORK))
     await window.server.wait_for("interaction.connect")
     window.signal.cancel("user_hangup")
-    with pytest.raises(GeminiLiveOpenCancelledError) as error:
+    with pytest.raises(WindowOpenCancelledError) as error:
         await opening
     assert error.value.result.local_reason == "user_hangup"
     assert not error.value.result.quarantined

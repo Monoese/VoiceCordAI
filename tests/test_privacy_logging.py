@@ -23,6 +23,7 @@ from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState
 from src.config.config import Config
+from src.exceptions import ConfigurationError
 from src.utils.logger import configure_logging
 from src.utils.safe_log import log_unexpected
 from tests.support.live_harness import ALICE, make_harness
@@ -318,6 +319,24 @@ def test_a_fatal_error_exits_without_printing_its_text(monkeypatch, caplog, caps
     assert "The bot stopped (RuntimeError at " in caplog.text
     assert MARKER not in "".join(capsys.readouterr())
     _assert_type_only(caplog)
+
+
+@pytest.mark.parametrize(
+    "error, hint",
+    [
+        (ConfigurationError("LIVE_VOICE is wrong."), "LIVE_VOICE is wrong."),
+        (discord.LoginFailure(MARKER), "Discord rejected DISCORD_TOKEN"),
+        (discord.PrivilegedIntentsRequired(None), "Message Content Intent"),
+    ],
+)
+def test_a_problem_only_a_person_can_fix_has_its_own_exit_status(
+    monkeypatch, caplog, error, hint
+):
+    monkeypatch.setattr(main, "main", AsyncMock(side_effect=error))
+    with pytest.raises(SystemExit) as stopped:
+        main.run()
+    assert stopped.value.code == 78
+    assert hint in caplog.text and MARKER not in caplog.text
 
 
 def test_asyncio_errors_are_logged_by_type(monkeypatch, capsys):
