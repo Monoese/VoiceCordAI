@@ -96,6 +96,8 @@ also to the cloud.
 - Tests stay offline: loopback fakes, `monkeypatch` for `Config`, shared builders
   in `tests/support/`. Prefer public collaborators (`session.live.runtime`); the
   invariant, ingress-consent and fuzz suites reach internals only via `probe.py`.
+- `tests/test_every_model.py` runs each model, opened both ways, from Discord
+  packets to playback. A behaviour every model must have gets its case there.
 - Settle session work with `session.wait_quiescent()`. Keep long-lived pollers out
   of `TaskRegistry.background`.
 - For consent or lifecycle changes, test the race (e.g. revoke then re-grant
