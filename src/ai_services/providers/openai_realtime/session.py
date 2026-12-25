@@ -207,13 +207,16 @@ class OpenAIRealtimeWindowSession:
         return True
 
     def gate_close_sync(self, *, quarantine: bool = False) -> None:
+        turn: _Turn | None = None
+
         def detach() -> None:
+            nonlocal turn
             turn, self._turn = self._turn, None
             self._history.clear()
-            if turn and turn.handle:
-                self._output.flush(turn.handle)
 
         self._uplink.close_sync(quarantine=quarantine, under_lock=detach)
+        if turn and turn.handle:
+            self._uplink.call_on_loop(self._output.flush, turn.handle)
         self._uplink.call_on_loop(self._committed.set)
 
     async def inject_context(self, text: str) -> None:
@@ -246,16 +249,18 @@ class OpenAIRealtimeWindowSession:
                     continue
                 self._phase = "committing"
                 async with asyncio.timeout(self._config.request_timeout_s):
-                    await self._send(
+                    if not await self._send(
                         {"type": "input_audio_buffer.commit", "event_id": "commit"}
-                    )
+                    ):
+                        return  # Whoever closed the gate also closes the session.
                     await self._committed.wait()
                     self._phase = "requested"
-                    if not await self._send({"type": "response.create"}):
-                        self._request_close("open_cancelled")
+                    await self._send({"type": "response.create"})
                 return
         except TimeoutError:
             self._fail("commit_timeout")
+        except ConnectionClosed:
+            self._fail("socket_closed", eof=True)
         except Exception as exc:
             self._fail(type(exc).__name__)
 
@@ -314,8 +319,7 @@ class OpenAIRealtimeWindowSession:
         ):
             target = self._history.get(event["item_id"])
             if target and target.user is None:
-                if not target.deadline or self._loop.time() < target.deadline:
-                    target.user = event.get("transcript", "")
+                target.user = event.get("transcript", "")
                 self._publish(outgoing)
         elif kind == "response.created":
             response_id = event["response"]["id"]
@@ -400,7 +404,8 @@ class OpenAIRealtimeWindowSession:
         if turn.done and turn.heard(played):
             return None
         # The question stays, even if its transcript is still to come.
-        turn.text = turn.take_played(played)
+        # Without all of its audio there is no telling how much was heard.
+        turn.text = turn.take_played(played) if turn.audio_done else ""
         turn.handle = None
         turn.interrupted = turn.audio_done = turn.done = True
         turn.deadline = self._loop.time() + TRANSCRIPT_WAIT_S
@@ -504,9 +509,12 @@ class OpenAIRealtimeWindowSession:
         with self._uplink.lock:
             if not self._uplink.is_open:
                 return
-            if eof:
-                outgoing.append(WindowHealthEvent(*self._epochs, "eof_without_closed"))
-            if self._phase != "finished":
+            answered = self._phase == "finished"
+            if not answered:
+                if eof:
+                    outgoing.append(
+                        WindowHealthEvent(*self._epochs, "eof_without_closed")
+                    )
                 outgoing.append(WindowHealthEvent(*self._epochs, "error", detail))
             if self._turn:
                 if not self._turn.audio_done:
@@ -519,7 +527,9 @@ class OpenAIRealtimeWindowSession:
             else:
                 self._finish(outgoing)
         self._emit(outgoing)
-        if not self._terminal_error or self._phase == "finished":
+        if answered:
+            self._request_close("answered")
+        elif not self._terminal_error or self._phase == "finished":
             self._request_close("error", error=detail)
 
     def _request_close(

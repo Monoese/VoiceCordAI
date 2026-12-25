@@ -35,7 +35,7 @@ from tests.support.live_harness import (
     identity_for,
     make_harness,
 )
-from tests.support.live_sessions import MIC, Card, live_session
+from tests.support.live_sessions import MIC, Card, ask, live_session, open_call
 from tests.support.providers import spec
 from tests.support.sessions import wait_until
 
@@ -307,6 +307,74 @@ async def test_a_stop_during_the_close_forgets_the_waiting_press(released, stop)
     await h.settle()
     assert h.rt.state is S.STANDBY and len(h.provider.sessions) == 1
     await h.rt.shutdown()
+
+
+async def queue_bob(h):
+    """Bob presses while Alice's idle wake word call hands over to them."""
+    h.consent.grant(ALICE)
+    h.consent.grant(BOB)
+    await h.open_active(ALICE)
+    h.clock.advance(SETTINGS.handoff_idle_s)
+    h.provider.may_close.clear()
+    assert await press(h, BOB, opened=False) == "handoff"
+    await speak(h)
+    assert h.pump.identity.user_id == BOB
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["ear", "left"])
+async def test_a_waiting_speaker_who_withdraws_or_leaves_sends_nothing(stop):
+    h = await make_harness(manual=True)
+    await queue_bob(h)
+    if stop == "ear":
+        h.consent.revoke_sync(BOB)
+    else:
+        h.rt.on_member_left(BOB)
+    assert h.pump.identity is None
+    h.provider.may_close.set()
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    assert [s.owner.user_id for s in h.provider.sessions] == [ALICE]
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_withdrawal_on_another_thread_stops_the_waiting_press_at_once():
+    h = await make_harness(manual=True)
+    await press_while_closing(h)
+
+    def withdraw():
+        h.consent.revoke_sync(ALICE)
+        assert h.pump.identity is None
+
+    await asyncio.to_thread(withdraw)
+    h.provider.may_close.set()
+    await h.settle()
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_press_during_the_close_of_an_answered_one_gets_its_own_permit():
+    session, provider = await live_session(MANUAL_CAPS)
+    rt = session.live.runtime
+    call = await open_call(session, provider)
+    first = session.consent_registry.snapshot.permits[1]
+    await ask(session, call)
+    provider.may_close.clear()
+    provider.calls[-1]["events"](ReplyFinishedEvent(rt.window_epoch, 1))
+    rt.tick()
+    await breathe()
+    assert rt.state is S.CLOSING
+    await session.handle_pushtotalk_reaction(1, True)
+    second = session.consent_registry.snapshot.permits[1]
+    assert second.token != first.token
+    provider.may_close.set()
+    await wait_until(lambda: provider.pending)
+    provider.resolve_all()
+    await wait_until(lambda: rt.state is S.ACTIVE)
+    assert session.consent_registry.snapshot.permits[1] is second
+    await session.cleanup()
 
 
 @pytest.mark.asyncio

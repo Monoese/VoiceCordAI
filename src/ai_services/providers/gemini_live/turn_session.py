@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
 import time
 from typing import Any
 
@@ -21,14 +20,6 @@ from src.ai_services.heard_reply import (
 from src.audio.contracts import OutputProfile
 
 from .session import GeminiLiveWindowSession, _field
-
-
-def _seconds(raw: Any) -> float | None:
-    try:
-        value = float(raw.removesuffix("s"))
-    except (AttributeError, ValueError):
-        return None
-    return value if 0 < value < math.inf else None
 
 
 class _Reply(HeardReply):
@@ -55,7 +46,6 @@ class GeminiTurnSession(GeminiLiveWindowSession):
         self._question_known = False
         self._dropped: set[str | None] = set()
         self._timer: asyncio.TimerHandle | None = None
-        self._grace: asyncio.TimerHandle | None = None
         self._close_after: CloseReason | None = None
 
     def end_utterance(self) -> bool:
@@ -91,8 +81,6 @@ class GeminiTurnSession(GeminiLiveWindowSession):
         if reply is not None and not reply.done:
             self._abort_requested.set()  # Do not pay for the rest of the answer.
         self._cancel_timer()
-        if self._grace is not None:
-            self._grace.cancel()
 
     def _cancel_timer(self) -> None:
         if self._timer is not None:
@@ -143,7 +131,7 @@ class GeminiTurnSession(GeminiLiveWindowSession):
         if reply is None or not reply.done or not self._uplink.is_open:
             return
         if (
-            reply.text
+            (reply.text or self._open_questions)
             and not reply.question_known
             and self._loop.time() < reply.deadline
         ):
@@ -188,11 +176,18 @@ class GeminiTurnSession(GeminiLiveWindowSession):
 
     def _on_stream_end(self) -> None:
         reply = self._reply
-        cut_off = self._asked_at is not None and reply is not None and not reply.done
-        clean = self._eof_expected or self._server_reason == "close_requested"
-        if cut_off and not clean and self._error is None:
-            self._fail(self._server_reason or "eof")
+        if self._asked_at is not None and reply is not None and not reply.done:
+            whole = self._server_reason == "close_requested" and reply.handle
+            if not whole and self._error is None:
+                self._fail(self._server_reason or "eof")
         self._close_after_reply("disconnect")
+
+    def _on_write_error(self, detail: str) -> None:
+        if self._reply is None:
+            super()._on_write_error(detail)
+            return
+        # What has arrived still plays. The reader reports how the connection ended.
+        self._close_after = self._close_after or "error"
 
     def _audio_event(self, kind: str, event: Any) -> None:
         stream = _field(event, "stream_id")
@@ -250,9 +245,8 @@ class GeminiTurnSession(GeminiLiveWindowSession):
         if event.transcription_type not in (None, "final") or not event.text:
             return
         if self._roles.get(tid, "assistant") == "user":
+            self._report()  # What was heard of the last answer came first.
             self._say("user", event.text)
-            if tid not in self._open_questions:
-                self._question_ended()
         elif tid not in self._dropped:
             # Text can trail its audio, so it never replaces a playing reply.
             reply = self._reply or self._begin_reply()
@@ -300,18 +294,14 @@ class GeminiTurnSession(GeminiLiveWindowSession):
                 self._transcript_event(kind, event)
             case "interaction.status_update":
                 self._status(event)
-            case "usage_update":
-                self._usage(event)
+            case "usage_update" | "step.delta":
+                pass  # Token counts, and content that output.* events repeat.
             case "interaction.requires_reconnection":
                 self._eof_expected = True
                 if self._reply is None:
                     self._close_after_reply("expired")
                     return
                 self._close_after = "expired"
-                if grace := _seconds(_field(event, "time_left")):
-                    self._grace = self._loop.call_later(
-                        grace, self._close_after_reply, "expired"
-                    )
             case "error":
                 super()._dispatch(event)
                 if self._asked_at is not None:

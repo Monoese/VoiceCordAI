@@ -107,9 +107,17 @@ class GeminiLiveWindowSession:
         if signal.cancelled:
             return
         began = time.monotonic()
-        create_task = asyncio.create_task(
-            self._interactions.create(**params, api_version=self._api_version)
-        )
+
+        async def create() -> Any:
+            # The task starts later, and its arguments hold the history: a
+            # withdrawal in between must still keep it here.
+            if signal.cancelled:
+                return None
+            return await self._interactions.create(
+                **params, api_version=self._api_version
+            )
+
+        create_task = asyncio.create_task(create())
         try:
             interaction = await asyncio.shield(create_task)
         except asyncio.CancelledError:
@@ -120,9 +128,15 @@ class GeminiLiveWindowSession:
             # The runtime logs opening exceptions. SDK errors may echo input.
             if self._log_content:
                 raise
-            raise AIConnectionError(
+            failure = AIConnectionError(
                 f"Gemini Live create failed ({type(exc).__name__})"
-            ) from None
+            )
+            for name in ("status_code", "code"):
+                if type(status := getattr(exc, name, None)) is int:
+                    failure.status_code = status
+            raise failure from None
+        if interaction is None:
+            return
         interaction_id = _field(interaction, "id")
         if not isinstance(interaction_id, str) or not interaction_id:
             raise AIConnectionError("Gemini Live create returned no interaction ID")
@@ -235,9 +249,12 @@ class GeminiLiveWindowSession:
                         len(pcm),
                     )
         except Exception as exc:
-            self._error = type(exc).__name__
-            self._events(WindowHealthEvent(*self._epochs, "error", self._error))
-            self._request_close("error")
+            self._on_write_error(type(exc).__name__)
+
+    def _on_write_error(self, detail: str) -> None:
+        self._error = detail
+        self._events(WindowHealthEvent(*self._epochs, "error", detail))
+        self._request_close("error")
 
     def _frames(self, pcm: bytes) -> list[dict[str, Any]]:
         data = base64.b64encode(pcm).decode("ascii")

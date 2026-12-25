@@ -734,6 +734,13 @@ class LiveWindowRuntime:
             if owner_wake_revoked:
                 # A new channel owner is not in participant_tokens until settlement.
                 self._memory.wipe(ctx.key)
+        with self._lock:
+            # Like a manual window, a manual press that waits ends with either consent.
+            both = grant.source == "wake_word" and self._policy.manual_ptt
+            self._policy.drop_pending_handoff(
+                grant.user_id, None if both else grant.token
+            )
+        self._drop_lost_press()
         if ctx is not None and owner_wake_revoked and ctx.manual:
             # Nothing is held while the answer comes, so this is how to stop it.
             self._revoke_window_sync(ctx, "consent_revoked", True)
@@ -752,9 +759,6 @@ class LiveWindowRuntime:
             and _plan_has_history(ctx.plan)
             and (owner_wake_revoked or key_cleared)
         )
-        with self._lock:
-            self._policy.drop_pending_handoff(grant.user_id, grant.token)
-        self._drop_lost_press()
         if ctx is None or not (owner_hit or stale_epoch or continuity_tainted):
             return
         if continuity_tainted and not owner_hit:
@@ -951,6 +955,7 @@ class LiveWindowRuntime:
         with self._lock:
             self._policy.drop_pending_handoff(user_id)
             owner = self._policy.owner
+        self._drop_lost_press()
         if self._tail is not None and self._tail.owner.user_id == user_id:
             self._flush_tail()
         if owner is not None and owner.user_id == user_id:
@@ -1445,6 +1450,9 @@ class LiveWindowRuntime:
         gate to quarantine, or gates a session that arrived after cancellation.
         """
         ctx.closing = True
+        if ctx.released:
+            # Now, so that a press during the close gets a permit of its own.
+            self._consent.retire_permit(ctx.owner.grant_token)
         if quarantine:
             ctx.fenced = True
             ctx.discard_memory = True
