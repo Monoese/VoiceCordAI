@@ -269,7 +269,7 @@ class SessionUIManager:
             f"---\n"
             f"- **Voice**: `{voice_info}`\n"
             f"- **AI**: `{ai_info}`\n"
-            f"- **Hands-free {consent}**: "
+            f"- **Opted in {consent}**: "
         )
 
     def get_message_content(self) -> str:

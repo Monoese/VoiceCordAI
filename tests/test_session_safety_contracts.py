@@ -234,11 +234,15 @@ async def test_detector_budgets(monkeypatch, wake_models):
         session.voice_connection.current_channel.return_value = SimpleNamespace(
             id=7, voice_states=users
         )
+        session.notices.send_notice = AsyncMock()
         sessions.append(session)
     first, second = sessions
     for uid in (1, 2, 3):
         await first.handle_consent_reaction(uid, True)
     assert first.budget.resident == {1, 2}  # Per-guild cap of 2.
+    await first.wait_quiescent()
+    (notice,) = first.notices.send_notice.await_args_list  # Only the third is told.
+    assert "User 3: I can't listen" in notice.args[0]
     for uid in (3, 4):
         await second.handle_consent_reaction(uid, True)
     assert second.budget.resident == {3}  # Global cap of 3.

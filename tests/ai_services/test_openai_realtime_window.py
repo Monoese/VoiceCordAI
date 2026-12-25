@@ -867,13 +867,16 @@ async def test_invalid_server_error_identifiers_use_fallback(window, caplog):
     assert "private" not in caplog.text and "private" not in repr(window.events)
 
 
-async def test_logs_connection_setup_and_first_audio_per_request(window, caplog):
+async def test_logs_connection_setup_and_the_wait_since_the_release(window, caplog):
     caplog.set_level(
         logging.INFO, logger="src.ai_services.providers.openai_realtime.session"
     )
-    await window.answering()
+    await window.commit()
+    await asyncio.sleep(0.025)  # The server is slow to confirm the question.
+    await window.server.committed()
+    await window.server.wait_frames(6)
+    await window.server.created()
     await window.server.user()
-    await asyncio.sleep(0.025)
     await window.server.audio(PCM)
     await window.server.audio(PCM)
     await window.wait(PlaybackStreamHandle, 2)

@@ -229,7 +229,7 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     await session.wait_quiescent()
     assert session.notices.send_notice.await_count == 1
     busy_text = session.notices.send_notice.call_args[0][0]
-    assert "frees up after" in busy_text
+    assert "there is no queue" in busy_text
     assert "Please wait or use" not in busy_text
 
     # open_failed deduped per epoch and names OPENAI_API_KEY + ref

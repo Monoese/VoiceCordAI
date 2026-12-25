@@ -140,6 +140,7 @@ class OpenAIRealtimeWindowSession:
         self._phase: Literal[
             "held", "sealed", "committing", "requested", "finished"
         ] = "held"
+        self._released_at: float | None = None
         self._committed = asyncio.Event()
         self._turn: _Turn | None = None
         self._seen: set[str] = set()
@@ -240,6 +241,7 @@ class OpenAIRealtimeWindowSession:
         if not self._manual or not self._uplink.finish():
             return False
         self._phase = "sealed"
+        self._released_at = self._loop.time()
         return True
 
     def gate_close_sync(self, *, quarantine: bool = False) -> None:
@@ -365,7 +367,9 @@ class OpenAIRealtimeWindowSession:
         payload = json.dumps(event)
         async with self._send_lock:
             if event["type"] == "response.create" and (turn := self._turn):
-                turn.requested_at = self._loop.time()
+                # The caller waits from the release on, not from this request.
+                turn.requested_at = self._released_at or self._loop.time()
+                self._released_at = None
             if not self._uplink.is_open or self._conn is None or not check():
                 return False
             await self._conn.send_raw(payload)

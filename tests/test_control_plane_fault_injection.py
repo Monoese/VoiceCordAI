@@ -26,7 +26,7 @@ def voice(monkeypatch):
     )
     output = MagicMock(stop=AsyncMock())
     guild = SimpleNamespace(voice_client=None)
-    channel = SimpleNamespace(connect=AsyncMock(), name="target")
+    channel = SimpleNamespace(connect=AsyncMock(), id=7)
     client = MagicMock(spec=voice_recv.VoiceRecvClient)
     client.is_connected.return_value = True
     client.is_listening.return_value = False
