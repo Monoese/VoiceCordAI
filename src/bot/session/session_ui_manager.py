@@ -32,6 +32,7 @@ type ConnectionIssue = Literal["voice", "ai", "voice_and_ai", "control"]
 EDIT_RETRY_S = 2.0
 EDIT_RETRY_MAX_S = 60.0
 DELETE_TIMEOUT_S = 3.0
+CREATE_TIMEOUT_S = 10.0  # Leaving voice waits for a card that `/set` is posting.
 
 
 def wake_word_name() -> str:
@@ -409,7 +410,7 @@ class SessionUIManager:
         channel: discord.abc.MessageableChannel,
         on_posted: Callable[[], None] | None = None,
     ) -> bool:
-        """Post the status message, then its two reactions.
+        """Post the status message, then its two reactions, within one deadline.
 
         `on_posted` runs as soon as the message is current. A reaction may arrive
         from then on, before the second one has been added.
@@ -417,14 +418,15 @@ class SessionUIManager:
         self.channel_id = channel.id
         self.parent_channel_id = getattr(channel, "parent_id", None)
         try:
-            message = await channel.send(self.get_message_content())
-            self.standby_message = message
-            if on_posted is not None:
-                on_posted()
-            await message.add_reaction(Config.REACTION_GRANT_CONSENT)
-            await message.add_reaction(Config.REACTION_TRIGGER_PTT)
+            async with asyncio.timeout(CREATE_TIMEOUT_S):
+                message = await channel.send(self.get_message_content())
+                self.standby_message = message
+                if on_posted is not None:
+                    on_posted()
+                await message.add_reaction(Config.REACTION_GRANT_CONSENT)
+                await message.add_reaction(Config.REACTION_TRIGGER_PTT)
             return True
-        except discord.DiscordException as e:
+        except (TimeoutError, discord.DiscordException) as e:
             log_unexpected(
                 logger,
                 "Failed to create standby message for guild %s",

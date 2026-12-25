@@ -278,6 +278,37 @@ async def test_debug_mode_does_not_log_callback_arguments(caplog):
     _assert_type_only(caplog)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opted_in", [False, True])
+async def test_slow_callback_warnings_hide_their_arguments(
+    monkeypatch, capsys, opted_in
+):
+    monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", opted_in)
+    monkeypatch.setattr(Config, "LOG_FILE", "")
+    root, loop = logging.getLogger(), asyncio.get_running_loop()
+    before, level = list(root.handlers), root.level
+    monkeypatch.setattr(loop, "slow_callback_duration", 0.0)
+    try:
+        configure_logging()
+        loop.set_debug(True)
+        loop.call_soon(_ignore, "(private)")  # Short: not elided.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    finally:
+        loop.set_debug(False)
+        for handler in set(root.handlers) - set(before):
+            root.removeHandler(handler)
+            handler.close()
+        root.setLevel(level)
+    text = capsys.readouterr().err
+    assert "_ignore" in text and "seconds" in text
+    assert ("private" in text) is opted_in
+
+
+def _ignore(_value):
+    pass
+
+
 def test_a_fatal_error_exits_without_printing_its_text(monkeypatch, caplog, capsys):
     async def fail():
         _raise_marker()
