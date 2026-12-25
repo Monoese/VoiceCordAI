@@ -468,7 +468,8 @@ class TaskGateway:
                     len(event.calls) != 1
                     or event.calls[0].name != RUN_LOCAL_TASK["name"]
                 ):
-                    self._reject(w, t, _FAILED)
+                    acted = w in self._acted
+                    self._reject(w, t, _NOTHING_NEW if acted else _FAILED)
                     return
                 try:
                     t.text = parse_task(event.calls[0].arguments_json)

@@ -320,3 +320,21 @@ def test_a_fatal_error_exits_without_printing_its_text(monkeypatch, caplog, caps
     assert "The bot stopped (RuntimeError at " in caplog.text
     assert MARKER not in "".join(capsys.readouterr())
     _assert_type_only(caplog)
+
+
+def test_asyncio_errors_are_logged_by_type(monkeypatch, capsys):
+    monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
+    monkeypatch.setattr(Config, "LOG_FILE", "")
+    root = logging.getLogger()
+    before, level = list(root.handlers), root.level
+    try:
+        configure_logging()
+        # As in asyncio.unix_events, which logs the exception as an argument.
+        logging.getLogger("asyncio").warning("failed: %s", RuntimeError(MARKER))
+    finally:
+        for handler in set(root.handlers) - set(before):
+            root.removeHandler(handler)
+            handler.close()
+        root.setLevel(level)
+    text = capsys.readouterr().err
+    assert "failed: RuntimeError" in text and MARKER not in text

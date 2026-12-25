@@ -36,6 +36,12 @@ def get_logger(name: str) -> logging.Logger:
     return logging.getLogger(name)
 
 
+def _plain(arg: object) -> object:
+    if isinstance(arg, BaseException):
+        return describe_error(arg)
+    return arg if isinstance(arg, int | float) else str(arg).partition("(")[0]
+
+
 class _SafeFormatter(logging.Formatter):
     """Replace tracebacks, whose exception text may be private, with type and place.
 
@@ -48,10 +54,7 @@ class _SafeFormatter(logging.Formatter):
             return super().format(record)
         if record.name == "asyncio" and isinstance(record.args, tuple):
             record = copy.copy(record)
-            record.args = tuple(
-                a if isinstance(a, int | float) else str(a).partition("(")[0]
-                for a in record.args or ()
-            )
+            record.args = tuple(_plain(a) for a in record.args or ())
         if record.exc_info:
             exc = record.exc_info[1]
             record = copy.copy(record)
