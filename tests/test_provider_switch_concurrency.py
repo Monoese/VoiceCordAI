@@ -17,11 +17,8 @@ from src.bot.state import BotStateEnum
 from src.audio import sinks, wakeword
 from src.config.config import Config
 from src.bot.session.context import GLOBAL_DETECTORS
-from src.bot.session.live_window import (
-    LiveHealthNotice,
-    LiveWindowState,
-    LiveWindowStatus,
-)
+from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.live_window import LiveHealthNotice, LiveWindowStatus
 from tests.support.sessions import (
     drain_turns,
     fake_turn_provider,

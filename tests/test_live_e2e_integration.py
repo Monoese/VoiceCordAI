@@ -28,7 +28,7 @@ from src.ai_services.providers.openai_live import OpenAILiveProvider, OpenAILive
 from src.audio.output import OutputController
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.guild_session import GuildSession
-from src.bot.session.live_window import LiveWindowState
+from src.bot.session.live_policy import LiveWindowState
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
@@ -777,7 +777,7 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
     """Regressions for Codex cross-model findings B1 (revoked history/descendant), B2 (foreign-thread signal), B4 (4s/10s pre-roll), B5 (hangup cancels handoff), NB1 (fresh output snapshot at admission)."""
     import threading
 
-    from src.bot.session.live_window import LiveWindowSettings
+    from src.bot.session.live_policy import LiveWindowSettings
     from tests.support.live_harness import (
         ALICE,
         BOB,

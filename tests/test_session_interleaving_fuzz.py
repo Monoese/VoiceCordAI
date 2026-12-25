@@ -30,7 +30,7 @@ from tests.ai_services.fake_live_server import FakeLiveWSServer
 from tests.support.live_windows import Window
 from src.ai_services.interface import TurnSendResult
 from src.bot.session.guild_session import GuildSession
-from src.bot.session.live_window import LiveWindowState
+from src.bot.session.live_policy import LiveWindowState
 from src.bot.state import BotStateEnum, RecordingMethod
 from src.config.config import Config
 from src.core.consent import ConsentGrant

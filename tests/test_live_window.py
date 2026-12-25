@@ -27,14 +27,16 @@ from src.ai_services.events import (
     WindowStartedEvent,
 )
 from src.audio.contracts import OutputProfile, PlaybackStreamHandle
-from src.bot.session.live_window import (
-    BusyNotice,
+from src.bot.session.live_policy import (
     CloseWindowAction,
     DelegationExpiredAction,
-    LiveHealthNotice,
     LiveWindowPolicy,
     OpenWindowAction,
     RejectAction,
+)
+from src.bot.session.live_window import (
+    BusyNotice,
+    LiveHealthNotice,
     classify_open_error,
 )
 from src.exceptions import ConfigurationError

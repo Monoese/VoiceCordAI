@@ -26,13 +26,15 @@ from src.audio.contracts import (
 from src.audio.owner_pump import CoalescedAsyncQueue, OwnerChunk
 from src.core.consent import ConsentRegistry
 from src.bot.session.conversation_memory import ConversationMemory
+from src.bot.session.live_policy import (
+    LiveWindowPolicy,
+    LiveWindowSettings,
+    LiveWindowState,
+)
 from src.bot.session.live_window import (
     BusyNotice,
     LiveHealthNotice,
-    LiveWindowPolicy,
     LiveWindowRuntime,
-    LiveWindowSettings,
-    LiveWindowState,
     LiveWindowStatus,
 )
 
