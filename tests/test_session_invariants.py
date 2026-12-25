@@ -139,27 +139,22 @@ async def test_switch_rebuild_failure_fails_closed():
 
 
 @pytest.mark.asyncio
-async def test_consent_grant_waits_for_action_lock():
-    """Kills M12: handle_consent_reaction(add) serializes behind _action_lock and rejects stale tickets."""
+async def test_consent_changes_apply_in_order_without_waiting_for_an_action():
+    """A waiting change would be invisible to a withdrawal or a gateway re-read."""
     session = await make_turn_session()
     try:
         consent = probe.consent(session)
-        state = probe.bot_state(session)
 
         async with probe.action_lock(session):
             add_task = asyncio.create_task(session.handle_consent_reaction(1, True))
-            for _ in range(3):
-                await asyncio.sleep(0)
-            assert state.get_consented_user_ids() == set()
-            assert consent.snapshot.grants == {}
-
+            await asyncio.sleep(0)
+            assert set(consent.snapshot.grants) == {1}
             rem_task = asyncio.create_task(session.handle_consent_reaction(1, False))
             await asyncio.sleep(0)
+            assert consent.snapshot.grants == {}
 
         await asyncio.gather(add_task, rem_task)
         await session.wait_quiescent()
-
-        assert state.get_consented_user_ids() == set()
         assert consent.snapshot.grants == {}
         assert 1 not in probe.resident_detectors(session)
     finally:

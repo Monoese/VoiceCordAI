@@ -1576,6 +1576,9 @@ async def test_unknown_health_events_only_log_at_debug(caplog):
         ("disclosure", "user", True),
         ("extra_press", "user", False),
         ("silent_call", "user", True),
+        ("silent_bystander", "user", False),
+        ("expired_history", "channel", True),
+        ("replaced_history", "channel", True),
         ("left", "user", True),
         ("hangup", "user", True),
         ("disconnect", "user", True),
@@ -1583,8 +1586,10 @@ async def test_unknown_health_events_only_log_at_debug(caplog):
     ],
 )
 async def test_reply_after_a_server_close_stays_revocable(trigger, scope, stops):
-    h = await make_harness(scope=scope)
+    settings = dataclasses.replace(SETTINGS, context_ttl_s=0.5)
+    h = await make_harness(scope=scope, settings=settings)
     h.consent.grant(BOB)
+    carol = 3
 
     async def server_closes():
         h.emit(WindowClosedEvent(h.rt.window_epoch, 1, closed_result("expired")))
@@ -1594,6 +1599,10 @@ async def test_reply_after_a_server_close_stays_revocable(trigger, scope, stops)
         await h.open_active(BOB)
         h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "hi", None, None))
         await server_closes()
+    if trigger == "replaced_history":
+        await h.open_active(carol, via="ptt")
+        await server_closes()
+        h.consent.revoke_ptt_permit_sync(carol)
     await h.open_active(ALICE)
     if trigger == "extra_press":
         h.consent.issue_ptt_permit(ALICE)
@@ -1616,6 +1625,17 @@ async def test_reply_after_a_server_close_stays_revocable(trigger, scope, stops)
             await h.open_active(BOB)
             await server_closes()
             h.rt.on_member_left(ALICE)
+        case "silent_bystander":  # Bob withdraws before his own call says anything.
+            await h.open_active(BOB)
+            h.consent.revoke_sync(BOB)
+        case "expired_history":
+            h.clock.advance(0.6)
+            h.rt.tick()
+            h.consent.revoke_sync(BOB)
+        case "replaced_history":  # Carol's new grant starts a new history.
+            await h.open_active(carol)
+            await server_closes()
+            h.consent.revoke_sync(BOB)
         case "left":
             h.rt.on_member_left(BOB)
             assert not h.output.flushed

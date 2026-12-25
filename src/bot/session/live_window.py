@@ -793,11 +793,19 @@ _TASK_EVENTS = (
 
 @dataclass(frozen=True, slots=True)
 class _Tail:
-    """A reply still playing after the server closed its call."""
+    """A reply still playing after the server closed its call.
+
+    It names the people it depends on: the history may be gone before it ends.
+    """
 
     owner: WindowOwner
-    key: ScopeKey
+    contributors: frozenset[int]
     handle: PlaybackStreamHandle
+
+    def depends_on(self, grant: ConsentGrant) -> bool:
+        return grant.token == self.owner.grant_token or (
+            grant.source == "wake_word" and grant.user_id in self.contributors
+        )
 
 
 @dataclass(slots=True)
@@ -807,6 +815,7 @@ class _WindowContext:
     key: ScopeKey
     continuity_token: int
     plan: ContinuityPlan
+    contributors: frozenset[int]  # Whose words its answers may use.
     signal: AttemptCancelSignal
     capture: _CaptureBinding
     admission: TaskAdmission
@@ -1149,11 +1158,7 @@ class LiveWindowRuntime:
         cleared_keys: set[ScopeKey] = set()
         if grant.source == "wake_word":
             cleared_keys = self._memory.clear_user(self.guild_id, grant.user_id)
-        tail = self._tail
-        if tail is not None and (
-            grant.token == tail.owner.grant_token
-            or tail.key in cleared_keys  # The history held their words.
-        ):
+        if self._tail is not None and self._tail.depends_on(grant):
             self._flush_tail()
         ctx = self._ctx
         key_cleared = ctx is not None and (guild_wiped or ctx.key in cleared_keys)
@@ -1531,12 +1536,16 @@ class LiveWindowRuntime:
                         now=now,
                         user_id=owner.user_id,
                     )
+                    contributors = frozenset({owner.user_id})
+                    if _plan_has_history(plan):
+                        contributors |= self._memory.contributors(key)
                     candidate = _WindowContext(
                         epoch=action.window_epoch,
                         owner=owner,
                         key=key,
                         continuity_token=continuity_token,
                         plan=plan,
+                        contributors=contributors,
                         signal=AttemptCancelSignal(),
                         capture=capture,
                         admission=admission,
@@ -1793,7 +1802,11 @@ class LiveWindowRuntime:
         ctx.capture.pump.gate_close_sync()
         ctx.preroll.clear()
         ctx.preroll_ms = 0.0
-        if flush_output:
+        tail = self._tail
+        if flush_output and not (
+            # Somebody else's reply, still playing because this call never spoke.
+            tail is not None and tail.handle == self._output.snapshot().active_handle
+        ):
             self._flush_output()
 
     def _start_close(self, action: CloseWindowAction) -> None:
@@ -1983,7 +1996,7 @@ class LiveWindowRuntime:
                     # A call that never spoke must not take over the last reply.
                     and (self._tail is None or self._tail.handle != handle)
                 ):
-                    self._tail = _Tail(ctx.owner, ctx.key, handle)
+                    self._tail = _Tail(ctx.owner, ctx.contributors, handle)
                 self._sync_gates(
                     ctx,
                     event.result.local_reason,

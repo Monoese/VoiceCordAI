@@ -380,6 +380,12 @@ class ConversationMemory:
                 )
             return fresh
 
+    def contributors(self, key: ScopeKey) -> frozenset[int]:
+        """Everyone whose calls are in this history."""
+        with self._lock:
+            entry = self._entries.get(key)
+            return frozenset(entry.participant_tokens if entry else ())
+
     # ---------------------------------------------------------- invalidation
     def wipe(self, key: ScopeKey) -> None:
         """Remove every trace of `key`: messages, open segment and session id."""

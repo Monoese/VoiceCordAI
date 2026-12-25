@@ -361,10 +361,11 @@ def _wrap_reader_callback(original: Any) -> Any:
 
 
 def _wrap_decode_packet(original: Any) -> Any:
-    """Decode the first packet of each authorization with a fresh Opus decoder.
+    """Never let an authorized packet follow an unauthorized one in the same decoder.
 
-    Opus carries state between frames, so earlier unauthorized speech would
-    otherwise remain audible at the start of the first authorized frame.
+    Opus carries state between frames, so unauthorized speech would otherwise
+    remain audible in the next authorized frame. Reordering can put it there even
+    after the authorization began.
     """
 
     @functools.wraps(original)
@@ -374,7 +375,7 @@ def _wrap_decode_packet(original: Any) -> Any:
             since = arrivals.authorization_started(packet)
             if since is not None and since != getattr(self, _FENCE_ATTR, None):
                 self._decoder = discord.opus.Decoder()
-                setattr(self, _FENCE_ATTR, since)
+            setattr(self, _FENCE_ATTR, since)
         return original(self, packet)
 
     return decode_packet

@@ -32,6 +32,9 @@ commands. Live calls can delegate background tasks to the cloud or a local Pi.
    `src.utils.safe_log.log_unexpected(..., exc=exc)`. Report exception types and
    places, not values.
 
+- Record a reaction in the ledger before the first await. A change that waits for a
+  lock is invisible to withdrawal and to the re-read. A reply carries the people
+  whose words it may use, because history can be gone before playback ends.
 - Authorize audio by packet arrival, not callback time. After any await, reject
   stale results: the same user may have a new grant, session or provider.
 - The gateway (reactions, commands) and the voice link fail separately. After 5 s

@@ -19,6 +19,7 @@ from discord.ext import voice_recv
 from discord.ext.voice_recv import reader as voice_recv_reader
 from discord.ext.voice_recv import router as voice_recv_router
 from discord.ext.voice_recv.buffer import HeapJitterBuffer
+from discord.ext.voice_recv.opus import PacketDecoder
 from discord.ext.voice_recv.rtp import RTPPacket
 from discord.voice_state import ConnectionFlowState, VoiceConnectionState
 
@@ -38,6 +39,7 @@ from src.audio.dave_adapter import (
 from src.audio.ingress import VoiceIngress
 from src.bot.session.voice_connection_manager import verify_opus_available
 from src.core.consent import ConsentRegistry
+from tests.support.ingress import rtp
 
 
 def make_packet(
@@ -487,6 +489,83 @@ def test_audio_from_before_a_permit_never_reaches_the_owner_queue(
     assert len(queue.pending) >= 5
     peaks = [np.abs(np.frombuffer(p.pcm, "<i2")).max() for p in queue.pending]
     assert max(peaks) == 0
+
+
+class _Ready:
+    """The router's waiter: tells when a decoder has a packet to hand out."""
+
+    def __init__(self):
+        self.ready = False
+
+    def register(self, _decoder):
+        self.ready = True
+
+    def unregister(self, _decoder):
+        self.ready = False
+
+
+def _peaks(decoder, packets):
+    """Feed packets the way the router does and return each decoded peak."""
+    peaks = {}
+    for packet in packets:
+        decoder.push_packet(packet)
+        while decoder.router.waiter.ready:
+            data = decoder.pop_data()
+            pcm = np.abs(np.frombuffer(data.pcm, "<i2").astype(int))
+            peaks[data.packet.sequence] = int(pcm.max())
+    return peaks
+
+
+@pytest.fixture
+def opus_stream(monkeypatch):
+    """A real decoder for one speaker whose authorization begins at time 10."""
+    verify_opus_available()
+    install_dave_receive_adapter()
+    made = []
+    real = discord.opus.Decoder
+
+    class Counted(real):
+        def __init__(self):
+            made.append(self)
+            super().__init__()
+
+    sink = VoiceIngress(ConsentRegistry("live.v1"), reader_epoch=1)
+    sink.arrivals = dave_adapter.PacketArrivals(1, authorized_since=lambda _uid: 10.0)
+    router = SimpleNamespace(sink=sink, waiter=_Ready())
+    decoder = PacketDecoder(router, 99)
+    decoder.set_user_id(7)
+    monkeypatch.setattr(discord.opus, "Decoder", Counted)
+    monkeypatch.setattr(sink, "_voice_client", MagicMock(), raising=False)
+    tone = (np.sin(np.arange(960) / 9) * 12000).astype("<i2").repeat(2).tobytes()
+    encoder = discord.opus.Encoder()
+    loud, quiet = encoder.encode(tone, 960), OPUS_SILENCE_FRAME
+
+    def packet(seq, *, at, speech=False):
+        made_packet = rtp(seq)
+        made_packet.decrypted_data = loud if speech else quiet
+        sink.arrivals.record(made_packet, 7, at)
+        return made_packet
+
+    return decoder, packet, made
+
+
+def test_a_reordered_early_packet_leaves_no_trace_in_authorized_audio(opus_stream):
+    """Packet 2 arrived before the click, but is decoded after packet 1."""
+    decoder, packet, _made = opus_stream
+    early = packet(2, at=9.0, speech=True)
+    later = [packet(seq, at=11.0) for seq in (1, 3, 4, 5)]
+    peaks = _peaks(decoder, [early, *later])
+    assert peaks[2] > 1000  # Decoded, but the sink refuses it by its arrival.
+    assert peaks[1] == peaks[3] == peaks[4] == 0
+
+
+def test_packet_loss_does_not_reset_the_decoder(opus_stream):
+    """A reset in the middle of speech is audible."""
+    decoder, packet, made = opus_stream
+    received = [packet(seq, at=11.0, speech=True) for seq in (1, 2, 4, 5, 6, 7)]
+    peaks = _peaks(decoder, received)
+    assert 3 not in peaks and 4 in peaks
+    assert len(made) == 1
 
 
 # ------------------------------------------------------- speaker map and teardown
