@@ -14,6 +14,7 @@ import discord
 from discord.ext import commands
 
 from tests.support import probe
+from src.ai_services.registry import PROVIDERS
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
@@ -30,6 +31,42 @@ def session_mock():
     mock.notices = MagicMock()
     mock.voice_connection = MagicMock()
     return mock
+
+
+def _in_session(mode):
+    session = session_mock()
+    session.ai_coordinator = MagicMock(active_spec=PROVIDERS["openai-live"])
+    session.ai_coordinator.preferences.delegation_mode = mode
+    session.consent_registry.disclosure_version = "live.v1"
+    session.live = MagicMock()
+    cog = VoiceCog(MagicMock(), PROVIDERS)
+    probe.cog_sessions(cog)[789] = session
+    ctx = AsyncMock(guild=SimpleNamespace(id=789), author=SimpleNamespace(id=1))
+    return cog, session, ctx
+
+
+@pytest.mark.asyncio
+async def test_brain_shows_or_switches_where_tasks_run():
+    cog, session, ctx = _in_session("cloud")
+    await cog.brain_command.callback(cog, ctx)
+    assert "cloud. Available: cloud, local." in ctx.send.await_args.args[0]
+    session.switcher.set_brain.assert_not_awaited()
+    await cog.brain_command.callback(cog, ctx, "local")
+    session.switcher.set_brain.assert_awaited_once_with(ctx, "local")
+
+    probe.cog_sessions(cog).clear()
+    await cog.brain_command.callback(cog, ctx)
+    assert "connect` first" in ctx.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["cloud", "local"])
+async def test_settings_mention_pi_only_when_it_is_used(mode):
+    cog, _session, ctx = _in_session(mode)
+    await cog.settings_command.callback(cog, ctx)
+    text = ctx.send.await_args.args[0]
+    assert f"Background tasks: {mode}" in text
+    assert ("Pi" in text) == (mode == "local")
 
 
 @pytest.mark.asyncio

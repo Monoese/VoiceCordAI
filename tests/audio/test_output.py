@@ -672,6 +672,30 @@ def test_short_vad_blip_does_not_duck(ctrl, vc, loop):
     assert ctrl.source.gain_target == 1.0
 
 
+@pytest.mark.parametrize("stream_exists", [True, False])
+def test_an_answer_that_starts_while_the_owner_talks_is_cut_too(
+    ctrl, vc, loop, stream_exists
+):
+    h = ctrl.begin("live", (48000, 2), profile=OutputProfile.LIVE)
+    ctrl.on_owner_vad(vad(True, loop.now))
+    loop.advance(1)
+    if not stream_exists:
+        h = ctrl.begin("next", (48000, 2), profile=OutputProfile.LIVE)
+    ctrl.enqueue(h, st(20000, 2000))
+    loop.advance(0.13)
+    assert ctrl.ducked
+    loop.advance(0.21)
+    assert ctrl.barge_flushes == 1 and ctrl.snapshot().queued_ms == 0
+    # They are still talking, and the model starts once more.
+    ctrl.enqueue(h, st(20000, 2000))
+    loop.advance(0.35)
+    assert ctrl.barge_flushes == 2
+    ctrl.on_owner_vad(vad(False, loop.now))
+    ctrl.enqueue(h, st(20000, 2000))
+    loop.advance(1)
+    assert not ctrl.ducked and ctrl.barge_flushes == 2
+
+
 def test_turn_profile_never_ducks(ctrl, vc, loop):
     h = ctrl.begin("t", (24000, 1))
     ctrl.enqueue(h, pcm_const(20000, 200))
