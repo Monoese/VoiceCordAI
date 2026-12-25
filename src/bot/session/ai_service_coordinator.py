@@ -209,10 +209,14 @@ class AIServiceCoordinator:
             Config.validate_local_tasks()
             try:
                 return await asyncio.to_thread(PiLaunch.from_config)
-            except Exception:
-                raise ConfigurationError(
-                    "Local tasks unavailable. Check Pi configuration on the host."
-                ) from None
+            except ConfigurationError as error:
+                # Fixed text that names the setting. Discord gets only the advice.
+                logger.warning("Local tasks unavailable: %s", error.message)
+            except Exception as exc:
+                log_unexpected(logger, "Local tasks unavailable", exc=exc)
+            raise ConfigurationError(
+                "Local tasks unavailable. Check Pi configuration on the host."
+            )
         return None
 
     async def prepare_candidate_provider(

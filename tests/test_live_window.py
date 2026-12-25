@@ -1010,12 +1010,13 @@ async def test_settled_log_names_the_server_reason_and_counts_errors(
     epoch = h.rt.window_epoch
     h.emit(WindowHealthEvent(epoch, 1, "error", "server_error"))
     h.emit(WindowHealthEvent(epoch, 1, "unknown_event", "x"))
+    h.clock.advance(12.5)
     h.emit(
         WindowClosedEvent(epoch, 1, closed_result("disconnect", server_reason=reason))
     )
     await h.settle()
     (line,) = [m for m in caplog.messages if "settled" in m]
-    assert f"server={logged} " in line and "health_errors=1 " in line
+    assert f"server={logged} active_s=12.5 " in line and "health_errors=1 " in line
     await h.rt.shutdown()
 
 

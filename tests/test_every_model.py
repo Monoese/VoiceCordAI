@@ -98,6 +98,22 @@ async def test_withdrawal_after_a_call_forgets_it(model, trigger, monkeypatch):
         assert not bot.model.told
 
 
+async def test_clearing_starts_the_next_call_afresh(model, trigger, monkeypatch):
+    async with stack(model, trigger, monkeypatch) as bot:
+        await bot.open()
+        await bot.ask()
+        await bot.session.live.clear_history(bot.ctx)
+        assert "End the call first" in bot.ctx.send.await_args.args[0]
+        await bot.session.live.hangup_live_window(bot.ctx)
+        await bot.session.live.clear_history(bot.ctx)
+        assert "Done." in bot.ctx.send.await_args.args[0]
+        await bot.session.live.clear_history(bot.ctx)
+        assert "no earlier conversation" in bot.ctx.send.await_args.args[0]
+        await bot.release()
+        await bot.open()  # Without a new 👂: the consent is untouched.
+        assert not bot.model.told
+
+
 async def test_a_lost_voice_link_stops_the_call_and_keeps_the_history(
     model, trigger, monkeypatch
 ):

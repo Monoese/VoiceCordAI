@@ -39,6 +39,8 @@ def _in_session(mode):
     session.ai_coordinator.preferences.delegation_mode = mode
     session.consent_registry.disclosure_version = "live.v1"
     session.live = MagicMock()
+    manager = session.ai_coordinator.active_ai_service_manager
+    manager.capabilities.tool_wait_s = None
     cog = VoiceCog(MagicMock(), PROVIDERS)
     probe.cog_sessions(cog)[789] = session
     ctx = AsyncMock(guild=SimpleNamespace(id=789), author=SimpleNamespace(id=1))
@@ -67,6 +69,27 @@ async def test_settings_mention_pi_only_when_it_is_used(mode):
     text = ctx.send.await_args.args[0]
     assert f"Background tasks: {mode}" in text
     assert ("Pi" in text) == (mode == "local")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap, shown", [(None, "120s"), (15.0, "15s")])
+async def test_settings_show_how_long_this_model_waits_for_a_task(cap, shown):
+    cog, session, ctx = _in_session("local")
+    manager = session.ai_coordinator.active_ai_service_manager
+    manager.capabilities.tool_wait_s = cap
+    await cog.settings_command.callback(cog, ctx)
+    assert f"Waits up to {shown} to speak" in ctx.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_clear_forgets_the_calls_of_the_caller():
+    cog, session, ctx = _in_session("cloud")
+    session.live.clear_history = AsyncMock()
+    await cog.clear_command.callback(cog, ctx)
+    session.live.clear_history.assert_awaited_once_with(ctx)
+    probe.cog_sessions(cog).clear()
+    await cog.clear_command.callback(cog, ctx)
+    assert "connect` first" in ctx.send.await_args.args[0]
 
 
 @pytest.mark.asyncio

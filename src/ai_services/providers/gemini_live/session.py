@@ -37,13 +37,9 @@ from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
 
-from .config import GEMINI_LIVE_CAPABILITIES, GeminiLiveSettings
+from .config import GEMINI_LIVE_CAPABILITIES, TOOL_WAIT_S, GeminiLiveSettings
 
 logger = get_logger(__name__)
-
-# Left waiting for more than about 20 s, the duplex model fills the silence or
-# invents a result.
-TOOL_WAIT_S = 15.0
 
 
 def _field(obj: Any, name: str) -> Any:

@@ -39,6 +39,8 @@ class ProviderCapabilities(NamedTuple):
     continuity: Literal["fork", "resumption", "none"]
     # Push-to-talk ends the utterance and the reply follows; see ManualTurnSession.
     manual_turns: bool = False
+    # How long the model can wait for a task before it makes up a result.
+    tool_wait_s: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

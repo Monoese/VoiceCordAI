@@ -18,12 +18,17 @@ from src.core.tasks import DelegationMode
 from src.exceptions import ConfigurationError
 
 
+# Left waiting for more than about 20 s, the duplex model fills the silence or
+# invents a result.
+TOOL_WAIT_S = 15.0
+
 GEMINI_LIVE_CAPABILITIES = ProviderCapabilities(
     input_format=(16000, 1),
     output_format=(24000, 1),
     turn_boundaries=False,
     interruption_signal="server_event",
     continuity="resumption",
+    tool_wait_s=TOOL_WAIT_S,
 )
 GEMINI_LIVE_1_CAPABILITIES = ProviderCapabilities(
     input_format=(16000, 1),
