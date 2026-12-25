@@ -116,3 +116,28 @@ def test_closed_loop_drops_wakeups_without_raising():
     assert uplink.push(b"shutdown")
     uplink.close_sync(quarantine=True)
     assert uplink.quarantined
+
+
+@pytest.mark.asyncio
+async def test_finish_follows_the_queued_audio_once():
+    uplink = opened()
+    assert uplink.push(b"last")
+    assert uplink.finish() and not uplink.finish()
+    assert not uplink.push(b"late")
+    assert [await uplink.next_chunk() for _ in range(2)] == [b"last", b""]
+    parked = asyncio.create_task(uplink.next_chunk())
+    await asyncio.sleep(0)
+    assert not parked.done()  # The writer stays until the gate closes.
+    uplink.close_sync(quarantine=False)
+    assert await asyncio.wait_for(parked, 1) is None
+
+
+@pytest.mark.asyncio
+async def test_a_gate_closed_before_the_end_suppresses_it():
+    uplink = opened()
+    waiter = asyncio.create_task(uplink.next_chunk())
+    await asyncio.sleep(0)
+    assert uplink.finish()
+    uplink.close_sync(quarantine=False)
+    assert await asyncio.wait_for(waiter, 1) is None
+    assert not uplink.finish()
