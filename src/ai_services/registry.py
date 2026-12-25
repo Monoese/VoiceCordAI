@@ -90,7 +90,7 @@ class ProviderSpec:
 
 
 def _build(
-    load: Callable[[], type[LiveProvider]], *, service_config: Any
+    load: Callable[[], Callable[..., LiveProvider]], *, service_config: Any
 ) -> LiveProvider:
     if not (service_config.api_key or "").strip():
         # Not left to the provider: loading its SDK takes 200 ms and 60 MB.
