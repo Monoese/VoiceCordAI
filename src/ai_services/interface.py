@@ -71,7 +71,10 @@ class TaskWindowSession(LiveWindowSession, Protocol):
         *,
         can_publish: PublishCheck,
     ) -> bool:
-        """Answer a `ToolBatchRequestedEvent`, and let the model speak about it."""
+        """Answer a `ToolBatchRequestedEvent`, and let the model speak about it.
+
+        False if it will not speak: `can_publish` is also checked after the write.
+        """
         ...
 
     # Only for client delegations. A tool call has its output and nothing else.

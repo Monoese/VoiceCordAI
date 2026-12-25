@@ -144,6 +144,26 @@ async def test_a_new_press_leaves_the_task_running():
 
 
 @pytest.mark.asyncio
+async def test_one_press_never_runs_a_task_twice():
+    provider = CallOnlyProvider(None)
+    provider.capabilities = MANUAL_CAPS
+    h = TaskHarness(provider=provider)
+    provider.consent = h.consent
+    try:
+        window = await h.open()
+        for call in ("a", "b"):  # The same task again, after its result.
+            window.request(FunctionCall(call, "run_task", {"text": "tidy up"}))
+            if call == "a":
+                (await h.runner.started()).finish()
+            await h.gateway.wait_settled()
+        (first,), (second,) = window.responses
+        assert first.output == "Done" and "no new task" in second.output
+        assert len(h.runner.jobs) == 1
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stop", ["ear", "leave"])
 async def test_a_withdrawal_during_the_wait_says_nothing(stop):
     async with asked("tidy up") as (h, server):

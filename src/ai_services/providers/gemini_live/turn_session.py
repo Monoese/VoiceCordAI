@@ -48,6 +48,7 @@ class GeminiTurnSession(GeminiLiveWindowSession):
         self._timer: asyncio.TimerHandle | None = None
         self._close_after: CloseReason | None = None
         self._owed = False  # A tool result was sent that no reply covers yet.
+        self._muted = False  # The caller waits for no more output.
 
     def end_utterance(self) -> bool:
         return self._manual and self._uplink.finish()
@@ -85,15 +86,21 @@ class GeminiTurnSession(GeminiLiveWindowSession):
     def _wait_for_result(self, call_id: str) -> None:
         pass  # This model waits in silence.
 
-    async def _answer_call(self, call_id: str, result: str) -> bool:
-        self._owed = self._owed or call_id in self._calls
-        return await super()._answer_call(call_id, result)
+    async def _send_result(self, call_id: str, name: str, result: str) -> bool:
+        self._owed = True  # The reply can come before the send returns.
+        return await super()._send_result(call_id, name, result)
 
     def finish_client_delegation(self, delegation_id: str) -> None:
         if not self._manual:
             super().finish_client_delegation(delegation_id)
-        elif self._take_call(delegation_id) and self._reply is None:
-            self._settle_reply()  # Nothing more to wait for.
+        elif self._take_call(delegation_id):
+            self._give_up()
+
+    def _give_up(self) -> None:
+        self._owed = False
+        if self._manual and not self._calls:
+            self._muted = True
+            self._end_reply()
 
     def _drop_reply(self) -> None:
         reply, self._reply = self._reply, None
@@ -224,6 +231,8 @@ class GeminiTurnSession(GeminiLiveWindowSession):
         self._close_after = self._close_after or "error"
 
     def _audio_event(self, kind: str, event: Any) -> None:
+        if self._muted:
+            return
         stream = _field(event, "stream_id")
         if kind == "output.interrupted":
             self._cut_reply()
@@ -280,7 +289,7 @@ class GeminiTurnSession(GeminiLiveWindowSession):
         if self._roles.get(tid, "assistant") == "user":
             self._report()  # What was heard of the last answer came first.
             self._say("user", event.text)
-        elif tid not in self._dropped:
+        elif tid not in self._dropped and not self._muted:
             # Text can trail its audio, so it never replaces a playing reply.
             reply = self._reply or self._begin_reply()
             reply.begun = True
@@ -301,6 +310,11 @@ class GeminiTurnSession(GeminiLiveWindowSession):
         self._usage(event)
         status = _field(event, "status")
         reply = self._reply
+        if self._muted:
+            return
+        if status == "requires_action" and self._asked_at is not None:
+            # The call itself may still be on its way.
+            self._owed = True
         if status == "in_progress":
             self._reacting()
         elif status in ("failed", "budget_exceeded"):

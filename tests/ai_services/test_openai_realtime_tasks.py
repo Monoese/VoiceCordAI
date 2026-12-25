@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import pytest
 import pytest_asyncio
+from openai.resources.realtime.realtime import AsyncRealtimeConnection
 
 from src.ai_services.events import (
     ReplyFinishedEvent,
@@ -16,7 +17,7 @@ from src.ai_services.events import (
     WindowHealthEvent,
 )
 from src.ai_services.interface import TaskWindowSession
-from src.ai_services.local_tools import RUN_LOCAL_TASK, STOPPED, parse_task
+from src.ai_services.local_tools import NO_RESULT, RUN_LOCAL_TASK, parse_task
 from src.audio.contracts import PlaybackStreamHandle
 from tests.support.realtime_windows import CREATE, PCM, UPDATE, realtime_window
 
@@ -85,6 +86,7 @@ async def test_a_manual_answer_ends_after_the_result_was_spoken(window):
         "output": "Done",
     }
     assert create["type"] == CREATE
+    assert create["response"]["tool_choice"] == "none"
     assert not window.of(ReplyFinishedEvent)
     await server.created("2", metadata=create["response"]["metadata"])
     await server.audio(PCM, "2")
@@ -112,15 +114,114 @@ async def test_the_result_waits_until_the_first_words_were_heard(window):
     assert not window.of(ReplyFinishedEvent)
 
 
-async def test_a_task_without_a_result_ends_the_manual_answer(window):
+async def test_a_question_transcribed_after_its_call_is_kept(window):
+    session = await window.answering()
+    server = window.server
+    await server.calls("1", "tidy up")
+    await window.wait(ToolBatchRequestedEvent)
+    assert await session.submit_tool_outputs("resp_1", result(), can_publish=yes)
+    await server.user()
+    await server.wait_frames(8)
+    await server.created("2", metadata=server.frames[-1]["response"]["metadata"])
+    await server.audio(PCM, "2")
+    await server.assistant("2")
+    await server.done("2")
+    await window.wait(ReplyFinishedEvent)
+    assert window.history == [("user", "question 1"), ("assistant", "answer 2")]
+
+
+@pytest.fixture
+def held_writes(monkeypatch):
+    """Let an output reach the server, but hold back the end of its write."""
+    written, release = asyncio.Event(), asyncio.Event()
+    send_raw = AsyncRealtimeConnection.send_raw
+
+    async def hold(self, payload):
+        await send_raw(self, payload)
+        if "function_call_output" in payload and not release.is_set():
+            written.set()
+            await release.wait()
+
+    monkeypatch.setattr(AsyncRealtimeConnection, "send_raw", hold)
+    return written, release
+
+
+@pytest.mark.parametrize("manual", [True, False])
+async def test_a_task_cancelled_during_the_write_is_not_spoken(
+    window, held_writes, manual
+):
+    written, release = held_writes
+    session = await (calling if manual else conversation)(window)
+    before = len(window.server.frames)
+    allowed = True
+    submit = asyncio.create_task(
+        session.submit_tool_outputs("resp_1", result(), can_publish=lambda: allowed)
+    )
+    await written.wait()
+    allowed = False
+    session.finish_client_delegation("call_1_1")
+    assert not window.of(ReplyFinishedEvent)
+    release.set()
+    assert not await submit
+    await asyncio.sleep(0.05)
+    assert window.server.types[before:] == [ITEM]  # One output, and no answer to it.
+    assert len(window.of(ReplyFinishedEvent)) == manual
+
+
+async def test_a_write_given_up_before_it_began_settles_the_call(window, held_writes):
+    _, release = held_writes
+    session = await window.open(manual=False)
+    server = window.server
+    await server.committed()
+    await server.created()
+    await server.user()
+    await server.calls("1", "one", "two")
+    await window.wait(ToolBatchRequestedEvent)
+    outputs = result() + result("No", "call_1_2")
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.1):
+            await session.submit_tool_outputs("resp_1", outputs, can_publish=yes)
+    release.set()
+    await server.wait_frames(3)
+    assert [f["item"]["output"] for f in server.frames[1:]] == ["Done", NO_RESULT]
+
+
+async def test_a_result_answer_still_queued_when_the_user_speaks_is_not_asked_for(
+    window, held_writes
+):
+    written, release = held_writes
+    session = await conversation(window)
+    server = window.server
+    await server.committed("2")
+    await server.created("2")
+    await server.calls("2", "another")
+    await window.wait(ToolBatchRequestedEvent, 2)
+    first = asyncio.create_task(
+        session.submit_tool_outputs("resp_1", result(), can_publish=yes)
+    )
+    await written.wait()
+    second = asyncio.create_task(
+        session.submit_tool_outputs("resp_2", result("No", "call_2_1"), can_publish=yes)
+    )
+    await server.speech("3")
+    await server.user("2")
+    await window.wait(TranscriptDeltaEvent, 2)
+    release.set()
+    assert await first and await second
+    await asyncio.sleep(0.05)
+    assert server.types == [UPDATE, ITEM, ITEM]
+
+
+@pytest.mark.parametrize("refused", [True, False])
+async def test_a_task_without_a_result_ends_the_manual_answer(window, refused):
     session = await calling(window)
     before = len(window.server.frames)
-    assert not await session.submit_tool_outputs(
-        "resp_1", result(), can_publish=lambda: False
-    )
-    assert not window.of(ReplyFinishedEvent)
     session.finish_client_delegation("other")
     assert not window.of(ReplyFinishedEvent)
+    if refused:
+        assert not await session.submit_tool_outputs(
+            "resp_1", result(), can_publish=lambda: False
+        )
     session.finish_client_delegation("call_1_1")
     session.finish_client_delegation("call_1_1")
     assert len(window.of(ReplyFinishedEvent)) == 1
@@ -278,7 +379,7 @@ async def test_a_stopped_task_is_mentioned_but_not_answered(window):
     server = window.server
     session.finish_client_delegation("call_1_1")
     await server.wait_frames(2)
-    assert server.frames[1]["item"]["output"] == STOPPED
+    assert server.frames[1]["item"]["output"] == NO_RESULT
     await asyncio.sleep(0.05)
     assert server.types == [UPDATE, ITEM]
 
