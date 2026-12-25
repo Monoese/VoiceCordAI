@@ -227,6 +227,7 @@ class ManualControlSink(voice_recv.AudioSink):
         self._closed = False
         self._pending_tasks: set[asyncio.Task] = set()
         self._detector_tokens: dict[int, int | None] = {}
+        self._wake_since = 0.0
 
         for user_id in initial_consented_users:
             self.add_user(user_id, self._bot_state.get_consent_token(user_id))
@@ -395,6 +396,11 @@ class ManualControlSink(voice_recv.AudioSink):
             self._user_audio_buffers.clear()
             self._ww_resampled_buffers.clear()
             self._audio_processor.clear_all_states()
+
+    def resume_wake(self) -> None:
+        """Drop wake audio that arrived before now, even if it is decoded later."""
+        self._wake_since = time.monotonic()
+        self._clear_all_wake_word_buffers()
 
     def _clear_all_wake_word_buffers(self) -> None:
         """Clears wake word buffers, resampler states, and models for all users."""
@@ -611,7 +617,8 @@ class ManualControlSink(voice_recv.AudioSink):
             return
         snap = self._bot_state.snapshot
         if snap.state == BotStateEnum.STANDBY:
-            self._process_standby_audio(user, data)
+            if arrival.arrival_at >= self._wake_since:
+                self._process_standby_audio(user, data)
             return
         if snap.state != BotStateEnum.RECORDING:
             return

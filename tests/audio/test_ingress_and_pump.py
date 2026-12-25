@@ -3,7 +3,6 @@
 import asyncio
 import threading
 import time
-from collections import deque
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -21,7 +20,14 @@ from src.audio.processing import DISCORD_FORMAT, OPENAI_FORMAT, RealtimeAudioPro
 from src.audio.wakeword import WakeWordPool
 from src.core.consent import ConsentRegistry
 from src.config.config import Config
-from tests.support.ingress import identity, pcm, rtp, write, write_turn
+from tests.support.ingress import (
+    BlockingModel,
+    identity,
+    pcm,
+    rtp,
+    write,
+    write_turn,
+)
 
 
 @pytest.fixture
@@ -303,45 +309,6 @@ async def test_bridge_burst_coalesces_and_rearms_without_lost_wakeups():
     assert drain(queue) == list(range(10, 110))
     queue.close()
     assert not queue.push(111)
-
-
-class BlockingModel:
-    """Mirror the state left behind by openwakeword 0.4's partial reset."""
-
-    def __init__(self, block_call):
-        self.block_call = block_call
-        self.entered = threading.Event()
-        self.resume = threading.Event()
-        self.samples = []
-        self.threads = []
-        self.reset = Mock()
-        self.preprocessor = SimpleNamespace(
-            raw_data_buffer=deque(),
-            accumulated_samples=0,
-            feature_buffer=np.zeros(3),
-            melspectrogram_buffer=np.ones(3),
-        )
-        self.vad = SimpleNamespace(prediction_buffer=deque(), reset_states=Mock())
-
-    def predict(self, samples):
-        self.samples.append(samples.copy())
-        self.threads.append(threading.get_ident())
-        self.preprocessor.raw_data_buffer.append(1)
-        self.preprocessor.accumulated_samples = 1280
-        self.preprocessor.feature_buffer.fill(7)
-        self.preprocessor.melspectrogram_buffer.fill(8)
-        self.vad.prediction_buffer.append(1)
-        if len(self.samples) == self.block_call:
-            self.entered.set()
-            self.resume.wait(5)
-        return {Config.WAKE_WORD_MODEL_PATH.stem: 1.0}
-
-    def assert_reset(self):
-        assert self.reset.called and self.vad.reset_states.called
-        assert not self.preprocessor.raw_data_buffer and not self.vad.prediction_buffer
-        assert self.preprocessor.accumulated_samples == 0
-        assert not np.any(self.preprocessor.feature_buffer)
-        assert np.all(self.preprocessor.melspectrogram_buffer == 1)
 
 
 @pytest.mark.asyncio
@@ -724,3 +691,20 @@ def test_reanchor_needs_five_rejected_ticks_and_resets_the_filter(sink):
     )
     # Only the newest rejected packet survives, filtered from a clean state.
     assert reference in heard
+
+
+def test_first_packet_after_a_resume_gets_a_fresh_decoder(sink):
+    """Opus state would otherwise carry suspended speech into the next frame."""
+    sink.registry.grant(1)
+
+    def started(seq):
+        packet = rtp(seq)
+        sink.arrivals.record(packet, 1, time.monotonic())
+        return sink.arrivals.authorization_started(packet)
+
+    before = started(1)
+    sink.suspend_wake()
+    assert started(2) == before
+    sink.resume_wake()
+    resumed = started(3)
+    assert resumed > before and started(4) == resumed

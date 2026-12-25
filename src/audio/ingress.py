@@ -122,7 +122,9 @@ class VoiceIngress(voice_recv.AudioSink):
     def _authorized_since(self, user_id: int) -> float | None:
         snap = self.registry.snapshot
         grants = snap.grants.get(user_id), snap.permits.get(user_id)
-        return max((g.granted_at for g in grants if g is not None), default=None)
+        since = max((g.granted_at for g in grants if g is not None), default=None)
+        # A resume is a new start: the Opus decoder still holds suspended speech.
+        return None if since is None else max(since, self._wake_since or 0.0)
 
     def wants_opus(self) -> bool:
         return False

@@ -122,6 +122,7 @@ class GuildSession:
             self.flags,
             self.turns,
             self.live,
+            self.fence,
             revoke_sync=self._revoke_sync,
             evict_detectors=self._evict_detectors,
             read_reactions=self.interaction_handler.read_reactions,
@@ -399,8 +400,7 @@ class GuildSession:
             users = {user_id}
             self._pending_grants.pop(user_id, None)
             self.consent_registry.revoke_sync(user_id)
-
-        self.fence.run(
+        self.fence.require(
             lambda: self.live.revoke_tasks_sync(user_id),
             lambda: self.turns.revoke_sync(user_id, all_turns=all_turns),
         )
@@ -409,11 +409,11 @@ class GuildSession:
     async def handle_consent_reaction(
         self, user_id: int, added: bool, member: discord.Member | None = None
     ) -> None:
-        """A queued grant cannot revive consent after a later remove or clear."""
+        """A queued grant cannot survive a later remove, clear or gateway loss."""
         flags = self.flags
         if flags.closed or flags.control_lost or (added and flags.switching_provider):
             return
-        msg_epoch = self.ui_manager.message_epoch
+        epochs = self.ui_manager.message_epoch, self.links.generation
         ticket = object()
         if added:
             self._pending_grants[user_id] = ticket
@@ -426,7 +426,7 @@ class GuildSession:
             if added:
                 if (
                     context.add_denied(self.flags, self.guild, user_id, member)
-                    or self.ui_manager.message_epoch != msg_epoch
+                    or (self.ui_manager.message_epoch, self.links.generation) != epochs
                     or self._pending_grants.get(user_id) is not ticket
                 ):
                     return

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 
+from src.audio import sinks, wakeword
 from src.bot.cogs import voice_cog
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session import link_recovery
@@ -15,7 +16,7 @@ from src.bot.session.live_window import LiveWindowState
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.support import probe
-from tests.support.ingress import write
+from tests.support.ingress import BlockingModel, write
 from tests.support.live_harness import FakeOutput, FakeProvider
 from tests.support.sessions import (
     PCM,
@@ -690,16 +691,20 @@ async def test_server_mute_and_deafen_are_explained_once():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("replaced_reader", [False, True])
 async def test_wake_audio_from_a_suspension_never_opens_a_call(
-    short_grace, replaced_reader
+    short_grace, monkeypatch, replaced_reader
 ):
+    # Every scan "hears" the wake word; the first one is still running at the loss.
+    model = BlockingModel(0 if replaced_reader else 1)
+    monkeypatch.setattr(wakeword, "Model", lambda **_: model)
     session, provider = await live_session()
     Card(session, ear={1})
     grant = session.consent_registry.grant(1)
     live = session.live
     if not replaced_reader:
-        scan = live.ingress.add_scan(grant)
-        write(live.ingress, 1)
-        assert scan.pending
+        assert live.wake_pool.add_user(1, grant.token)
+        for seq in range(1, 5):
+            write(live.ingress, seq, value=9000)
+        assert await asyncio.to_thread(model.entered.wait, 3)
     session.links.gateway_lost()
     await wait_until(lambda: session.flags.control_link_down)
     await session.wait_quiescent()
@@ -707,23 +712,76 @@ async def test_wake_audio_from_a_suspension_never_opens_a_call(
         session.flags.reader_ok = False
         async with session.deps.lock:
             assert live.restore_capture_locked()
-        scan = live.ingress.add_scan(grant)
-    assert not scan.pending
-    held = scan.serial + 1
-    for seq in range(2, 18):
-        write(live.ingress, seq)
+        assert live.wake_pool.add_user(1, grant.token)
+    for seq in range(5, 25):
+        write(live.ingress, seq, value=9000)
     late = time.monotonic()  # Arrived now, decoded only after the resume.
 
     assert await session.reconcile_after_gateway_reset()
     assert session.consent_registry.snapshot.grants[1] is grant
-    write(live.ingress, 18, at=late)
-    assert not scan.pending
-    live.on_wake_detected(1, grant.token, grant.disclosure_epoch, late, held)
+    for seq in range(25, 35):
+        write(live.ingress, seq, at=late, value=9000)
+    scans = len(model.samples)
+    model.resume.set()
+    write(live.ingress, 35, value=0)  # Too short to scan; proves the worker moved on.
+    await wait_until(lambda: live.wake_pool.preroll(1, grant.token, after_seq=0))
     await asyncio.sleep(0.02)
-    assert not any(s.pushes for s in provider.sessions)
+    assert len(model.samples) == scans and not provider.calls
 
-    write(live.ingress, 19)
-    assert len(scan.pending) == 1  # Listening again.
+    for seq in range(36, 50):  # Listening again, from the resume onwards only.
+        write(live.ingress, seq, value=0)
+    await wait_until(lambda: provider.pending)
+    provider.resolve_all()
+    await wait_until(lambda: provider.sessions and provider.sessions[-1].pushes)
+    assert not any(any(pcm) for pcm in provider.sessions[-1].pushes)
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_turn_wake_ignores_packets_that_arrived_before_the_resume(
+    short_grace, monkeypatch
+):
+    model = BlockingModel(0)
+    monkeypatch.setattr(sinks, "Model", lambda **_: model)
+    session = await make_turn_session()
+    session.voice_connection.start_listening = MagicMock(return_value=True)
+    session.voice_connection.audio_playback_manager.play_cue = AsyncMock()
+    Card(session, ear={1})
+    assert await session.turns.initialize_sink()
+    await session.handle_consent_reaction(1, True)
+    sink = session.turns.audio_sink
+    write(sink, 1)  # Half a window from before the outage.
+    session.links.gateway_lost()
+    await wait_until(lambda: session.flags.control_link_down)
+    await session.wait_quiescent()
+    late = time.monotonic()
+    assert await session.reconcile_after_gateway_reset()
+    for seq in range(2, 10):
+        write(sink, seq, at=late)
+    for seq in range(10, 13):
+        write(sink, seq)
+    assert not model.samples
+    write(sink, 13)
+    assert len(model.samples) == 1
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_grant_queued_before_an_outage_does_not_survive_it(short_grace):
+    """Its reaction may have been removed while nobody could tell us."""
+    session = await make_turn_session()
+    card = Card(session)  # The re-read shows no reaction.
+    async with session.deps.lock:
+        add = asyncio.create_task(session.handle_consent_reaction(1, True))
+        await asyncio.sleep(0)
+        session.links.gateway_lost()
+        await wait_until(lambda: session.flags.control_link_down)
+        reread = asyncio.create_task(session.reconcile_after_gateway_reset())
+        await card.reading.wait()
+    await asyncio.gather(reread, add)
+    assert not session.consent_registry.snapshot.grants
+    await session.handle_consent_reaction(1, True)
+    assert 1 in session.consent_registry.snapshot.grants
     await session.cleanup()
 
 
@@ -755,4 +813,33 @@ async def test_a_broken_revocation_listener_ends_the_session(ending):
     assert call.gated and session.flags.control_lost
     assert not session.consent_registry.snapshot.grants
     assert not session.consent_registry.snapshot.permits
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step", ["revoke_tasks_sync", "suspend_wake"])
+async def test_a_broken_step_never_leaves_a_suspended_call_open(short_grace, step):
+    session, provider = await live_session()
+    ended = []
+    session.on_session_lost = ended.append
+    call = await open_call(session, provider)
+    setattr(session.live, step, MagicMock(side_effect=RuntimeError))
+    session.links.gateway_lost()
+    await wait_until(lambda: session.flags.control_link_down)
+    assert call.gated and session.flags.control_lost and len(ended) == 1
+    assert not session.consent_registry.snapshot.permits
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_cannot_be_suppressed_ends_the_session():
+    session = await make_turn_session()
+    ended = []
+    session.on_session_lost = ended.append
+    session.consent_registry.grant(1)
+    session.turns.revoke_sync = MagicMock(side_effect=RuntimeError)
+    await session.handle_consent_reaction(1, False)
+    session.voice_connection.stop_playback.assert_called()
+    await session.handle_consent_reaction(2, True)
+    assert len(ended) == 1 and not session.consent_registry.snapshot.grants
     await session.cleanup()

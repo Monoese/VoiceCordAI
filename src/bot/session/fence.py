@@ -35,10 +35,15 @@ class SessionFence:
         self._request_end = request_end
         deps.consent.on_listener_error = self._on_revocation_failed
 
-    def run(self, *steps: Callable[[], object]) -> None:
-        attempt_all(
+    def run(self, *steps: Callable[[], object]) -> bool:
+        return attempt_all(
             logger, "A fence failed in guild %s", self._deps.guild.id, steps=steps
         )
+
+    def require(self, *steps: Callable[[], object]) -> None:
+        """Run every step. End the session if one failed: audio may still flow."""
+        if not self.run(*steps):
+            self._fail()
 
     def close_sync(self) -> None:
         """Synchronously mute and invalidate everything before the session ends."""
@@ -62,7 +67,7 @@ class SessionFence:
         )
 
     def _on_revocation_failed(self, errors: Sequence[Exception]) -> None:
-        """A consent listener raised, so audio may still flow. End the session."""
+        """A consent listener raised."""
         for exc in errors:
             log_unexpected(
                 logger,
@@ -71,6 +76,9 @@ class SessionFence:
                 exc=exc,
                 level=logging.ERROR,
             )
+        self._fail()
+
+    def _fail(self) -> None:
         if not self._flags.control_lost:  # Also when the session is already ending.
             self._close_sync()
             self._request_end("consent withdrawal did not complete")

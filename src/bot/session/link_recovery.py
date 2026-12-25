@@ -20,6 +20,7 @@ from src.utils.safe_log import log_unexpected
 
 if TYPE_CHECKING:
     from src.bot.session.context import SessionDeps, SessionFlags
+    from src.bot.session.fence import SessionFence
     from src.bot.session.live_controller import LiveModeController
     from src.bot.session.turn_controller import TurnController
     from src.core.consent import ConsentSnapshot
@@ -40,6 +41,7 @@ class LinkRecovery:
         flags: SessionFlags,
         turns: TurnController,
         live: LiveModeController,
+        fence: SessionFence,
         *,
         revoke_sync: Callable[[int], set[int]],
         evict_detectors: Callable[[set[int]], tuple[asyncio.Future, ...]],
@@ -53,6 +55,7 @@ class LinkRecovery:
         self._flags = flags
         self._turns = turns
         self._live = live
+        self._fence = fence
         self._revoke_sync = revoke_sync
         self._evict_detectors = evict_detectors
         self._read_reactions = read_reactions
@@ -113,13 +116,18 @@ class LinkRecovery:
         self._expired_recording = state.current_session_id if recording else None
         self._interrupted = recording or bool(self._turns.tasks)
         self._ptt_discarded = self._ptt_recording() is not None
-        self._live.suspend_wake()
-        self._live.revoke_tasks_sync(cause="voice_lost")
+        self._fence.require(
+            self._live.suspend_wake,
+            lambda: self._live.revoke_tasks_sync(cause="voice_lost"),
+            self._hang_up,
+            lambda: self._turns.abort_turns(lambda _sub: True),
+        )
+        self._deps.tasks.spawn(self._settle_suspension())
+
+    def _hang_up(self) -> None:
         if self._live.runtime is not None:
             # Not on_voice_lost(): the reader is healthy, so capture stays attached.
             self._interrupted |= self._live.runtime.hangup("voice_lost")
-        self._turns.abort_turns(lambda _sub: True)
-        self._deps.tasks.spawn(self._settle_suspension())
 
     async def _settle_suspension(self) -> None:
         async with self._deps.lock:
@@ -153,6 +161,7 @@ class LinkRecovery:
             await self._drop_expired_recording_locked()
             self._flags.control_link_down = False
             self._live.resume_wake()
+            self._turns.resume_wake()
             await self._deps.reconcile_under_lock()
             interrupted, self._interrupted = self._interrupted, False
             discarded, self._ptt_discarded = self._ptt_discarded, False

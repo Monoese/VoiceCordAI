@@ -262,6 +262,10 @@ class TurnController:
         ):
             await self.evict_detector(user_id)
 
+    def resume_wake(self) -> None:
+        if self.audio_sink is not None:
+            self.audio_sink.resume_wake()
+
     async def evict_all_detectors(self) -> None:
         """A disclosure change keeps the reader, never its old detectors."""
         self.release_detector_reservations()
