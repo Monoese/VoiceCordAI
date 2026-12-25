@@ -307,6 +307,35 @@ async def test_final_card_is_retried_once_then_reported(failures, caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("offset", [100, None, 0, 150])
+async def test_a_repeated_delegation_after_the_task_does_not_invite_a_repeat(offset):
+    """The model may ask again by itself; the first task may already have acted."""
+    h = TaskHarness(provider=ClientProvider(ConsentRegistry("live.v1")))
+    try:
+        window = await h.open()
+        window.delegate("do it")  # Its words end at 100 ms.
+        job = await h.runner.started()
+        job.finish()
+        await h.gateway.wait_settled()
+        told = len(window.spoken)
+        window.emit(
+            DelegationStartedEvent(
+                window.window_epoch, 1, "again", None, "client", offset, True
+            )
+        )
+        await h.gateway.wait_settled()
+        extra = window.spoken[told:]
+        assert not any("repeat" in text or "retry" in text for text in extra)
+        assert len(extra) == (0 if offset == 100 else 1)
+        window.offset = 200
+        window.delegate("something else")  # A new request still works.
+        assert (await h.runner.started()) is not job
+        assert len(h.runner.jobs) == 2
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("offset", ["same", None])
 async def test_a_repeated_delegation_never_asks_to_run_the_task_again(offset):
     h = TaskHarness(provider=ClientProvider(ConsentRegistry("live.v1")))

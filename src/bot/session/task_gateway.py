@@ -69,6 +69,10 @@ _CHANGE_UNCLEAR = (
     "无法确认修改是否生效，任务已停止。"
 )
 _RUNNING = "The task is still running. / 任务仍在进行。"
+_NOTHING_NEW = (
+    "I heard no new task. Check the last result before asking for it again. / "
+    "没有听到新的任务，重说之前请先看上次的结果。"
+)
 
 
 def amendment(text: str) -> TaskAction:
@@ -222,6 +226,7 @@ class TaskGateway:
         self._timelines: dict[TaskWindow, Transcript] = {}
         self._static: dict[TaskWindow, deque[float]] = {}
         self._seen: dict[TaskWindow, set[str]] = {}
+        self._acted: set[TaskWindow] = set()  # Calls with a task that may have run.
         self._posted: dict[TaskWindow, set[str]] = {}
         self._admissions: WeakSet[TaskAdmission] = WeakSet()
         self._reply_rights: dict[TaskWindow, object] = {}
@@ -369,6 +374,7 @@ class TaskGateway:
         self._timelines.pop(w, None)
         self._static.pop(w, None)
         self._seen.pop(w, None)
+        self._acted.discard(w)
         self._posted.pop(w, None)
 
     def on_task_start(self, admission: TaskAdmission) -> None:
@@ -445,7 +451,7 @@ class TaskGateway:
                 if not interval:
                     # Asking for a repeat while the task runs could run it twice.
                     j = self.jobs.get(w.owner.user_id)
-                    text = _RUNNING if j and j.window is w else _REPEAT
+                    text = _RUNNING if j and j.window is w else self._unheard(w)
                     heard = 0 < (event.offset_ms or 0) <= timeline.offset
                     self._reject(w, t, text, silent=heard)
                     return
@@ -467,12 +473,19 @@ class TaskGateway:
                 try:
                     t.text = parse_task(event.calls[0].arguments_json)
                 except ValueError:
-                    self._reject(w, t, _REPEAT)
+                    self._reject(w, t, self._unheard(w))
                     return
                 t.context = self._timelines.setdefault(w, Transcript()).context()
             else:
                 return
             self._admit(w, t)
+
+    def _unheard(self, w: TaskWindow) -> str:
+        """The model asked for a task, but the user said nothing we can pass on.
+
+        It may be asking again for one that already ran, so repeating is not safe.
+        """
+        return _NOTHING_NEW if w in self._acted else _REPEAT
 
     def _admit(self, w: TaskWindow, t: _Ticket) -> None:
         p = self._principal(w)
@@ -650,7 +663,10 @@ class TaskGateway:
             cancel=self.cancel_task,
         ):
             await self._reply(
-                j.window, t, _FAILED if t.text else _REPEAT, lambda: self._voice(j)
+                j.window,
+                t,
+                _FAILED if t.text else self._unheard(j.window),
+                lambda: self._voice(j),
             )
             return False
 
@@ -686,6 +702,7 @@ class TaskGateway:
                 # enqueue the frozen request once any correction is pending.
                 can_prompt=lambda: not j.pending,
             )
+            self._acted.add(j.window)
         return True
 
     async def _run(self, j: _Job) -> None:
@@ -720,13 +737,14 @@ class TaskGateway:
                     ran = j.handle and result.detail != NOT_STARTED
                     text = _UNCLEAR if ran else _REPEAT
                     result = TaskResult(j.id, "failed", text, text, 0)
-                if not await j.cards.finish(result.card_md or _FAILED) and j.work:
+                fallback = _UNCLEAR if j.handle else _FAILED
+                if not await j.cards.finish(result.card_md or fallback) and j.work:
                     logger.warning("Local task %s result not delivered.", j.id[:8])
                 if self._voice(j):
                     await self._reply(
                         j.window,
                         replace(t, request_id=j.latest),
-                        result.spoken or _FAILED,
+                        result.spoken or fallback,
                         lambda: self._voice(j),
                     )
         finally:
