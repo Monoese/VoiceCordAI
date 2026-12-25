@@ -18,21 +18,28 @@ from typing import Any
 import discord
 from discord.ext import commands
 
+from src.exceptions import EXIT_CONFIG, ConfigurationError
+
+try:
+    from src.config.config import Config
+except ConfigurationError as error:
+    if __name__ != "__main__":
+        raise
+    print(f"Configuration error: {error.message}", file=sys.stderr)
+    raise SystemExit(EXIT_CONFIG) from None
+
 from src.ai_services import registry
 from src.ai_services.model_catalog import check_configured_models
 from src.ai_services.registry import PROVIDERS
 from src.bot.cogs.voice_cog import VoiceCog
 from src.audio.opus import verify_opus_available
 from src.audio.dave_adapter import verify_dave_receive_environment
-from src.config.config import Config
 from src.utils.logger import configure_logging, get_logger
 from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
 # --- Set up AI Service Communication Layer ---
-# Validate provider structure at import. Missing keys are reported at startup and connection.
-registry.validate_selected_provider(Config.AI_SERVICE_PROVIDER)
 # Provider specs build fresh settings from Config each time a manager is created.
 provider_specs = PROVIDERS
 
@@ -102,6 +109,8 @@ async def main() -> None:
     The function uses an async context manager to ensure proper cleanup when the bot stops.
     """
     configure_logging()
+    # Missing keys are only warnings: another provider may be usable.
+    registry.validate_selected_provider(Config.AI_SERVICE_PROVIDER)
     for warning in registry.startup_warnings():
         logger.warning(warning)
     registry.load_usable_providers()
@@ -160,12 +169,22 @@ async def main() -> None:
 
 
 def run() -> None:
-    """Exit with status 1 on failure, without printing the exception's text."""
+    """Exit without printing a foreign exception's text."""
     try:
         asyncio.run(main())
+    except ConfigurationError as error:
+        problem = error.message
+    except discord.LoginFailure:
+        problem = "Discord rejected DISCORD_TOKEN."
+    except discord.PrivilegedIntentsRequired:
+        problem = "Enable Message Content Intent for this bot in the Discord Developer Portal."
     except Exception as exc:
         log_unexpected(logger, "The bot stopped", exc=exc, level=logging.CRITICAL)
         sys.exit(1)
+    else:
+        return
+    logger.critical("Configuration error: %s", problem)
+    sys.exit(EXIT_CONFIG)
 
 
 if __name__ == "__main__":

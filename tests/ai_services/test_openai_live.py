@@ -8,6 +8,7 @@ from typing import get_args
 
 import openai
 import pytest
+from src.ai_services.providers.window_provider import WindowOpenCancelledError
 from src.ai_services.providers.openai_live.response_steps import ResponseSteps
 import pytest_asyncio
 from openai.resources.live.forks import AsyncForks, AsyncForksConnection
@@ -31,7 +32,6 @@ from src.ai_services.events import (
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession
 from src.ai_services.providers.openai_live.provider import (
-    LiveWindowOpenCancelledError,
     OpenAILiveProvider,
 )
 from src.ai_services.providers.openai_live.config import (
@@ -453,7 +453,7 @@ async def test_cancel_before_wire(window, during_upgrade):
     if during_upgrade:
         await asyncio.wait_for(server.upgrade_requested.wait(), 3)
     window.signal.cancel("consent_revoked", quarantine=True)
-    with pytest.raises(LiveWindowOpenCancelledError) as caught:
+    with pytest.raises(WindowOpenCancelledError) as caught:
         await asyncio.wait_for(opening, 2)
     result = caught.value.result
     assert result.session_id is None and not result.finalized and result.quarantined
@@ -479,7 +479,7 @@ async def test_cancel_in_flight_finishes_billing_before_return(window, mode):
     await asyncio.wait_for(server.close_received.wait(), 3)
     assert not opening.done() and not window.of_type(WindowClosedEvent)
     server.allow_closed.set()
-    error = asyncio.CancelledError if mode == "task" else LiveWindowOpenCancelledError
+    error = asyncio.CancelledError if mode == "task" else WindowOpenCancelledError
     with pytest.raises(error) as caught:
         await opening
     (closed,) = window.of_type(WindowClosedEvent)
@@ -552,7 +552,7 @@ async def test_cancelled_fork_cannot_fall_back(window):
     await server.send(
         {"type": "error", "error": {"message": "rejected", "code": "bad"}}
     )
-    with pytest.raises(LiveWindowOpenCancelledError) as caught:
+    with pytest.raises(WindowOpenCancelledError) as caught:
         await opening
     assert not caught.value.result.finalized and server.paths == [FORK]
 
@@ -565,7 +565,7 @@ async def test_cancel_with_missing_started_is_bounded(window):
     opening = asyncio.create_task(window.open())
     await asyncio.wait_for(server.start_received.wait(), 3)
     window.signal.cancel(quarantine=True)
-    with pytest.raises(LiveWindowOpenCancelledError) as caught:
+    with pytest.raises(WindowOpenCancelledError) as caught:
         await asyncio.wait_for(opening, 2)
     result = caught.value.result
     assert result.session_id is None and not result.finalized and result.quarantined
@@ -600,7 +600,7 @@ async def test_shutdown_suppresses_callbacks_and_releases_opening_socket(window)
     window.provider.suppress_callbacks()
     shutdown = asyncio.create_task(window.provider.aclose())
     server.allow_started.set()
-    with pytest.raises(LiveWindowOpenCancelledError) as caught:
+    with pytest.raises(WindowOpenCancelledError) as caught:
         await opening
     await shutdown
     assert (

@@ -11,6 +11,7 @@ import asyncio
 import logging
 import weakref
 from collections.abc import Mapping
+from typing import cast
 
 import discord
 from discord.ext import commands
@@ -344,7 +345,8 @@ class VoiceCog(commands.Cog):
             return
 
         must_end = await session.handle_voice_connection_update(
-            getattr(before.channel, "id", None), getattr(after.channel, "id", None)
+            before.channel.id if before.channel else None,
+            after.channel.id if after.channel else None,
         )
         if must_end is True:
             await asyncio.shield(
@@ -472,10 +474,9 @@ class VoiceCog(commands.Cog):
     @staticmethod
     def _bot_is_alone(guild: discord.Guild) -> bool:
         """True if the bot is in a voice channel with no human members."""
-        voice_client = guild.voice_client
-        channel = getattr(voice_client, "channel", None)
-        if channel is None:
+        if guild.voice_client is None or guild.voice_client.channel is None:
             return False
+        channel = cast(discord.VoiceChannel, guild.voice_client.channel)
         bot_id = guild.me.id if guild.me else None
         for user_id in channel.voice_states:
             if user_id == bot_id:
@@ -738,9 +739,9 @@ class VoiceCog(commands.Cog):
     ) -> None:
         """Gives users actionable feedback for common command mistakes."""
         prefix = Config.COMMAND_PREFIX
+        command = ctx.command.qualified_name if ctx.command else "?"
         if isinstance(error, commands.MissingRequiredArgument):
-            command = getattr(ctx.command, "qualified_name", None) or "set"
-            signature = getattr(ctx.command, "signature", "") or ""
+            signature = ctx.command.signature if ctx.command else ""
             usage = f"{prefix}{command} {signature}".strip()
             hint = ""
             if command == "set":
@@ -756,15 +757,17 @@ class VoiceCog(commands.Cog):
             # Users outside the access policy get no reply at all.
             logger.debug(
                 "Ignoring command %s from user %s: access check failed.",
-                getattr(ctx.command, "qualified_name", "?"),
+                command,
                 ctx.author.id,
             )
         else:
             log_unexpected(
                 logger,
                 "Unhandled error in command %s",
-                getattr(ctx.command, "qualified_name", "?"),
-                exc=getattr(error, "original", error),
+                command,
+                exc=error.original
+                if isinstance(error, commands.CommandInvokeError)
+                else error,
                 level=logging.ERROR,
             )
 
@@ -867,19 +870,28 @@ class VoiceCog(commands.Cog):
         gateway = session.live.gateway
         active = bool(gateway and ctx.author.id in gateway.jobs)
         stored = is_stored_disclosure(session.consent_registry.disclosure_version)
+        pi = ""
+        if coord.preferences.delegation_mode == "local":
+            pi = (
+                f"Pi: {'ready' if coord.active_pi_launch else 'not ready'}"
+                f" · Pi profile: {'custom' if Config.PI_AGENT_DIR else 'default'}"
+                f" · Clean context: {'on' if Config.PI_CLEAN_CONTEXT else 'off'} · "
+            )
         await ctx.send(
             f"**{spec.name}** · {spec.vendor_label}\n"
             f"Background tasks: {coord.preferences.delegation_mode}\n"
             f"Live storage: {'on' if stored else 'off'} · Idle {Config.LIVE_WINDOW_IDLE_SECONDS:g}s · Handoff {Config.LIVE_HANDOFF_IDLE_S:g}s · Hold up to {Config.LIVE_DELEGATION_MAX_WAIT_S:g}s\n"
-            f"Cards: {'configured channel' if Config.TASK_CARD_CHANNEL else 'status channel'} · Pi: {'ready' if coord.active_pi_launch else 'not ready'} · Pi profile: {'custom' if Config.PI_AGENT_DIR else 'default'} · Clean context: {'on' if Config.PI_CLEAN_CONTEXT else 'off'} · Your task: {'active' if active else 'none'}"
+            f"Cards: {'configured channel' if Config.TASK_CARD_CHANNEL else 'status channel'} · {pi}Your task: {'active' if active else 'none'}"
         )
 
     @commands.command(name="help", ignore_extra=False)
     @commands.guild_only()
     async def help_command(self, ctx: commands.Context) -> None:
-        p = Config.COMMAND_PREFIX
+        p, ptt = Config.COMMAND_PREFIX, Config.REACTION_TRIGGER_PTT
         providers = "\n".join(
-            f"• `{s.name}` · {s.vendor_label}" for s in self.provider_specs.values()
+            f"• `{s.name}` · {s.vendor_label} · "
+            + (f"release {ptt} to ask" if s.manual_turns else "talk freely")
+            for s in self.provider_specs.values()
         )
         await ctx.send(
             f"**Voice / 语音**  `{p}connect` join · `{p}disconnect` leave · `{p}hangup` end call only\n"

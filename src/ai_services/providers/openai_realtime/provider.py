@@ -4,19 +4,17 @@ import asyncio
 import hashlib
 import json
 from collections.abc import Callable
-from itertools import count
 
 from openai import AsyncOpenAI
 
 from src.ai_services.events import (
     AttemptCancelSignal,
     ContinuityPlan,
-    ControlEvent,
     ControlEventSink,
     ProviderCapabilities,
     WindowOwner,
 )
-from src.ai_services.interface import LiveProvider
+from src.ai_services.providers.window_provider import WindowProvider
 from src.audio.contracts import OutputPort
 from src.exceptions import AIConnectionError, ConfigurationError
 
@@ -24,18 +22,15 @@ from .config import OPENAI_REALTIME_CAPABILITIES, OpenAIRealtimeSettings
 from .session import OpenAIRealtimeWindowSession
 
 
-class OpenAIRealtimeProvider(LiveProvider):
+class OpenAIRealtimeProvider(WindowProvider[OpenAIRealtimeWindowSession]):
     capabilities: ProviderCapabilities = OPENAI_REALTIME_CAPABILITIES
     processing_audio_format: tuple[int, int] = capabilities.input_format
     response_audio_format: tuple[int, int] = capabilities.output_format
 
     def __init__(self, service_config: OpenAIRealtimeSettings) -> None:
+        super().__init__()
         self._config = service_config
-        self._socket_epoch = count(1)
         self._client: AsyncOpenAI | None = None
-        self._sessions: set[OpenAIRealtimeWindowSession] = set()
-        self._opening: dict[asyncio.Future[None], AttemptCancelSignal] = {}
-        self._suppressed = False
 
     def validate_ready(self) -> None:
         self._config.validate()
@@ -69,17 +64,13 @@ class OpenAIRealtimeProvider(LiveProvider):
                 websocket_base_url=self._config.websocket_base_url,
             )
 
-        def emit(event: ControlEvent) -> None:
-            if not self._suppressed:
-                events(event)
-
         session = OpenAIRealtimeWindowSession(
             window_epoch=window_epoch,
             socket_epoch=next(self._socket_epoch),
             manual=owner.consent_source == "ptt",
             config=self._config,
             output=output,
-            events=emit,
+            events=self._unless_suppressed(events),
             on_settled=self._sessions.discard,
         )
         settled = asyncio.get_running_loop().create_future()
@@ -121,18 +112,9 @@ class OpenAIRealtimeProvider(LiveProvider):
             self._opening.pop(settled)
             settled.set_result(None)
 
-    def suppress_callbacks(self) -> None:
-        self._suppressed = True
-        for signal in self._opening.values():
-            signal.cancel("disconnect")
-        for session in self._sessions:
-            session.gate_close_sync()
-
     async def aclose(self) -> None:
-        self.suppress_callbacks()
-        await asyncio.gather(*(asyncio.shield(f) for f in self._opening))
         try:
-            await asyncio.gather(*(s.close("disconnect") for s in self._sessions))
+            await self._close_windows()
         finally:
             if self._client is not None:
                 await self._client.close()

@@ -1,5 +1,8 @@
 """The application's own errors. Their text is ours, so it may be shown and logged."""
 
+# EX_CONFIG: only a person can fix it, so a service manager should not restart us.
+EXIT_CONFIG = 78
+
 
 class VoiceCordAIError(Exception):
     def __init__(self, message: str):
