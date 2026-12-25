@@ -1,0 +1,21 @@
+# Copy to /etc/systemd/system/, then change the account and the two paths.
+[Unit]
+Description=VoiceCordAI Discord voice bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=voicecord
+WorkingDirectory=/opt/voicecordai
+ExecStart=/opt/voicecordai/.venv/bin/python main.py
+# Local tasks find Pi and Node here. Add their folder if `which pi node` names another.
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=10
+# A wrong setting or a rejected token: restarting would not help.
+RestartPreventExitStatus=78
+# The bot leaves voice and stops Pi itself; systemd kills only what is left over.
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

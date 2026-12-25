@@ -53,6 +53,11 @@ jobs:
       - name: Run tests
         run: uv run --no-sync pytest -p no:cacheprovider -q
 
+      - name: Check the systemd unit
+        run: |
+          sudo ln -s "$PWD" /opt/voicecordai
+          systemd-analyze verify deploy/voicecordai.service
+
       - name: Audit runtime dependencies (pip-audit)
         run: |
           # PyNaCl 1.5.0 is pinned by discord.py==2.7.1 (<1.6) for DAVE compatibility;

@@ -72,6 +72,24 @@ docker build -t voicecordai .
 docker run --env-file .env voicecordai
 ```
 
+<details>
+<summary><strong>Run it permanently on Linux (systemd)</strong></summary>
+
+1. Edit the account and the two paths in [`deploy/voicecordai.service`](deploy/voicecordai.service). For local tasks, use the account that is logged in to Pi, and make sure `PATH` contains the folders of `pi` and `node`.
+2. Set `LOG_FILE=` in `.env`: systemd keeps the output itself.
+3. Start it now and at every boot:
+
+   ```bash
+   sudo cp deploy/voicecordai.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now voicecordai
+   journalctl -u voicecordai -f    # follow the log
+   ```
+
+Update: `git pull && uv sync --no-dev && sudo systemctl restart voicecordai`.
+
+</details>
+
 ---
 
 ## How to Use
@@ -155,7 +173,7 @@ See [`.env.example`](.env.example) for the complete annotated list, including:
 
 ## Troubleshooting
 
-- **Exits with status 78:** a setting is wrong or missing, the Discord token was rejected, or **Message Content Intent** is off. The last line says which. Under systemd, `RestartPreventExitStatus=78` avoids pointless restarts.
+- **Exits with status 78:** a setting is wrong or missing, the Discord token was rejected, or **Message Content Intent** is off. The last line says which. The systemd unit does not restart it then.
 - **Bot ignores `/connect`:** verify **Message Content Intent** is enabled in the Discord Developer Portal, check `COMMAND_PREFIX`, and check `ALLOWED_ROLE_IDS` / `ALLOWED_USER_IDS` (unauthorized users are ignored silently).
 - **No sound / `libopus` errors:** install it (`brew install opus` on macOS, `libopus0` on Debian and Ubuntu), or use Docker.
 - **"API key is missing" with Gemini only:** set `AI_SERVICE_PROVIDER=gemini-live` (or `gemini`) in `.env` and restart.
