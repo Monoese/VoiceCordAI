@@ -1568,22 +1568,39 @@ async def test_unknown_health_events_only_log_at_debug(caplog):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "trigger", ["withdraw", "bystander", "left", "hangup", "disconnect", "nothing"]
+    ("trigger", "scope", "stops"),
+    [
+        ("withdraw", "user", True),
+        ("bystander", "user", False),
+        ("bystander", "channel", True),  # The shared history held their words.
+        ("disclosure", "user", True),
+        ("extra_press", "user", False),
+        ("silent_call", "user", True),
+        ("left", "user", True),
+        ("hangup", "user", True),
+        ("disconnect", "user", True),
+        ("nothing", "user", False),
+    ],
 )
-async def test_reply_after_a_server_close_stays_revocable(trigger):
-    h = await make_harness()
+async def test_reply_after_a_server_close_stays_revocable(trigger, scope, stops):
+    h = await make_harness(scope=scope)
     h.consent.grant(BOB)
-    session = await h.open_active(ALICE)
+
+    async def server_closes():
+        h.emit(WindowClosedEvent(h.rt.window_epoch, 1, closed_result("expired")))
+        await h.settle()
+
+    if scope == "channel":
+        await h.open_active(BOB)
+        h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "hi", None, None))
+        await server_closes()
+    await h.open_active(ALICE)
+    if trigger == "extra_press":
+        h.consent.issue_ptt_permit(ALICE)
+        assert h.rt.on_ptt_added(ALICE) == "already_owner"
     tail = PlaybackStreamHandle("reply", 7, (24000, 1), OutputProfile.LIVE)
     h.output.active_handle = tail
-    h.emit(
-        WindowClosedEvent(
-            h.rt.window_epoch,
-            1,
-            closed_result("expired", session_id=session.session_id),
-        )
-    )
-    await h.settle()
+    await server_closes()
     assert h.rt.state is S.STANDBY and not h.output.flushed  # Allowed to finish.
 
     match trigger:
@@ -1591,6 +1608,14 @@ async def test_reply_after_a_server_close_stays_revocable(trigger):
             h.consent.revoke_sync(ALICE)
         case "bystander":
             h.consent.revoke_sync(BOB)
+        case "disclosure":
+            h.consent.advance_disclosure_epoch("live_stored.v1")
+        case "extra_press":  # The wake word started this call, not the press.
+            h.consent.revoke_ptt_permit_sync(ALICE)
+        case "silent_call":  # Bob's call ends before it says anything.
+            await h.open_active(BOB)
+            await server_closes()
+            h.rt.on_member_left(ALICE)
         case "left":
             h.rt.on_member_left(BOB)
             assert not h.output.flushed
@@ -1600,13 +1625,15 @@ async def test_reply_after_a_server_close_stays_revocable(trigger):
         case "disconnect":
             h.rt.on_disconnect()
     await h.settle()
-    assert h.output.flushed == ([] if trigger == "nothing" else [tail])
+    assert h.output.flushed == ([tail] if stops else [])
     await h.rt.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_ptt_release_stops_a_reply_that_outlived_its_call():
+@pytest.mark.parametrize("withdraws", [False, True])
+async def test_ptt_owner_stops_a_reply_that_outlived_its_call(withdraws):
     h = await make_harness()
+    h.consent.grant(ALICE)
     h.consent.issue_ptt_permit(ALICE)
     assert h.rt.on_ptt_added(ALICE) == "opened"
     await h.settle()
@@ -1619,6 +1646,9 @@ async def test_ptt_release_stops_a_reply_that_outlived_its_call():
     h.consent.issue_ptt_permit(BOB)
     h.consent.revoke_ptt_permit_sync(BOB)  # Someone else's press changes nothing.
     assert not h.output.flushed
-    h.consent.revoke_ptt_permit_sync(ALICE)
+    if withdraws:
+        h.consent.revoke_sync(ALICE)  # The press is still held.
+    else:
+        h.consent.revoke_ptt_permit_sync(ALICE)
     assert h.output.flushed == [tail]
     await h.rt.shutdown()

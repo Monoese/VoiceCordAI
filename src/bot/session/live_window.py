@@ -791,6 +791,15 @@ _TASK_EVENTS = (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _Tail:
+    """A reply still playing after the server closed its call."""
+
+    owner: WindowOwner
+    key: ScopeKey
+    handle: PlaybackStreamHandle
+
+
 @dataclass(slots=True)
 class _WindowContext:
     epoch: int
@@ -894,8 +903,7 @@ class LiveWindowRuntime:
         self._policy = LiveWindowPolicy(self.settings)
         self._ctx: _WindowContext | None = None
         self._capture: _CaptureBinding | None = None
-        # The reply still playing after the server closed, and whose call it was.
-        self._tail: tuple[int, PlaybackStreamHandle] | None = None
+        self._tail: _Tail | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._open_tasks: set[asyncio.Task[Any]] = set()
         self._ticker: asyncio.Task[None] | None = None
@@ -1133,9 +1141,6 @@ class LiveWindowRuntime:
         if self._closed:
             return
         snap = self._consent.snapshot
-        # Any withdrawal ends it: a shared history may hold that person's words.
-        if grant.source == "wake_word" or self._tail_owner == grant.user_id:
-            self._flush_tail()
         guild_wiped = False
         if snap.disclosure_epoch != self._known_disclosure_epoch:
             self._known_disclosure_epoch = snap.disclosure_epoch
@@ -1144,6 +1149,12 @@ class LiveWindowRuntime:
         cleared_keys: set[ScopeKey] = set()
         if grant.source == "wake_word":
             cleared_keys = self._memory.clear_user(self.guild_id, grant.user_id)
+        tail = self._tail
+        if tail is not None and (
+            grant.token == tail.owner.grant_token
+            or tail.key in cleared_keys  # The history held their words.
+        ):
+            self._flush_tail()
         ctx = self._ctx
         key_cleared = ctx is not None and (guild_wiped or ctx.key in cleared_keys)
         owner_wake_revoked = (
@@ -1298,7 +1309,7 @@ class LiveWindowRuntime:
         with self._lock:
             self._policy.drop_pending_handoff(user_id)
             owner = self._policy.owner
-        if self._tail_owner == user_id:
+        if self._tail is not None and self._tail.owner.user_id == user_id:
             self._flush_tail()
         if owner is not None and owner.user_id == user_id:
             self.hangup("voice_lost")
@@ -1731,19 +1742,15 @@ class LiveWindowRuntime:
         else:
             self._loop.call_soon_threadsafe(self._output.flush)
 
-    @property
-    def _tail_owner(self) -> int | None:
-        return self._tail[0] if self._tail is not None else None
-
     def _flush_tail(self) -> None:
         """Stop a reply that outlived its call. A newer stream is left alone."""
         tail, self._tail = self._tail, None
         if tail is None:
             return
         if self._on_loop_thread():
-            self._output.flush(tail[1])
+            self._output.flush(tail.handle)
         else:
-            self._loop.call_soon_threadsafe(self._output.flush, tail[1])
+            self._loop.call_soon_threadsafe(self._output.flush, tail.handle)
 
     def _reset_output_owner_vad(self) -> None:
         reset = self._output.reset_owner_vad
@@ -1970,8 +1977,13 @@ class LiveWindowRuntime:
                 # assistant audio may finish unless this was a quarantine, but it
                 # must stay revocable after the window is gone.
                 handle = self._output.snapshot().active_handle
-                if handle is not None and not event.result.quarantined:
-                    self._tail = ctx.owner.user_id, handle
+                if (
+                    handle is not None
+                    and not event.result.quarantined
+                    # A call that never spoke must not take over the last reply.
+                    and (self._tail is None or self._tail.handle != handle)
+                ):
+                    self._tail = _Tail(ctx.owner, ctx.key, handle)
                 self._sync_gates(
                     ctx,
                     event.result.local_reason,

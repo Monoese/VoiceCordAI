@@ -54,10 +54,13 @@ def attempt_all(
     msg: str,
     *args: object,
     steps: tuple[Callable[[], object], ...],
-) -> None:
-    """Run every cleanup step, so one that raises cannot skip the rest."""
+) -> bool:
+    """Run every cleanup step, even if one raises. False if any did."""
+    complete = True
     for step in steps:
         try:
             step()
         except Exception as exc:
+            complete = False
             log_unexpected(logger, msg, *args, exc=exc, level=logging.ERROR)
+    return complete
