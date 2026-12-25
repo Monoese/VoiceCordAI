@@ -10,6 +10,7 @@ import discord
 import pytest
 
 import main as main_module
+from src.ai_services.registry import PROVIDERS
 from src.audio import wakeword
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session import session_ui_manager
@@ -20,7 +21,7 @@ from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
-from src.core.consent import ConsentRegistry
+from src.core.consent import ConsentRegistry, live_disclosure
 from tests.support import probe
 from tests.support.ingress import write
 from tests.support.live_harness import FakeProvider
@@ -378,6 +379,23 @@ async def test_status_message_bounded_and_escaped():
     escaped = escape_inline("**@everyone** _x_")
     assert "@everyone" not in escaped and "\\*\\*" in escaped
     assert escaped in content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", PROVIDERS)
+async def test_the_card_explains_every_model_in_plain_words(name):
+    model = PROVIDERS[name]
+    ui = SessionUIManager(SimpleNamespace(id=1), BotState(), spec_lookup=lambda: model)
+    stores = model.stored_retention_notice
+    ui.disclosure_version = live_disclosure(stored=bool(stores), local=True)
+    card = ui.get_message_content()
+    assert f"audio goes to {model.vendor_label} only during a call" in card
+    assert (stores or "storage there is off") in card
+    assert "Pi can execute commands on the host" in card
+    # The wake word needs the consent reaction, so that is named first.
+    assert card.index(Config.REACTION_GRANT_CONSENT) < card.index("then say")
+    assert ("remove it to send" in card) is model.manual_turns
+    assert ui.disclosure_version not in card
 
 
 @pytest.mark.asyncio

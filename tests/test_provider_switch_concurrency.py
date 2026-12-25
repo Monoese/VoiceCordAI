@@ -317,7 +317,7 @@ async def test_cross_vendor_switch_rebuilds_card_and_releases_detector():
     _, _, channel, _, _ = make_guild_and_channel()
     assert await session.ui_manager.create(channel)
     old = session.ui_manager.standby_message
-    assert "streams to OpenAI" in old.content
+    assert "audio goes to OpenAI" in old.content
     pool = session.live.wake_pool
     await session.handle_consent_reaction(1, True)
     first_token = grant_token(session, 1)
@@ -333,7 +333,7 @@ async def test_cross_vendor_switch_rebuilds_card_and_releases_detector():
     assert not session.consent_registry.snapshot.grants and not memory
     old.delete.assert_awaited_once()
     new = session.ui_manager.standby_message
-    assert new is not old and "streams to Google Gemini" in new.content
+    assert new is not old and "audio goes to Google Gemini" in new.content
     assert session.live.wake_pool is not pool and not pool.has_user(1)
     assert not session.budget.resident and (session.guild.id, 1) not in GLOBAL_DETECTORS
 

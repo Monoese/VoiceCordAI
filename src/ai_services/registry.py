@@ -141,8 +141,8 @@ OPENAI_LIVE = ProviderSpec(
     catalog_models=lambda: (Config.LIVE_MODEL, Config.LIVE_BACKEND_MODEL),
     catalog=OPENAI_CATALOG,
     stored_retention_notice=(
-        "**OpenAI retains session audio & transcripts (~30 days, non-deletable via API)** "
-        "for server-side fork continuity"
+        "**OpenAI keeps the audio & transcripts for about 30 days** "
+        "(they can't be deleted through the API)"
     ),
 )
 
@@ -179,8 +179,7 @@ GEMINI_LIVE = ProviderSpec(
     catalog_models=lambda: (Config.GEMINI_LIVE_MODEL,),
     catalog=GEMINI_CATALOG,
     stored_retention_notice=(
-        "**Google Gemini retains session audio & transcripts** "
-        "for server-side resumption continuity"
+        "**Google Gemini keeps the audio & transcripts** so the next call can continue"
     ),
 )
 

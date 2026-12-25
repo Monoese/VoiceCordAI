@@ -412,7 +412,9 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             assert session.live.cued_epoch == 1
             assert session.audio_playback_manager.is_playing_cue() is True
             active_card = session.ui_manager.get_message_content()
-            assert f"**AI**: `🟢 Live ({Config.REACTION_TRIGGER_PTT})" in active_card
+            assert (
+                f"**AI**: `🟢 In a call ({Config.REACTION_TRIGGER_PTT})" in active_card
+            )
             assert f"remove {Config.REACTION_TRIGGER_PTT}" in active_card
 
             # Verify wake-opened card copy and STANDBY truthful stale tip.
@@ -432,7 +434,7 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
                 last_close_opened=True,
             )
             wake_card = session.ui_manager.get_message_content()
-            assert "Live (Alexa)" in wake_card
+            assert "In a call (Alexa)" in wake_card
             assert "/hangup to end" in wake_card
             assert "Tip" not in wake_card  # Never shown while ACTIVE!
 
