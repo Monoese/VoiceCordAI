@@ -1,10 +1,12 @@
 """Wake-word scoring with the real ONNX networks, checked against openWakeWord."""
 
+from pathlib import Path
+
 import numpy as np
+import openwakeword
 import pytest
 from openwakeword.model import Model
 
-from src.audio import wakeword_model
 from src.audio.wakeword_model import WINDOW, WakeWordModel
 from src.config.config import Config
 from src.exceptions import ConfigurationError
@@ -97,7 +99,6 @@ def test_only_whole_windows_of_16_bit_samples_are_scored():
 
 
 def test_a_model_for_several_words_is_refused():
-    folder = wakeword_model.find_spec("openwakeword").submodule_search_locations[0]
-    path = Config.BASE_DIR / folder / "resources/models/timer_v0.1.onnx"
+    path = Path(openwakeword.__file__).parent / "resources/models/timer_v0.1.onnx"
     with pytest.raises(ConfigurationError, match="exactly one word"):
         WakeWordModel(path)

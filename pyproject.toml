@@ -26,14 +26,14 @@ dependencies = [
     "google-genai>=3.7.0",
 
     # Wake Word & Voice Activity Detection
-    # openwakeword 0.4.0 bundles ONNX feature extractor models and avoids tflite-runtime on Linux Python 3.13
-    "openwakeword==0.4.0",
     "onnxruntime>=1.32.0",
     "webrtcvad-wheels>=2.0.14.post1",
 ]
 
 [dependency-groups]
 dev = [
+    # The reference for our own wake-word inference. 0.4.0 needs no tflite-runtime.
+    "openwakeword==0.4.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
