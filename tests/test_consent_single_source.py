@@ -1,46 +1,13 @@
 """`ConsentRegistry` is the only consent ledger; `BotState` is a view over it."""
 
-import random
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.ai_services.interface import LiveProviderBase
-from src.audio.sinks import ManualControlSink
-from src.bot.state import BotState, BotStateEnum
-from src.core.consent import ConsentRegistry
+from src.bot.state import BotStateEnum
 from tests.support.providers import spec
-from tests.support.sessions import make_turn_session
-
-
-class _FakeLive(LiveProviderBase):
-    capabilities = SimpleNamespace(modes=frozenset({"live_window"}))
-    processing_audio_format = (24000, 1)
-    response_audio_format = (24000, 1)
-
-    def __init__(self, **_):
-        self.suppress_callbacks = MagicMock()
-
-    async def open_window(self, **_):
-        raise AssertionError("not opened in this test")
-
-    def validate_ready(self):
-        pass
-
-    def config_fingerprint(self):
-        return "fp"
-
-    async def aclose(self):
-        pass
-
-
-def _assert_views_agree(state: BotState, registry: ConsentRegistry) -> None:
-    grants = registry.snapshot.grants
-    assert state.get_consented_user_ids() == set(grants)
-    for uid, grant in grants.items():
-        assert state.get_consent_token(uid) == grant.token
-        assert state.is_consent_token_valid(uid, grant.token)
+from tests.support.live_harness import FakeProvider
+from tests.support.sessions import make_session
 
 
 async def _consent_reaction_removed(session):
@@ -77,9 +44,9 @@ async def _bot_state_idle(session):
 
 
 async def _disclosure_changing_set(session):
-    live = _FakeLive()
+    live = FakeProvider(session.consent_registry)
     session.ai_coordinator.provider_specs.update(
-        {"openai-live": spec("openai-live", factory=lambda **_kw: live)}
+        {"gemini-live": spec("gemini-live", factory=lambda **_kw: live)}
     )
     session.live.start_live_mode = AsyncMock(return_value=True)
     session.ui_manager.detach_for_disclosure = MagicMock(return_value=(None, None))
@@ -87,7 +54,7 @@ async def _disclosure_changing_set(session):
     epoch = session.consent_registry.disclosure_epoch
     ctx = MagicMock()
     ctx.send = AsyncMock()
-    await session.set_provider(ctx, "openai-live")
+    await session.set_provider(ctx, "gemini-live")
     assert session.ai_coordinator.active_ai_service_manager is live
     assert session.consent_registry.disclosure_epoch == epoch + 1
 
@@ -109,14 +76,11 @@ REVOKE_ENTRY_POINTS = [
     "revoke", REVOKE_ENTRY_POINTS, ids=lambda f: f.__name__.strip("_")
 )
 async def test_every_public_revoke_entry_point_clears_the_single_ledger(revoke):
-    session = await make_turn_session()
+    session = await make_session()
     registry = session.consent_registry
-    token_1 = await session.bot_state.grant_consent(1)
-    token_2 = await session.bot_state.grant_consent(2)
-    assert {uid: g.token for uid, g in registry.snapshot.grants.items()} == {
-        1: token_1,
-        2: token_2,
-    }
+    token = registry.grant(1).token
+    registry.grant(2)
+    assert session.bot_state.get_consented_user_ids() == {1, 2}
 
     await revoke(session)
 
@@ -125,68 +89,5 @@ async def test_every_public_revoke_entry_point_clears_the_single_ledger(revoke):
         == set(registry.snapshot.grants)
         == set()
     )
-    assert not session.bot_state.is_consent_token_valid(1, token_1)
+    assert registry.grant(1).token != token
     await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_random_operations_keep_bot_state_and_registry_identical():
-    rng = random.Random(0xC0_5E_47)
-    registry = ConsentRegistry()
-    state = BotState(consent=registry)
-    users = range(1, 6)
-    ptt_only_seen = 0
-    for step in range(1000):
-        op = rng.randrange(7)
-        uid = rng.choice(users)
-        if op == 0:
-            token = await state.grant_consent(uid)
-            assert registry.snapshot.grants[uid].token == token
-        elif op == 1:
-            assert registry.grant(uid).token == state.get_consent_token(uid)
-        elif op == 2:
-            expected = state.get_consent_token(uid)
-            assert state.revoke_consent_sync(uid) == expected
-        elif op == 3:
-            registry.revoke_sync(uid)
-        elif op == 4:
-            state.revoke_all_consent_sync() if rng.random() < 0.5 else registry.revoke_all_sync()
-        elif op == 5:
-            if state.current_state is BotStateEnum.IDLE:
-                await state.set_state(BotStateEnum.STANDBY)
-            else:
-                await state.set_state(BotStateEnum.IDLE)
-                assert registry.snapshot.grants == {}
-        else:
-            registry.issue_ptt_permit(uid)  # PTT permits never appear as wake consent
-        _assert_views_agree(state, registry)
-        snap = registry.snapshot
-        for permit_only in set(snap.permits) - set(snap.grants):
-            assert state.get_consent_token(permit_only) is None, f"step {step}"
-            ptt_only_seen += 1
-    assert ptt_only_seen  # the permit-only case was actually exercised
-
-
-@pytest.mark.asyncio
-async def test_manual_control_sink_sees_registry_revoke_without_guild_session():
-    registry = ConsentRegistry()
-    state = BotState(consent=registry)
-    await state.set_state(BotStateEnum.STANDBY)
-    sink = ManualControlSink(state, set(), AsyncMock(), AsyncMock())
-    try:
-        kept = registry.grant(2).token
-        with patch("src.audio.sinks.Model"):
-            assert sink.add_user(2, kept) is True
-
-        token = registry.grant(1).token
-
-        def revoke_while_loading(**_kwargs):
-            registry.revoke_sync(1)  # e.g. a gateway reaction-remove mid ONNX load
-            return MagicMock()
-
-        with patch("src.audio.sinks.Model", side_effect=revoke_while_loading):
-            assert sink.add_user(1, token) is False
-        assert not sink.has_user(1) and sink.has_user(2)
-        assert not state.is_consent_token_valid(1, token)
-    finally:
-        sink.cleanup()

@@ -29,7 +29,7 @@ from src.ai_services.events import (
     WindowHealthEvent,
     WindowStartedEvent,
 )
-from src.ai_services.interface import LiveProvider, LiveWindowSession, is_live_provider
+from src.ai_services.interface import LiveProvider, LiveWindowSession
 from src.ai_services.providers.openai_live import (
     LiveWindowOpenCancelledError,
     OpenAILiveProvider,
@@ -292,9 +292,7 @@ async def test_fresh_audio_transcript_usage_and_concurrent_close(window):
     ]
     server.allow_started.set()
     session = await opening
-    assert isinstance(window.provider, LiveProvider) and is_live_provider(
-        window.provider
-    )
+    assert isinstance(window.provider, LiveProvider)
     assert isinstance(session, LiveWindowSession)
     (started,) = window.events
     assert isinstance(started, WindowStartedEvent)

@@ -1,4 +1,4 @@
-"""Offline Discord ownership and Turn reconnect/teardown failures."""
+"""Offline Discord ownership and provider teardown failures."""
 
 import asyncio
 from types import SimpleNamespace
@@ -7,12 +7,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from discord.ext import voice_recv
 
-from src.ai_services.interface import TurnSendResult
+from src.ai_services.interface import LiveProvider
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState
 from src.config.config import Config
-from tests.support.fakes import FakeTurnManager
 
 MARKER = "private-control-plane-detail"
 pytestmark = pytest.mark.asyncio
@@ -74,60 +73,17 @@ async def test_connect_failure_is_redacted(voice, caplog):
     assert "(RuntimeError at " in caplog.text and MARKER not in caplog.text
 
 
-@pytest.mark.parametrize(
-    "scenario, expected",
-    [
-        ("recover", TurnSendResult.SENT),
-        ("timeout", TurnSendResult.FAILED),
-        ("disconnected", TurnSendResult.FAILED),
-        ("abort_before", TurnSendResult.ABORTED),
-        ("abort_during", TurnSendResult.ABORTED),
-        ("switch", TurnSendResult.ABORTED),
-        ("format", TurnSendResult.FAILED),
-    ],
-)
-async def test_reconnect_rechecks_abort_identity_and_format(scenario, expected):
-    coord = AIServiceCoordinator(BotState(), MagicMock(), {}, 1)
-    manager = FakeTurnManager(connected=False)
-    coord.active_ai_service_manager = manager
-    aborted = scenario == "abort_before"
-
-    async def reconnect():
-        nonlocal aborted
-        aborted = scenario == "abort_during"
-        if scenario == "switch":
-            coord.active_ai_service_manager = FakeTurnManager()
-        manager.connected = scenario != "disconnected"
-        return scenario != "timeout"
-
-    manager.wait_for_quarantine_reconnect = AsyncMock(side_effect=reconnect)
-    fmt = (16000, 1) if scenario == "format" else (24000, 1)
-    result = await coord.send_audio_turn(
-        b"pcm", fmt, manager=manager, should_abort=lambda: aborted
-    )
-    assert result is expected
-    assert manager.wait_for_quarantine_reconnect.await_count == (
-        scenario != "abort_before"
-    )
-    assert manager.send_audio_turn.await_count == (expected is TurnSendResult.SENT)
-    if scenario == "switch":
-        coord.active_ai_service_manager.send_audio_turn.assert_not_awaited()
-
-
-async def test_shutdown_detaches_and_closes_despite_disconnect_failure(
+async def test_shutdown_detaches_the_provider_even_if_closing_it_fails(
     monkeypatch, caplog
 ):
     monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
     coord = AIServiceCoordinator(BotState(), MagicMock(), {}, 1)
-    manager = FakeTurnManager()
-    coord.active_ai_service_manager = manager
-    manager.disconnect.side_effect = RuntimeError(MARKER)
-    manager.aclose.side_effect = ValueError(MARKER)
+    provider = MagicMock(spec=LiveProvider)
+    provider.aclose = AsyncMock(side_effect=ValueError(MARKER))
+    coord.active_ai_service_manager = provider
     await coord.shutdown()
     await coord.shutdown()
     assert coord.active_ai_service_manager is None
-    manager.suppress_callbacks.assert_called_once()
-    manager.disconnect.assert_awaited_once()
-    manager.aclose.assert_awaited_once()
-    assert "(RuntimeError at " in caplog.text and "(ValueError at " in caplog.text
-    assert MARKER not in caplog.text
+    provider.suppress_callbacks.assert_called_once()
+    provider.aclose.assert_awaited_once()
+    assert "(ValueError at " in caplog.text and MARKER not in caplog.text

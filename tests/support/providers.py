@@ -6,10 +6,9 @@ import dataclasses
 from collections.abc import Callable
 from typing import Any
 
-from src.ai_services.providers.gemini.config import GeminiRealtimeSettings
 from src.ai_services.providers.gemini_live.config import GeminiLiveSettings
-from src.ai_services.providers.openai.config import OpenAIRealtimeSettings
 from src.ai_services.providers.openai_live.config import OpenAILiveSettings
+from src.ai_services.providers.openai_realtime.config import OpenAIRealtimeSettings
 from src.ai_services.registry import PROVIDERS, ProviderSpec
 
 
@@ -20,7 +19,7 @@ def spec(
     settings: Any = None,
     **overrides: Any,
 ) -> ProviderSpec:
-    """A real spec's metadata (labels, envs, min_turn_ms) with a test factory/settings."""
+    """A real spec's metadata (labels, envs) with a test factory/settings."""
     base = PROVIDERS[provider]
     if factory is not None:
         overrides["factory"] = factory
@@ -49,10 +48,6 @@ def _local(settings_cls: Any, overrides: dict[str, Any]) -> Any:
 
 def openai_realtime_settings(**overrides: Any) -> OpenAIRealtimeSettings:
     return _local(OpenAIRealtimeSettings, overrides)
-
-
-def gemini_realtime_settings(**overrides: Any) -> GeminiRealtimeSettings:
-    return _local(GeminiRealtimeSettings, overrides)
 
 
 def openai_live_settings(**overrides: Any) -> OpenAILiveSettings:

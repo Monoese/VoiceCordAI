@@ -17,7 +17,7 @@ from src.bot.session.live_window import LiveWindowRuntime
 from src.config.config import Config
 from tests.support import probe
 from tests.support.live_harness import FakeProvider
-from tests.support.sessions import make_turn_session
+from tests.support.sessions import make_session
 from tests.support.providers import spec
 
 
@@ -33,7 +33,7 @@ def _reaction_with_users(emoji: str, user_ids: list[int]):
 @pytest.mark.parametrize("kind", ["ptt", None, "consent"])
 async def test_bulk_ptt_clear_revokes_live_permits(kind):
     """Kills M05: bulk PTT (or all) reaction clear revokes Live PTT permits and notifies runtime."""
-    session = await make_turn_session()
+    session = await make_session()
     try:
         rt_mock = MagicMock(spec=LiveWindowRuntime)
         rt_mock.close = AsyncMock()
@@ -62,7 +62,7 @@ async def test_bulk_ptt_clear_revokes_live_permits(kind):
 @pytest.mark.parametrize("trigger", ["fence", "deleted"])
 async def test_fence_disconnects_live_runtime(trigger):
     """Kills M06: fencing control loss disconnects the Live runtime exactly once and empties consent."""
-    session = await make_turn_session()
+    session = await make_session()
     try:
         rt_mock = MagicMock(spec=LiveWindowRuntime)
         rt_mock.close = AsyncMock()
@@ -89,7 +89,7 @@ async def test_fence_disconnects_live_runtime(trigger):
 @pytest.mark.asyncio
 async def test_gateway_reconcile_revokes_stale_live_permits():
     """Kills M07: gateway reconcile revokes Live PTT permits whose reactions vanished."""
-    session = await make_turn_session()
+    session = await make_session()
     try:
         rt_mock = MagicMock(spec=LiveWindowRuntime)
         rt_mock.close = AsyncMock()
@@ -116,7 +116,7 @@ async def test_gateway_reconcile_revokes_stale_live_permits():
 @pytest.mark.asyncio
 async def test_switch_rebuild_failure_fails_closed():
     """Kills M08: failed disclosure status-card rebuild on provider switch fails closed."""
-    session = await make_turn_session()
+    session = await make_session()
     try:
         consent = probe.consent(session)
         await session.handle_consent_reaction(1, True)
@@ -144,7 +144,7 @@ async def test_switch_rebuild_failure_fails_closed():
 @pytest.mark.asyncio
 async def test_consent_changes_apply_in_order_without_waiting_for_an_action():
     """A waiting change would be invisible to a withdrawal or a gateway re-read."""
-    session = await make_turn_session()
+    session = await make_session()
     try:
         consent = probe.consent(session)
 
@@ -167,7 +167,7 @@ async def test_consent_changes_apply_in_order_without_waiting_for_an_action():
 @pytest.mark.asyncio
 async def test_start_cleanup_fences_consent_before_first_await():
     """A direct cleanup() revokes consent synchronously, before teardown awaits anything."""
-    session = await make_turn_session()
+    session = await make_session()
     consent = probe.consent(session)
     consent.grant(1)
     consent.issue_ptt_permit(2)
@@ -181,14 +181,14 @@ async def test_start_cleanup_fences_consent_before_first_await():
 @pytest.mark.asyncio
 async def test_wait_quiescent_awaits_notices_spawned_during_live_wait_idle():
     """A callback that spawns a notice while the Live runtime drains is awaited too."""
-    session = await make_turn_session()
+    session = await make_session()
     fired = False
 
     async def wait_idle():
         nonlocal fired
         if not fired:
             fired = True
-            session.ai_coordinator.on_turn_error("server_error")
+            session.notices.spawn_notice("late news")
 
     rt_mock = MagicMock(spec=LiveWindowRuntime)
     rt_mock.wait_idle = AsyncMock(side_effect=wait_idle)
@@ -196,8 +196,7 @@ async def test_wait_quiescent_awaits_notices_spawned_during_live_wait_idle():
     try:
         await session.wait_quiescent()
         assert fired
-        session.send_notice.assert_awaited_once()
-        assert "couldn't get a reply" in session.send_notice.await_args.args[0]
+        session.send_notice.assert_awaited_once_with("late news")
         assert probe.pending_tasks(session) == set()
     finally:
         probe.install_live_runtime(session, None)
@@ -207,7 +206,7 @@ async def test_wait_quiescent_awaits_notices_spawned_during_live_wait_idle():
 @pytest.mark.asyncio
 async def test_cleanup_revokes_all_consent():
     """Teardown leaves no wake grant or PTT permit behind in the session's registry."""
-    session = await make_turn_session()
+    session = await make_session()
     consent = probe.consent(session)
     consent.grant(1)
     consent.issue_ptt_permit(2)

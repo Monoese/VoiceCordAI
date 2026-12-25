@@ -1,9 +1,4 @@
-"""Shared Live window data models, capabilities, and epoch-tagged control events.
-
-Frozen in Phase 3a so Phase 3b (`providers/openai_live`) and Phase 3c
-(`conversation_memory`, `live_window`, `guild_session` integration) can be
-developed in parallel with zero interface churn.
-"""
+"""Shared Live window data models, capabilities, and epoch-tagged control events."""
 
 from __future__ import annotations
 
@@ -13,7 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal, NamedTuple
 
-from src.core.tasks import DelegationMode, Urgency
+from src.core.tasks import Urgency
 
 
 CloseReason = Literal[
@@ -39,19 +34,11 @@ CloseReason = Literal[
 class ProviderCapabilities(NamedTuple):
     """Compact capability descriptor consumed by session policies and coordinator."""
 
-    modes: frozenset[Literal["turn", "live_window"]]
     input_format: tuple[int, int]
     output_format: tuple[int, int]
-    billing: Literal["per_session_second", "per_token"]
     turn_boundaries: bool
     interruption_signal: Literal["server_event", "none"]
-    output_pacing: Literal["server_paced", "burst"]
     continuity: Literal["fork", "resumption", "none"]
-    continuity_locks_config: bool
-    abort_semantics: Literal["clear_ack", "quarantine", "close"]
-    delegation_modes: frozenset[DelegationMode] = frozenset({"cloud"})
-    local_task_ingress: Literal["client_delegation", "tool_call", "none"] = "none"
-    tool_output_batching: Literal["step", "independent"] = "independent"
     # Push-to-talk ends the utterance and the reply follows; see ManualTurnSession.
     manual_turns: bool = False
 

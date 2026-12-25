@@ -14,7 +14,6 @@ from src.ai_services.interface import (
     LiveProvider,
 )
 from src.audio.ingress import VoiceIngress
-from src.audio.output import OutputController, create_output_port
 from src.audio.owner_pump import OwnerStreamPump
 from src.audio.wakeword import WakeWordPool
 from src.bot.session.context import (
@@ -34,7 +33,6 @@ from src.bot.session.notices import SAFE_CODE, escape_inline, member_display_nam
 from src.bot.session.session_ui_manager import (
     wake_word_name,
 )
-from src.bot.session.turn_controller import TurnController
 from src.bot.session.task_gateway import TaskGateway
 from src.bot.state import BotStateEnum
 from src.config.config import Config
@@ -73,12 +71,10 @@ class LiveModeController:
         deps: SessionDeps,
         flags: SessionFlags,
         budget: DetectorBudget,
-        turns: TurnController,
     ) -> None:
         self._deps = deps
         self._flags = flags
         self.budget = budget
-        self._turns = turns
         self.ingress: VoiceIngress | None = None
         self.pump: OwnerStreamPump | None = None
         self.wake_pool: WakeWordPool | None = None
@@ -87,24 +83,6 @@ class LiveModeController:
         self._health_noticed_epochs: deque[int] = deque(maxlen=32)
         self.cued_epoch: int = 0
         self._open_cue_epoch: int = 0  # The call whose end cue is still due.
-
-    async def ensure_pcm_output_for_live(self) -> None:
-        """Live capture requires the in-process PCM OutputController."""
-        if isinstance(self._deps.voice.audio_playback_manager, OutputController):
-            self._deps.voice.audio_playback_manager.start()
-            return
-        old = self._deps.voice.audio_playback_manager
-        new_output = create_output_port(self._deps.guild, backend="pcm")
-        self._deps.voice.audio_playback_manager = new_output
-        self._deps.coordinator.audio_playback_manager = new_output
-        new_output.start()
-        try:
-            await old.stop()
-        except Exception:
-            logger.warning(
-                "Error stopping legacy playback manager during Live switch in guild %s",
-                self._deps.guild.id,
-            )
 
     async def on_status_change(self, status: LiveWindowStatus) -> None:
         """Mirror LiveWindowRuntime state onto BotState and UI."""
@@ -306,7 +284,7 @@ class LiveModeController:
             or self._flags.control_link_down
             or self.runtime is None
             or disclosure_epoch != self._deps.consent.disclosure_epoch
-            or not in_voice_channel(self._deps.voice, user_id, None)
+            or not in_voice_channel(self._deps.voice, user_id)
         ):
             return
         name = member_display_name(self._deps.guild, user_id)
@@ -449,24 +427,9 @@ class LiveModeController:
         yet) or switch phase 2 (`flags.switching_provider` blocks grants and PTT)."""
         if self._flags.closed:
             return False
-        if self._turns.audio_sink is not None:
-            self._turns.release_detector_reservations()
-            try:
-                self._turns.audio_sink.cleanup()
-            except Exception as exc:
-                log_unexpected(
-                    logger,
-                    "Error cleaning up Turn sink in guild %s",
-                    self._deps.guild.id,
-                    exc=exc,
-                    level=logging.ERROR,
-                )
-            self._turns.audio_sink = None
-        await self.ensure_pcm_output_for_live()
+        self._deps.voice.audio_playback_manager.start()
         for cue in ("live_start", "live_end"):
             self._deps.voice.audio_playback_manager.prewarm_cue(cue)
-        if self._flags.closed:
-            return False
         launch = self._deps.coordinator.active_pi_launch
         if launch is not None and runner is None:
             runner = PiSupervisor(launch)
@@ -483,7 +446,7 @@ class LiveModeController:
             on_status_change=self.on_status_change,
             on_busy=self.on_busy,
             on_health=self.on_health,
-            is_member_present=lambda uid: in_voice_channel(self._deps.voice, uid, None),
+            is_member_present=lambda uid: in_voice_channel(self._deps.voice, uid),
         )
         # Window epochs restart with every runtime, so neither the dedup keys nor
         # the throttle of the previous one may silence this one.
@@ -553,7 +516,7 @@ class LiveModeController:
             or self._flags.control_lost
             or grant is None
             or user_id in self.budget.resident
-            or not in_voice_channel(self._deps.voice, user_id, None)
+            or not in_voice_channel(self._deps.voice, user_id)
         ):
             return
         if not self.budget.reserve(self._deps.guild.id, user_id):
@@ -579,35 +542,35 @@ class LiveModeController:
         added: bool,
         member: discord.Member | discord.User | None = None,
     ) -> None:
-        if self.runtime is not None:
-            if self._flags.closed or self._flags.control_lost:
-                return
-            rt = self.runtime
-            if added:
-                if self._flags.control_link_down or not in_voice_channel(
-                    self._deps.voice, user_id, member
-                ):
-                    return
-                if rt.answers(user_id):
-                    # A new press replaces the answer to the last one.
-                    self._deps.consent.revoke_ptt_permit_sync(user_id)
-                if self._deps.consent.snapshot.permits.get(user_id) is None:
-                    self._deps.consent.issue_ptt_permit(user_id)
-                name = member_display_name(self._deps.guild, user_id, member)
-                admission = rt.on_ptt_added(user_id, user_name=name)
-                if (
-                    admission == "already_owner"
-                    and rt.status.consent_source == "wake_word"
-                ):
-                    self._deps.notices.throttled_notice(
-                        ("wake_ptt", user_id),
-                        f"{escape_inline(name)}: this call was started with the wake word, "
-                        f"so {Config.REACTION_TRIGGER_PTT} won't end it. "
-                        f"Use `{Config.COMMAND_PREFIX}hangup` when you're done.",
-                        60.0,
-                    )
-            elif not rt.on_ptt_released(user_id):
+        rt = self.runtime
+        if not added:
+            # Counts during a handoff too, when there is no runtime to tell.
+            if rt is None or not rt.on_ptt_released(user_id):
                 self.abort_push_to_talk(user_id)
+            return
+        if (
+            rt is None
+            or self._flags.closed
+            or self._flags.control_lost
+            or self._flags.control_link_down
+            or not in_voice_channel(self._deps.voice, user_id)
+        ):
+            return
+        if rt.answers(user_id):
+            # A new press replaces the answer to the last one.
+            self._deps.consent.revoke_ptt_permit_sync(user_id)
+        if self._deps.consent.snapshot.permits.get(user_id) is None:
+            self._deps.consent.issue_ptt_permit(user_id)
+        name = member_display_name(self._deps.guild, user_id, member)
+        admission = rt.on_ptt_added(user_id, user_name=name)
+        if admission == "already_owner" and rt.status.consent_source == "wake_word":
+            self._deps.notices.throttled_notice(
+                ("wake_ptt", user_id),
+                f"{escape_inline(name)}: this call was started with the wake word, "
+                f"so {Config.REACTION_TRIGGER_PTT} won't end it. "
+                f"Use `{Config.COMMAND_PREFIX}hangup` when you're done.",
+                60.0,
+            )
 
     def answers(self, user_id: int) -> bool:
         return self.runtime is not None and self.runtime.answers(user_id)
@@ -616,7 +579,7 @@ class LiveModeController:
         """Take the permission away: unlike a release, nothing may be answered."""
         if self.runtime is not None:
             self.runtime.on_ptt_removed(user_id)
-            self._deps.consent.revoke_ptt_permit_sync(user_id)
+        self._deps.consent.revoke_ptt_permit_sync(user_id)
 
     def restore_capture_locked(self) -> bool:
         """Reattach a surviving pump or restart the reader after reconnect."""

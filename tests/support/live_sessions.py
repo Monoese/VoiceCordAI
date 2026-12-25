@@ -2,11 +2,15 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
+from src.bot.session.guild_session import GuildSession
+from src.bot.session.live_policy import LiveWindowState
 from src.config.config import Config
-from tests.support.live_harness import FakeOutput, FakeProvider
-from tests.support.sessions import make_turn_session
+from tests.support import probe
+from tests.support.live_harness import FakeProvider
+from tests.support.providers import spec
+from tests.support.sessions import make_session, wait_until
 
 EAR, MIC = Config.REACTION_GRANT_CONSENT, Config.REACTION_TRIGGER_PTT
 
@@ -47,15 +51,41 @@ class Card:
         )
 
 
+def session_on_fakes(guild, bot, *names) -> GuildSession:
+    """A session whose providers are fakes, for tests that switch between them."""
+
+    def factory(**_kwargs):
+        return FakeProvider(session.consent_registry)
+
+    session = GuildSession(
+        guild=guild,
+        bot=bot,
+        provider_specs={name: spec(name, factory=factory) for name in names},
+    )
+    return session
+
+
 async def live_session(capabilities=FakeProvider.capabilities) -> tuple:
-    session = await make_turn_session()
-    provider = FakeProvider(session.consent_registry)
+    session = await make_session()
+    provider = session.ai_coordinator.active_ai_service_manager
     provider.capabilities = capabilities
-    voice = session.voice_connection
-    voice.start_listening = MagicMock(return_value=True)
-    voice.stop_listening = MagicMock()
-    voice.audio_playback_manager = FakeOutput()
-    session.live.ensure_pcm_output_for_live = AsyncMock()
-    session.ai_coordinator.active_ai_service_manager = provider
     assert await session.live.start_live_mode(provider)
     return session, provider
+
+
+async def open_call(session, provider, uid=1):
+    """Press push-to-talk and wait until the call is up."""
+    await session.handle_pushtotalk_reaction(uid, True)
+    await wait_until(lambda: provider.pending)
+    provider.resolve_all()
+    runtime = session.live.runtime
+    await wait_until(lambda: runtime.state is LiveWindowState.ACTIVE)
+    await session.wait_quiescent()
+    return provider.sessions[-1]
+
+
+async def ask(session, call, uid=1):
+    """Release push-to-talk after speech, and wait until the provider was asked."""
+    probe.pretend_speech(session)
+    await session.handle_pushtotalk_reaction(uid, False)
+    await wait_until(lambda: call.ended_after is not None)

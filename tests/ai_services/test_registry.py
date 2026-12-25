@@ -27,50 +27,42 @@ from tests.support.providers import spec, specs
 
 
 @pytest.mark.parametrize(
-    "provider, name, mode, vendor, key_env, model_env, factory, min_turn_ms, catalog_vendor",
+    "provider, name, vendor, key_env, model_env, factory, catalog_vendor",
     [
         (
             OPENAI,
             "openai",
-            "live",
             "OpenAI",
             "OPENAI_API_KEY",
             "OPENAI_REALTIME_MODEL_NAME",
             OpenAIRealtimeProvider,
-            None,
             "OpenAI",
         ),
         (
             OPENAI_LIVE,
             "openai-live",
-            "live",
             "OpenAI",
             "OPENAI_API_KEY",
             "LIVE_MODEL",
             OpenAILiveProvider,
-            None,
             "OpenAI",
         ),
         (
             GEMINI,
             "gemini",
-            "live",
             "Google Gemini",
             "GEMINI_API_KEY",
             "GEMINI_REALTIME_MODEL_NAME",
             GeminiLiveProvider,
-            None,
             "Gemini",
         ),
         (
             GEMINI_LIVE,
             "gemini-live",
-            "live",
             "Google Gemini",
             "GEMINI_API_KEY",
             "GEMINI_LIVE_MODEL",
             GeminiLiveProvider,
-            None,
             "Gemini",
         ),
     ],
@@ -78,12 +70,10 @@ from tests.support.providers import spec, specs
 def test_spec_metadata(
     provider,
     name,
-    mode,
     vendor,
     key_env,
     model_env,
     factory,
-    min_turn_ms,
     catalog_vendor,
 ):
     assert (
@@ -91,12 +81,10 @@ def test_spec_metadata(
         and PROVIDERS[name] is provider
         and get_spec(name) is provider
     )
-    assert provider.mode == mode
     assert provider.vendor_label == vendor
     assert provider.key_env == key_env
     assert provider.model_env == model_env
     assert provider.factory is factory
-    assert provider.min_turn_ms == min_turn_ms
     assert (
         provider.catalog is not None and provider.catalog.vendor_label == catalog_vendor
     )
@@ -150,9 +138,8 @@ def test_missing_key_warns_at_startup_and_blocks_live_readiness(monkeypatch, pro
     validate_selected_provider(provider)
     selected = PROVIDERS[provider]
     assert selected.key_env in registry.startup_warnings()[0]
-    if selected.mode == "live":
-        with pytest.raises(ConfigurationError, match=selected.key_env):
-            selected.create(Mock()).validate_ready()
+    with pytest.raises(ConfigurationError, match=selected.key_env):
+        selected.create(Mock()).validate_ready()
 
 
 def test_invalid_live_model_fails_at_startup_even_without_key(monkeypatch):

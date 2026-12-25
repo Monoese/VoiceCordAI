@@ -77,7 +77,7 @@ async def test_teardown_waits_for_initial_acquisition(stage, unload):
     session = GuildSession(guild, cog.bot, {})
     ctx = SimpleNamespace(guild=guild, author=member, channel=text, send=AsyncMock())
     session.notices.check_permissions = AsyncMock(return_value=True)
-    session.ai_coordinator.ensure_connected = AsyncMock(return_value=True)
+    session.ai_coordinator.ensure_ready = AsyncMock(return_value=True)
     session.audio_playback_manager.start = MagicMock()
     session.switcher.initialize_capture = AsyncMock(return_value=True)
     session.ui_manager.get_message_content = MagicMock(return_value="status")

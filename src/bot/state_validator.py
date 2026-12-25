@@ -24,14 +24,8 @@ class StateTransitionValidator:
             BotStateEnum.STANDBY,  # Connect to voice channel
         },
         BotStateEnum.STANDBY: {
-            BotStateEnum.RECORDING,  # PTT/wake word activated (turn mode)
             BotStateEnum.LIVE_OPENING,  # PTT/wake word opening Live window
             BotStateEnum.IDLE,  # Disconnect
-            BotStateEnum.CONNECTION_ERROR,  # Connection issues
-        },
-        BotStateEnum.RECORDING: {
-            BotStateEnum.STANDBY,  # Recording finished
-            BotStateEnum.IDLE,  # Disconnect mid-recording
             BotStateEnum.CONNECTION_ERROR,  # Connection issues
         },
         BotStateEnum.LIVE_OPENING: {

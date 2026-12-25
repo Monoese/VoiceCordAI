@@ -253,7 +253,7 @@ class VoiceCog(commands.Cog):
         if self.voice_preflight_error:
             await ctx.send(
                 f"Voice is unavailable: the {self.voice_preflight_error} startup check failed "
-                "(see the bot log). Install libopus (macOS: `brew install opus ffmpeg`), "
+                "(see the bot log). Install libopus (macOS: `brew install opus`), "
                 "run `uv sync --frozen`, then restart the bot."
             )
             return
@@ -870,7 +870,7 @@ class VoiceCog(commands.Cog):
         active = bool(gateway and ctx.author.id in gateway.jobs)
         stored = is_stored_disclosure(session.consent_registry.disclosure_version)
         await ctx.send(
-            f"**{spec.name}** · {spec.vendor_label} · {spec.mode}\n"
+            f"**{spec.name}** · {spec.vendor_label}\n"
             f"Background tasks: {coord.preferences.delegation_mode} (supported: {', '.join(sorted(spec.supported_delegation_modes))})\n"
             f"Live storage: {'on' if stored else 'off'} · Idle {Config.LIVE_WINDOW_IDLE_SECONDS:g}s · Handoff {Config.LIVE_HANDOFF_IDLE_S:g}s · Hold {Config.LIVE_DELEGATION_MAX_WAIT_S:g}s\n"
             f"Cards: {'configured channel' if Config.TASK_CARD_CHANNEL else 'status channel'} · Pi: {'ready' if coord.active_pi_launch else 'not ready'} · Pi profile: {'custom' if Config.PI_AGENT_DIR else 'default'} · Clean context: {'on' if Config.PI_CLEAN_CONTEXT else 'off'} · Your task: {'active' if active else 'none'}"
@@ -881,7 +881,7 @@ class VoiceCog(commands.Cog):
     async def help_command(self, ctx: commands.Context) -> None:
         p = Config.COMMAND_PREFIX
         providers = "\n".join(
-            f"• `{s.name}` · {s.vendor_label} · {s.mode}: {', '.join(sorted(s.supported_delegation_modes))}"
+            f"• `{s.name}` · {s.vendor_label}: {', '.join(sorted(s.supported_delegation_modes))}"
             for s in self.provider_specs.values()
         )
         await ctx.send(

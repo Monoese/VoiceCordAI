@@ -1,8 +1,4 @@
-"""openWakeWord model helpers shared by the Live wake pool and the legacy Turn sink.
-
-Modules that construct `Model` import it themselves, so test patches such as
-`patch("src.audio.sinks.Model")` keep their target.
-"""
+"""openWakeWord model helpers."""
 
 from __future__ import annotations
 
@@ -12,12 +8,9 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from src.config.config import Config
-from src.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from openwakeword.model import Model
-
-logger = get_logger(__name__)
 
 # Detect installed OpenWakeWord version from package metadata (0.4.x has no __version__).
 try:
@@ -30,21 +23,7 @@ if OWW_VERSION.startswith("0.4"):
 else:
     OWW_PARAM_NAME = "wakeword_models"
 
-_oww_version_logged = False
-
 INITIAL_STATE_ATTR = "_voicecord_initial_state"
-
-
-def log_oww_version_once() -> None:
-    """Log the detected openWakeWord API once, on first model load (not at import)."""
-    global _oww_version_logged
-    if not _oww_version_logged:
-        _oww_version_logged = True
-        logger.info(
-            "OpenWakeWord version %s detected, using parameter '%s'",
-            OWW_VERSION,
-            OWW_PARAM_NAME,
-        )
 
 
 def snapshot_wake_word_model(model: Model) -> None:

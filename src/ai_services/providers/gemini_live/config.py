@@ -16,28 +16,18 @@ from src.exceptions import ConfigurationError
 
 
 GEMINI_LIVE_CAPABILITIES = ProviderCapabilities(
-    modes=frozenset({"live_window"}),
     input_format=(16000, 1),
     output_format=(24000, 1),
-    billing="per_session_second",
     turn_boundaries=False,
     interruption_signal="server_event",
-    output_pacing="server_paced",
     continuity="resumption",
-    continuity_locks_config=False,
-    abort_semantics="close",
 )
 GEMINI_LIVE_1_CAPABILITIES = ProviderCapabilities(
-    modes=frozenset({"live_window"}),
     input_format=(16000, 1),
     output_format=(24000, 1),
-    billing="per_token",
     turn_boundaries=True,
     interruption_signal="server_event",
-    output_pacing="burst",
     continuity="none",
-    continuity_locks_config=False,
-    abort_semantics="close",
     manual_turns=True,
 )
 API_VERSION = "v1beta"

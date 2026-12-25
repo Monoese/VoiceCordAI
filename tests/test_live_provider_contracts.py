@@ -16,10 +16,7 @@ from src.ai_services.events import (
 )
 from src.ai_services.interface import (
     LiveProvider,
-    LiveProviderBase,
     LiveWindowSession,
-    TurnSendResult,
-    is_live_provider,
 )
 from src.audio.contracts import OutputPort
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
@@ -32,20 +29,15 @@ from tests.support.providers import openai_live_settings, spec
 
 
 LIVE_CAPABILITIES = ProviderCapabilities(
-    modes=frozenset({"live_window"}),
     input_format=(24000, 1),
     output_format=(24000, 1),
-    billing="per_session_second",
     turn_boundaries=False,
     interruption_signal="none",
-    output_pacing="server_paced",
     continuity="fork",
-    continuity_locks_config=True,
-    abort_semantics="close",
 )
 
 
-class FakeLiveProvider(LiveProviderBase):
+class FakeLiveProvider(LiveProvider):
     capabilities = LIVE_CAPABILITIES
 
     def __init__(
@@ -96,14 +88,6 @@ class FakeLiveProvider(LiveProviderBase):
 
     async def aclose(self) -> None:
         self.closed = True
-
-
-def test_is_live_provider_distinguishes_live_and_turn_managers():
-    live = FakeLiveProvider(MagicMock(), {})
-    assert isinstance(live, LiveProvider)
-    assert is_live_provider(live) is True
-    assert is_live_provider(None) is False
-    assert is_live_provider(MagicMock()) is False
 
 
 def test_attempt_cancel_signal_preserves_first_reason_and_quarantine():
@@ -190,23 +174,14 @@ async def test_coordinator_supports_non_persistent_live_provider():
     )
     ctx = MagicMock()
     ctx.send = AsyncMock()
-    on_connect = AsyncMock()
-    on_disconnect = AsyncMock()
 
-    candidate = await coord.prepare_candidate_provider(
-        "openai-live", ctx, True, on_connect, on_disconnect
-    )
+    candidate = await coord.prepare_candidate_provider("openai-live", ctx, True)
     assert isinstance(candidate, FakeLiveProvider)
     assert candidate.validated is True
 
     old = await coord.promote_candidate_provider("openai-live", candidate)
     await coord.dispose_manager(old)
-    assert coord.is_live_mode is True
-    assert coord.is_connected() is True
-    assert coord.is_healthy() is True
     assert state.active_ai_provider_name == "openai-live"
-    assert coord.cancel_for_manager(coord.active_ai_service_manager) is None
-    assert await coord.send_audio_turn(b"\x00\x00") is TurnSendResult.FAILED
 
     active = coord.active_ai_service_manager
     assert isinstance(active, FakeLiveProvider)
@@ -240,9 +215,7 @@ async def test_coordinator_live_provider_validation_failure_cleans_up():
     ctx = MagicMock()
     ctx.send = AsyncMock()
 
-    candidate = await coord.prepare_candidate_provider(
-        "openai-live", ctx, True, AsyncMock(), AsyncMock()
-    )
+    candidate = await coord.prepare_candidate_provider("openai-live", ctx, True)
     assert candidate is None
     assert len(created) == 1
     assert created[0].closed is True
@@ -279,13 +252,15 @@ async def test_guild_session_set_provider_blocks_live_busy_and_promotes_live_pro
         BotStateEnum.LIVE_ACTIVE, user_id=1, user_name="Alice"
     )
     await session.set_provider(ctx, "openai-live")
-    assert "Finish the current recording or Live window" in ctx.send.call_args[0][0]
+    assert "Finish the current call" in ctx.send.call_args[0][0]
 
     await session.bot_state.set_live_state(BotStateEnum.LIVE_CLOSING)
     await session.bot_state.set_state(BotStateEnum.STANDBY)
     ctx.send.reset_mock()
     await session.set_provider(ctx, "openai-live")
-    assert session.ai_coordinator.is_live_mode is True
+    assert isinstance(
+        session.ai_coordinator.active_ai_service_manager, FakeLiveProvider
+    )
     assert session.bot_state.active_ai_provider_name == "openai-live"
     assert "OPENAI-LIVE" in ctx.send.call_args[0][0]
 

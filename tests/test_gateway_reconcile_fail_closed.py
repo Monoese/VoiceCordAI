@@ -1,14 +1,16 @@
 """An uncertain gateway reconcile fails closed on every consent-bearing capture."""
 
-import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.bot.state import BotStateEnum, RecordingMethod
+from src.bot.session.live_policy import LiveWindowState
+from src.bot.state import BotStateEnum
 from src.config.config import Config
-from tests.support.sessions import drain_turns, fake_turn_provider, make_turn_session
+from tests.support.live_harness import MANUAL_CAPS
+from tests.support.live_sessions import live_session, open_call
+from tests.support.sessions import wait_until
 
 
 def _break_reconcile(session, failure: str) -> None:
@@ -32,71 +34,61 @@ def _break_reconcile(session, failure: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["fetch", "enumerate"])
-async def test_uncertain_reset_aborts_turn_ptt_without_sending(failure, monkeypatch):
-    monkeypatch.setattr(Config, "MAX_RECORDING_SECONDS", 0.05)
-    mgr = fake_turn_provider()
-    session = await make_turn_session(mgr)
-    await session.handle_pushtotalk_reaction(1, True)
-    sid = session.bot_state.current_session_id
-    assert session.bot_state.current_state is BotStateEnum.RECORDING
+async def test_uncertain_reset_drops_a_press_without_asking(failure):
+    session, provider = await live_session(MANUAL_CAPS)
+    call = await open_call(session, provider)
     _break_reconcile(session, failure)
 
     assert await session.reconcile_after_gateway_reset() is True
 
+    assert call.gated and call.ended_after is None
+    assert not session.consent_registry.snapshot.permits
+    await wait_until(lambda: session.live.runtime.state is LiveWindowState.STANDBY)
+    await session.wait_quiescent()
     assert session.bot_state.current_state is BotStateEnum.STANDBY
-    session.turns.audio_sink.abort_recording.assert_called_once_with(sid)
-    session.turns.audio_sink.stop_and_get_audio.assert_not_called()
-    await asyncio.sleep(0.1)  # past MAX_RECORDING_SECONDS: the timer must be dead
-    await drain_turns(session)
-    mgr.send_audio_turn.assert_not_awaited()
-    session.turns.audio_sink.stop_and_get_audio.assert_not_called()
-    session.notices.send_notice.assert_awaited_once()  # notice even though nothing was revoked
+    # A notice, even though no wake-word consent was revoked.
+    session.notices.send_notice.assert_awaited_once()
     text = session.notices.send_notice.await_args.args[0]
-    assert "discarded, not sent" in text
     assert Config.REACTION_TRIGGER_PTT in text
+    assert Config.REACTION_GRANT_CONSENT not in text
+    assert not provider.violations
     await session.cleanup()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["fetch", "enumerate"])
 async def test_uncertain_reset_with_nothing_to_revoke_stays_quiet(failure):
-    mgr = fake_turn_provider()
-    session = await make_turn_session(mgr)
+    session, _provider = await live_session()
     _break_reconcile(session, failure)
 
     assert await session.reconcile_after_gateway_reset() is True
 
     assert session.bot_state.current_state is BotStateEnum.STANDBY
-    session.turns.audio_sink.abort_recording.assert_not_called()
     session.notices.send_notice.assert_not_awaited()
     await session.cleanup()
 
 
 @pytest.mark.asyncio
-async def test_uncertain_reset_keeps_wake_only_behaviour():
-    mgr = fake_turn_provider()
-    session = await make_turn_session(mgr)
+async def test_uncertain_reset_ends_a_wake_word_call():
+    session, provider = await live_session()
     await session.handle_consent_reaction(1, True)
-    token = session.bot_state.get_consent_token(1)
-    await session.on_wake_word_detected(SimpleNamespace(id=1, name="Alice"), token)
-    sid = session.bot_state.current_session_id
-    assert session.bot_state.recording_method is RecordingMethod.WakeWord
+    grant = session.consent_registry.snapshot.grants[1]
+    session.live.runtime.on_wake_word_detected(1, grant.token, user_name="Alice")
+    await wait_until(lambda: provider.pending)
+    provider.resolve_all()
+    await wait_until(lambda: session.live.runtime.state is LiveWindowState.ACTIVE)
+    call = provider.sessions[-1]
     _break_reconcile(session, "fetch")
 
     assert await session.reconcile_after_gateway_reset() is True
 
-    assert session.bot_state.current_state is BotStateEnum.STANDBY
-    assert session.bot_state.get_consented_user_ids() == set()
+    assert call.gated
     assert session.consent_registry.snapshot.grants == {}
-    session.turns.audio_sink.abort_recording.assert_called_once_with(sid)
-    session.turns.audio_sink.remove_user.assert_called_once_with(
-        1, expected_token=token
-    )
-    await drain_turns(session)
-    mgr.send_audio_turn.assert_not_awaited()
+    assert not session.live.wake_pool.has_user(1)
+    assert session.budget.resident == set()
+    await session.wait_quiescent()
     session.notices.send_notice.assert_awaited_once()
     text = session.notices.send_notice.await_args.args[0]
     assert Config.REACTION_GRANT_CONSENT in text
     assert Config.REACTION_TRIGGER_PTT in text
-    assert "discarded, not sent" not in text
     await session.cleanup()

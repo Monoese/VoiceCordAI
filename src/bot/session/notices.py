@@ -89,15 +89,6 @@ class SessionNotices:
         self.spawn_notice(text)
         return True
 
-    def turn_busy(self, user_id: int) -> None:
-        """A push-to-talk press that cannot start while someone else is recorded."""
-        self.throttled_notice(
-            ("turn_busy", user_id),
-            f"{self.member_name(user_id)}: I'm recording someone else. Remove and "
-            f"re-add {Config.REACTION_TRIGGER_PTT} once they finish.",
-            20.0,
-        )
-
     def server_restricted(self, voice: discord.VoiceState | None) -> None:
         """Say why the bot is silent or deaf after a moderator restricted it."""
         if voice is None or self.ui_manager.standby_message is None:
@@ -177,14 +168,12 @@ class SessionNotices:
             return False
         return True
 
-    async def gateway_reset(self, revoked: bool, ptt_cancelled: bool) -> None:
+    async def gateway_reset(self, revoked: bool) -> None:
         parts = ["Connection to Discord was briefly interrupted."]
         if revoked:
             parts.append(
                 f"Re-add {Config.REACTION_GRANT_CONSENT} if you want wake-word listening."
             )
-        if ptt_cancelled:
-            parts.append("Your push-to-talk recording was discarded, not sent.")
         parts.append(
             f"If {Config.REACTION_TRIGGER_PTT} is still highlighted, remove and re-add it."
         )

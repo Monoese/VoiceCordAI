@@ -41,7 +41,6 @@ import discord
 import numpy as np
 
 from src.audio.contracts import (
-    OutputPort,
     OutputProfile,
     OutputStateSnapshot,
     OwnerVadChanged,
@@ -53,7 +52,6 @@ from src.audio.processing import (
     QualityAudioProcessor,
     RealtimeAudioProcessor,
     _resample_ratio,
-    load_audio_file,
 )
 from src.config.config import Config
 from src.exceptions import AudioProcessingError
@@ -70,7 +68,6 @@ __all__ = [
     "OutputController",
     "PcmOutputSource",
     "SILENCE_FRAME",
-    "create_output_port",
 ]
 
 OUTPUT_FORMAT: AudioFormat = DISCORD_FORMAT
@@ -686,7 +683,7 @@ class _Timer:
 
 
 def _read_wav_pcm(path: Path) -> tuple[bytes, AudioFormat]:
-    """Decode a PCM `.wav` with the stdlib (no FFmpeg)."""
+    """Decode a PCM `.wav` with the stdlib."""
     with wave.open(str(path), "rb") as wav_file:
         audio_format = AudioFormat(
             sample_rate=wav_file.getframerate(),
@@ -750,7 +747,6 @@ class OutputController:
         self._underruns_before = 0  # The source counts across streams.
         self._audible_until: float | None = None  # When queued Live speech ends.
         self._silence_peak = 0  # Loudest chunk judged silent, for tuning.
-        self._cue_counter = 0
         self._cue_cache: dict[str, bytes] = {}
         self._cue_loads: dict[str, asyncio.Task] = {}
 
@@ -1210,10 +1206,8 @@ class OutputController:
         return token is not None and self._source.stream_overflowed(token)
 
     def is_playing_cue(self) -> bool:
-        active = self._active
-        if active is None:
-            return self._source.cue_ms() > 0
-        return active.stream_id.startswith("cue_")
+        """Whether a cue is all there is to hear: with a reply it is mixed in."""
+        return self._active is None and self._source.cue_ms() > 0
 
     def snapshot(self) -> OutputStateSnapshot:
         return OutputStateSnapshot(
@@ -1370,49 +1364,20 @@ class OutputController:
     @staticmethod
     def _cue_path(cue_name: str) -> Path | None:
         path = {
-            "start_recording": Config.AUDIO_CUE_START_RECORDING,
             "live_start": Config.AUDIO_CUE_LIVE_START,
             "live_end": Config.AUDIO_CUE_LIVE_END,
         }.get(cue_name)
-        if path is None:
-            return None
-        base = Path(path)
-        wav = base.with_suffix(".wav")
-        if wav.exists():
-            return wav
-        return base if base.exists() else None
+        return path if path is not None and path.exists() else None
 
     async def _decode_cue(self, cue_path: Path) -> bytes:
-        if cue_path.suffix.lower() == ".wav":
-            try:
-                pcm, audio_format = await asyncio.to_thread(_read_wav_pcm, cue_path)
-            except wave.Error:
-                pcm, audio_format = await load_audio_file(cue_path)
-        else:
-            pcm, audio_format = await load_audio_file(cue_path)
+        pcm, audio_format = await asyncio.to_thread(_read_wav_pcm, cue_path)
         if audio_format.sample_width != 2:
             raise AudioProcessingError(
                 f"Cue {cue_path} is not 16-bit PCM: {audio_format}"
             )
         return await asyncio.to_thread(_to_output_format, pcm, audio_format)
 
-    async def _load_cue(self, cue_name: str, cue_path: Path) -> bytes:
-        cached = self._cue_cache.get(cue_name)
-        if cached is not None:
-            return cached
-        task = self._cue_loads.get(cue_name)
-        if task is None:
-            task = asyncio.create_task(self._decode_cue(cue_path))
-            self._cue_loads[cue_name] = task
-        try:
-            pcm = await asyncio.shield(task)
-        finally:
-            if task.done() and self._cue_loads.get(cue_name) is task:
-                del self._cue_loads[cue_name]
-        self._cue_cache[cue_name] = pcm
-        return pcm
-
-    def prewarm_cue(self, cue_name: str = "start_recording") -> None:
+    def prewarm_cue(self, cue_name: str) -> None:
         cue_path = self._cue_path(cue_name)
         if cue_path is None:
             logger.error("Audio cue %r not found", cue_name)
@@ -1459,45 +1424,3 @@ class OutputController:
             if self._source.queued_ms() <= 0:
                 self._enter_draining()  # Pauses again once the cue has played.
         return True
-
-    async def play_cue(self, cue_name: str) -> None:
-        """Play a pre-decoded 48 kHz stereo cue as a high-priority stream."""
-        if self._closed or self._voice_client() is None:
-            return
-        cue_path = self._cue_path(cue_name)
-        if cue_path is None:
-            logger.error("Audio cue %r not found", cue_name)
-            return
-        try:
-            pcm = await self._load_cue(cue_name, cue_path)
-        except Exception as exc:
-            log_unexpected(
-                logger,
-                "Audio cue %r could not be loaded",
-                cue_name,
-                exc=exc,
-                level=logging.ERROR,
-            )
-            return
-        if self._closed:
-            return
-        self._cue_counter += 1
-        handle = self.begin(
-            f"cue_{cue_name}_{self._cue_counter}",
-            (OUTPUT_RATE, OUTPUT_CHANNELS),
-            profile=OutputProfile.TURN,
-        )
-        self.enqueue(handle, pcm)
-        self.end_stream(handle)
-
-
-def create_output_port(guild: discord.Guild, backend: str | None = None) -> OutputPort:
-    """Build the configured output backend (`AUDIO_OUTPUT_BACKEND`)."""
-    name = (backend or Config.AUDIO_OUTPUT_BACKEND or "ffmpeg").strip().lower()
-    if name == "pcm":
-        return OutputController(guild)
-    if name == "ffmpeg":
-        from src.audio.playback import AudioPlaybackManager
-
-        return AudioPlaybackManager(guild)
-    raise ValueError(f"Unknown audio output backend: {name!r}")

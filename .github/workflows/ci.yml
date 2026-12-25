@@ -32,7 +32,7 @@ jobs:
         run: uv python install
 
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libopus0
 
       - name: Install locked dependencies
         run: uv sync --locked

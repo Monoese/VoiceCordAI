@@ -196,12 +196,9 @@ class _Jitter:
 class _Stream:
     """Detached atomically on close. DSP mutates this only on the pump thread."""
 
-    def __init__(
-        self, identity: CaptureIdentity, queue: OwnerQueue, *, muted: bool = False
-    ):
+    def __init__(self, identity: CaptureIdentity, queue: OwnerQueue):
         self.identity = identity
         self.queue = queue
-        self.muted = muted
         self.jitter = _Jitter()
         self.processor = RealtimeAudioProcessor()
         self.vad = webrtcvad.Vad(Config.VAD_AGGRESSIVENESS)
@@ -298,30 +295,6 @@ class OwnerStreamPump(threading.Thread):
             with self.ingress.routing_lock:
                 stream.queue.ended_at = time.monotonic()
 
-    def set_muted_sync(self, muted: bool) -> None:
-        with self._lock:
-            old = self._stream
-            if old is None or old.muted == muted:
-                return
-            # Swapping streams fences in-flight DSP, FIR history and half
-            # chunks. Do not let a jitter-buffered muted packet in on resume.
-            self.ingress.close_owner(old.queue)
-            identity = replace(old.identity, captured_at=time.monotonic())
-            queue = self.ingress.open_owner(identity, muted=muted)
-            self._stream = _Stream(identity, queue, muted=muted)
-            self._stream.jitter.slot = 0
-            if old.half:
-                # Preserve the 40 ms cadence without retaining any audio.
-                self._stream.half = self._silence
-                self._stream.half_at = old.half_at
-            if muted:
-                self.chunks.clear()
-                self.vad_events.clear()
-                if old.speaking:
-                    self.vad_events.push(
-                        OwnerVadChanged(identity, False, time.monotonic())
-                    )
-
     def close(self) -> None:
         with self._lock:
             if self._shutdown.is_set():
@@ -358,10 +331,9 @@ class OwnerStreamPump(threading.Thread):
             # first timestamp would be permanently behind the playout cursor.
             jitter.skip(skipped)
             stream.processor.clear_all_states()
-        if not stream.muted:
-            for packet in packets:
-                if jitter.put(packet):
-                    stream.processor.clear_all_states()
+        for packet in packets:
+            if jitter.put(packet):
+                stream.processor.clear_all_states()
         if jitter.settle():
             stream.processor.clear_all_states()
         packet = jitter.take()

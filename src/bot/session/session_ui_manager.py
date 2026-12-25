@@ -18,17 +18,17 @@ from src.bot.session.live_window import LiveWindowStatus
 from src.bot.session.notices import code_span_safe, escape_inline
 from src.config.config import Config
 from src.core.consent import (
-    is_live_disclosure,
     is_stored_disclosure,
     is_local_disclosure,
+    live_disclosure,
 )
-from src.bot.state import BotState, BotStateEnum, StateEvent
+from src.bot.state import BotState, BotStateEnum
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
-type ConnectionIssue = Literal["voice", "ai", "voice_and_ai", "control"]
+type ConnectionIssue = Literal["voice", "control"]
 
 EDIT_RETRY_S = 2.0
 EDIT_RETRY_MAX_S = 60.0
@@ -45,10 +45,9 @@ def wake_word_name() -> str:
 class SessionUIManager:
     """Manages the UI components of a GuildSession, primarily the standby message."""
 
-    disclosure_version: str = "turn.v1"
+    disclosure_version: str = live_disclosure(stored=False, local=False)
     message_epoch: int = 0
     live_status: LiveWindowStatus | None = None
-    turn_phase: str | None = None
     # Which transport put the card in CONNECTION_ERROR; None means unknown.
     connection_issue: ConnectionIssue | None = None
 
@@ -66,10 +65,9 @@ class SessionUIManager:
         self.guild_id = guild.id
         self.bot_state = bot_state
         self.standby_message: discord.Message | None = None
-        self.disclosure_version: str = "turn.v1"
+        self.disclosure_version: str = live_disclosure(stored=False, local=False)
         self.message_epoch: int = 0
         self.live_status: LiveWindowStatus | None = None
-        self.turn_phase: str | None = None
         self.connection_issue: ConnectionIssue | None = None
         self._dirty = asyncio.Event()
         self.on_control_lost: Callable[[], None] | None = None
@@ -79,7 +77,7 @@ class SessionUIManager:
         self._edit_retry: asyncio.TimerHandle | None = None
         self.bot_state.subscribe_to_state_changes(self._on_state_change)
 
-    async def _on_state_change(self, event: StateEvent) -> None:
+    async def _on_state_change(self) -> None:
         """Callback for when bot state changes, which schedules a UI update."""
         self.schedule_update()
 
@@ -143,20 +141,7 @@ class SessionUIManager:
                 f"🟢 In channel, waiting for '{wake_word}' "
                 f"or {Config.REACTION_TRIGGER_PTT}"
             )
-            if is_live_disclosure(self.disclosure_version):
-                ai_info = "⚪ Not connected, no audio is sent"
-            elif self.turn_phase == "sending":
-                ai_info = "⏳ Sending your question..."
-            elif self.turn_phase == "thinking":
-                ai_info = f"⏳ Thinking... ({Config.REACTION_TRIGGER_PTT} interrupts)"
-            else:
-                ai_info = "🟢 Connected, audio is sent after you finish"
-        elif state == BotStateEnum.RECORDING:
-            auth_user = self.bot_state.get_authority_user_name()
-            # Inside a code span: markdown cannot render, only a backtick escapes it.
-            name = code_span_safe(str(auth_user or self.bot_state.authority_user_id))
-            voice_info = f"🔴 Recording {name}..."[:100]
-            ai_info = "🟢 Connected, audio is sent after you finish"
+            ai_info = "⚪ Not connected, no audio is sent"
         elif state == BotStateEnum.LIVE_OPENING:
             auth_user = self.bot_state.get_authority_user_name()
             name = code_span_safe(
@@ -202,16 +187,13 @@ class SessionUIManager:
             ai_info = "🟠 Closing Live window..."
 
         provider_label = spec.vendor_label if spec is not None else "the AI provider"
-        disclosure_lines = f"- **Turn Privacy (`turn.v1`)**: Recorded turns are sent to {provider_label} when triggered.\n"
-        if is_live_disclosure(self.disclosure_version) and not is_stored_disclosure(
-            self.disclosure_version
-        ):
+        if not is_stored_disclosure(self.disclosure_version):
             disclosure_lines = (
                 f"- **Live Privacy (`{self.disclosure_version}`)**: Full-duplex audio streams to {provider_label} while a window is open "
                 f"(auto-hangup after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s idle; provider session storage is OFF). "
                 f"Use `{Config.COMMAND_PREFIX}hangup` to end early.\n"
             )
-        elif is_stored_disclosure(self.disclosure_version):
+        else:
             retention = (
                 spec.stored_retention_notice if spec is not None else None
             ) or (
@@ -265,21 +247,17 @@ class SessionUIManager:
             }:
                 last_call_line = f"- **Last call**: {phrase}.\n"
 
-        if is_live_disclosure(self.disclosure_version):
-            ptt_line = (
-                f"- **Push-to-Talk**: Add {Config.REACTION_TRIGGER_PTT} and speak; remove it to send. "
-                f"Add it again to interrupt the answer.\n"
-                if manual
-                else f"- **Push-to-Talk**: React with {Config.REACTION_TRIGGER_PTT} to open a Live call "
-                f"(keep it on through the reply; removing it or `{Config.COMMAND_PREFIX}hangup` ends the call).\n"
-            )
-            wake_line = (
-                f"- **Wake Word**: Say '{wake_word}' to open a Live call "
-                f"(auto-hangs up after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s idle).\n"
-            )
-        else:
-            ptt_line = f"- **Push-to-Talk**: React with {Config.REACTION_TRIGGER_PTT} to start/stop recording.\n"
-            wake_line = f"- **Wake Word**: Say '{wake_word}' to start recording.\n"
+        ptt_line = (
+            f"- **Push-to-Talk**: Add {Config.REACTION_TRIGGER_PTT} and speak; remove it to send. "
+            f"Add it again to interrupt the answer.\n"
+            if manual
+            else f"- **Push-to-Talk**: React with {Config.REACTION_TRIGGER_PTT} to open a Live call "
+            f"(keep it on through the reply; removing it or `{Config.COMMAND_PREFIX}hangup` ends the call).\n"
+        )
+        wake_line = (
+            f"- **Wake Word**: Say '{wake_word}' to open a Live call "
+            f"(auto-hangs up after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s idle).\n"
+        )
 
         return (
             f"**🎙️ Voice Chat Session**\n\n"
@@ -304,37 +282,22 @@ class SessionUIManager:
             current = self.bot_state.active_ai_provider_name
             prefix = Config.COMMAND_PREFIX
             reconnect_voice = f"`{prefix}disconnect` then `{prefix}connect`"
-            issue = self.connection_issue
-            if issue == "voice":
-                details = (
-                    "Lost the voice connection (or stopped receiving audio). "
-                    "Reconnecting automatically..."
-                )
-                advice = f"Use {reconnect_voice}."
-            elif issue == "voice_and_ai":
-                details = (
-                    "Lost the connection to voice and to the AI provider. "
-                    "Reconnecting automatically..."
-                )
-                advice = f"Use {reconnect_voice}."
-            elif issue == "control":
+            if self.connection_issue == "control":
                 details = (
                     "Lost the control connection to Discord, so I can't see reactions. "
                     "Nothing is recorded until it is back. Reconnecting automatically..."
                 )
-                advice = f"Use {reconnect_voice}."
-            else:  # "ai" or unknown cause
+            else:
                 details = (
-                    "Lost the connection to the AI provider or to voice. "
+                    "Lost the voice connection (or stopped receiving audio). "
                     "Reconnecting automatically..."
                 )
-                advice = f"Use `{prefix}set {current}` to reconnect the AI, or {reconnect_voice}."
             return (
                 f"**⚠️ Voice Chat Session: connection problem**\n\n"
                 f"---\n"
                 f"- **State**: `{self.bot_state.current_state.value}`\n"
                 f"- **Details**: {details}\n"
-                f"- **If it doesn't recover**: {advice}\n"
+                f"- **If it doesn't recover**: Use {reconnect_voice}.\n"
                 f"---\n"
                 f"### 🤖 AI Provider: `{current.upper()}`"
             )
@@ -535,11 +498,6 @@ class SessionUIManager:
         if channel is None or not wanted():
             return True
         return await self.create(channel, on_posted, wanted)
-
-    async def rebuild_for_disclosure(self, new_version: str) -> bool:
-        """Replace the status message when disclosure tier changes so prior reactions cannot carry over."""
-        old_message, channel = self.detach_for_disclosure(new_version)
-        return await self.finish_disclosure_rebuild(old_message, channel)
 
     async def fetch_status_message(self) -> discord.Message | None:
         """Re-fetches the live standby message from Discord for gateway reconciliation."""

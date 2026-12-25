@@ -4,19 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import re
-from typing import Protocol
+from collections.abc import Callable
 
 import discord
 from discord.ext import commands
 
-from src.ai_services.interface import (
-    IRealtimeAIServiceManager,
-    LiveProviderBase,
-    is_live_provider,
-)
+from src.ai_services.interface import LiveProvider
 from src.bot.session.context import SessionDeps, SessionFlags
 from src.bot.session.live_controller import LiveModeController
-from src.bot.session.turn_controller import TurnController
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from src.core.consent import live_disclosure
@@ -30,10 +25,6 @@ from src.utils.safe_log import log_unexpected
 logger = get_logger(__name__)
 
 
-class RevokeSync(Protocol):
-    def __call__(self, *, all_turns: bool) -> set[int]: ...
-
-
 class ProviderSwitcher:
     """Serialize staged switches and preserve the disclosure and cleanup fences."""
 
@@ -41,14 +32,12 @@ class ProviderSwitcher:
         self,
         deps: SessionDeps,
         flags: SessionFlags,
-        turns: TurnController,
         live: LiveModeController,
         *,
-        revoke_sync: RevokeSync,
+        revoke_sync: Callable[[], object],
     ) -> None:
         self._deps = deps
         self._flags = flags
-        self._turns = turns
         self._live = live
         self._revoke_sync = revoke_sync
         # Reserved for the whole of one `/set` (staging through Phase 2), so a
@@ -67,10 +56,8 @@ class ProviderSwitcher:
 
     @staticmethod
     def _target_disclosure_version(
-        provider: object, preferences: SessionPreferences
+        provider: LiveProvider, preferences: SessionPreferences
     ) -> str:
-        if not is_live_provider(provider):
-            return "turn.v1"
         return live_disclosure(
             # Without server-side continuity there is nothing to ask the vendor to keep.
             stored=Config.LIVE_STORE_SESSIONS
@@ -78,34 +65,21 @@ class ProviderSwitcher:
             local=preferences.delegation_mode == "local",
         )
 
-    def prewarm_cue(self) -> None:
-        try:
-            self._deps.voice.audio_playback_manager.prewarm_cue("start_recording")
-        except Exception as exc:
-            log_unexpected(
-                logger, "Cue prewarm failed in guild %s", self._deps.guild.id, exc=exc
-            )
-
     async def initialize_capture(self, ctx: commands.Context) -> bool:
         """Apply the initial disclosure and activate capture after voice connects."""
+        provider = self._deps.coordinator.active_ai_service_manager
+        if provider is None:
+            return False
         version = self._target_disclosure_version(
-            self._deps.coordinator.active_ai_service_manager,
-            self._deps.coordinator.preferences,
+            provider, self._deps.coordinator.preferences
         )
         self._deps.ui.disclosure_version = version
         if version != self._deps.consent.disclosure_version:
             self._deps.consent.advance_disclosure_epoch(version)
-
-        self.prewarm_cue()
-        provider = self._deps.coordinator.active_ai_service_manager
-        if is_live_provider(provider):
-            if self._flags.closed or not await self._live.start_live_mode(provider):
-                await ctx.send("Failed to start Live listening in the voice channel.")
-                return False
-            await self._deps.restore_detectors()
-        elif self._flags.closed or not await self._turns.initialize_sink():
+        if self._flags.closed or not await self._live.start_live_mode(provider):
             await ctx.send("Failed to start listening in the voice channel.")
             return False
+        self._deps.restore_detectors()
         return True
 
     async def set_brain(self, ctx: commands.Context, mode: str) -> None:
@@ -118,7 +92,6 @@ class ProviderSwitcher:
             or (rt is not None and rt.state is not LiveWindowState.STANDBY)
             or self._deps.bot_state.current_state
             in (
-                BotStateEnum.RECORDING,
                 BotStateEnum.LIVE_OPENING,
                 BotStateEnum.LIVE_ACTIVE,
                 BotStateEnum.LIVE_CLOSING,
@@ -169,7 +142,7 @@ class ProviderSwitcher:
             return
         if busy:
             await ctx.send(
-                "Finish the current recording or Live window and finish or cancel any background tasks before switching providers."
+                "Finish the current call and finish or cancel any background tasks before switching providers."
             )
             return
         try:
@@ -201,8 +174,6 @@ class ProviderSwitcher:
                 provider_name,
                 ctx,
                 voice_connected,
-                self._deps.on_ai_connect,
-                self._deps.on_ai_disconnect,
                 preferences,
             )
             if candidate is None:
@@ -211,8 +182,6 @@ class ProviderSwitcher:
             cancel_reason: str | None = None
             new_version = self._target_disclosure_version(candidate, preferences)
             disclosure_changed = False
-            was_live = False
-            had_capture = False
             old_status_msg: discord.Message | None = None
             rebuild_channel: discord.abc.MessageableChannel | None = None
             promoted = False
@@ -221,29 +190,18 @@ class ProviderSwitcher:
                     if self._flags.closed or self._flags.control_lost:
                         return
                     if self._busy():
-                        cancel_reason = (
-                            "a recording or Live window started while connecting"
-                        )
+                        cancel_reason = "a call started meanwhile"
                     elif (
                         not self._flags.voice_ok or not self._deps.voice.is_connected()
                     ):
                         cancel_reason = "the voice connection dropped"
-                    elif (
-                        not isinstance(candidate, LiveProviderBase)
-                        and not candidate.is_connected()
-                    ):
-                        cancel_reason = (
-                            "the new provider connection closed before activation"
-                        )
                     elif epochs != (
                         self._flags.provider_epoch,
                         self._flags.voice_epoch,
                         self._deps.consent.disclosure_epoch,
                     ):
-                        cancel_reason = "the session changed while connecting"
+                        cancel_reason = "the session changed meanwhile"
                     else:
-                        was_live = self._live.runtime is not None
-                        had_capture = was_live or self._turns.audio_sink is not None
                         previous = coord.active_spec
                         vendor_changed = (
                             previous is None
@@ -257,11 +215,8 @@ class ProviderSwitcher:
                         self._flags.provider_epoch += 1
                         # From here a grant would be for the provider being replaced.
                         self._flags.switching_provider = True
-                        self._turns.abort_turns(lambda _: True)
-                        self._turns.clear_turn_phase()
-                        self._turns.last_sent_turn = None
                         if disclosure_changed:
-                            self._revoke_sync(all_turns=True)
+                            self._revoke_sync()
                             self._deps.memory.clear_guild(self._deps.guild.id)
                             self._deps.consent.advance_disclosure_epoch(new_version)
                             old_status_msg, rebuild_channel = (
@@ -270,7 +225,6 @@ class ProviderSwitcher:
                         dispose = await coord.promote_candidate_provider(
                             provider_name, candidate, preferences, launch
                         )
-                        self._flags.ai_ok = True
                         promoted = True
                         await self._deps.reconcile_under_lock()
             finally:
@@ -281,8 +235,6 @@ class ProviderSwitcher:
                         self._finish_handoff(
                             candidate,
                             dispose,
-                            was_live=was_live,
-                            had_capture=had_capture,
                             disclosure_changed=disclosure_changed,
                             old_status_msg=old_status_msg,
                             rebuild_channel=rebuild_channel,
@@ -355,51 +307,29 @@ class ProviderSwitcher:
 
     async def _finish_handoff(
         self,
-        candidate: IRealtimeAIServiceManager | LiveProviderBase,
-        dispose: IRealtimeAIServiceManager | LiveProviderBase | None,
+        candidate: LiveProvider,
+        dispose: LiveProvider | None,
         *,
-        was_live: bool,
-        had_capture: bool,
         disclosure_changed: bool,
         old_status_msg: discord.Message | None,
         rebuild_channel: discord.abc.MessageableChannel | None,
     ) -> tuple[bool, bool] | None:
         capture_ok = rebuild_ok = True
         try:
-            try:
-                if (
-                    disclosure_changed
-                    and not was_live
-                    and not is_live_provider(candidate)
-                ):
-                    await self._turns.evict_all_detectors()
-            finally:
-                await self._deps.coordinator.dispose_manager(dispose)
+            await self._deps.coordinator.dispose_manager(dispose)
             # Teardown may start during any await below: `start_cleanup()`
             # sets `flags.closed` synchronously, so every object is built only
             # right after a `flags.closed` checkpoint and cleanup tears it down.
-            if was_live:
+            await self._live.teardown_live_mode()
+            if self._flags.closed:
+                return None
+            capture_ok = await self._live.start_live_mode(candidate)
+            if self._flags.closed:
+                # Idempotent; cleanup may already have passed its teardown.
                 await self._live.teardown_live_mode()
-            if self._flags.closed:
                 return None
-            if is_live_provider(candidate) and had_capture:
-                capture_ok = await self._live.start_live_mode(candidate)
-                if self._flags.closed:
-                    # Idempotent; cleanup may already have passed its teardown.
-                    await self._live.teardown_live_mode()
-                    return None
-                if capture_ok and not disclosure_changed:
-                    await self._deps.restore_detectors()
-            elif was_live and not is_live_provider(candidate):
-                self._deps.voice.stop_listening()
-                capture_ok = await self._turns.initialize_sink()
-                if self._flags.closed:
-                    sink, self._turns.audio_sink = self._turns.audio_sink, None
-                    if sink is not None:
-                        sink.cleanup()
-                    return None
-            if self._flags.closed:
-                return None
+            if capture_ok and not disclosure_changed:
+                self._deps.restore_detectors()
             async with self._deps.lock:
                 if not capture_ok:
                     self._flags.reader_ok = False

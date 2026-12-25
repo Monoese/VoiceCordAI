@@ -26,7 +26,6 @@ from src.ai_services.events import (
 from src.ai_services.interface import (
     LiveProvider,
     ManualTurnSession,
-    is_live_provider,
 )
 from src.ai_services.providers.gemini_live import (
     GEMINI_LIVE_1_CAPABILITIES,
@@ -232,8 +231,6 @@ async def test_settings_capabilities_and_sdk_schema(window, monkeypatch):
     assert settings.capabilities.interruption_signal == "server_event"
     assert settings.capabilities.continuity == "none"
     assert settings.capabilities.manual_turns is True
-    assert settings.capabilities.output_pacing == "burst"
-    assert settings.capabilities.billing == "per_token"
     assert settings.capabilities.turn_boundaries is True
 
     settings.validate()
@@ -241,7 +238,7 @@ async def test_settings_capabilities_and_sdk_schema(window, monkeypatch):
         replace(settings, model=" ").validate()
 
     provider = GeminiLiveProvider(window.output, settings)
-    assert is_live_provider(provider) and isinstance(provider, LiveProvider)
+    assert isinstance(provider, LiveProvider) and isinstance(provider, LiveProvider)
     assert provider.capabilities == GEMINI_LIVE_1_CAPABILITIES
     assert provider.processing_audio_format == (16000, 1)
     assert provider.response_audio_format == (24000, 1)

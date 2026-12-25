@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from src.ai_services.interface import LiveProviderBase
+from src.ai_services.interface import LiveProvider
 from src.ai_services.events import (
     AttemptCancelSignal,
     ContinuityPlan,
@@ -111,12 +111,7 @@ class FakeOutput:
     def is_playing_cue(self) -> bool:
         return self.cue
 
-    def prewarm_cue(
-        self, cue_name: str = "start_recording"
-    ) -> None:  # pragma: no cover
-        pass
-
-    async def play_cue(self, cue_name: str) -> None:  # pragma: no cover
+    def prewarm_cue(self, cue_name: str) -> None:  # pragma: no cover
         pass
 
     def on_owner_vad(self, event: OwnerVadChanged) -> None:
@@ -281,16 +276,11 @@ def capabilities(
     *, manual_turns: bool = False, continuity: Literal["fork", "none"] = "fork"
 ) -> ProviderCapabilities:
     return ProviderCapabilities(
-        modes=frozenset({"live_window"}),
         input_format=(24000, 1),
         output_format=(24000, 1),
-        billing="per_session_second",
         turn_boundaries=False,
         interruption_signal="none",
-        output_pacing="server_paced",
         continuity=continuity,
-        continuity_locks_config=True,
-        abort_semantics="close",
         manual_turns=manual_turns,
     )
 
@@ -299,7 +289,7 @@ LIVE_CAPS = capabilities()
 MANUAL_CAPS = capabilities(manual_turns=True)
 
 
-class FakeProvider(LiveProviderBase):
+class FakeProvider(LiveProvider):
     capabilities = LIVE_CAPS
 
     def __init__(self, consent: ConsentRegistry) -> None:

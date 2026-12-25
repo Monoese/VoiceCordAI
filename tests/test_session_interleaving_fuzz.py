@@ -1,11 +1,10 @@
-"""Seeded interleaving fuzz for ``GuildSession`` (Turn and Live modes).
+"""Seeded interleaving fuzz for ``GuildSession`` (calls and push-to-talk questions).
 
 Drives real ``BotState`` + ``StateTransitionValidator``, ``ConsentRegistry``,
-``ConversationMemory``, and (Live variant) ``LiveWindowRuntime`` with fake
-network/audio edges and event-gated async operations released in random order.
+``ConversationMemory`` and ``LiveWindowRuntime`` with fake network/audio edges and event-gated async operations released in random order.
 
 A deterministic prefix exercises the same operation handlers as the random
-schedule so every seed tests real transitions and the upload oracle.
+schedule so every seed tests real transitions and the push oracle.
 """
 
 from __future__ import annotations
@@ -21,30 +20,39 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from src.ai_services.events import (
+    ReplyFinishedEvent,
     TranscriptDeltaEvent,
+    WindowOwner,
     WindowStartedEvent,
     ToolBatchRequestedEvent,
     ToolOutput,
 )
 from tests.ai_services.fake_live_server import FakeLiveWSServer
 from tests.support.live_windows import Window
-from src.ai_services.interface import TurnSendResult
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_policy import LiveWindowState
-from src.bot.state import BotStateEnum, RecordingMethod
+from src.bot.state import BotStateEnum
 from src.config.config import Config
-from src.core.consent import ConsentGrant
+from src.core.consent import ConsentGrant, ConsentRegistry
 from tests.support import probe
 from tests.support.fake_runner import TaskHarness, ClientProvider
 from src.ai_services.registry import PROVIDERS
 from src.core.tasks import TaskResult
-from tests.support.live_harness import FakeClock, FakeProvider, chunk
+from tests.support.live_harness import (
+    LIVE_CAPS,
+    MANUAL_CAPS,
+    FakeClock,
+    FakeProvider,
+    FakeSession,
+    chunk,
+)
 from tests.support.providers import spec, specs
-from tests.support.sessions import PCM, fake_turn_provider
 
 SEEDS = int(os.environ.get("VCAI_FUZZ_SEEDS", "8"))
+START = int(os.environ.get("VCAI_FUZZ_START", "0"))  # To split a deep run.
 STEPS = 200
 USERS = (1, 2, 3)
+CLOSING = (LiveWindowState.CLOSING, LiveWindowState.QUARANTINE_CLOSE)
 
 
 def _reaction_with_users(emoji: str, user_ids: set[int]):
@@ -68,26 +76,6 @@ class _StateTransitionLogCatcher(logging.Handler):
             self.errors.append(msg)
 
 
-def _check_upload(session: GuildSession, owner_key: object) -> bool:
-    """Check exactly the submission that passed the final transport gate."""
-    (sub,) = (
-        sub
-        for sub, _ in probe.turn_tasks(session).values()
-        if sub.owner_key is owner_key
-    )
-    assert sub.session_id in probe.uploading_sessions(session)
-    if sub.method is not RecordingMethod.WakeWord:
-        return False
-    snap = probe.consent(session).snapshot
-    grant = snap.grants.get(sub.user_id)
-    assert (
-        grant is not None
-        and grant.token == sub.grant_token
-        and grant.disclosure_epoch == snap.disclosure_epoch
-    ), f"unconsented wake upload for user {sub.user_id}"
-    return True
-
-
 async def _run_fuzz_seed(
     seed: int,
     *,
@@ -95,9 +83,7 @@ async def _run_fuzz_seed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rng = random.Random(seed)
-    monkeypatch.setattr(Config, "MAX_RECORDING_SECONDS", 3600)
     monkeypatch.setattr(Config, "LIVE_READY_CUE", False)
-    monkeypatch.setattr(Config, "AUDIO_OUTPUT_BACKEND", "pcm")
 
     clock = FakeClock()
     pumps: list = []
@@ -145,31 +131,6 @@ async def _run_fuzz_seed(
     def _sync_voice_states() -> None:
         voice_channel.voice_states = {uid: None for uid in present_users}
 
-    def _make_gated_turn_provider():
-        mgr = fake_turn_provider()
-
-        async def _send_audio_turn(
-            audio_data: bytes, should_abort=None, *, owner_key=None
-        ):
-            if not draining[0]:
-                gate = asyncio.Event()
-                gates.append(gate)
-                await gate.wait()
-            if should_abort is not None and should_abort():
-                return TurnSendResult.ABORTED
-            # Production catches provider exceptions. Preserve oracle failures for
-            # the driver rather than letting them turn into a failed send.
-            try:
-                if _check_upload(session, owner_key):
-                    coverage["wake_upload"] += 1
-            except Exception as exc:
-                op_exceptions.append(exc)
-                raise
-            return TurnSendResult.SENT
-
-        mgr.send_audio_turn = AsyncMock(side_effect=_send_audio_turn)
-        return mgr
-
     class _TrackedLiveProvider(FakeProvider):
         async def open_window(self, **kwargs):
             opened = await super().open_window(**kwargs)
@@ -187,21 +148,26 @@ async def _run_fuzz_seed(
                 revoked_wake_users.pop(owner.user_id, None)
             return opened
 
-    def _make_live_provider():
-        p = _TrackedLiveProvider(consent)
-        live_providers.append(p)
-        return p
+    def _factory(caps):
+        def make(**_):
+            p = _TrackedLiveProvider(consent)
+            p.capabilities = caps
+            live_providers.append(p)
+            return p
 
-    factories = specs(
-        spec("openai", factory=lambda **_: _make_gated_turn_provider()),
-        spec("gemini", factory=lambda **_: _make_gated_turn_provider()),
+        return make
+
+    manual, live = _factory(MANUAL_CAPS), _factory(LIVE_CAPS)
+    session = GuildSession(
+        guild,
+        bot,
+        specs(
+            spec("openai", factory=manual),
+            spec("gemini", factory=manual),
+            spec("openai-live", factory=live),
+            spec("gemini-live", factory=live),
+        ),
     )
-    if mode == "live":
-        factories["openai-live"] = spec(
-            "openai-live", factory=lambda **_: _make_live_provider()
-        )
-
-    session = GuildSession(guild, bot, factories)
     consent = probe.consent(session)
     memory = probe.conversation_memory(session)
     state = probe.bot_state(session)
@@ -247,20 +213,23 @@ async def _run_fuzz_seed(
 
     session.ui_manager.fetch_status_message = AsyncMock(side_effect=_fetch_status)
 
-    async def _gated_convert(*_args, **_kwargs):
+    async def _gated_preflight(_preferences):
         if not draining[0]:
             gate = asyncio.Event()
             gates.append(gate)
             await gate.wait()
-        return PCM
 
-    probe.audio_processor(session).convert = AsyncMock(side_effect=_gated_convert)
+    session.ai_coordinator.preflight = _gated_preflight
 
+    first, second = (
+        ("openai", "gemini") if mode == "manual" else ("openai-live", "gemini-live")
+    )
     await state.set_state(BotStateEnum.STANDBY)
     session.origin_channel_id = voice_channel.id
-    session.ai_coordinator.active_ai_service_manager = _make_gated_turn_provider()
-    await state.set_active_ai_provider_name("openai")
-    assert await session.turns.initialize_sink()
+    provider = (manual if mode == "manual" else live)()
+    session.ai_coordinator.active_ai_service_manager = provider
+    await state.set_active_ai_provider_name(first)
+    assert await session.live.start_live_mode(provider)
 
     log_catcher = _StateTransitionLogCatcher()
     root_logger = logging.getLogger("src.bot")
@@ -306,7 +275,7 @@ async def _run_fuzz_seed(
             raise AssertionError(
                 f"{tag}: unexpected operation error"
             ) from op_exceptions[0]
-        # 1. No unconsented turn uploads or Live pushes.
+        # 1. No unconsented pushes and no question asked without a permit.
         for p in live_providers:
             assert not p.violations, f"{tag}: Live push violations {p.violations}"
             for sess in p.sessions:
@@ -318,7 +287,12 @@ async def _run_fuzz_seed(
         snap = consent.snapshot
         inflight_mic = {u for u, c in inflight_mic_removals.items() if c > 0}
         inflight_ear = {u for u, c in inflight_ear_removals.items() if c > 0}
-        assert set(snap.permits) <= (model_mic | inflight_mic), (
+        # A released press keeps its permit until its call has settled.
+        answering = {u for u in snap.permits if session.live.answers(u)}
+        closing = probe.live_runtime(session)
+        if closing is not None and closing.state in CLOSING:
+            answering.add(closing.status.owner_user_id)
+        assert set(snap.permits) <= (model_mic | inflight_mic | answering), (
             f"{tag}: permits={set(snap.permits)} not <= model_mic={model_mic} | {inflight_mic}"
         )
         assert set(snap.grants) <= (model_ear | inflight_ear), (
@@ -350,7 +324,7 @@ async def _run_fuzz_seed(
             assert actual_detectors <= expected_detectors, (
                 f"{tag}: leaked detectors {actual_detectors - expected_detectors}"
             )
-            assert set(snap.permits) <= model_mic, (
+            assert set(snap.permits) <= model_mic | answering, (
                 f"{tag}: quiescent permits {set(snap.permits)} > {model_mic}"
             )
             assert set(snap.grants) <= model_ear, (
@@ -374,7 +348,7 @@ async def _run_fuzz_seed(
             "member_voice_update",
             "member_voice_update",
             "wake_detected",
-            "vad_end",
+            "live_pump_and_events",
             "voice_conn_update",
             "voice_conn_update",
             "set_provider",
@@ -396,7 +370,8 @@ async def _run_fuzz_seed(
                         "voice_conn_update",
                         "member_voice_update",
                         "wake_detected",
-                        "vad_end",
+                        "utterance_end",
+                        "reply_finished",
                         "release_gate",
                         "live_pump_and_events",
                         "hangup",
@@ -517,10 +492,11 @@ async def _run_fuzz_seed(
                 _spawn(_do_reconcile())
 
             elif op == "set_provider":
-                choices = ["openai", "gemini"] + (
-                    ["openai-live"] if mode == "live" else []
+                target = (
+                    second
+                    if scripted
+                    else rng.choice(["openai", "gemini", "openai-live", "gemini-live"])
                 )
-                target = choices[-1] if scripted else rng.choice(choices)
                 ctx = SimpleNamespace(send=AsyncMock(), channel=MagicMock())
                 _spawn(session.set_provider(ctx, target))
 
@@ -548,12 +524,16 @@ async def _run_fuzz_seed(
                 rt = probe.live_runtime(session)
                 if rt is not None:
                     rt.on_wake_word_detected(uid, token, user_name=f"User{uid}")
-                else:
-                    _spawn(session.on_wake_word_detected(member, grant_token=token))
 
-            elif op == "vad_end":
-                if state.current_state is BotStateEnum.RECORDING:
-                    _spawn(session.on_vad_speech_end(state.current_session_id))
+            elif op == "utterance_end":
+                if pumps and pumps[-1].finished:
+                    pumps[-1].end(speech=rng.random() < 0.8)
+
+            elif op == "reply_finished":
+                for p in live_providers:
+                    if p.sessions and p.sessions[-1].ended_after is not None:
+                        p.sink()(ReplyFinishedEvent(p.sessions[-1].window_epoch, 1))
+                        coverage["answered"] += 1
 
             elif op == "release_gate":
                 _release_one_gate()
@@ -605,6 +585,7 @@ async def _run_fuzz_seed(
             if scripted:
                 draining[0] = True
                 await asyncio.gather(*active_op_tasks)
+                _release_all_gates()
                 await session.wait_quiescent()
                 draining[0] = False
                 if op == "member_voice_update":
@@ -612,16 +593,28 @@ async def _run_fuzz_seed(
                         uid in present_users
                     )
                     coverage["member_leave" if leaving else "member_join"] += 1
-                elif (
-                    op == "wake_detected"
-                    and state.recording_method is RecordingMethod.WakeWord
-                ):
-                    coverage["wake_recording"] += 1
+                elif op == "wake_detected":
+                    rt = probe.live_runtime(session)
+                    for _ in range(50):
+                        if rt.state is LiveWindowState.ACTIVE:
+                            break
+                        _release_all_gates()
+                        await asyncio.sleep(0)
+                    assert rt.state is LiveWindowState.ACTIVE, (mode, seed)
+                    coverage["wake_call"] += 1
+                elif op == "live_pump_and_events":
+                    call = provider.sessions[-1]
+                    for _ in range(50):
+                        if call.pushes:
+                            break
+                        await asyncio.sleep(0)
+                    assert call.pushes, (mode, seed)
+                    coverage["wake_push"] += 1
                 elif op == "voice_conn_update":
                     assert session.voice_ok == (after_ch is not None)
                     coverage["reconnect" if session.voice_ok else "disconnect"] += 1
                 elif op == "set_provider" and state.active_ai_provider_name == target:
-                    assert (probe.live_runtime(session) is not None) == (mode == "live")
+                    assert probe.live_runtime(session).provider is live_providers[-1]
                     coverage["switch"] += 1
             else:
                 for _ in range(rng.randint(0, 3)):
@@ -634,8 +627,8 @@ async def _run_fuzz_seed(
                 required = {
                     "member_leave",
                     "member_join",
-                    "wake_recording",
-                    "wake_upload",
+                    "wake_call",
+                    "wake_push",
                     "disconnect",
                     "reconnect",
                     "switch",
@@ -936,35 +929,31 @@ async def test_parallel_gate_close_interleaving(after):
 
 @pytest.mark.asyncio
 async def test_seeded_task_interleavings():
-    for seed in range(SEEDS):
+    for seed in range(START, START + SEEDS):
         await _task_seed(seed)
 
 
-@pytest.mark.asyncio
-async def test_upload_oracle_rejects_unconsented_wake_submission(monkeypatch):
-    probe.patch_fuzz_edges(monkeypatch, FakeClock(), [])
-    monkeypatch.setattr(Config, "AUDIO_OUTPUT_BACKEND", "pcm")
-    session = GuildSession(SimpleNamespace(id=1, voice_client=None), MagicMock(), {})
-    state = probe.bot_state(session)
-    await state.set_state(BotStateEnum.STANDBY)
-    await state.start_recording(user_id=1, method=RecordingMethod.WakeWord)
-    sub = session.turns.freeze_submission()
-    probe.turn_tasks(session)[sub.session_id] = (sub, asyncio.current_task())
-    probe.uploading_sessions(session).add(sub.session_id)
-    try:
-        with pytest.raises(AssertionError, match="unconsented wake upload"):
-            _check_upload(session, sub.owner_key)
-    finally:
-        probe.turn_tasks(session).clear()
-        probe.uploading_sessions(session).clear()
-        await session.cleanup()
+def test_push_oracle_reports_audio_without_a_grant():
+    consent = ConsentRegistry()
+    provider = FakeProvider(consent)
+    grant = consent.grant(1)
+    owner = WindowOwner(
+        1, 1, "Ada", "wake_word", grant.token, grant.disclosure_epoch, "live.v1"
+    )
+    session = FakeSession(
+        provider, window_epoch=1, session_id="s", owner=owner, stored=False
+    )
+    assert session.push(b"") and not provider.violations
+    consent.revoke_sync(1)
+    session.push(b"")
+    assert provider.violations
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["turn", "live"])
+@pytest.mark.parametrize("mode", ["manual", "live"])
 async def test_guild_session_seeded_interleaving_invariants(
     mode: str, monkeypatch: pytest.MonkeyPatch
 ):
-    for seed in range(SEEDS):
+    for seed in range(START, START + SEEDS):
         with monkeypatch.context() as patch:
             await _run_fuzz_seed(seed, mode=mode, monkeypatch=patch)

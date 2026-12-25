@@ -1,29 +1,13 @@
-"""
-Legacy Turn-mode audio stack: MAINTENANCE-ONLY (bug fixes only). New audio work
-belongs in ingress.py / owner_pump.py / wakeword.py / output.py.
+"""PCM format conversion without aliasing.
 
-Unified Audio Processing Framework
-
-This module provides a comprehensive audio processing interface that consolidates
-all audio format conversion logic throughout the VoiceCordAI codebase. It supports
-both real-time stateful processing (a streaming polyphase FIR) for streaming use
-cases and high-quality batch processing (scipy.signal.resample_poly) for one-shot
-conversions. Both paths are band-limited, so decimation does not alias.
-
-The framework automatically selects the optimal processing strategy based on
-the use case, while also allowing manual strategy selection when needed.
+`RealtimeAudioProcessor` converts a stream chunk by chunk with a causal FIR.
+`QualityAudioProcessor` converts one complete buffer.
 """
 
-import asyncio
-import base64
 import logging
 import math
-import wave
-from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from enum import Enum
 from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -53,14 +37,6 @@ class AudioFormat:
     def __str__(self) -> str:
         return f"{self.sample_rate}Hz, {self.channels}ch, {self.sample_width * 8}bit"
 
-    @property
-    def is_mono(self) -> bool:
-        return self.channels == 1
-
-    @property
-    def is_stereo(self) -> bool:
-        return self.channels == 2
-
 
 # Standard audio format definitions used throughout the application
 DISCORD_FORMAT = AudioFormat(
@@ -84,91 +60,6 @@ OPENAI_FORMAT = AudioFormat(
     channels=1,
     sample_width=Config.SAMPLE_WIDTH,
 )
-
-GEMINI_INPUT_FORMAT = AudioFormat(
-    sample_rate=16000,  # Gemini input requirement
-    channels=1,
-    sample_width=Config.SAMPLE_WIDTH,
-)
-
-GEMINI_OUTPUT_FORMAT = AudioFormat(
-    sample_rate=24000,  # Gemini output format
-    channels=1,
-    sample_width=Config.SAMPLE_WIDTH,
-)
-
-
-class ProcessingStrategy(Enum):
-    """
-    Audio processing strategy selection.
-
-    REALTIME: Fast, stateful processing for streaming audio (causal FIR)
-    QUALITY: High-quality, stateless processing for batch operations (zero-phase)
-    AUTO: Automatically select optimal strategy based on context
-    """
-
-    REALTIME = "realtime"
-    QUALITY = "quality"
-    AUTO = "auto"
-
-
-class BaseAudioProcessor(ABC):
-    """
-    Abstract base class for audio processing implementations.
-
-    Defines the interface that all audio processors must implement,
-    supporting both synchronous and asynchronous operations.
-    """
-
-    @abstractmethod
-    async def convert_async(
-        self,
-        audio_data: bytes,
-        source_format: AudioFormat,
-        target_format: AudioFormat,
-        **kwargs,
-    ) -> bytes:
-        """
-        Asynchronously convert audio from source format to target format.
-
-        Args:
-            audio_data: Raw PCM audio data to convert
-            source_format: Current audio format
-            target_format: Desired audio format
-            **kwargs: Implementation-specific parameters
-
-        Returns:
-            bytes: Converted PCM audio data
-
-        Raises:
-            AudioProcessingError: If conversion fails
-        """
-        pass
-
-    @abstractmethod
-    def convert_sync(
-        self,
-        audio_data: bytes,
-        source_format: AudioFormat,
-        target_format: AudioFormat,
-        **kwargs,
-    ) -> bytes:
-        """
-        Synchronously convert audio from source format to target format.
-
-        Same as convert_async but for synchronous contexts.
-        """
-        pass
-
-    @abstractmethod
-    def reset_state(self, state_key: str) -> None:
-        """
-        Reset any internal state for the given context.
-
-        Args:
-            state_key: Identifier for the processing context to reset
-        """
-        pass
 
 
 def _pcm_to_frames(audio_data: bytes, audio_format: AudioFormat) -> np.ndarray:
@@ -298,7 +189,8 @@ def _polyphase_taps(up: int, down: int) -> np.ndarray:
     """
     max_rate = max(up, down)
     half_len = 10 * max_rate
-    taps = signal.firwin(2 * half_len + 1, 1.0 / max_rate, window=("kaiser", 5.0))
+    window: Any = ("kaiser", 5.0)  # The stubs only know window names.
+    taps = np.asarray(signal.firwin(2 * half_len + 1, 1.0 / max_rate, window=window))
     taps *= up  # Compensate for the energy lost to zero-stuffing.
     taps.setflags(write=False)
     return taps
@@ -326,7 +218,7 @@ class _StreamingResampleState:
         return (self.up, self.down, self.channels) == (up, down, channels)
 
 
-class RealtimeAudioProcessor(BaseAudioProcessor):
+class RealtimeAudioProcessor:
     """
     Real-time audio processor for stateful, streaming conversion.
 
@@ -344,33 +236,6 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
     def __init__(self):
         """Initialize the real-time processor with empty state tracking."""
         self._resample_states: dict[str, Any | None] = {}
-        self._stats = {"chunks_processed": 0, "total_bytes": 0}
-
-    async def convert_async(
-        self,
-        audio_data: bytes,
-        source_format: AudioFormat,
-        target_format: AudioFormat,
-        state_key: str | None = None,
-        **kwargs,
-    ) -> bytes:
-        """
-        Asynchronously convert audio with state preservation.
-
-        Args:
-            audio_data: Raw PCM audio data from source format
-            source_format: Current audio format specification
-            target_format: Desired audio format specification
-            state_key: Unique key for maintaining conversion state across chunks
-
-        Returns:
-            bytes: Converted PCM audio data in target format
-        """
-        # For real-time processing, run in executor to avoid blocking
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self.convert_sync, audio_data, source_format, target_format, state_key
-        )
 
     def convert_sync(
         self,
@@ -378,7 +243,6 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
         source_format: AudioFormat,
         target_format: AudioFormat,
         state_key: str | None = None,
-        **kwargs,
     ) -> bytes:
         """
         Synchronously convert audio with state preservation.
@@ -407,8 +271,6 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
                     state_key,
                 )
 
-            self._stats["chunks_processed"] += 1
-            self._stats["total_bytes"] += len(audio_data)
             return _frames_to_pcm(frames)
 
         except AudioProcessingError:
@@ -468,7 +330,7 @@ class RealtimeAudioProcessor(BaseAudioProcessor):
         self._resample_states.clear()
 
 
-class QualityAudioProcessor(BaseAudioProcessor):
+class QualityAudioProcessor:
     """
     High-quality, stateless processor for complete audio buffers.
 
@@ -476,42 +338,14 @@ class QualityAudioProcessor(BaseAudioProcessor):
     (`scipy.signal.resample_poly`) and float channel averaging, so decimating
     48 kHz to 16 kHz or 24 kHz does not alias.
 
-    Best for: AI service preparation, audio cue loading, post-processing
+    Best for: audio cues
     """
-
-    def __init__(self):
-        """Initialize the quality processor."""
-        self._stats = {"conversions_processed": 0, "total_bytes": 0}
-
-    async def convert_async(
-        self,
-        audio_data: bytes,
-        source_format: AudioFormat,
-        target_format: AudioFormat,
-        **kwargs,
-    ) -> bytes:
-        """
-        Asynchronously convert audio in an executor.
-
-        Args:
-            audio_data: Raw PCM audio data from source format
-            source_format: Current audio format specification
-            target_format: Desired audio format specification
-
-        Returns:
-            bytes: High-quality converted PCM audio data
-        """
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None, self.convert_sync, audio_data, source_format, target_format
-        )
 
     def convert_sync(
         self,
         audio_data: bytes,
         source_format: AudioFormat,
         target_format: AudioFormat,
-        **kwargs,
     ) -> bytes:
         """Synchronously mix channels and resample a complete buffer."""
         if not audio_data:
@@ -529,8 +363,6 @@ class QualityAudioProcessor(BaseAudioProcessor):
                 )
             result = _resample_poly_chunked(audio_data, source_format, target_format)
 
-            self._stats["conversions_processed"] += 1
-            self._stats["total_bytes"] += len(audio_data)
             logger.debug(
                 "Quality audio conversion: %s -> %s bytes (%s -> %s)",
                 len(audio_data),
@@ -547,292 +379,3 @@ class QualityAudioProcessor(BaseAudioProcessor):
                 logger, "Quality audio conversion failed", exc=e, level=logging.ERROR
             )
             raise AudioProcessingError("Quality audio conversion failed") from e
-
-    def reset_state(self, state_key: str) -> None:
-        """
-        Quality processor is stateless, so this is a no-op.
-
-        Args:
-            state_key: Ignored for stateless processor
-        """
-        pass  # Stateless processor - nothing to reset
-
-
-class UnifiedAudioProcessor:
-    """
-    Unified facade for all audio processing operations.
-
-    This class provides a single interface for audio processing that automatically
-    selects the optimal processing strategy based on the context. It also allows
-    manual strategy selection when specific behavior is required.
-
-    Strategy Selection Logic:
-    - REALTIME: For streaming with state_key provided
-    - QUALITY: For batch processing of large buffers
-    - AUTO: Automatically choose based on context and data size
-    """
-
-    def __init__(self):
-        """Initialize the unified processor with both processing backends."""
-        self._realtime_processor = RealtimeAudioProcessor()
-        self._quality_processor = QualityAudioProcessor()
-        self._stats = {"auto_selections": {"realtime": 0, "quality": 0}}
-
-    async def convert(
-        self,
-        source_format: AudioFormat,
-        target_format: AudioFormat,
-        audio_data: bytes,
-        strategy: ProcessingStrategy = ProcessingStrategy.AUTO,
-        state_key: str | None = None,
-        **kwargs,
-    ) -> bytes:
-        """
-        Convert audio using the unified processing interface.
-
-        Args:
-            source_format: Current audio format
-            target_format: Desired audio format
-            audio_data: Raw PCM audio data to convert
-            strategy: Processing strategy (AUTO, REALTIME, or QUALITY)
-            state_key: Optional state key for stateful processing
-
-        Returns:
-            bytes: Converted PCM audio data
-        """
-        if not audio_data:
-            return b""
-
-        # Select processing strategy
-        selected_strategy = self._select_strategy(strategy, audio_data, state_key)
-
-        # Route to appropriate processor
-        if selected_strategy == ProcessingStrategy.REALTIME:
-            return await self._realtime_processor.convert_async(
-                audio_data, source_format, target_format, state_key=state_key, **kwargs
-            )
-        else:  # QUALITY
-            return await self._quality_processor.convert_async(
-                audio_data, source_format, target_format, **kwargs
-            )
-
-    def convert_sync(
-        self,
-        source_format: AudioFormat,
-        target_format: AudioFormat,
-        audio_data: bytes,
-        strategy: ProcessingStrategy = ProcessingStrategy.AUTO,
-        state_key: str | None = None,
-        **kwargs,
-    ) -> bytes:
-        """
-        Synchronously convert audio using the unified processing interface.
-
-        This method is specifically designed for use in synchronous contexts like
-        Discord's audio thread where async/await is not available. It provides
-        the same strategy selection and routing as the async method.
-
-        Args:
-            source_format: Current audio format
-            target_format: Desired audio format
-            audio_data: Raw PCM audio data to convert
-            strategy: Processing strategy (AUTO, REALTIME, or QUALITY)
-            state_key: Optional state key for stateful processing
-
-        Returns:
-            bytes: Converted PCM audio data
-        """
-        if not audio_data:
-            return b""
-
-        # Select processing strategy
-        selected_strategy = self._select_strategy(strategy, audio_data, state_key)
-
-        # Route to appropriate processor using synchronous methods
-        if selected_strategy == ProcessingStrategy.REALTIME:
-            return self._realtime_processor.convert_sync(
-                audio_data, source_format, target_format, state_key=state_key, **kwargs
-            )
-        else:  # QUALITY
-            return self._quality_processor.convert_sync(
-                audio_data, source_format, target_format, **kwargs
-            )
-
-    def _select_strategy(
-        self,
-        requested_strategy: ProcessingStrategy,
-        audio_data: bytes,
-        state_key: str | None,
-    ) -> ProcessingStrategy:
-        """
-        Select the optimal processing strategy based on context.
-
-        Args:
-            requested_strategy: User-requested strategy
-            audio_data: Audio data being processed (for size analysis)
-            state_key: State key presence indicates streaming context
-
-        Returns:
-            ProcessingStrategy: Selected strategy (REALTIME or QUALITY)
-        """
-        if requested_strategy in (
-            ProcessingStrategy.REALTIME,
-            ProcessingStrategy.QUALITY,
-        ):
-            return requested_strategy
-
-        # AUTO selection logic
-        data_size = len(audio_data)
-
-        # Use REALTIME if:
-        # 1. State key provided (indicates streaming context)
-        # 2. Small chunk size (likely streaming)
-        if state_key is not None or data_size < 100_000:  # 100KB threshold
-            self._stats["auto_selections"]["realtime"] += 1
-            return ProcessingStrategy.REALTIME
-
-        # Use QUALITY for large buffers (likely batch processing)
-        self._stats["auto_selections"]["quality"] += 1
-        return ProcessingStrategy.QUALITY
-
-    def reset_state(self, state_key: str) -> None:
-        """Reset state in the real-time processor."""
-        self._realtime_processor.reset_state(state_key)
-
-    def clear_all_states(self) -> None:
-        """Clear all states in the real-time processor."""
-        self._realtime_processor.clear_all_states()
-
-
-# Utility functions for common operations
-def _read_wav(path: Path) -> tuple[bytes, AudioFormat]:
-    """Read PCM WAV with the stdlib; closes the file before returning."""
-    with wave.open(str(path), "rb") as wav_file:
-        audio_format = AudioFormat(
-            sample_rate=wav_file.getframerate(),
-            channels=wav_file.getnchannels(),
-            sample_width=wav_file.getsampwidth(),
-        )
-        pcm_data = wav_file.readframes(wav_file.getnframes())
-    return pcm_data, audio_format
-
-
-def _read_with_pydub(path: Path) -> tuple[bytes, AudioFormat]:
-    """Decode compressed formats (MP3 etc.) through pydub/FFmpeg."""
-    # Imported lazily: pydub warns at import time when FFmpeg is not on PATH.
-    from pydub import AudioSegment
-
-    with open(path, "rb") as audio_file:
-        segment = AudioSegment.from_file(audio_file, format=path.suffix[1:] or None)
-    audio_format = AudioFormat(
-        sample_rate=segment.frame_rate,
-        channels=segment.channels,
-        sample_width=segment.sample_width,
-    )
-    return segment.raw_data, audio_format
-
-
-def _load_audio_file_sync(file_path: Path | str) -> tuple[bytes, AudioFormat]:
-    path = Path(file_path)
-    if path.suffix.lower() == ".wav":
-        try:
-            return _read_wav(path)
-        except wave.Error:
-            # e.g. float or WAVE_FORMAT_EXTENSIBLE files the stdlib rejects.
-            logger.debug("stdlib wave could not read %s; using pydub", path)
-    return _read_with_pydub(path)
-
-
-async def load_audio_file(file_path: Path | str) -> tuple[bytes, AudioFormat]:
-    """
-    Load an audio file and return raw PCM data with format information.
-
-    WAV files are read with the stdlib `wave` module; other formats (MP3, ...)
-    are decoded through pydub/FFmpeg. File handles are always closed.
-
-    Args:
-        file_path: Path to the audio file (supports MP3, WAV, etc.)
-
-    Returns:
-        Tuple[bytes, AudioFormat]: Raw PCM data and detected format
-
-    Raises:
-        AudioProcessingError: If file loading fails
-    """
-    try:
-        pcm_data, format_info = await asyncio.to_thread(
-            _load_audio_file_sync, file_path
-        )
-        logger.debug(
-            "Loaded audio file %s: %s, %s bytes", file_path, format_info, len(pcm_data)
-        )
-        return pcm_data, format_info
-
-    except Exception as e:
-        log_unexpected(
-            logger,
-            "Failed to load audio file %s",
-            file_path,
-            exc=e,
-            level=logging.ERROR,
-        )
-        raise AudioProcessingError("Audio file loading failed") from e
-
-
-def encode_pcm_to_base64(pcm_data: bytes | bytearray | memoryview) -> str:
-    """
-    Encode PCM audio data to base64 string for transmission.
-
-    This is commonly used for WebSocket transmission to AI services
-    where binary data needs to be represented as text.
-
-    Args:
-        pcm_data: Raw PCM audio data to encode
-
-    Returns:
-        str: Base64-encoded string representation
-    """
-    return base64.b64encode(pcm_data).decode("utf-8")
-
-
-def decode_base64_to_pcm(base64_data: str) -> bytes:
-    """
-    Decode base64 string back to PCM audio data.
-
-    Args:
-        base64_data: Base64-encoded audio data
-
-    Returns:
-        bytes: Raw PCM audio data
-    """
-    return base64.b64decode(base64_data)
-
-
-# Async Base64 utilities for AI services
-async def encode_pcm_to_base64_async(pcm_data: bytes) -> str:
-    """
-    Asynchronously encode PCM audio data to base64 string.
-
-    Args:
-        pcm_data: Raw PCM audio data to encode
-
-    Returns:
-        str: Base64 encoded audio data
-    """
-    loop = asyncio.get_running_loop()
-    b64_bytes = await loop.run_in_executor(None, base64.b64encode, pcm_data)
-    return b64_bytes.decode("utf-8")
-
-
-async def decode_base64_to_pcm_async(base64_data: str) -> bytes:
-    """
-    Asynchronously decode base64 string to PCM audio data.
-
-    Args:
-        base64_data: Base64 encoded audio data
-
-    Returns:
-        bytes: Raw PCM audio data
-    """
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, base64.b64decode, base64_data)

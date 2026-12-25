@@ -17,19 +17,11 @@ from src.exceptions import ConfigurationError
 
 
 OPENAI_LIVE_CAPABILITIES = ProviderCapabilities(
-    modes=frozenset({"live_window"}),
     input_format=(24000, 1),
     output_format=(24000, 1),
-    billing="per_session_second",
     turn_boundaries=False,
     interruption_signal="none",
-    output_pacing="server_paced",
     continuity="fork",
-    continuity_locks_config=True,
-    abort_semantics="close",
-    delegation_modes=frozenset({"cloud", "local"}),
-    local_task_ingress="client_delegation",
-    tool_output_batching="step",
 )
 
 # The OpenAI Live SDK models pcm_24khz as AudioPCM with an explicit rate.
