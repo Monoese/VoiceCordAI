@@ -30,6 +30,9 @@ CloseReason = Literal[
     "error",
     "content",
     "open_cancelled",
+    "answered",
+    "no_speech",
+    "no_answer",
 ]
 
 
@@ -49,6 +52,8 @@ class ProviderCapabilities(NamedTuple):
     delegation_modes: frozenset[DelegationMode] = frozenset({"cloud"})
     local_task_ingress: Literal["client_delegation", "tool_call", "none"] = "none"
     tool_output_batching: Literal["step", "independent"] = "independent"
+    # Push-to-talk ends the utterance and the reply follows; see ManualTurnSession.
+    manual_turns: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +247,18 @@ class UsageUpdatedEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class ReplyFinishedEvent:
+    """The answer to a manual turn is complete and all its audio is queued.
+
+    Sent exactly once per `end_utterance()`, also for an empty, failed or
+    incomplete answer, unless the window closes first.
+    """
+
+    window_epoch: int
+    socket_epoch: int
+
+
+@dataclass(frozen=True, slots=True)
 class WindowClosedEvent:
     window_epoch: int
     socket_epoch: int
@@ -266,6 +283,7 @@ ControlEvent = (
     | ToolCallRequestedEvent
     | ToolBatchRequestedEvent
     | UsageUpdatedEvent
+    | ReplyFinishedEvent
     | WindowClosedEvent
     | WindowHealthEvent
 )

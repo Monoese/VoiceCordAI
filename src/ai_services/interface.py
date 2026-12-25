@@ -250,6 +250,24 @@ class LiveWindowSession(Protocol):
         ...
 
 
+@runtime_checkable
+class ManualTurnSession(LiveWindowSession, Protocol):
+    """A window whose push-to-talk owner decides when the utterance ends.
+
+    With `capabilities.manual_turns`, a window whose `owner.consent_source` is
+    "ptt" holds exactly one utterance and its answer: no server turn detection.
+    Every other window detects turns on the server and may hold many.
+    """
+
+    def end_utterance(self) -> bool:
+        """Ask for the answer once all pushed audio is sent. False if gated.
+
+        Synchronous like `push`. Nothing may be pushed afterwards. The gate still
+        applies: closing it before the end was sent means no answer is requested.
+        """
+        ...
+
+
 type PublishCheck = Callable[[], bool]
 
 

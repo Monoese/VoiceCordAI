@@ -34,6 +34,8 @@ class GatedPcmUplink:
         self._started = False
         self._settling = False
         self._quarantined = False
+        self._finished = False  # No more audio; the end is still to be sent.
+        self._end_sent = False
 
     @property
     def lock(self) -> threading.Lock:
@@ -76,6 +78,7 @@ class GatedPcmUplink:
                 not self._open
                 or not self._started
                 or self._settling
+                or self._finished
                 or len(self._queue) >= self.STEADY_MAX + self._burst
             ):
                 return False
@@ -83,6 +86,15 @@ class GatedPcmUplink:
             self._queue.append(pcm)
         if wake:
             self.call_on_loop(self._ready.set)
+        return True
+
+    def finish(self) -> bool:
+        """End the utterance after the queued audio. Later pushes are refused."""
+        with self._lock:
+            if not self._open or self._settling or self._finished:
+                return False
+            self._finished = True
+        self.call_on_loop(self._ready.set)
         return True
 
     def close_sync(
@@ -98,7 +110,10 @@ class GatedPcmUplink:
         self.call_on_loop(self._ready.set)
 
     async def next_chunk(self) -> bytes | None:
-        """Return None when fenced. Only the writer coroutine touches Event.clear."""
+        """Return None when fenced, and b"" once after the last chunk of `finish()`.
+
+        Only the writer coroutine touches Event.clear.
+        """
         while True:
             with self._lock:
                 if not self._open or self._settling:
@@ -109,6 +124,9 @@ class GatedPcmUplink:
                         self._burst = 0
                     return pcm
                 self._burst = 0
+                if self._finished and not self._end_sent:
+                    self._end_sent = True
+                    return b""
                 # Clear under the same lock as the producer's empty-to-nonempty
                 # transition so a concurrent push or close cannot lose a wakeup.
                 self._ready.clear()
