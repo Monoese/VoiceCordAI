@@ -3,7 +3,6 @@
 import asyncio
 import threading
 from dataclasses import replace
-from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock
 
 import discord
@@ -12,6 +11,7 @@ import pytest_asyncio
 
 from src.ai_services.interface import LiveProviderBase
 from tests.support.fakes import FakeTurnManager
+from tests.support.live_harness import LIVE_CAPS
 from src.bot.session import live_controller, session_ui_manager, turn_controller
 from src.bot.state import BotStateEnum
 from src.audio import sinks, wakeword
@@ -33,7 +33,7 @@ IN_PROGRESS = "A provider switch is already in progress"
 
 
 class FakeLive(LiveProviderBase):
-    capabilities = SimpleNamespace(modes=frozenset({"live_window"}))
+    capabilities = LIVE_CAPS
     processing_audio_format = (24000, 1)
     response_audio_format = (24000, 1)
 
@@ -843,3 +843,80 @@ async def test_a_stalled_card_does_not_hold_shutdown_during_a_switch(
     if stalls == "reaction":
         card.add_reaction.assert_awaited_once()
         card.delete.assert_awaited_once()  # The posted card does not stay behind.
+
+
+async def _connecting(monkeypatch):
+    """A `/connect` whose status card can be held at each step."""
+    session = await make_turn_session()
+    session.guild.me = MagicMock()
+    monkeypatch.setattr(
+        session.notices, "check_permissions", AsyncMock(return_value=True)
+    )
+    session.ai_coordinator.ensure_connected = AsyncMock(return_value=True)
+    session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
+    session.switcher.initialize_capture = AsyncMock(return_value=True)
+    session.live.start_live_mode = AsyncMock(return_value=True)
+    session.ai_coordinator.provider_specs["openai-live"] = spec(
+        "openai-live", factory=lambda **_: FakeLive()
+    )
+    return session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", ["send", "reaction"])
+async def test_a_card_overtaken_by_a_switch_never_becomes_current(monkeypatch, held):
+    """It names the old provider, so a click on it is not consent to the new one."""
+    session = await _connecting(monkeypatch)
+    reached, release = asyncio.Event(), asyncio.Event()
+    cards = []
+
+    async def hold(step, card):
+        if held == step and card is cards[0]:
+            reached.set()
+            await release.wait()
+        if step == "reaction" and card.delete.await_count:
+            raise discord.DiscordException("unknown message")
+
+    async def send(text):
+        card = MagicMock(id=50 + len(cards), text=text, delete=AsyncMock())
+        card.channel = channel
+        card.add_reaction = lambda _emoji: hold("reaction", card)
+        cards.append(card)
+        await hold("send", card)
+        return card
+
+    channel = MagicMock(id=5, send=send)
+    ctx = _ctx()
+    ctx.channel = channel
+    connect = asyncio.create_task(session.initialize_session(ctx))
+    await asyncio.wait_for(reached.wait(), 1)
+    await session.set_provider(_ctx(), "openai-live")
+    release.set()
+    assert await asyncio.wait_for(connect, 1)
+
+    old, new = cards
+    old.delete.assert_awaited_once()
+    new.delete.assert_not_awaited()
+    assert "OPENAI-LIVE" in new.text and "OPENAI-LIVE" not in old.text
+    assert session.ui_manager.get_message_id() == new.id
+    assert not session.flags.control_lost
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_card_that_could_not_be_finished_accepts_no_clicks(monkeypatch):
+    session = await _connecting(monkeypatch)
+    card = MagicMock(id=50, delete=AsyncMock())
+    card.add_reaction = AsyncMock(side_effect=discord.DiscordException("forbidden"))
+    ctx = _ctx()
+    ctx.channel.send = AsyncMock(return_value=card)
+
+    async def told(*_):
+        await session.handle_consent_reaction(1, True)
+        assert not session.consent_registry.snapshot.grants
+
+    ctx.send = AsyncMock(side_effect=told)
+    assert not await session.initialize_session(ctx)
+    ctx.send.assert_awaited_once()
+    await session.cleanup()
+    card.delete.assert_awaited_once()

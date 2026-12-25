@@ -560,6 +560,7 @@ class GuildSession:
             return False
         await self.bot_state.set_state(BotStateEnum.STANDBY)
         if not await self.ui_manager.create(ctx.channel):
+            self.fence.close_sync()  # The card may be up; it must not start anything.
             await self.notices.safe_ctx_send(
                 ctx,
                 "I couldn't set up the control message here. "
