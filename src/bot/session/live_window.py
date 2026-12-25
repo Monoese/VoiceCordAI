@@ -341,6 +341,8 @@ class _WindowContext:
     fenced: bool = False
     discard_memory: bool = False
     closing: bool = False
+    active_at: float | None = None
+    gated_at: float | None = None
     close_task: asyncio.Task[None] | None = None
     pushed_chunks: int = 0
     pushed_bytes: int = 0
@@ -1368,7 +1370,8 @@ class LiveWindowRuntime:
         ctx.preroll.clear()
         if ctx.ended:
             self._request_answer(ctx)
-        open_ms = max(0, int((self._clock() - self._policy.attempt_started_at) * 1000))
+        ctx.active_at = self._clock()
+        open_ms = max(0, int((ctx.active_at - self._policy.attempt_started_at) * 1000))
         logger.info(
             "Guild %s: Live window %s active session=%s open_ms=%d preroll_chunks=%d dropped_preroll=%d.",
             self.guild_id,
@@ -1450,6 +1453,8 @@ class LiveWindowRuntime:
         gate to quarantine, or gates a session that arrived after cancellation.
         """
         ctx.closing = True
+        if ctx.gated_at is None:
+            ctx.gated_at = self._clock()
         if ctx.released:
             # Now, so that a press during the close gets a permit of its own.
             self._consent.retire_permit(ctx.owner.grant_token)
@@ -1572,13 +1577,17 @@ class LiveWindowRuntime:
                 )
             self._teardown_publication_fenced(ctx)
         self._reset_output_owner_vad()
+        active_s = (
+            0.0 if ctx.active_at is None else (ctx.gated_at or now) - ctx.active_at
+        )
         logger.info(
-            "Guild %s: Live window %s settled reason=%s server=%s usage=%s "
+            "Guild %s: Live window %s settled reason=%s server=%s active_s=%.1f usage=%s "
             "pushed_chunks=%d pushed_bytes=%d dropped_preroll=%d health_errors=%d error=%s.",
             self.guild_id,
             ctx.epoch,
             result.local_reason,
             _loggable_reason(result.server_reason),
+            active_s,
             result.usage_seconds,
             ctx.pushed_chunks,
             ctx.pushed_bytes,

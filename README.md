@@ -12,8 +12,8 @@ Switch modes anytime while idle with `/set <provider>`, or set the startup defau
 | --- | --- | --- | --- | --- |
 | **`openai-live`** *(default)* | Full-duplex Live | `gpt-live-1.2` + `gpt-6-luna` | Yes (`web_search`) | Natural barge-in, background reasoning delegation, `$0` idle standby |
 | **`gemini-live`** | Full-duplex Live | `gemini-live-duplex-1` | Yes (`google_search`) | Natural barge-in, Google Search grounding, `$0` idle standby *(experimental SDK API)* |
-| **`gemini`** | Press, ask, listen | `gemini-live-1` | Yes (`google_search`) | Release push-to-talk to send, then hear the answer |
-| **`openai`** | Press, ask, listen | `gpt-realtime-2.1-mini` | No | Release push-to-talk to send, then hear the answer |
+| **`gemini`** | Press, ask, listen | `gemini-live-1` | Yes (`google_search`) | Release push-to-talk to get the answer |
+| **`openai`** | Press, ask, listen | `gpt-realtime-2.1-mini` | No | Release push-to-talk to get the answer |
 
 ---
 
@@ -62,7 +62,7 @@ OPENAI_API_KEY=your_openai_api_key
 ### 3. Run
 
 ```bash
-uv run python main.py
+uv run --no-sync python main.py
 ```
 
 Or run with **Docker** (no local Python, `uv` or `libopus` needed):
@@ -86,7 +86,9 @@ docker run --env-file .env voicecordai
    journalctl -u voicecordai -f    # follow the log
    ```
 
-Update: `git pull && uv sync --no-dev && sudo systemctl restart voicecordai`.
+Before using local tasks, check as that account, with the `PATH` of the unit, that Pi starts and is logged in: `sudo -u voicecord -H env PATH=/usr/local/bin:/usr/bin:/bin pi`.
+
+Update, as the account that owns the folder: `git pull && uv sync --locked --no-dev`, then `sudo systemctl restart voicecordai`.
 
 </details>
 
@@ -104,6 +106,7 @@ Update: `git pull && uv sync --no-dev && sudo systemctl restart voicecordai`.
 | `/disconnect` | Leaves the voice channel and ends the session. |
 | `/set <provider> [cloud\|local]` | Switches between `openai-live`, `gemini-live`, `gemini`, `openai` while idle. Calling `/set <current>` reconnects an unhealthy provider. |
 | `/hangup` | Ends the current call early while staying in voice standby. |
+| `/clear` | Forgets your earlier calls, so the next one starts fresh. With `LIVE_CONTEXT_SCOPE=channel` that is the shared conversation. Consent and tasks stay. |
 | `/brain [cloud\|local]` | Inspect or switch background tasks for this session. |
 | `/cancel` | Stop your own task, including after hangup (also available on its card). |
 | `/settings` | Show effective session settings without secrets, paths or allowlists. |
@@ -116,7 +119,7 @@ Update: `git pull && uv sync --no-dev && sudo systemctl restart voicecordai`.
 - **Trust boundary:** local mode **requires a nonempty `ALLOWED_USER_IDS`** at startup and on switches. Only explicitly listed users can start or amend local work. Roles can still grant ordinary bot and voice access, never Pi access by themselves. A spoken request can execute commands with the host account's privileges, without interactive approvals. This is **not a sandbox**. Pi inherits its profile, credentials, extensions and tools; models may be remote and have their own retention policies. Clean environment and working directory do not prevent filesystem access, network access or detached subprocesses. Cancellation cannot undo actions already taken.
 - The voice provider still processes voice. Pi receives text; from `openai-live` also up to six recent same-call user/assistant lines (1,500 characters of context), while the other models write everything it needs into the task. Results go to **everyone who can see the card channel**. Progress edits the card; only the original call can hear the result. Say “Actually…” / “改成…” to correct or “Also…” / “另外…” to add work during that call. Pending work delays idle close for up to `LIVE_DELEGATION_MAX_WAIT_S` but does not prevent quiet handoff. At that deadline the job becomes card-only, even during an ongoing conversation. `gemini-live` gets 15 s: waiting longer can make that model invent a result.
 - With `openai` and `gemini`, a push-to-talk question that starts a task keeps its window open and speaks the result when it comes. Press again to ask something else: the task continues on its card. Someone else can take over after ~8 s of quiet.
-- PTT release, `/hangup`, idle timeout and handoff end **voice only**. To stop work use `/cancel` or the card Cancel button (owner only), remove 👂 or leave voice. The bot attempts to delete the active card. `/disconnect` stops the session for everyone.
+- Ending a call (`/hangup`, silence, handoff, or taking 🎙️ off in a Live model) **does not cancel a task**. To stop work use `/cancel` or the card Cancel button (owner only), remove 👂 or leave voice. The bot attempts to delete the active card. `/disconnect` stops the session for everyone.
 - Operator settings in `.env.example`: `PI_COMMAND` is a bare executable or absolute path (no flags), `PI_MODEL` optionally selects `provider/model`. Unset any inherited unqualified `PI_MODEL` before using local mode. Cloud startup ignores Pi settings. `PI_ENV_ALLOWLIST` copies only variables inherited **before** dotenv, never bot credentials; include HOME and a PATH with Node. `PI_WORKDIR` defaults to `~/.voicecordai/pi-work` (created private); pre-create custom absolute directories outside the repo, owned by the service user, not group/world writable, without a .env file. Per-job subdirectories are deleted after exit. `PI_MAX_JOBS_PER_GUILD` defaults to 1 (1–4), `PI_JOB_TIMEOUT_S` to 300 (up to 1,800). `TASK_CARD_CHANNEL` defaults to the status channel/thread; an explicit ID is global and must be accessible in the same server, so it blocks tasks in other servers. There is no fallback. Pi starts only after the initial card is posted. If Discord accepts a send but times out before returning its ID, an inert working card may need manual removal. `VAD_AGGRESSIVENESS` accepts 0–3 (default 1).
 
 - `PI_AGENT_DIR` defaults to blank (use Pi’s normal profile). For a dedicated profile, pass an absolute path to an existing private directory outside the repo, owned by the service account (mode 0700, no .env or symlink). Pi receives it via `--agent-dir`; authenticate that profile separately.
@@ -126,7 +129,7 @@ Update: `git pull && uv sync --no-dev && sudo systemctl restart voicecordai`.
 
 | Action | `openai-live`, `gemini-live` | `openai`, `gemini` |
 | --- | --- | --- |
-| **🎙️ Push-to-Talk** | Add 🎙️ to open a call and **keep it on** while conversing (interrupt anytime). Remove 🎙️ or send `/hangup` to end. | Add 🎙️ and speak; **remove 🎙️** to send it and hear the answer. Add it again to interrupt the answer and ask something else. |
+| **🎙️ Push-to-Talk** | Add 🎙️ to open a call and **keep it on** while conversing (interrupt anytime). Remove 🎙️ or send `/hangup` to end. | Add 🎙️ and speak: your words are sent as you talk. **Remove 🎙️** to get the answer. Add it again to interrupt the answer and ask something else. |
 | **👂 + say `"Alexa"`** | Add 👂 once to opt in, then say `"Alexa"`. Auto-hangs up after 30 s of silence (`$0` while idle). | The same: a call you can talk in freely until it goes quiet. |
 
 **Good to know:**
@@ -178,6 +181,8 @@ See [`.env.example`](.env.example) for the complete annotated list, including:
 - **No sound / `libopus` errors:** install it (`brew install opus` on macOS, `libopus0` on Debian and Ubuntu), or use Docker.
 - **"API key is missing" with Gemini only:** set `AI_SERVICE_PROVIDER=gemini-live` (or `gemini`) in `.env` and restart.
 - **Reactions do nothing:** verify the bot has `Add Reactions` and `Read Message History` in that channel. If 🎙️ stayed lit after a Live call ended, remove and re-add it.
+- **After a restart** use `/connect` and the new card. Reactions on an old card do nothing.
+- **"Local tasks unavailable":** the log names the setting to check (`PI_COMMAND`, `PI_WORKDIR`, `PI_AGENT_DIR` or `PATH`/`HOME`).
 - **Wake word stopped working after `/set`:** switching vendor posts a new status card and resets consent — add 👂 on the new card.
 
 ---

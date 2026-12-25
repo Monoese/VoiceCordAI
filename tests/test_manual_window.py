@@ -573,7 +573,7 @@ async def test_the_card_says_what_removing_the_reaction_does():
     session.consent_registry.advance_disclosure_epoch("live.v1")
     session.ui_manager.disclosure_version = "live.v1"
     card = session.ui_manager.get_message_content
-    assert "remove it to send" in card() and "keep it on" not in card()
+    assert "remove it to get the answer" in card() and "keep it on" not in card()
 
     await session.handle_pushtotalk_reaction(1, True)
     runtime = session.live.runtime
@@ -581,7 +581,7 @@ async def test_the_card_says_what_removing_the_reaction_does():
     await session.bot_state.set_state(BotStateEnum.LIVE_OPENING)
     await session.bot_state.set_state(BotStateEnum.LIVE_ACTIVE)
     session.ui_manager.live_status = runtime.status
-    assert f"remove {MIC} to send" in card()
+    assert f"remove {MIC} to get the answer" in card()
     await session.handle_pushtotalk_reaction(1, False)
     session.ui_manager.live_status = runtime.status
     assert "⏳ Answering" in card()

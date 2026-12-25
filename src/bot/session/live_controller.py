@@ -36,7 +36,7 @@ from src.bot.session.session_ui_manager import (
 from src.bot.session.task_gateway import TaskGateway
 from src.bot.state import BotStateEnum
 from src.config.config import Config
-from src.core.consent import is_local_disclosure
+from src.core.consent import is_local_disclosure, is_stored_disclosure
 from src.core.tasks import CancelCause
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -489,6 +489,26 @@ class LiveModeController:
             )
         else:
             await ctx.send("Ending the call...")
+
+    async def clear_history(self, ctx: commands.Context) -> None:
+        """Forget the caller's earlier calls. Under channel scope that is everyone's."""
+        if self.runtime is None or self.runtime.state is not LiveWindowState.STANDBY:
+            # A call that is still open or closing would write its history back.
+            prefix = Config.COMMAND_PREFIX
+            await ctx.send(
+                f"End the call first (`{prefix}hangup`), then `{prefix}clear`."
+            )
+            return
+        consent = self._deps.consent
+        with consent.publication_lock:
+            known = self._deps.memory.clear_user(self._deps.guild.id, ctx.author.id)
+        if not known:
+            text = "There is no earlier conversation of yours to forget."
+        else:
+            text = "Done. The next call starts without the earlier conversation."
+            if is_stored_disclosure(consent.disclosure_version):
+                text += " The provider still keeps its stored copy."
+        await ctx.send(text)
 
     def on_capture_lost(self) -> None:
         """The voice reader died: a call nobody can be heard in must not stay open."""

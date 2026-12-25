@@ -166,7 +166,7 @@ class SessionUIManager:
             elif ls is not None and ls.answering:
                 end_hint = f"{trigger} again asks something new"
             else:
-                end_hint = f"remove {trigger} to send"
+                end_hint = f"remove {trigger} to get the answer"
             extra = ""
             if ls is not None:
                 parts = []
@@ -207,7 +207,7 @@ class SessionUIManager:
             disclosure_lines += (
                 "- **Local tasks**: Pi can execute commands on the host. Requests plus up to 6 recent "
                 "user/assistant lines from this call (1,500 characters) go to Pi and its configured services. "
-                f"Results appear in {destination}. Hangup, PTT release or handoff ends voice only. "
+                f"Results appear in {destination}. Ending a call does not cancel a task. "
                 f"Use `{Config.COMMAND_PREFIX}cancel` or Cancel on your card, revoke {Config.REACTION_GRANT_CONSENT} or leave voice to stop.\n"
             )
 
@@ -244,8 +244,8 @@ class SessionUIManager:
         silence = f"{int(Config.LIVE_WINDOW_IDLE_SECONDS)}s of silence"
         if manual:
             ptt_line = (
-                f"- **Ask**: Add {ptt} and speak; remove it to send. "
-                "Add it again to interrupt the answer.\n"
+                f"- **Ask**: Add {ptt} and speak. Your words are sent as you talk; "
+                "remove it to get the answer. Add it again to interrupt.\n"
             )
         else:
             ptt_line = (
