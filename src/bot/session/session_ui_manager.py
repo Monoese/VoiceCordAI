@@ -84,7 +84,7 @@ class SessionUIManager:
     def _get_consented_user_list(self, budget: int) -> str:
         users = sorted(self.bot_state.get_consented_user_ids())
         if not users:
-            return "No one has consented yet."
+            return "no one yet"
         names = []
         for index, user_id in enumerate(users):
             member = self.guild.get_member(user_id)
@@ -181,30 +181,22 @@ class SessionUIManager:
                 if parts:
                     extra = f" ({', '.join(parts)})"
             answering = ls is not None and ls.answering
-            phase = "⏳ Answering" if answering else f"🟢 Live ({trigger}) with"
+            phase = "⏳ Answering" if answering else f"🟢 In a call ({trigger}) with"
             ai_info = f"{phase} {name}{extra} · {end_hint}"[:100]
         elif state == BotStateEnum.LIVE_CLOSING:
-            ai_info = "🟠 Closing Live window..."
+            ai_info = "🟠 Ending the call..."
 
-        provider_label = spec.vendor_label if spec is not None else "the AI provider"
+        vendor = spec.vendor_label if spec is not None else "the AI provider"
         if not is_stored_disclosure(self.disclosure_version):
-            disclosure_lines = (
-                f"- **Live Privacy (`{self.disclosure_version}`)**: Full-duplex audio streams to {provider_label} while a window is open "
-                f"(auto-hangup after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s idle; provider session storage is OFF). "
-                f"Use `{Config.COMMAND_PREFIX}hangup` to end early.\n"
-            )
+            storage = "session storage there is off"
         else:
-            retention = (
-                spec.stored_retention_notice if spec is not None else None
-            ) or (
-                f"**{provider_label} may retain session audio & transcripts** "
-                "for server-side continuity"
+            storage = (spec.stored_retention_notice if spec is not None else None) or (
+                f"**{vendor} may retain session audio & transcripts**"
             )
-            disclosure_lines = (
-                f"- **Live Privacy (`{self.disclosure_version}`)**: Full-duplex audio streams to {provider_label} while a window is open, "
-                f"and {retention}. "
-                f"Use `{Config.COMMAND_PREFIX}hangup` to end early.\n"
-            )
+        disclosure_lines = (
+            f"- **Privacy**: The wake word is detected on the bot's own machine. "
+            f"Your audio goes to {vendor} only during a call; {storage}.\n"
+        )
 
         if is_local_disclosure(self.disclosure_version):
             destination = (
@@ -247,33 +239,37 @@ class SessionUIManager:
             }:
                 last_call_line = f"- **Last call**: {phrase}.\n"
 
-        ptt_line = (
-            f"- **Push-to-Talk**: Add {Config.REACTION_TRIGGER_PTT} and speak; remove it to send. "
-            f"Add it again to interrupt the answer.\n"
-            if manual
-            else f"- **Push-to-Talk**: React with {Config.REACTION_TRIGGER_PTT} to open a Live call "
-            f"(keep it on through the reply; removing it or `{Config.COMMAND_PREFIX}hangup` ends the call).\n"
-        )
+        ptt, consent = Config.REACTION_TRIGGER_PTT, Config.REACTION_GRANT_CONSENT
+        hangup = f"`{Config.COMMAND_PREFIX}hangup`"
+        silence = f"{int(Config.LIVE_WINDOW_IDLE_SECONDS)}s of silence"
+        if manual:
+            ptt_line = (
+                f"- **Ask**: Add {ptt} and speak; remove it to send. "
+                "Add it again to interrupt the answer.\n"
+            )
+        else:
+            ptt_line = (
+                f"- **Talk**: Add {ptt} to start a call and keep it on. "
+                f"Removing it, {hangup} or {silence} ends the call.\n"
+            )
         wake_line = (
-            f"- **Wake Word**: Say '{wake_word}' to open a Live call "
-            f"(auto-hangs up after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s idle).\n"
+            f"- **Hands-free**: Add {consent} once, then say '{wake_word}' to start a call. "
+            f"{hangup} or {silence} ends it. "
+            f"Remove {consent} to withdraw your consent.\n"
         )
 
         return (
-            f"**🎙️ Voice Chat Session**\n\n"
+            f"**🎙️ Voice Chat Session**\n"
             f"---\n"
-            f"### Instructions\n"
             f"{ptt_line}"
             f"{wake_line}"
-            f"- **Give Consent**: React with {Config.REACTION_GRANT_CONSENT} to grant/revoke consent.\n"
             f"{disclosure_lines}"
             f"{stale_ptt_line}"
             f"{last_call_line}"
             f"---\n"
-            f"### Status\n"
             f"- **Voice**: `{voice_info}`\n"
             f"- **AI**: `{ai_info}`\n"
-            f"- **Consented Users for Wake Word**: "
+            f"- **Hands-free {consent}**: "
         )
 
     def get_message_content(self) -> str:

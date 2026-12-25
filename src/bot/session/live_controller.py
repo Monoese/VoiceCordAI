@@ -207,16 +207,16 @@ class LiveModeController:
             )
             reasons = {
                 "auth": f"{vendor} rejected the API key; check {key_env}",
-                "not_found": f"the Live model wasn't found; check {model_env}",
+                "not_found": f"the model wasn't found; check {model_env}",
                 "rate_limited": f"{vendor} is rate-limiting or the account is out of quota",
                 "timeout": f"connecting to {vendor} timed out",
-                "config": "Live settings are incomplete; check the bot log",
+                "config": "the model's settings are incomplete; check the bot log",
                 "storage": f"{vendor} reported storage ON despite our request for OFF; no audio was sent",
                 "connection": f"couldn't reach {vendor}",
             }
             reason = reasons.get(notice.detail, f"couldn't reach {vendor}")
             who = self._deps.notices.member_name(notice.user_id)
-            text = f"Couldn't start the Live call for {who}: {reason}. (ref `{ref}`)"
+            text = f"Couldn't start the call for {who}: {reason}. (ref `{ref}`)"
         elif notice.kind == "error":
             if notice.detail == "requires_reconnection":
                 return
@@ -234,9 +234,9 @@ class LiveModeController:
                 if is_local_disclosure(self._deps.consent.disclosure_version)
                 else "If you didn't get an answer, please ask again."
             )
-            text = f"The Live call hit an error{cause}. {advice}"
+            text = f"The call hit an error{cause}. {advice}"
         elif notice.kind == "eof_without_closed":
-            text = "The Live connection dropped unexpectedly."
+            text = "The call's connection dropped unexpectedly."
         elif notice.kind == "no_speech":
             who = self._deps.notices.member_name(notice.user_id)
             text = f"{who}: I didn't hear anything, so nothing was asked."
@@ -263,7 +263,7 @@ class LiveModeController:
         wake = wake_word_name()
         self._deps.notices.throttled_notice(
             ("busy", notice.user_id, notice.active_owner_user_id),
-            f"{requester}: {owner} is in a Live call. It frees up after ~{idle_s}s of quiet; "
+            f"{requester}: {owner} is in a call. It frees up after ~{idle_s}s of quiet; "
             f"then say '{wake}' again or remove and re-add {Config.REACTION_TRIGGER_PTT}. "
             f"({owner} can end it with `{Config.COMMAND_PREFIX}hangup`.)",
             20.0,
@@ -472,11 +472,8 @@ class LiveModeController:
     async def hangup_live_window(self, ctx: commands.Context) -> None:
         """End an active/opening Live conversation window while remaining in STANDBY."""
         rt = self.runtime
-        if rt is None:
-            await ctx.send("Live mode is not active in this session.")
-            return
-        if rt.state is LiveWindowState.STANDBY:
-            await ctx.send("No active Live conversation window to hang up.")
+        if rt is None or rt.state is LiveWindowState.STANDBY:
+            await ctx.send("There is no call to end.")
             return
         rt.hangup("user_hangup")
         pending = (
@@ -487,11 +484,11 @@ class LiveModeController:
         await rt.wait_idle()
         if rt.state is LiveWindowState.STANDBY:
             await ctx.send(
-                f"Live call ended. Still listening; say '{wake_word_name()}' or add "
+                f"Call ended. Still listening; say '{wake_word_name()}' or add "
                 f"{Config.REACTION_TRIGGER_PTT} to start another.{pending}"
             )
         else:
-            await ctx.send("Closing the Live conversation window...")
+            await ctx.send("Ending the call...")
 
     def on_capture_lost(self) -> None:
         """The voice reader died: a call nobody can be heard in must not stay open."""
