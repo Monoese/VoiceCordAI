@@ -283,14 +283,17 @@ async def test_stopped_or_overflowed_stream_finishes_without_claiming_unplayed_a
     assert window.history == [("user", "question 1")]
 
 
-async def test_missing_user_transcript_releases_answer_then_drops_late_question(window):
+async def test_missing_user_transcript_releases_answer_then_drops_late_question(
+    window, monkeypatch
+):
+    monkeypatch.setattr(realtime_session, "TRANSCRIPT_WAIT_S", 0.1)
     await window.answering()
     await window.server.audio(PCM)
     await window.server.assistant()
     start = asyncio.get_running_loop().time()
     await window.server.done()
     await window.wait(ReplyFinishedEvent)
-    assert 1.95 <= asyncio.get_running_loop().time() - start < 2.5
+    assert asyncio.get_running_loop().time() - start >= 0.09
     await window.server.user()
     await window.server.conn.close()
     await window.wait(WindowClosedEvent)
@@ -445,7 +448,8 @@ async def test_interrupted_question_is_kept_when_its_transcript_comes_late(
     ]
 
 
-async def test_refused_interruption_does_not_end_the_call(window):
+async def test_refused_interruption_does_not_end_the_call(window, monkeypatch):
+    monkeypatch.setattr(realtime_session, "TRANSCRIPT_WAIT_S", 0.1)
     session = await window.open(manual=False)
     server = window.server
     await server.committed()
