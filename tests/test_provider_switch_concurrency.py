@@ -924,10 +924,11 @@ async def test_a_card_that_could_not_be_finished_accepts_no_clicks(monkeypatch):
 
     async def told(*_):
         await session.handle_consent_reaction(1, True)
-        assert not session.consent_registry.snapshot.grants
+        granted.append(session.bot_state.get_consented_user_ids())
 
+    granted: list[set[int]] = []
     ctx.send = AsyncMock(side_effect=told)
     assert not await session.initialize_session(ctx)
-    ctx.send.assert_awaited_once()
+    assert granted == [set()]
     await session.cleanup()
     card.delete.assert_awaited_once()
