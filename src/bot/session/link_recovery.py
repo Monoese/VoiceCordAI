@@ -276,15 +276,15 @@ class LinkRecovery:
         released = {
             uid
             for uid, permit in before.permits.items()
-            if uid not in holding and now.permits.get(uid) == permit
+            if uid not in holding
+            and now.permits.get(uid) == permit
+            and not self._live.answers(uid)  # Released on purpose.
         }
         wake_sid = self._deps.bot_state.current_session_id
         for uid in revoked:
             self._revoke_sync(uid)
         for uid in released:
-            if self._live.runtime is not None:
-                self._live.runtime.on_ptt_removed(uid)
-            self._deps.consent.revoke_ptt_permit_sync(uid)
+            self._live.abort_push_to_talk(uid)
         evictions = self._evict_detectors(revoked)
         discarded = False
         async with self._deps.lock:

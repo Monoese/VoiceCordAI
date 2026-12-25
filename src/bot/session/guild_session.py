@@ -446,10 +446,8 @@ class GuildSession:
             if kind in (None, "ptt"):
                 if self.bot_state.recording_method == RecordingMethod.PushToTalk:
                     await self.turns.discard_recording_locked(BotStateEnum.STANDBY)
-                if self.live.runtime is not None:
-                    for uid in tuple(self.consent_registry.snapshot.permits):
-                        self.live.runtime.on_ptt_removed(uid)
-                        self.consent_registry.revoke_ptt_permit_sync(uid)
+                for uid in tuple(self.consent_registry.snapshot.permits):
+                    self.live.abort_push_to_talk(uid)
             self.ui_manager.schedule_update()
         await asyncio.gather(*evictions)
         await self.ui_manager.restore_reactions()

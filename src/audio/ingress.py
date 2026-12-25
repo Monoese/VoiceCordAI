@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 import threading
 import time
 from collections import deque
@@ -81,6 +82,7 @@ class OwnerQueue:
     pending: deque[IngressPacket]
     prefix: tuple[PrerollFrame | IngressPacket, ...]
     muted: bool
+    ended_at: float = math.inf  # The speaker let go; send nothing newer.
 
 
 class VoiceIngress(voice_recv.AudioSink):
@@ -273,7 +275,7 @@ class VoiceIngress(voice_recv.AudioSink):
                 owner is not None
                 and not owner.muted
                 and owner.grant.user_id == uid
-                and at >= owner.started_at
+                and owner.started_at <= at <= owner.ended_at
                 and snap.get(uid, owner.grant.source) is owner.grant
             )
             send_scan = (

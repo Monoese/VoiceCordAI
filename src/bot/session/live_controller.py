@@ -259,6 +259,11 @@ class LiveModeController:
             text = f"The Live call hit an error{cause}. {advice}"
         elif notice.kind == "eof_without_closed":
             text = "The Live connection dropped unexpectedly."
+        elif notice.kind == "no_speech":
+            who = self._deps.notices.member_name(notice.user_id)
+            text = f"{who}: I didn't hear anything, so nothing was asked."
+        elif notice.kind == "no_answer":
+            text = "The model did not answer in time."
         elif notice.kind == "delegation_timeout":
             text = "A web search took too long and was dropped."
 
@@ -583,6 +588,9 @@ class LiveModeController:
                     self._deps.voice, user_id, member
                 ):
                     return
+                if rt.answers(user_id):
+                    # A new press replaces the answer to the last one.
+                    self._deps.consent.revoke_ptt_permit_sync(user_id)
                 if self._deps.consent.snapshot.permits.get(user_id) is None:
                     self._deps.consent.issue_ptt_permit(user_id)
                 name = member_display_name(self._deps.guild, user_id, member)
@@ -598,9 +606,17 @@ class LiveModeController:
                         f"Use `{Config.COMMAND_PREFIX}hangup` when you're done.",
                         60.0,
                     )
-            else:
-                rt.on_ptt_removed(user_id)
-                self._deps.consent.revoke_ptt_permit_sync(user_id)
+            elif not rt.on_ptt_released(user_id):
+                self.abort_push_to_talk(user_id)
+
+    def answers(self, user_id: int) -> bool:
+        return self.runtime is not None and self.runtime.answers(user_id)
+
+    def abort_push_to_talk(self, user_id: int) -> None:
+        """Take the permission away: unlike a release, nothing may be answered."""
+        if self.runtime is not None:
+            self.runtime.on_ptt_removed(user_id)
+            self._deps.consent.revoke_ptt_permit_sync(user_id)
 
     def restore_capture_locked(self) -> bool:
         """Reattach a surviving pump or restart the reader after reconnect."""

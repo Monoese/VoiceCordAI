@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 
 import webrtcvad
 
-from src.audio.contracts import CaptureIdentity, OwnerVadChanged
+from src.audio.contracts import CaptureIdentity, OwnerVadChanged, UtteranceEnd
 from src.audio.ingress import (
     PREROLL_FRAMES,
     IngressPacket,
@@ -117,6 +117,10 @@ _PERIOD = 0.020
 _RTP_STEP = 960
 _MASK = 0xFFFFFFFF
 _REANCHOR_TICKS = 5
+# After a release, packets that arrived in time may still be in the decoder's queue.
+_FINISH_MIN_TICKS = 3
+_FINISH_MAX_TICKS = 10
+_MIN_SPEECH_WINDOWS = 3  # 90 ms; one 30 ms hit is often just noise.
 
 
 class _Jitter:
@@ -205,6 +209,8 @@ class _Stream:
         self.speaking = False
         self.half = b""
         self.half_at = 0.0
+        self.speech_windows = 0
+        self.finishing: int | None = None  # Ticks since the speaker let go.
 
 
 class OwnerStreamPump(threading.Thread):
@@ -228,7 +234,9 @@ class OwnerStreamPump(threading.Thread):
         self._target = AudioFormat(target_rate, 1)
         self._silence = bytes(bytes_for_ms(target_rate, 1, 20))
         self._vad_silence = bytes(bytes_for_ms(16000, 1, 20))
-        self.chunks = CoalescedAsyncQueue[OwnerChunk](loop, max(1, PREROLL_FRAMES // 2))
+        self.chunks = CoalescedAsyncQueue[OwnerChunk | UtteranceEnd](
+            loop, max(1, PREROLL_FRAMES // 2)
+        )
         self.vad_events = CoalescedAsyncQueue[OwnerVadChanged](loop, 32)
         self._lock = ingress.registry.publication_lock
         self._shutdown = threading.Event()
@@ -276,6 +284,19 @@ class OwnerStreamPump(threading.Thread):
                 "OwnerStreamPump gate closed user=%s late=%d reanchors=%d skipped_slots=%d dropped_chunks=%d.",
                 *stats,
             )
+
+    def finish_sync(self) -> None:
+        """Capture nothing that arrives from now on, then send what is left and an end.
+
+        A withdrawal still wins: closing the gate drops the end as well.
+        """
+        with self._lock:
+            stream = self._stream
+            if stream is None or stream.finishing is not None:
+                return
+            stream.finishing = 0
+            with self.ingress.routing_lock:
+                stream.queue.ended_at = time.monotonic()
 
     def set_muted_sync(self, muted: bool) -> None:
         with self._lock:
@@ -353,6 +374,7 @@ class OwnerStreamPump(threading.Thread):
         speaking = stream.speaking
         if len(stream.vad_buffer) >= vad_size:
             speaking = stream.vad.is_speech(bytes(stream.vad_buffer[:vad_size]), 16000)
+            stream.speech_windows += speaking
             del stream.vad_buffer[:vad_size]
 
         now = time.monotonic()
@@ -364,16 +386,35 @@ class OwnerStreamPump(threading.Thread):
                 stream.speaking = speaking
                 identity = replace(stream.identity, seq=self._next_seq, captured_at=at)
                 self.vad_events.push(OwnerVadChanged(identity, speaking, now))
-            if not stream.half:
+            if stream.half:
+                self._push_chunk(stream, stream.half + pcm)
+                stream.half = b""
+            else:
                 stream.half = pcm
                 stream.half_at = at
-                return
-            identity = replace(
-                stream.identity, seq=self._next_seq, captured_at=stream.half_at
-            )
-            self.chunks.push(OwnerChunk(identity, stream.half + pcm))
-            self._next_seq += 1
-            stream.half = b""
+            if stream.finishing is not None:
+                self._finish_locked(stream)
+
+    def _push_chunk(self, stream: _Stream, pcm: bytes) -> None:
+        identity = replace(
+            stream.identity, seq=self._next_seq, captured_at=stream.half_at
+        )
+        self.chunks.push(OwnerChunk(identity, pcm))
+        self._next_seq += 1
+
+    def _finish_locked(self, stream: _Stream) -> None:
+        assert stream.finishing is not None
+        stream.finishing += 1
+        if stream.finishing < _FINISH_MIN_TICKS or (
+            stream.jitter.frames and stream.finishing < _FINISH_MAX_TICKS
+        ):
+            return
+        if stream.half:
+            self._push_chunk(stream, stream.half + self._silence)
+        speech = stream.speech_windows >= _MIN_SPEECH_WINDOWS
+        self.chunks.push(UtteranceEnd(stream.identity, speech))
+        self.ingress.close_owner(stream.queue)
+        self._stream = None
 
     def _convert(self, stream: _Stream, packet: _Frame | None) -> tuple[bytes, bytes]:
         if packet is None:

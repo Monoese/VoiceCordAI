@@ -51,12 +51,18 @@ from src.ai_services.events import (
     WindowHealthEvent,
     WindowOwner,
 )
-from src.ai_services.interface import LiveProvider, LiveWindowSession, TaskWindowSession
+from src.ai_services.interface import (
+    LiveProvider,
+    LiveWindowSession,
+    ManualTurnSession,
+    TaskWindowSession,
+)
 from src.audio.contracts import (
     CaptureIdentity,
     OutputPort,
     OwnerVadChanged,
     PlaybackStreamHandle,
+    UtteranceEnd,
 )
 from src.bot.session.conversation_memory import ConversationMemory, ScopeKey
 from src.bot.session.live_policy import (
@@ -110,6 +116,7 @@ class LiveWindowStatus:
     last_close_opened: bool = False
     # Set only when `stale_ptt_hint` is True: whose 🎙️ is lit but inert.
     stale_ptt_user_id: int | None = None
+    answering: bool = False  # A push-to-talk request was sent off.
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +226,8 @@ class OwnerPumpPort(Protocol):
 
     def gate_close_sync(self) -> None: ...
 
+    def finish_sync(self) -> None: ...
+
 
 type StatusCallback = Callable[[LiveWindowStatus], Awaitable[None]]
 type BusyCallback = Callable[[BusyNotice], Coroutine[Any, Any, None]]
@@ -296,6 +305,7 @@ class _WindowContext:
     signal: AttemptCancelSignal
     capture: _CaptureBinding
     admission: TaskAdmission
+    manual: bool  # One push-to-talk utterance and its answer.
     session: LiveWindowSession | None = None
     preroll: deque[bytes] = field(default_factory=deque)
     preroll_ms: float = 0.0
@@ -311,6 +321,8 @@ class _WindowContext:
     session_gate_level: bool | None = None
     tasks: TaskWindow | None = None
     early_size: int = 0
+    released: bool = False  # Manual windows: the speaker let go,
+    ended: bool = False  # and everything they said was captured.
 
 
 def _covers(applied: bool | None, quarantine: bool) -> bool:
@@ -386,7 +398,9 @@ class LiveWindowRuntime:
         self._is_member_present = is_member_present
 
         self._lock = threading.RLock()
-        self._policy = LiveWindowPolicy(self.settings)
+        self._policy = LiveWindowPolicy(
+            self.settings, manual_ptt=provider.capabilities.manual_turns
+        )
         self._ctx: _WindowContext | None = None
         self._capture: _CaptureBinding | None = None
         self._tail: _Tail | None = None
@@ -458,6 +472,7 @@ class LiveWindowRuntime:
                 last_close_reason=p.last_close_reason,
                 last_close_opened=p.last_close_opened,
                 stale_ptt_user_id=stale if stale_hint else None,
+                answering=owner is not None and p.answers(owner.user_id),
             )
 
     # ================================================================ capture
@@ -534,7 +549,9 @@ class LiveWindowRuntime:
         rate, channels = self._provider.processing_audio_format
         return len(pcm) * 1000.0 / max(1, rate * channels * 2)
 
-    def _on_owner_chunk(self, binding: _CaptureBinding, chunk: OwnerChunk) -> None:
+    def _on_owner_chunk(
+        self, binding: _CaptureBinding, chunk: OwnerChunk | UtteranceEnd
+    ) -> None:
         ctx = self._ctx
         if (
             ctx is None
@@ -548,6 +565,9 @@ class LiveWindowRuntime:
             if self._policy.window_epoch != ctx.epoch:
                 return
             state = self._policy.state
+        if isinstance(chunk, UtteranceEnd):
+            self._on_utterance_end(ctx, speech=chunk.speech)
+            return
         if state is LiveWindowState.OPENING:
             ctx.preroll.append(chunk.pcm)
             ctx.preroll_ms += self._chunk_ms(chunk.pcm)
@@ -556,6 +576,36 @@ class LiveWindowRuntime:
                 ctx.dropped_preroll += 1
         elif state is LiveWindowState.ACTIVE and ctx.session is not None:
             self._push(ctx, chunk.pcm)
+
+    def _on_utterance_end(self, ctx: _WindowContext, *, speech: bool) -> None:
+        """All of a released press was captured. An empty one is not worth an answer."""
+        if not speech:
+            with self._lock:
+                actions = self._policy.request_close("no_speech", self._clock())
+            self._dispatch(actions)
+            return
+        ctx.ended = True
+        if ctx.session is not None and self.state is LiveWindowState.ACTIVE:
+            self._request_answer(ctx)
+
+    def _request_answer(self, ctx: _WindowContext) -> None:
+        with self._consent.publication_lock:
+            session = ctx.session
+            if ctx.fenced or ctx.closing or self._ctx is not ctx:
+                return
+            sent = (
+                isinstance(session, ManualTurnSession)
+                and self._grant_valid(ctx.owner)
+                and session.end_utterance()
+            )
+            with self._lock:
+                if sent:
+                    self._policy.answer_requested(self._clock())
+                    actions: Actions = ()
+                else:
+                    actions = self._policy.request_close("error", self._clock())
+        self._dispatch(actions)
+        self._emit_status()
 
     def _on_owner_vad(self, binding: _CaptureBinding, event: OwnerVadChanged) -> None:
         ctx = self._ctx
@@ -651,6 +701,10 @@ class LiveWindowRuntime:
             if owner_wake_revoked:
                 # A new channel owner is not in participant_tokens until settlement.
                 self._memory.wipe(ctx.key)
+        if ctx is not None and owner_wake_revoked and ctx.manual:
+            # Nothing is held while the answer comes, so this is how to stop it.
+            self._revoke_window_sync(ctx, "consent_revoked", True)
+            return
         owner_hit = (
             ctx is not None
             and grant.user_id == ctx.owner.user_id
@@ -712,6 +766,12 @@ class LiveWindowRuntime:
         grant = snap.permits.get(user_id)
         if grant is None:
             return "denied"
+        if (
+            self._policy.manual_ptt
+            and self._tail
+            and self._tail.owner.user_id == user_id
+        ):
+            self._flush_tail()  # A new question replaces the old answer.
         return self._admit(snap, grant, "ptt", user_name, None)
 
     def _admit(
@@ -764,8 +824,28 @@ class LiveWindowRuntime:
         self._dispatch(decision.actions)
         return decision.admission
 
+    def answers(self, user_id: int) -> bool:
+        """True while a released press of `user_id` waits for or plays its answer."""
+        with self._lock:
+            return self._policy.answers(user_id)
+
+    def on_ptt_released(self, user_id: int) -> bool:
+        """The speaker let go. True if the press is now being answered.
+
+        Its permit must then stay: it still covers the audio already captured.
+        """
+        with self._consent.publication_lock:
+            with self._lock:
+                released = self._policy.release_manual(user_id)
+            if released and self._ctx is not None:
+                self._ctx.released = True
+                self._ctx.capture.pump.finish_sync()
+        if released:
+            self._emit_status()
+        return released
+
     def on_ptt_removed(self, user_id: int) -> bool:
-        """PTT reaction removed. Returns True if it closed the window."""
+        """The PTT permission is gone. Returns True if it closed the window."""
         with self._lock:
             actions = self._policy.ptt_released(user_id, self._clock())
         ctx = self._ctx
@@ -1026,6 +1106,7 @@ class LiveWindowRuntime:
                         signal=AttemptCancelSignal(),
                         capture=capture,
                         admission=admission,
+                        manual=self._policy.manual,
                     )
                     identity = CaptureIdentity(
                         guild_session_id=capture.guild_session_id,
@@ -1177,6 +1258,8 @@ class LiveWindowRuntime:
                 ctx.preroll.clear()
                 break
         ctx.preroll_ms = 0.0
+        if ctx.ended:
+            self._request_answer(ctx)
         open_ms = max(0, int((self._clock() - self._policy.attempt_started_at) * 1000))
         logger.info(
             "Guild %s: Live window %s active session=%s open_ms=%d preroll_chunks=%d dropped_preroll=%d.",
@@ -1290,6 +1373,10 @@ class LiveWindowRuntime:
         ctx = self._ctx
         if ctx is None or ctx.epoch != action.window_epoch:
             return
+        if action.reason in ("no_speech", "no_answer"):
+            self._notify_health(
+                LiveHealthNotice(ctx.epoch, action.reason, user_id=ctx.owner.user_id)
+            )
         self._sync_gates(ctx, action.reason, action.quarantine)
         if ctx.session is not None and ctx.close_task is None:
             ctx.close_task = self._spawn(
@@ -1347,6 +1434,8 @@ class LiveWindowRuntime:
             # context must never cut a newer owner's capture.
             self._ctx = None
             ctx.capture.pump.gate_close_sync()
+        if ctx.released:
+            self._consent.retire_permit(ctx.owner.grant_token)
 
     def _settle(self, ctx: _WindowContext, result: WindowCloseResult) -> None:
         now = self._clock()

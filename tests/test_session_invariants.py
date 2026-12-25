@@ -37,6 +37,7 @@ async def test_bulk_ptt_clear_revokes_live_permits(kind):
     try:
         rt_mock = MagicMock(spec=LiveWindowRuntime)
         rt_mock.close = AsyncMock()
+        rt_mock.answers.return_value = False
         probe.install_live_runtime(session, rt_mock)
         consent = probe.consent(session)
         consent.issue_ptt_permit(1)
@@ -65,6 +66,7 @@ async def test_fence_disconnects_live_runtime(trigger):
     try:
         rt_mock = MagicMock(spec=LiveWindowRuntime)
         rt_mock.close = AsyncMock()
+        rt_mock.answers.return_value = False
         probe.install_live_runtime(session, rt_mock)
         consent = probe.consent(session)
         consent.grant(1)
@@ -91,6 +93,7 @@ async def test_gateway_reconcile_revokes_stale_live_permits():
     try:
         rt_mock = MagicMock(spec=LiveWindowRuntime)
         rt_mock.close = AsyncMock()
+        rt_mock.answers.return_value = False
         probe.install_live_runtime(session, rt_mock)
         consent = probe.consent(session)
         consent.issue_ptt_permit(1)

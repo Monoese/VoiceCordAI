@@ -22,6 +22,7 @@ from src.audio.contracts import (
     CaptureIdentity,
     OutputStateSnapshot,
     OwnerVadChanged,
+    UtteranceEnd,
 )
 from src.audio.owner_pump import CoalescedAsyncQueue, OwnerChunk
 from src.core.consent import ConsentRegistry
@@ -137,11 +138,12 @@ class FakePump:
     """OwnerStreamPump stand-in backed by the real CoalescedAsyncQueue."""
 
     def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        self.chunks = CoalescedAsyncQueue[OwnerChunk](loop, 4096)
+        self.chunks = CoalescedAsyncQueue[OwnerChunk | UtteranceEnd](loop, 4096)
         self.vad_events = CoalescedAsyncQueue[OwnerVadChanged](loop, 256)
         self.identity: CaptureIdentity | None = None
         self.activations: list[tuple[CaptureIdentity, int | None]] = []
         self.gates = 0
+        self.finished = 0
         self.seq = 0
         self.reject_after_seq = False
 
@@ -158,6 +160,16 @@ class FakePump:
         self.gates += 1
         self.chunks.clear()
         self.vad_events.clear()
+
+    def finish_sync(self) -> None:
+        self.finished += 1
+
+    def end(self, *, speech: bool = True) -> bool:
+        """What the real pump does shortly after `finish_sync()`."""
+        if self.identity is None:
+            return False
+        identity, self.identity = self.identity, None
+        return self.chunks.push(UtteranceEnd(identity, speech))
 
     def feed(self, pcm: bytes) -> bool:
         if self.identity is None:
@@ -189,6 +201,7 @@ class FakeSession:
         self.owner = owner
         self.stored = stored
         self.pushes: list[bytes] = []
+        self.ended_after: int | None = None  # Pushes before the end was requested.
         self.gated = False
         self.gate_calls: list[bool] = []
         self.push_after_gate = 0
@@ -202,7 +215,22 @@ class FakeSession:
         if self.gated:
             self.push_after_gate += 1
             return False
+        if self.ended_after is not None:
+            self.provider.violations.append(f"push after end on {self.session_id}")
         self.pushes.append(pcm)
+        return True
+
+    def end_utterance(self) -> bool:
+        grant = self.provider.consent.snapshot.get(
+            self.owner.user_id, self.owner.consent_source
+        )
+        if grant is None or grant.token != self.owner.grant_token:
+            self.provider.violations.append(f"end after revoke on {self.session_id}")
+        if self.ended_after is not None:
+            self.provider.violations.append(f"second end on {self.session_id}")
+        if self.gated:
+            return False
+        self.ended_after = len(self.pushes)
         return True
 
     def gate_close_sync(self, *, quarantine: bool = False) -> None:
@@ -246,18 +274,24 @@ class _PendingOpen:
     kwargs: dict[str, Any]
 
 
-LIVE_CAPS = ProviderCapabilities(
-    modes=frozenset({"live_window"}),
-    input_format=(24000, 1),
-    output_format=(24000, 1),
-    billing="per_session_second",
-    turn_boundaries=False,
-    interruption_signal="none",
-    output_pacing="server_paced",
-    continuity="fork",
-    continuity_locks_config=True,
-    abort_semantics="close",
-)
+def _capabilities(*, manual_turns: bool) -> ProviderCapabilities:
+    return ProviderCapabilities(
+        modes=frozenset({"live_window"}),
+        input_format=(24000, 1),
+        output_format=(24000, 1),
+        billing="per_session_second",
+        turn_boundaries=False,
+        interruption_signal="none",
+        output_pacing="server_paced",
+        continuity="fork",
+        continuity_locks_config=True,
+        abort_semantics="close",
+        manual_turns=manual_turns,
+    )
+
+
+LIVE_CAPS = _capabilities(manual_turns=False)
+MANUAL_CAPS = _capabilities(manual_turns=True)
 
 
 class FakeProvider(LiveProviderBase):
@@ -405,6 +439,7 @@ async def make_harness(
     status_hook: Callable[[LiveWindowStatus], Awaitable[None]] | None = None,
     health_hook: Callable[[LiveHealthNotice], Awaitable[None]] | None = None,
     is_member_present: Callable[[int], bool] | None = None,
+    manual: bool = False,
 ) -> Harness:
     loop = asyncio.get_running_loop()
     consent = ConsentRegistry(disclosure)
@@ -412,6 +447,7 @@ async def make_harness(
     clock = FakeClock()
     output = FakeOutput()
     provider = FakeProvider(consent)
+    provider.capabilities = MANUAL_CAPS if manual else LIVE_CAPS
     pump = FakePump(loop)
     h = Harness(
         rt=None,  # type: ignore[arg-type]

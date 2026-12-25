@@ -12,10 +12,11 @@ import pytest
 from discord.ext.voice_recv import router
 from discord.ext.voice_recv.buffer import HeapJitterBuffer
 
-from src.audio import wakeword
+from src.audio import owner_pump, wakeword
+from src.audio.contracts import UtteranceEnd
 from src.audio.dave_adapter import PacketArrivals, install_dave_receive_adapter
 from src.audio.ingress import PREROLL_FRAMES, VoiceIngress
-from src.audio.owner_pump import CoalescedAsyncQueue, OwnerStreamPump
+from src.audio.owner_pump import CoalescedAsyncQueue, OwnerChunk, OwnerStreamPump
 from src.audio.processing import DISCORD_FORMAT, OPENAI_FORMAT, RealtimeAudioProcessor
 from src.audio.wakeword import WakeWordPool
 from src.core.consent import ConsentRegistry
@@ -708,3 +709,48 @@ def test_first_packet_after_a_resume_gets_a_fresh_decoder(sink):
     sink.resume_wake()
     resumed = started(3)
     assert resumed > before and started(4) == resumed
+
+
+# -------------------------------------------------------------- push-to-talk release
+def _loud(seq):
+    return 12000 if seq % 2 else -12000
+
+
+def test_a_release_sends_what_arrived_before_it_and_then_an_end(sink, monkeypatch):
+    monkeypatch.setattr(owner_pump.webrtcvad.Vad, "is_speech", lambda *_: True)
+    pump = pump_for(sink)
+    for seq in range(1, 6):
+        write(sink, seq)
+        tick(pump, 1)
+    late = rtp(6)  # Arrived in time, still in the voice library's queue.
+    sink.arrivals.record(late, 1, time.monotonic())
+    pump.finish_sync()
+    write(sink, 7, value=9999)
+    sink.write(SimpleNamespace(id=1), SimpleNamespace(packet=late, pcm=pcm(600)))
+    tick(pump, 20)
+    *chunks, end = drain(pump.chunks)
+    assert isinstance(end, UtteranceEnd) and end.speech
+    assert all(isinstance(c, OwnerChunk) for c in chunks)
+    heard = np.frombuffer(b"".join(c.pcm for c in chunks), "<i2")
+    assert 590 <= heard.max() <= 620  # Packet 6, but not packet 7.
+    assert end.identity.grant_token == chunks[0].identity.grant_token
+    tick(pump, 5)
+    assert not drain(pump.chunks)
+    sink.registry.issue_ptt_permit(1)  # The capture is free for the next press.
+
+
+def test_a_silent_press_is_reported_as_such(sink):
+    pump = pump_for(sink)
+    pump.finish_sync()
+    tick(pump, 20)
+    assert drain(pump.chunks)[-1].speech is False
+
+
+def test_a_withdrawal_after_the_release_drops_the_end_too(sink):
+    pump = pump_for(sink)
+    write(sink, 1)
+    pump.finish_sync()
+    tick(pump, 1)
+    sink.registry.revoke_ptt_permit_sync(1)
+    tick(pump, 20)
+    assert not drain(pump.chunks)

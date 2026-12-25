@@ -180,6 +180,17 @@ class ConsentRegistry:
     def revoke_ptt_permit_sync(self, user_id: int) -> ConsentGrant | None:
         return self._change(user_id, "ptt", issue=False)
 
+    def retire_permit(self, grant_token: int) -> None:
+        """Drop a push-to-talk permit whose request has been answered.
+
+        Not a withdrawal: its capture has ended, so no listener runs.
+        """
+        with self.publication_lock:
+            snap = self._snapshot
+            kept = {u: p for u, p in snap.permits.items() if p.token != grant_token}
+            if len(kept) < len(snap.permits):
+                self._snapshot = replace(snap, permits=MappingProxyType(kept))
+
     def _clear(self, version: str, epoch: int) -> None:
         old = self._snapshot
         self._snapshot = ConsentSnapshot(
