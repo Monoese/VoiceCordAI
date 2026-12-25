@@ -40,10 +40,19 @@ class _SafeFormatter(logging.Formatter):
     """Replace tracebacks, whose exception text may be private, with type and place.
 
     Libraries such as discord.py log exceptions from our own callbacks this way.
+    In debug mode asyncio also names slow callbacks together with their arguments.
     """
 
     def format(self, record: logging.LogRecord) -> str:
-        if record.exc_info and not Config.LOG_PROVIDER_CONTENT:
+        if Config.LOG_PROVIDER_CONTENT:
+            return super().format(record)
+        if record.name == "asyncio" and isinstance(record.args, tuple):
+            record = copy.copy(record)
+            record.args = tuple(
+                a if isinstance(a, int | float) else str(a).partition("(")[0]
+                for a in record.args or ()
+            )
+        if record.exc_info:
             exc = record.exc_info[1]
             record = copy.copy(record)
             record.exc_info = None
