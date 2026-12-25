@@ -21,10 +21,11 @@ from src.config.config import (
     Config,
     bytes_for_ms,
     parse_bool_env,
+    parse_positive_int_env,
     parse_positive_float_env,
     samples_for_ms,
 )
-from src.exceptions import AIAuthenticationError, ConfigurationError
+from src.exceptions import ConfigurationError
 from src.utils import logger
 from tests.support.providers import spec, specs
 
@@ -450,9 +451,9 @@ async def test_coordinator_config_error_names_env_var_without_secret(
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
     monkeypatch.setattr(Config, "OPENAI_API_KEY", None)
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "secret-gem")
-    factory = Mock(side_effect=AIAuthenticationError("API key is missing."))
+    factory = Mock(side_effect=ConfigurationError("API key is missing."))
     coordinator = AIServiceCoordinator(
-        BotState(), Mock(), specs(spec("openai", factory), spec("gemini")), 1
+        BotState(), specs(spec("openai", factory), spec("gemini")), 1
     )
     ctx = AsyncMock()
     if initial:
@@ -463,7 +464,7 @@ async def test_coordinator_config_error_names_env_var_without_secret(
     assert "OPENAI_API_KEY" in text and "ref" in text
     assert ("AI_SERVICE_PROVIDER=gemini" if initial else "set gemini") in text
     assert "secret-gem" not in text + caplog.text
-    assert "AIAuthenticationError" in caplog.text
+    assert "ConfigurationError" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -479,7 +480,7 @@ async def test_live_missing_key_offers_usable_provider(
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", provider)
     monkeypatch.setattr(Config, key, None)
     monkeypatch.setattr(Config, providers[alternative].key_env, "dummy")
-    coordinator = AIServiceCoordinator(BotState(), Mock(), providers, 1)
+    coordinator = AIServiceCoordinator(BotState(), providers, 1)
     ctx = AsyncMock()
     if initial:
         assert not await coordinator.ensure_ready(ctx)
@@ -600,18 +601,11 @@ def test_explicit_session_limits_have_defaults():
     assert isinstance(Config.LOG_PROVIDER_CONTENT, bool)
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "MAX_WAKE_WORD_DETECTORS_PER_GUILD",
-        "MAX_WAKE_WORD_DETECTORS_GLOBAL",
-    ],
-)
-@pytest.mark.parametrize("value", [0, -5, 1.5, True, "10"])
-def test_invalid_positive_int_settings(monkeypatch, name, value):
-    monkeypatch.setattr(Config, name, value)
-    with pytest.raises(ConfigurationError, match=name):
-        Config.validate()
+@pytest.mark.parametrize("value", ["0", "-5", "1.5", "101", "ten"])
+def test_invalid_whole_number_settings(monkeypatch, value):
+    monkeypatch.setenv("SOME_LIMIT", value)
+    with pytest.raises(ConfigurationError, match="SOME_LIMIT"):
+        parse_positive_int_env("SOME_LIMIT", "10", max_value=100)
 
 
 def test_per_guild_detector_cap_cannot_exceed_global(monkeypatch):

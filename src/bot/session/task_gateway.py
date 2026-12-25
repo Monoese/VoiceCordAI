@@ -15,6 +15,7 @@ from weakref import WeakSet
 
 import discord
 
+from src.ai_services.interface import ClientDelegationSession
 from src.ai_services.events import (
     CloseReason,
     ControlEvent,
@@ -608,7 +609,7 @@ class TaskGateway:
                 await w.session.submit_tool_outputs(
                     t.batch.batch_id, outputs, can_publish=check
                 )
-            else:
+            elif isinstance(w.session, ClientDelegationSession):
                 await w.session.append_commentary(
                     scrub(text), delegation_id=t.request_id, can_publish=check
                 )
@@ -740,11 +741,11 @@ class TaskGateway:
                 if j.handle:
                     result = await j.handle.run()
                 else:
-                    result = TaskResult(j.id, "failed", _REPEAT, _REPEAT, 0)
+                    result = TaskResult(j.id, "failed", _REPEAT, _REPEAT)
             except Exception as exc:
                 log_unexpected(logger, "Local task unavailable", exc=exc)
                 text = _UNCLEAR if j.handle else _FAILED
-                result = TaskResult(j.id, "failed", text, text, 0)
+                result = TaskResult(j.id, "failed", text, text)
             if j.work:  # Otherwise its cancellation is already logged.
                 logger.info(
                     "Local task %s finished status=%s detail=%s after_s=%.1f.",
@@ -760,7 +761,7 @@ class TaskGateway:
                 if j.pending or j.unsafe or result.job_id != j.id:
                     ran = j.handle and result.detail != NOT_STARTED
                     text = _UNCLEAR if ran else _REPEAT
-                    result = TaskResult(j.id, "failed", text, text, 0)
+                    result = TaskResult(j.id, "failed", text, text)
                 fallback = _UNCLEAR if j.handle else _FAILED
                 if not await j.cards.finish(result.card_md or fallback) and j.work:
                     logger.warning("Local task %s result not delivered.", j.id[:8])
@@ -802,10 +803,13 @@ class TaskGateway:
             j.thinking = self.loop.call_later(delay, self._think, j)
             return
         j.thinking_at = self.clock() + 15
+        session = j.window.session
+        if not isinstance(session, ClientDelegationSession):
+            return
 
         async def append() -> None:
             async with asyncio.timeout(3):
-                await j.window.session.append_thinking(
+                await session.append_thinking(
                     j.progress,
                     delegation_id=j.latest,
                     can_publish=lambda: (

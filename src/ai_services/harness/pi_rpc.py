@@ -234,8 +234,6 @@ class PiProcess:
         self._child: asyncio.subprocess.Process | None = None
         self._cwd: Path | None = None
         self.completed_tools = 0
-        self.discarded = 0
-        self.stderr_bytes = 0
 
     @property
     def streaming(self) -> bool:
@@ -281,8 +279,8 @@ class PiProcess:
             self._abort()
 
     async def _discard(self, stream: asyncio.StreamReader) -> None:
-        while chunk := await stream.read(65536):
-            self.stderr_bytes += len(chunk)
+        while await stream.read(65536):
+            pass
 
     async def _records(self, stream: asyncio.StreamReader) -> AsyncIterator[bytearray]:
         # JSON strings may contain U+2028/U+2029. Only a literal LF ends a record.
@@ -293,7 +291,6 @@ class PiProcess:
             for i, part in enumerate(parts):
                 if not discard and len(buf) + len(part) > MAX_RECORD:
                     discard = True
-                    self.discarded += 1
                     buf.clear()
                 if not discard:
                     buf.extend(part)
@@ -467,7 +464,7 @@ class PiProcess:
         if self._spawn or self._reaper:
             raise RuntimeError("Job already consumed")
         if self._aborted.is_set():
-            return TaskResult(self.job_id, "cancelled", None, "", 0)
+            return TaskResult(self.job_id, "cancelled", None, "")
         self._spawn = asyncio.create_task(self._start())
         try:
             async with asyncio.timeout(self.launch.timeout_s):
@@ -491,7 +488,6 @@ class PiProcess:
                             "completed",
                             re.split(r"\n\s*\n", self._answer, maxsplit=1)[0],
                             self._answer,
-                            time.monotonic() - start,
                         )
         except asyncio.CancelledError:
             self.abort_sync("runner_lost")
@@ -517,7 +513,6 @@ class PiProcess:
             status,
             text,
             text,
-            time.monotonic() - start,
             detail=OUTCOME_UNKNOWN if self._sent else NOT_STARTED,
         )
 

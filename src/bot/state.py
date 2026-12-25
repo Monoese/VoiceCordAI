@@ -25,6 +25,41 @@ class BotStateEnum(Enum):
     CONNECTION_ERROR = "connection_error"
 
 
+_VALID_TRANSITIONS = {
+    BotStateEnum.IDLE: {
+        BotStateEnum.STANDBY,  # Connect to voice channel
+    },
+    BotStateEnum.STANDBY: {
+        BotStateEnum.LIVE_OPENING,  # PTT/wake word opening Live window
+        BotStateEnum.IDLE,  # Disconnect
+        BotStateEnum.CONNECTION_ERROR,  # Connection issues
+    },
+    BotStateEnum.LIVE_OPENING: {
+        BotStateEnum.LIVE_ACTIVE,  # Live session started
+        BotStateEnum.LIVE_CLOSING,  # Cancelled/aborted during open
+        BotStateEnum.STANDBY,  # Open failed or aborted cleanly
+        BotStateEnum.IDLE,  # Disconnect mid-open
+        BotStateEnum.CONNECTION_ERROR,  # Voice/reader loss
+    },
+    BotStateEnum.LIVE_ACTIVE: {
+        BotStateEnum.LIVE_CLOSING,  # Idle/hangup/revoke closing window
+        BotStateEnum.STANDBY,  # Window closed cleanly
+        BotStateEnum.IDLE,  # Disconnect mid-window
+        BotStateEnum.CONNECTION_ERROR,  # Voice/reader loss
+    },
+    BotStateEnum.LIVE_CLOSING: {
+        BotStateEnum.STANDBY,  # Window finalized
+        BotStateEnum.LIVE_OPENING,  # Soft handoff directly into next owner
+        BotStateEnum.IDLE,  # Disconnect during close
+        BotStateEnum.CONNECTION_ERROR,  # Voice/reader loss
+    },
+    BotStateEnum.CONNECTION_ERROR: {
+        BotStateEnum.STANDBY,  # Recovery
+        BotStateEnum.IDLE,  # Disconnect/give up
+    },
+}
+
+
 @dataclass(frozen=True)
 class StateSnapshot:
     state: BotStateEnum
@@ -91,10 +126,11 @@ class BotState:
             await self._notify_listeners()
 
     async def _publish(self, snapshot: StateSnapshot) -> bool:
-        from .state_validator import StateTransitionValidator
-
         old = self.current_state
-        StateTransitionValidator.validate(old, snapshot.state)
+        if snapshot.state is not old and snapshot.state not in _VALID_TRANSITIONS[old]:
+            raise StateTransitionError(
+                f"Invalid state transition from {old.value} to {snapshot.state.value}."
+            )
         if (
             old == snapshot.state
             and self._snapshot.authority_user_id == snapshot.authority_user_id

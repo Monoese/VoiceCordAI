@@ -65,7 +65,7 @@ def test_policy_full_lifecycle_and_monotonic_epoch():
     assert p.on_open_succeeded(1, 1.0, session_id="sess") == (True, ())
     assert p.state is S.ACTIVE and p.session_id == "sess"
     assert p.request_close("user_hangup", 2.0) == (
-        CloseWindowAction(1, "user_hangup", False, False),
+        CloseWindowAction(1, "user_hangup", False),
     )
     assert p.state is S.CLOSING
     assert p.request_close("idle", 2.5) == ()  # Already closing.
@@ -144,7 +144,7 @@ def test_policy_soft_handoff_only_when_quiet_and_idle():
     assert p.request_open(bob, 17.9).admission == "busy"
     decision = p.request_open(bob, 18.0)
     assert decision.admission == "handoff"
-    assert decision.actions == (CloseWindowAction(1, "handoff", False, False),)
+    assert decision.actions == (CloseWindowAction(1, "handoff", False),)
     assert p.request_open(bob, 18.1).admission == "handoff"  # Already queued.
     assert p.request_open(owner(3, token=13), 18.2).admission == "busy"
     accepted, actions = p.on_window_closed(1, closed_result("handoff"), 19.0)
@@ -171,7 +171,7 @@ def test_policy_idle_gating_requires_all_three_quiet():
     # The silence countdown starts when the owner stops speaking.
     p.on_owner_vad(identity_for(owner()), False, 500.0)
     assert p.tick(529.9) == ()
-    assert p.tick(530.0) == (CloseWindowAction(1, "idle", False, False),)
+    assert p.tick(530.0) == (CloseWindowAction(1, "idle", False),)
 
 
 def test_policy_vad_from_foreign_identity_is_ignored():
@@ -197,7 +197,7 @@ def test_policy_hard_window_cap_overrides_activity():
     p.on_owner_vad(identity_for(owner()), True, 899.0)
     p.observe_output("playing", False, 899.0)
     assert p.tick(899.9) == ()
-    assert p.tick(900.0) == (CloseWindowAction(1, "window_cap", False, False),)
+    assert p.tick(900.0) == (CloseWindowAction(1, "window_cap", False),)
 
 
 def test_policy_server_expiry_safe_point_and_forced_close():
@@ -206,21 +206,21 @@ def test_policy_server_expiry_safe_point_and_forced_close():
     p.on_owner_vad(identity_for(owner()), True, 80.0)
     assert p.tick(85.0) == ()  # Inside the margin but speaking: not a safe point.
     assert p.tick(99.9) == ()
-    assert p.tick(100.0) == (CloseWindowAction(1, "expired", False, False),)
+    assert p.tick(100.0) == (CloseWindowAction(1, "expired", False),)
 
     q = active_policy()
     q.on_event(WindowStartedEvent(1, 1, "s", 100.0, False, "m"), 0.0)
     q.observe_output("playing", False, 80.0)
     assert q.tick(84.9) == ()  # Outside the 15 s margin.
     q.observe_output("idle", False, 85.0)
-    assert q.tick(85.0) == (CloseWindowAction(1, "expired", False, False),)
+    assert q.tick(85.0) == (CloseWindowAction(1, "expired", False),)
 
 
 def test_policy_open_timeout_cancels_attempt():
     p = LiveWindowPolicy(SETTINGS)
     p.request_open(owner(), 0.0)
     assert p.tick(29.9) == ()
-    assert p.tick(30.0) == (CloseWindowAction(1, "open_cancelled", False, True),)
+    assert p.tick(30.0) == (CloseWindowAction(1, "open_cancelled", False),)
     assert p.on_open_failed(1, 31.0) == (True, ())
     assert p.state is S.STANDBY
 
@@ -231,15 +231,13 @@ def test_policy_ptt_release_and_stale_release_noop():
     p.request_open(ptt, 0.0)
     p.on_open_succeeded(1, 0.0)
     assert p.ptt_released(BOB, 1.0) == ()
-    assert p.ptt_released(ALICE, 1.0) == (
-        CloseWindowAction(1, "ptt_released", False, False),
-    )
+    assert p.ptt_released(ALICE, 1.0) == (CloseWindowAction(1, "ptt_released", False),)
     p.on_window_closed(1, closed_result("ptt_released"), 2.0)
     assert p.stale_ptt_user_id is None
     # Idle auto-close leaves a stale PTT reaction behind.
     p.request_open(dataclasses.replace(ptt, grant_token=21), 10.0)
     p.on_open_succeeded(2, 10.0)
-    assert p.tick(40.0) == (CloseWindowAction(2, "idle", False, False),)
+    assert p.tick(40.0) == (CloseWindowAction(2, "idle", False),)
     p.on_window_closed(2, closed_result("idle"), 40.5)
     assert p.stale_ptt_user_id == ALICE
     assert p.ptt_released(ALICE, 41.0) == ()  # Clean no-op.
@@ -249,30 +247,27 @@ def test_policy_ptt_release_and_stale_release_noop():
 def test_policy_quarantine_upgrades_in_flight_close():
     p = active_policy()
     p.request_close("idle", 1.0)
-    actions = p.consent_revoked(ALICE, 11, 1.5)
-    assert actions == (CloseWindowAction(1, "consent_revoked", True, False),)
+    actions = p.request_close("consent_revoked", 1.5, quarantine=True)
+    assert actions == (CloseWindowAction(1, "consent_revoked", True),)
     assert p.state is S.QUARANTINE_CLOSE
-    assert p.consent_revoked(ALICE, 11, 1.6) == ()
-    assert p.consent_revoked(ALICE, 999, 1.6) == ()  # Not the owner's grant.
+    assert p.request_close("consent_revoked", 1.6, quarantine=True) == ()
 
 
 def test_policy_open_success_after_cancel_returns_close():
     p = LiveWindowPolicy(SETTINGS)
     p.request_open(owner(), 0.0)
-    assert p.consent_revoked(ALICE, 11, 0.5) == (
-        CloseWindowAction(1, "consent_revoked", True, True),
+    assert p.request_close("consent_revoked", 0.5, quarantine=True) == (
+        CloseWindowAction(1, "consent_revoked", True),
     )
     activated, actions = p.on_open_succeeded(1, 1.0, session_id="late")
     assert not activated
-    assert actions == (CloseWindowAction(1, "consent_revoked", True, False),)
+    assert actions == (CloseWindowAction(1, "consent_revoked", True),)
     assert p.state is S.QUARANTINE_CLOSE
 
 
 def test_policy_same_owner_reopen_during_closing_queues_and_reopens():
     p = active_policy(o=owner(source="ptt", token=21))
-    assert p.ptt_released(ALICE, 1.0) == (
-        CloseWindowAction(1, "ptt_released", False, False),
-    )
+    assert p.ptt_released(ALICE, 1.0) == (CloseWindowAction(1, "ptt_released", False),)
     assert p.state is S.CLOSING
     again = owner(source="ptt", token=22)
     d = p.request_open(again, 1.5)
@@ -302,7 +297,7 @@ def test_policy_same_owner_reopen_dropped_on_release_and_quarantine():
     p.request_close("user_hangup", 1.0)
     assert p.request_open(owner(), 1.5).admission == "handoff"
     assert p.request_close("consent_revoked", 1.6, quarantine=True) == (
-        CloseWindowAction(1, "consent_revoked", True, False),
+        CloseWindowAction(1, "consent_revoked", True),
     )
     assert p.pending_handoff is None and p.state is S.QUARANTINE_CLOSE
     assert p.on_window_closed(1, closed_result("consent_revoked"), 2.0) == (True, ())
@@ -312,7 +307,7 @@ def test_policy_same_owner_reopen_dropped_on_release_and_quarantine():
 def test_policy_same_owner_during_quarantine_is_busy_and_marks_stale_ptt():
     for source, stale in (("ptt", ALICE), ("wake_word", None)):
         p = active_policy()
-        p.consent_revoked(ALICE, 11, 1.0)
+        p.request_close("consent_revoked", 1.0, quarantine=True)
         assert p.state is S.QUARANTINE_CLOSE
         d = p.request_open(owner(source=source, token=31), 1.5)
         assert d.admission == "busy"
@@ -360,22 +355,14 @@ def test_policy_quarantined_settlement_keeps_other_users_handoff():
 def test_policy_settle_records_last_close_reason_and_opened():
     p = active_policy()
     assert (p.last_close_reason, p.last_close_opened) == (None, False)
-    assert p.tick(30.0) == (CloseWindowAction(1, "idle", False, False),)
+    assert p.tick(30.0) == (CloseWindowAction(1, "idle", False),)
     p.on_window_closed(1, closed_result("idle"), 31.0)
-    assert (p.last_close_reason, p.last_close_opened, p.last_close_owner_user_id) == (
-        "idle",
-        True,
-        ALICE,
-    )
+    assert (p.last_close_reason, p.last_close_opened) == ("idle", True)
     # Preserved across the next `_begin_open`, overwritten by its settlement.
     p.request_open(owner(BOB, token=12), 40.0)
     assert (p.last_close_reason, p.last_close_opened) == ("idle", True)
     assert p.on_open_failed(2, 41.0) == (True, ())
-    assert (p.last_close_reason, p.last_close_opened, p.last_close_owner_user_id) == (
-        "error",
-        False,
-        BOB,
-    )
+    assert (p.last_close_reason, p.last_close_opened) == ("error", False)
     p.request_open(owner(), 50.0)
     p.on_open_succeeded(3, 51.0)
     p.request_close("user_hangup", 52.0)
@@ -383,7 +370,7 @@ def test_policy_settle_records_last_close_reason_and_opened():
     assert (p.last_close_reason, p.last_close_opened) == ("user_hangup", True)
     # Cancelled while opening, provider returned a session anyway: never ACTIVE.
     p.request_open(owner(), 60.0)
-    p.consent_revoked(ALICE, 11, 60.5)
+    p.request_close("consent_revoked", 60.5, quarantine=True)
     p.on_open_succeeded(4, 61.0, session_id="late")
     p.on_window_closed(4, closed_result("consent_revoked"), 62.0)
     assert (p.last_close_reason, p.last_close_opened) == ("consent_revoked", False)

@@ -106,7 +106,7 @@ class Window:
 
     async def open(self, plan=FRESH, ready=None):
         if self.provider is None:
-            self.provider = GeminiLiveProvider(self.output, self.config)
+            self.provider = GeminiLiveProvider(self.config)
         return await self.provider.open_window(
             window_epoch=45,
             continuity=plan,
@@ -181,7 +181,7 @@ async def test_sdk_contract(window):
 
 async def test_config_and_readiness(window):
     config = window.config
-    provider = GeminiLiveProvider(window.output, config)
+    provider = GeminiLiveProvider(config)
     assert isinstance(provider, LiveProvider) and isinstance(provider, LiveProvider)
     assert provider.processing_audio_format == (16000, 1)
     assert provider.response_audio_format == (24000, 1)
@@ -211,9 +211,7 @@ async def test_config_and_readiness(window):
     ) == [*extra]
     for key in ("model", "api_key"):
         with pytest.raises(ConfigurationError):
-            GeminiLiveProvider(
-                window.output, replace(config, **{key: " "})
-            ).validate_ready()
+            GeminiLiveProvider(replace(config, **{key: " "})).validate_ready()
     await provider.aclose()
 
 

@@ -8,10 +8,7 @@ from src.exceptions import ConfigurationError
 
 type DelegationMode = Literal["cloud", "local"]
 DELEGATION_MODES: tuple[DelegationMode, ...] = ("cloud", "local")
-type Urgency = Literal["silent", "when_idle", "interrupt"]
-type TaskStatus = Literal[
-    "completed", "failed", "timed_out", "cancelled", "denied", "busy"
-]
+type TaskStatus = Literal["completed", "failed", "timed_out", "cancelled"]
 type TaskAction = Literal["start", "steer", "follow_up"]
 type TaskProgress = Literal["started", "working", "checking", "revising", "queued"]
 type CancelCause = Literal[
@@ -20,7 +17,6 @@ type CancelCause = Literal[
     "consent_revoked",
     "member_left",
     "access_lost",
-    "disclosure_changed",
     "control_lost",
     "voice_lost",
     "session_ended",
@@ -67,7 +63,6 @@ class TaskRequest:
     text: str = field(repr=False)
     context: tuple[TranscriptLine, ...] = field(default=(), repr=False)
     action: TaskAction = "start"
-    urgency: Urgency = "when_idle"
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +70,6 @@ class TaskUpdate:
     job_id: str
     progress: TaskProgress
     completed_tools: int = 0
-    urgency: Urgency = "silent"
 
 
 # TaskResult.detail: did the request reach the runner? Actions are never repeated
@@ -90,6 +84,4 @@ class TaskResult:
     status: TaskStatus
     spoken: str | None = field(repr=False)
     card_md: str = field(repr=False)
-    elapsed_s: float
-    urgency: Urgency = "when_idle"
     detail: str = field(default="", repr=False)

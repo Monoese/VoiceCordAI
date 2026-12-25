@@ -17,7 +17,6 @@ from src.ai_services.registry import (
     OPENAI_LIVE,
     PROVIDERS,
     catalog_groups,
-    get_spec,
     load_usable_providers,
     usable_provider_names,
     validate_selected_provider,
@@ -77,16 +76,12 @@ def test_spec_metadata(
     factory,
     catalog_vendor,
 ):
-    assert (
-        provider.name == name
-        and PROVIDERS[name] is provider
-        and get_spec(name) is provider
-    )
+    assert provider.name == name and PROVIDERS[name] is provider
     assert provider.vendor_label == vendor
     assert provider.key_env == key_env
     assert provider.model_env == model_env
     assert provider.load() is factory
-    assert isinstance(provider.create(Mock()), factory)
+    assert isinstance(provider.create(), factory)
     assert (
         provider.catalog is not None and provider.catalog.vendor_label == catalog_vendor
     )
@@ -113,7 +108,6 @@ def test_only_providers_with_a_key_are_loaded_at_startup():
 
 def test_registry_order_and_immutability():
     assert list(PROVIDERS) == ["openai", "openai-live", "gemini", "gemini-live"]
-    assert get_spec("bogus") is None
     with pytest.raises(TypeError):
         PROVIDERS["bogus"] = OPENAI  # type: ignore[index]
 
@@ -153,7 +147,7 @@ def test_missing_key_warns_at_startup_and_blocks_live_readiness(monkeypatch, pro
     selected = PROVIDERS[provider]
     assert selected.key_env in registry.startup_warnings()[0]
     with pytest.raises(ConfigurationError, match=selected.key_env):
-        selected.create(Mock()).validate_ready()
+        selected.create().validate_ready()
 
 
 def test_invalid_live_model_fails_at_startup_even_without_key(monkeypatch):
@@ -190,9 +184,7 @@ def test_create_builds_config_per_call():
 
     factory = Mock(side_effect=lambda **kw: kw)
     custom = spec("openai", factory=factory, build_config=build)
-    output = Mock()
-    first, second = custom.create(output), custom.create(output)
-    assert first["audio_playback_manager"] is output
+    first, second = custom.create(), custom.create()
     assert first["service_config"] is built[0]
     assert second["service_config"] is built[1]
     assert first["service_config"] is not second["service_config"]
@@ -206,7 +198,7 @@ def test_real_specs_build_distinct_settings_per_call(provider):
 @pytest.mark.parametrize("provider", list(PROVIDERS.values()), ids=list(PROVIDERS))
 def test_card_and_provider_agree(provider):
     """The card speaks before a provider exists, so the spec repeats two facts."""
-    capabilities = provider.create(Mock()).capabilities
+    capabilities = provider.create().capabilities
     assert capabilities.manual_turns == provider.manual_turns
     assert (capabilities.continuity != "none") == bool(provider.stored_retention_notice)
 
@@ -216,7 +208,7 @@ def test_live_settings_follow_config_changes(monkeypatch):
     monkeypatch.setattr(Config, "LIVE_MODEL", "gpt-live-9")
     captured = {}
     custom = spec("openai-live", factory=lambda **kw: captured.update(kw))
-    custom.create(Mock())
+    custom.create()
     assert captured["service_config"].api_key == "new-key"
     assert captured["service_config"].model == "gpt-live-9"
 

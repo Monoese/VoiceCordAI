@@ -77,19 +77,24 @@ class TaskWindowSession(LiveWindowSession, Protocol):
         """
         ...
 
-    # Only for client delegations. A tool call has its output and nothing else.
-    async def append_commentary(
-        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
-    ) -> bool: ...
-    async def append_thinking(
-        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
-    ) -> bool: ...
     def finish_client_delegation(self, delegation_id: str) -> None:
         """Nothing more follows for this delegation or tool call.
 
         A tool call that still has no output is then over without a result.
         """
         ...
+
+
+@runtime_checkable
+class ClientDelegationSession(TaskWindowSession, Protocol):
+    """Its model delegates to us without calling a tool."""
+
+    async def append_commentary(
+        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
+    ) -> bool: ...
+    async def append_thinking(
+        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
+    ) -> bool: ...
 
 
 class LocalTaskHandle(Protocol):

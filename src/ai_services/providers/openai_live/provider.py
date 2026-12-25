@@ -50,9 +50,7 @@ class OpenAILiveProvider(LiveProvider):
     processing_audio_format: tuple[int, int] = capabilities.input_format
     response_audio_format: tuple[int, int] = capabilities.output_format
 
-    def __init__(
-        self, audio_playback_manager: OutputPort, service_config: OpenAILiveSettings
-    ) -> None:
+    def __init__(self, service_config: OpenAILiveSettings) -> None:
         # Frozen settings; nested containers are copied where they are handed out.
         self._config = service_config
         self._socket_epoch = count(1)

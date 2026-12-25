@@ -37,7 +37,7 @@ from src.audio.dave_adapter import (
     verify_dave_receive_environment,
 )
 from src.audio.ingress import VoiceIngress
-from src.bot.session.voice_connection_manager import verify_opus_available
+from src.audio.opus import verify_opus_available
 from src.core.consent import ConsentRegistry
 from tests.support.ingress import rtp
 

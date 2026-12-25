@@ -67,7 +67,7 @@ class Window:
         return [(event.role, event.delta) for event in self.of(TranscriptDeltaEvent)]
 
     async def open(self, *, manual=True, plan=FRESH_PLAN, ready=None):
-        self.provider = OpenAIRealtimeProvider(self.output, self.config)
+        self.provider = OpenAIRealtimeProvider(self.config)
         return await self.provider.open_window(
             window_epoch=17,
             continuity=plan,

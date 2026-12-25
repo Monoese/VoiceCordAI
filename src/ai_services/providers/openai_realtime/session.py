@@ -303,16 +303,6 @@ class OpenAIRealtimeWindowSession:
                 self._give_up(left, outgoing)
         self._emit(outgoing)
 
-    async def append_commentary(
-        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
-    ) -> bool:
-        return False
-
-    async def append_thinking(
-        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
-    ) -> bool:
-        return False
-
     def finish_client_delegation(self, delegation_id: str) -> None:
         outgoing: list[ControlEvent] = []
         with self._uplink.lock:

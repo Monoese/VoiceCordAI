@@ -2,7 +2,6 @@
 
 from contextlib import asynccontextmanager, AsyncExitStack
 from dataclasses import replace
-from unittest.mock import MagicMock
 
 from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
 from src.ai_services.local_tools import POST_CARD
@@ -42,11 +41,6 @@ class Transport:
         responses = [
             batch for session in self.h.provider.sessions for batch in session.responses
         ]
-        for response in responses:
-            assert all(
-                r.behavior == "NON_BLOCKING" and r.scheduling == "WHEN_IDLE"
-                for r in response
-            )
         return [r.output for batch in responses for r in batch]
 
     async def delivered(self):
@@ -66,7 +60,7 @@ async def contract(transport, *, local=True, settle_s=0.01, open_window=True):
                 delegation_mode="local" if local else "cloud",
                 tools=() if local else (POST_CARD,),
             )
-            provider = OpenAILiveProvider(MagicMock(), settings)
+            provider = OpenAILiveProvider(settings)
         h = TaskHarness(local=local, provider=provider, settle_s=settle_s)
         try:
             window = await h.open() if open_window else None

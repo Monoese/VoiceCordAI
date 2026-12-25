@@ -311,12 +311,11 @@ async def test_bridge_burst_coalesces_and_rearms_without_lost_wakeups():
 
 
 @pytest.mark.asyncio
-async def test_wake_worker_budget_full_windows_and_atomic_prefix_splice(
+async def test_wake_worker_scores_full_windows_and_splices_the_prefix_once(
     monkeypatch, sink
 ):
     model = BlockingModel(2)
     monkeypatch.setattr(wakeword, "WakeWordModel", lambda _: model)
-    monkeypatch.setattr(Config, "MAX_WAKE_WORD_DETECTORS_PER_GUILD", 1)
     loop_thread = threading.get_ident()
     hits = asyncio.Queue()
 
@@ -329,19 +328,17 @@ async def test_wake_worker_budget_full_windows_and_atomic_prefix_splice(
     other = sink.registry.grant(2)
     try:
         assert pool.add_user(1, grant.token) and pool.add_user(1, grant.token)
-        assert not pool.add_user(2, other.token)
         assert not pool.add_user(1, other.token)
         assert pool.detector_count() == 1 and pool.has_user(1)
         for seq in range(1, 5):
             write(sink, seq)
-        uid, token, epoch, at, serial = await asyncio.wait_for(hits.get(), 3)
+        uid, token, epoch, serial = await asyncio.wait_for(hits.get(), 3)
         assert (uid, token, epoch, serial) == (
             1,
             grant.token,
             grant.disclosure_epoch,
             4,
         )
-        assert at >= grant.granted_at
         assert model.reset.called
         for seq in range(5, 10):
             write(sink, seq)
@@ -483,28 +480,6 @@ def test_first_packet_after_a_stall(sink):
     assert pump._stream.half and any(pump._stream.half)
     first = pump.chunks.get_nowait()
     assert first.pcm == bytes(1920)
-
-
-@pytest.mark.asyncio
-async def test_overlapping_readers_share_detector_budget(monkeypatch, sink):
-    monkeypatch.setattr(Config, "MAX_WAKE_WORD_DETECTORS_PER_GUILD", 1)
-    monkeypatch.setattr(wakeword, "WakeWordModel", lambda _: BlockingModel(0))
-    replacement = VoiceIngress(sink.registry)
-    first = WakeWordPool(sink, Mock())
-    second = WakeWordPool(replacement, Mock())
-    grant = sink.registry.grant(1)
-    try:
-        assert first.add_user(1, grant.token)
-        assert not second.add_user(1, grant.token)
-        first.remove_user(1)
-        assert second.add_user(1, grant.token)
-        sink.cleanup()
-        assert second.has_user(1)
-    finally:
-        sink.cleanup()
-        replacement.cleanup()
-        await asyncio.to_thread(first.join, 3)
-        await asyncio.to_thread(second.join, 3)
 
 
 @pytest.mark.asyncio

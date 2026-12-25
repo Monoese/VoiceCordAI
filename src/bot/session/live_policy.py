@@ -86,16 +86,11 @@ class OpenWindowAction:
 
 @dataclass(frozen=True, slots=True)
 class CloseWindowAction:
-    """Close (or cancel opening of) `window_epoch`.
-
-    `during_opening` is True when no session existed yet at decision time.
-    The runtime then cancels the attempt via `AttemptCancelSignal`.
-    """
+    """Close (or cancel opening of) `window_epoch`."""
 
     window_epoch: int
     reason: CloseReason
     quarantine: bool
-    during_opening: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,12 +153,10 @@ class LiveWindowPolicy:
         self.after_seq: int | None = None
         self.pending_handoff: tuple[WindowOwner, int | None] | None = None
         self.stale_ptt_user_id: int | None = None
-        self.last_close: WindowCloseResult | None = None
         # Outcome of the most recently settled window. Kept across `_begin_open`
         # (the UI shows it only in STANDBY; the next settlement overwrites it).
         self.last_close_reason: CloseReason | None = None
         self.last_close_opened = False
-        self.last_close_owner_user_id: int | None = None
         self._reset_window(0.0)
 
     def _reset_window(self, now: float) -> None:
@@ -189,10 +182,6 @@ class LiveWindowPolicy:
     def manual(self) -> bool:
         owner = self.owner
         return self.manual_ptt and owner is not None and owner.consent_source == "ptt"
-
-    @property
-    def is_open(self) -> bool:
-        return self.state in _OPEN_STATES
 
     def accepts(self, window_epoch: int) -> bool:
         """True when an event tagged `window_epoch` belongs to the live attempt."""
@@ -346,7 +335,6 @@ class LiveWindowPolicy:
         if self.state is LiveWindowState.STANDBY:
             return ()
         if self.state in _OPEN_STATES:
-            during_opening = self.state is LiveWindowState.OPENING
             self.state = (
                 LiveWindowState.QUARANTINE_CLOSE
                 if quarantine
@@ -356,21 +344,13 @@ class LiveWindowPolicy:
             self.close_quarantine = quarantine
             if quarantine:
                 self._drop_same_owner_reopen()
-            return (
-                CloseWindowAction(
-                    self.window_epoch, reason, quarantine, during_opening
-                ),
-            )
+            return (CloseWindowAction(self.window_epoch, reason, quarantine),)
         if quarantine and not self.close_quarantine:
             self.state = LiveWindowState.QUARANTINE_CLOSE
             self.close_reason = reason
             self.close_quarantine = True
             self._drop_same_owner_reopen()
-            return (
-                CloseWindowAction(
-                    self.window_epoch, reason, True, self.active_since is None
-                ),
-            )
+            return (CloseWindowAction(self.window_epoch, reason, True),)
         return ()
 
     def _drop_same_owner_reopen(self) -> None:
@@ -390,26 +370,6 @@ class LiveWindowPolicy:
             self.pending_handoff = None
             if pending[0].consent_source == "ptt":
                 self.stale_ptt_user_id = pending[0].user_id
-
-    def consent_revoked(
-        self,
-        user_id: int,
-        grant_token: int,
-        now: float,
-        *,
-        quarantine: bool = True,
-        reason: CloseReason = "consent_revoked",
-    ) -> Actions:
-        """The exact grant `grant_token` of `user_id` was revoked."""
-        self.drop_pending_handoff(user_id, grant_token)
-        owner = self.owner
-        if (
-            owner is None
-            or owner.user_id != user_id
-            or owner.grant_token != grant_token
-        ):
-            return ()
-        return self.request_close(reason, now, quarantine=quarantine)
 
     # ------------------------------------------------------------- results
     def on_open_succeeded(
@@ -437,7 +397,7 @@ class LiveWindowPolicy:
             assert self.close_reason is not None
             return False, (
                 CloseWindowAction(
-                    window_epoch, self.close_reason, self.close_quarantine, False
+                    window_epoch, self.close_reason, self.close_quarantine
                 ),
             )
         return False, ()
@@ -454,7 +414,6 @@ class LiveWindowPolicy:
             self.stale_ptt_user_id = owner.user_id
         self.last_close_reason = reason
         self.last_close_opened = self.activated
-        self.last_close_owner_user_id = owner.user_id if owner is not None else None
         self.state = LiveWindowState.STANDBY
         self.owner = None
         self.after_seq = None
@@ -485,7 +444,6 @@ class LiveWindowPolicy:
         if result.quarantined:
             self.close_quarantine = True
             self._drop_same_owner_reopen()
-        self.last_close = result
         return True, self._settle(now)
 
     # -------------------------------------------------------------- inputs

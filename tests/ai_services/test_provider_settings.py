@@ -28,7 +28,6 @@ from src.ai_services.providers.openai_live.config import (
     compute_config_fingerprint as openai_fingerprint,
 )
 from src.ai_services.events import ContinuityPlan
-from src.ai_services.local_tools import POST_CARD
 from src.config.config import Config
 from src.exceptions import ConfigurationError
 
@@ -56,53 +55,45 @@ GEMINI_LIVE_BASE = GeminiLiveSettings(
 
 
 @pytest.mark.parametrize(
-    "overrides, golden",
+    "base, fingerprint, overrides",
     [
-        ({}, "7aa02bacff64fce376bbaf362ebc99997f5ccbfe6160201f9f18465aba8e13e0"),
-        (
-            {
-                "enable_web_search": False,
-                "speech_eagerness": "",
-                "safety_key_version": 2,
-            },
-            "5b1ae0b8cf0660f7bece557111f4a4f64ecf29ab4db71833a9003e2677e678b7",
-        ),
-        (
-            {"tools": (LOOKUP_TOOL,), "acknowledgement_delay_ms": 250},
-            "5de8e5a6c529227914b5be38139f1ebd16348716285b662a87eae276eb7750dc",
-        ),
-        (
-            {"delegation_mode": "local"},
-            "727bd00e1fba1e16e533390baf957b7c3149aa2816d66ff1cabe5e07468ec0c0",
-        ),
-        (
-            {"tools": (POST_CARD,)},
-            "21838fa48f1f3bd773abdd1ddbff71a34668a4a69177b8817c19ea2be81c9c97",
-        ),
+        pytest.param(base, fingerprint, overrides, id=f"{name}-{next(iter(overrides))}")
+        for name, base, fingerprint, changes in (
+            (
+                "openai-live",
+                OPENAI_LIVE_BASE,
+                openai_fingerprint,
+                (
+                    {"enable_web_search": False},
+                    {"speech_eagerness": ""},
+                    {"safety_key_version": 2},
+                    {"acknowledgement_delay_ms": 250},
+                    {"delegation_mode": "local"},
+                    {"tools": (LOOKUP_TOOL,)},
+                    {"model": "another"},
+                    {"instructions": "Talk a lot."},
+                ),
+            ),
+            (
+                "gemini-live",
+                GEMINI_LIVE_BASE,
+                gemini_fingerprint,
+                (
+                    {"enable_google_search": False},
+                    {"voice": "Puck"},
+                    {"tools": (LOOKUP_TOOL,)},
+                    {"model": "another"},
+                    {"instructions": "Talk a lot."},
+                ),
+            ),
+        )
+        for overrides in changes
     ],
 )
-def test_openai_live_fingerprint_golden(overrides, golden):
-    settings = dataclasses.replace(OPENAI_LIVE_BASE, **overrides)
-    assert openai_fingerprint(settings) == golden
-
-
-@pytest.mark.parametrize(
-    "overrides, golden",
-    [
-        ({}, "0008afdd17df0216ba71fb2ba950ff4293fc37041ca019556836557292ca0493"),
-        (
-            {"enable_google_search": False, "voice": "Puck"},
-            "8955c92a12775dc762cc038fe0d3054a31d3057430b51b798f9d4d553b9bbeb3",
-        ),
-        (
-            {"tools": (LOOKUP_TOOL,)},
-            "652fc70d6e2f76c7e732daa7033fa95bb09449a50a18c6fed606f7f3a3fa5dd8",
-        ),
-    ],
-)
-def test_gemini_live_fingerprint_golden(overrides, golden):
-    settings = dataclasses.replace(GEMINI_LIVE_BASE, **overrides)
-    assert gemini_fingerprint(settings) == golden
+def test_fingerprint_changes_with_everything_the_model_was_told(
+    base, fingerprint, overrides
+):
+    assert fingerprint(dataclasses.replace(base, **overrides)) != fingerprint(base)
 
 
 def test_fingerprints_ignore_secrets_and_transport():

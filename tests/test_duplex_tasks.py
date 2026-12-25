@@ -8,7 +8,6 @@ from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
 from src.bot.session.live_policy import LiveWindowState as S
 from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
 from tests.support.fake_runner import TaskHarness
-from tests.support.live_harness import FakeOutput
 from tests.support.providers import gemini_live_settings
 from tests.support.sessions import wait_until
 
@@ -23,7 +22,7 @@ class Call:
         settings = gemini_live_settings(
             base_url=self.server.base_url, tools=(RUN_LOCAL_TASK,)
         )
-        self.h = TaskHarness(provider=GeminiLiveProvider(FakeOutput(), settings))
+        self.h = TaskHarness(provider=GeminiLiveProvider(settings))
         await self.h.open()
         await wait_until(lambda: self.h.rt.state is S.ACTIVE)
         return self

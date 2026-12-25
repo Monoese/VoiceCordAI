@@ -302,16 +302,6 @@ class GeminiLiveWindowSession:
                 return False
         return True
 
-    async def append_commentary(
-        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
-    ) -> bool:
-        return False
-
-    async def append_thinking(
-        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
-    ) -> bool:
-        return False
-
     def finish_client_delegation(self, delegation_id: str) -> None:
         if not self._uplink.is_open or (name := self._take_call(delegation_id)) is None:
             return

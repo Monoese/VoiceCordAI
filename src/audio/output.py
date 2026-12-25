@@ -265,7 +265,6 @@ class PcmOutputSource(discord.AudioSource):
         self._gain_seq = 0
         self._underrun_frames = 0
         self._drain_notified = False
-        self._frames_read = 0
         self._cue = b""  # Output-format PCM mixed over whatever is playing.
         self._cue_pos = 0
 
@@ -408,7 +407,6 @@ class PcmOutputSource(discord.AudioSource):
                 stream.delivered_frames += audio_n
             if audio_n == 0:
                 self._underrun_frames += 1
-            self._frames_read += 1
             self._fade_armed = False
             self._last_sample = pcm[-1].astype(np.float64)
             still_empty = stream is None or stream.queued_bytes == 0
@@ -463,16 +461,6 @@ class PcmOutputSource(discord.AudioSource):
     def underrun_frames(self) -> int:
         with self._lock:
             return self._underrun_frames
-
-    @property
-    def frames_read(self) -> int:
-        with self._lock:
-            return self._frames_read
-
-    @property
-    def gain(self) -> float:
-        """Current applied gain (advanced by the read thread)."""
-        return self._gain_current
 
     @property
     def gain_target(self) -> float:

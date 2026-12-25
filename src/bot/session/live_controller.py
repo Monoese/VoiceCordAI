@@ -181,7 +181,7 @@ class LiveModeController:
     async def on_health(self, notice: LiveHealthNotice) -> None:
         if self._flags.closed or self._flags.control_lost:
             return
-        if notice.kind in ("output_overrun", "unknown_event", "preroll_dropped"):
+        if notice.kind in ("unknown_event", "preroll_dropped"):
             return
         if notice.window_epoch in self._health_noticed_epochs:
             return
@@ -274,7 +274,6 @@ class LiveModeController:
         user_id: int,
         grant_token: int,
         disclosure_epoch: int,
-        detected_at: float,
         serial: int,
     ) -> None:
         """Loop-thread callback from WakeWordPool for Live mode."""

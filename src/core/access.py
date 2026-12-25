@@ -67,11 +67,9 @@ class AccessPolicy:
             and uid not in self.allowed_user_ids
             else frozenset()
         )
-        return self.allows_ids(uid, roles, action)
+        return self.allows_ids(uid, roles)
 
-    def allows_ids(
-        self, user_id: int | None, role_ids: frozenset[int], action: Action
-    ) -> bool:
+    def allows_ids(self, user_id: int | None, role_ids: frozenset[int]) -> bool:
         return (
             not self.is_restricted
             or user_id in self.allowed_user_ids
