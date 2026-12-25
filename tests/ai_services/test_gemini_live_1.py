@@ -34,7 +34,7 @@ from src.ai_services.providers.gemini_live import (
     GeminiLiveProvider,
     GeminiLiveSettings,
 )
-from src.ai_services.providers.gemini_live import session as gemini_session_mod
+from src.ai_services.providers.gemini_live import turn_session
 from src.ai_services.providers.gemini_live.config import build_create_params
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.config.config import Config
@@ -65,6 +65,41 @@ ACTIVITY_START = "input.audio.activity_start"
 ACTIVITY_END = "input.audio.activity_end"
 
 
+def audio(stream: str, pcm: bytes = b"\x01\x02") -> list[dict]:
+    data = base64.b64encode(pcm).decode("ascii")
+    return [
+        {"event_type": "output.audio.start", "stream_id": stream},
+        {"event_type": "output.audio.append", "stream_id": stream, "data": data},
+    ]
+
+
+def said(tid: str, source: str, *texts: str, stop: bool = True) -> list[dict]:
+    kind = "output.transcript."
+    events: list[dict] = [
+        {"event_type": kind + "start", "transcript_id": tid, "source": source}
+    ]
+    for text in texts:
+        events.append(
+            {
+                "event_type": kind + "delta",
+                "transcript_id": tid,
+                "text": text,
+                "transcription_type": "final",
+            }
+        )
+    if stop:
+        events.append({"event_type": kind + "stop", "transcript_id": tid})
+    return events
+
+
+def status(value: str) -> dict:
+    return {
+        "event_type": "interaction.status_update",
+        "interaction_id": "int_1",
+        "status": value,
+    }
+
+
 class Live1Window:
     def __init__(self, server: FakeGeminiLiveServer) -> None:
         self.server = server
@@ -85,7 +120,13 @@ class Live1Window:
         )
         self.audio_enqueued = asyncio.Event()
         self.output.enqueue.side_effect = lambda handle, pcm: self.audio_enqueued.set()
+        self.stream_ended = asyncio.Event()
+        self.output.end_stream.side_effect = lambda handle: self.stream_ended.set()
         self.output.flush.return_value = 0
+        self.output.get_played_ms.return_value = 1_000_000  # All of it.
+        self.output.stream_overflowed.return_value = False
+        self.output.snapshot.side_effect = lambda: Mock(active_handle=self.playing)
+        self.playing: PlaybackStreamHandle | None = None
         self.signal = AttemptCancelSignal()
         self.events: list[object] = []
         self.changed = asyncio.Event()
@@ -97,6 +138,38 @@ class Live1Window:
 
     def of_type(self, cls: type) -> list:
         return [event for event in self.events if isinstance(event, cls)]
+
+    @property
+    def said(self) -> list[tuple[str, str]]:
+        return [(e.role, e.delta) for e in self.of_type(TranscriptDeltaEvent)]
+
+    @property
+    def writes(self) -> list:
+        """Output calls, without the reads."""
+        reads = ("get_played_ms", "snapshot", "stream_overflowed")
+        return [c for c in self.output.method_calls if c[0] not in reads]
+
+    async def ask(self):
+        """Open a push-to-talk window and send one short question."""
+        session = await self.open()
+        assert session.push(b"\x01\x00" * 640)
+        assert session.end_utterance() is True
+        await self.server.wait_for(ACTIVITY_END)
+        return session
+
+    async def send(self, *events: dict) -> None:
+        for event in events:
+            await self.server.send(event)
+
+    async def heard(self, played_ms: int) -> None:
+        """Let playback of the active stream reach `played_ms`."""
+        self.playing = self.output.begin.call_args and PlaybackStreamHandle(
+            self.output.begin.call_args.args[0],
+            self.output.begin.call_count,
+            (24000, 1),
+            OutputProfile.TURN,
+        )
+        self.output.get_played_ms.return_value = played_ms
 
     async def wait_for(self, cls: type, count: int = 1):
         async with asyncio.timeout(3):
@@ -358,7 +431,7 @@ async def test_manual_turn_multi_segment_reply_and_turn_profile(window):
     assert window.of_type(WindowHealthEvent) == []
 
     handle = PlaybackStreamHandle("seg1", 1, (24000, 1), OutputProfile.TURN)
-    assert window.output.method_calls == [
+    assert window.writes == [
         call.begin("seg1", (24000, 1), profile=OutputProfile.TURN),
         call.enqueue(handle, seg1_pcm),
         call.enqueue(handle, seg2_pcm),
@@ -366,8 +439,9 @@ async def test_manual_turn_multi_segment_reply_and_turn_profile(window):
     ]
     assert window.of_type(TranscriptDeltaEvent) == [
         TranscriptDeltaEvent(9, 1, "user", "weather in Tokyo", None, None),
-        TranscriptDeltaEvent(9, 1, "assistant", "Checking now. ", None, None),
-        TranscriptDeltaEvent(9, 1, "assistant", "It is sunny.", None, None),
+        TranscriptDeltaEvent(
+            9, 1, "assistant", "Checking now. It is sunny.", None, None
+        ),
     ]
 
     result = await session.close("answered")
@@ -452,7 +526,7 @@ async def test_server_detected_turns_hold_many_turns_and_never_emit_reply_finish
     ]
     h1 = PlaybackStreamHandle("s1", 1, (24000, 1), OutputProfile.TURN)
     h2 = PlaybackStreamHandle("s2", 2, (24000, 1), OutputProfile.TURN)
-    assert window.output.method_calls == [
+    assert window.writes == [
         call.begin("s1", (24000, 1), profile=OutputProfile.TURN),
         call.enqueue(h1, b"\x01\x02"),
         call.end_stream(h1),
@@ -463,96 +537,48 @@ async def test_server_detected_turns_hold_many_turns_and_never_emit_reply_finish
     await session.close("idle")
 
 
-async def test_interruption_stops_playback_and_suppresses_unplayed_text(window):
-    server = window.server
+@pytest.mark.parametrize(
+    "played_ms, expected",
+    [
+        (None, []),
+        (0, []),
+        (100, [("assistant", "one two")]),
+        (200, [("assistant", "one two three four")]),
+    ],
+)
+async def test_interruption_keeps_only_what_was_heard(window, played_ms, expected):
     session = await window.open(owner=WAKE_OWNER)
-    # 200 ms of 24 kHz mono PCM16 = 9600 bytes; only 40 ms played when interrupted.
-    burst = b"\x07\x00" * 4800
-    window.output.flush.return_value = 40
-
-    for event in [
-        {
-            "event_type": "output.transcript.start",
-            "transcript_id": "u1",
-            "source": "user",
-        },
-        {
-            "event_type": "output.transcript.delta",
-            "transcript_id": "u1",
-            "text": "tell me a story",
-            "transcription_type": "final",
-        },
-        {"event_type": "output.transcript.stop", "transcript_id": "u1"},
-        {"event_type": "output.audio.start", "stream_id": "a1"},
-        {
-            "event_type": "output.audio.append",
-            "stream_id": "a1",
-            "data": base64.b64encode(burst).decode("ascii"),
-        },
-        {
-            "event_type": "output.transcript.start",
-            "transcript_id": "m1",
-            "source": "model",
-        },
-        {
-            "event_type": "output.transcript.delta",
-            "transcript_id": "m1",
-            "text": "Once upon a time in a long story...",
-            "transcription_type": "final",
-        },
+    burst = b"\x07\x00" * 4800  # 200 ms of 24 kHz mono PCM16.
+    window.output.flush.return_value = played_ms
+    late = audio("a1")[1]
+    await window.send(
+        *said("u1", "user", "count"),
+        *audio("a1", burst),
+        *said("m1", "model", "one two three four", stop=False),
         {"event_type": "output.interrupted"},
-        # Late audio and transcript from the interrupted turn must be dropped.
-        {
-            "event_type": "output.audio.append",
-            "stream_id": "a1",
-            "data": "AQI=",
-        },
+        late,
         {
             "event_type": "output.transcript.delta",
             "transcript_id": "m1",
-            "text": "more unplayed words",
+            "text": "never played",
             "transcription_type": "final",
         },
         {"event_type": "output.transcript.stop", "transcript_id": "m1"},
-        # Next turn succeeds cleanly.
-        {
-            "event_type": "output.transcript.start",
-            "transcript_id": "u2",
-            "source": "user",
-        },
-        {
-            "event_type": "output.transcript.delta",
-            "transcript_id": "u2",
-            "text": "actually what time is it?",
-            "transcription_type": "final",
-        },
-        {"event_type": "output.transcript.stop", "transcript_id": "u2"},
-        {"event_type": "output.audio.start", "stream_id": "a2"},
-        {"event_type": "output.audio.append", "stream_id": "a2", "data": "AwQ="},
-        {
-            "event_type": "output.transcript.start",
-            "transcript_id": "m2",
-            "source": "model",
-        },
-        {
-            "event_type": "output.transcript.delta",
-            "transcript_id": "m2",
-            "text": "Three o'clock.",
-            "transcription_type": "final",
-        },
-        {"event_type": "output.transcript.stop", "transcript_id": "m2"},
-        {
-            "event_type": "interaction.status_update",
-            "interaction_id": "int_1",
-            "status": "idle",
-        },
-    ]:
-        await server.send(event)
-
-    await window.wait_for(TranscriptDeltaEvent, 3)
+        *said("u2", "user", "stop"),
+        *audio("a2", b"\x03\x04"),
+        *said("m2", "model", "OK."),
+        status("idle"),
+    )
+    await window.wait_for(TranscriptDeltaEvent, 3 + len(expected))
+    assert window.said == [
+        ("user", "count"),
+        *expected,
+        ("user", "stop"),
+        ("assistant", "OK."),
+    ]
     h1 = PlaybackStreamHandle("a1", 1, (24000, 1), OutputProfile.TURN)
     h2 = PlaybackStreamHandle("a2", 2, (24000, 1), OutputProfile.TURN)
-    assert window.output.method_calls == [
+    assert window.writes == [
         call.begin("a1", (24000, 1), profile=OutputProfile.TURN),
         call.enqueue(h1, burst),
         call.flush(h1),
@@ -560,13 +586,73 @@ async def test_interruption_stops_playback_and_suppresses_unplayed_text(window):
         call.enqueue(h2, b"\x03\x04"),
         call.end_stream(h2),
     ]
-    assert window.of_type(TranscriptDeltaEvent) == [
-        TranscriptDeltaEvent(9, 1, "user", "tell me a story", None, None),
-        TranscriptDeltaEvent(9, 1, "user", "actually what time is it?", None, None),
-        TranscriptDeltaEvent(9, 1, "assistant", "Three o'clock.", None, None),
-    ]
     assert window.of_type(ReplyFinishedEvent) == []
     await session.close("idle")
+
+
+async def test_next_answer_replaces_one_that_still_plays(window):
+    """The model answers faster than it plays, so its next turn can come early."""
+    session = await window.open(owner=WAKE_OWNER)
+    window.output.flush.return_value = 100
+    await window.heard(0)
+    window.output.begin.side_effect = lambda stream, fmt, profile: (
+        setattr(
+            window, "playing", handle := PlaybackStreamHandle(stream, 1, fmt, profile)
+        )
+        or (handle)
+    )
+    # The same stream name again: its audio must not count as a late frame.
+    await window.send(
+        *said("u1", "user", "count"),
+        *audio("a", b"\x07\x00" * 4800),
+        *said("m1", "model", "one two three four"),
+        status("idle"),
+        *said("u2", "user", "stop"),
+        *audio("a", b"\x03\x04"),
+    )
+    await window.wait_for(TranscriptDeltaEvent, 3)
+    assert window.said == [
+        ("user", "count"),
+        ("user", "stop"),
+        ("assistant", "one two"),
+    ]
+    window.output.flush.assert_called_once()
+    await session.close("idle")
+
+
+async def test_answer_is_reported_while_it_plays_and_finishes_with_it(window):
+    session = await window.ask()
+    await window.send(*audio("a1", b"\x07\x00" * 4800))
+    await asyncio.wait_for(window.audio_enqueued.wait(), 2)
+    await window.heard(100)
+    await window.send(
+        *said("u1", "user", "count"),
+        *said("m1", "model", "one two three four"),
+        status("idle"),
+    )
+    await window.wait_for(TranscriptDeltaEvent, 2)
+    assert window.said == [("user", "count"), ("assistant", "one two")]
+    assert window.of_type(ReplyFinishedEvent) == []
+    await window.heard(200)
+    await window.wait_for(ReplyFinishedEvent)
+    assert window.said[2:] == [("assistant", " three four")]
+    assert (await session.close("answered")).finalized is True
+
+
+async def test_stopped_playback_finishes_without_claiming_the_rest(window):
+    session = await window.ask()
+    await window.send(*audio("a1", b"\x07\x00" * 4800))
+    await asyncio.wait_for(window.audio_enqueued.wait(), 2)
+    await window.heard(100)
+    window.playing = None
+    await window.send(
+        *said("u1", "user", "count"),
+        *said("m1", "model", "one two three four"),
+        status("idle"),
+    )
+    await window.wait_for(ReplyFinishedEvent)
+    assert window.said == [("user", "count"), ("assistant", "one two")]
+    await session.close("answered")
 
 
 async def test_gate_closed_before_end_sent_requests_no_answer(window):
@@ -674,262 +760,177 @@ async def test_gate_closed_while_answer_streams_flushes_and_drops_late_events(wi
     assert window.of_type(ReplyFinishedEvent) == []
     assert window.of_type(TranscriptDeltaEvent) == []
 
+    # The rest of the answer is not wanted, so the server stops at once.
     result = await session.close("ptt_released")
-    assert result.finalized is True
+    assert result.finalized is False and result.quarantined is False
+    assert len(server.of_type("interaction.cancel")) == 1
+    assert server.of_type("interaction.complete") == []
 
 
 @pytest.mark.parametrize(
-    "mode", ["error_event", "failed_status", "incomplete_status", "empty_answer"]
+    "events, detail",
+    [
+        (
+            [{"event_type": "error", "error": {"code": "internal", "message": "x"}}],
+            "internal",
+        ),
+        ([status("failed")], "failed"),
+        ([status("budget_exceeded")], "budget_exceeded"),
+        ([status("cancelled")], "cancelled"),
+        ([*audio("part"), status("incomplete")], None),
+        ([status("in_progress"), status("idle")], None),
+    ],
 )
-async def test_failed_incomplete_and_empty_manual_answers(window, mode):
-    server = window.server
-    session = await window.open(owner=PTT_OWNER)
-    assert session.push(b"\x01\x00" * 640)
-    assert session.end_utterance() is True
-    await server.wait_for(ACTIVITY_END)
-
-    if mode == "error_event":
-        await server.send(
-            {
-                "event_type": "error",
-                "error": {"code": "internal", "message": "secret prompt text"},
-            }
-        )
-        # Even if status_update follows, ReplyFinishedEvent is emitted once.
-        await server.send(
-            {
-                "event_type": "interaction.status_update",
-                "interaction_id": "int_1",
-                "status": "idle",
-            }
-        )
-    elif mode == "failed_status":
-        await server.send(
-            {
-                "event_type": "interaction.status_update",
-                "interaction_id": "int_1",
-                "status": "failed",
-            }
-        )
-    elif mode == "incomplete_status":
-        await server.send({"event_type": "output.audio.start", "stream_id": "part"})
-        await server.send(
-            {"event_type": "output.audio.append", "stream_id": "part", "data": "AQI="}
-        )
-        await server.send(
-            {
-                "event_type": "interaction.status_update",
-                "interaction_id": "int_1",
-                "status": "incomplete",
-            }
-        )
-    else:
-        await server.send(
-            {
-                "event_type": "interaction.status_update",
-                "interaction_id": "int_1",
-                "status": "idle",
-            }
-        )
-
+async def test_failed_incomplete_and_empty_manual_answers(window, events, detail):
+    session = await window.ask()
+    # Whatever ends the answer, a late idle must not end it twice.
+    await window.send(*events, status("idle"))
     await window.wait_for(ReplyFinishedEvent)
     await asyncio.sleep(0.05)
     assert len(window.of_type(ReplyFinishedEvent)) == 1
-
-    if mode in ("error_event", "failed_status"):
-        expected_detail = "internal" if mode == "error_event" else "failed"
-        health = window.of_type(WindowHealthEvent)
-        assert health == [WindowHealthEvent(9, 1, "error", expected_detail)]
-        # Health error must precede ReplyFinishedEvent.
+    health = [] if detail is None else [WindowHealthEvent(9, 1, "error", detail)]
+    assert window.of_type(WindowHealthEvent) == health
+    if health:
         assert window.events.index(health[0]) < window.events.index(
-            window.of_type(ReplyFinishedEvent)[0]
+            ReplyFinishedEvent(9, 1)
         )
-    elif mode == "incomplete_status":
-        window.output.end_stream.assert_called_once()
-        assert window.of_type(WindowHealthEvent) == []
-    else:
-        window.output.begin.assert_not_called()
-        window.output.end_stream.assert_not_called()
-        assert window.of_type(WindowHealthEvent) == []
-
+    assert window.output.end_stream.call_count == window.output.begin.call_count
     await session.close("answered")
 
 
-async def test_late_user_transcript_holds_assistant_until_user_completes(window):
-    server = window.server
-    session = await window.open(owner=PTT_OWNER)
-    assert session.push(b"\x01\x00" * 640)
-    assert session.end_utterance() is True
-    await server.wait_for(ACTIVITY_END)
-
-    # Answer arrives and finishes BEFORE user transcript arrives.
-    for event in [
-        {"event_type": "output.audio.start", "stream_id": "a1"},
-        {"event_type": "output.audio.append", "stream_id": "a1", "data": "AQI="},
-        {
-            "event_type": "output.transcript.start",
-            "transcript_id": "m1",
-            "source": "model",
-        },
-        {
-            "event_type": "output.transcript.delta",
-            "transcript_id": "m1",
-            "text": "Forty-two.",
-            "transcription_type": "final",
-        },
-        {"event_type": "output.transcript.stop", "transcript_id": "m1"},
-        {"event_type": "output.audio.stop", "stream_id": "a1"},
-        {
-            "event_type": "interaction.status_update",
-            "interaction_id": "int_1",
-            "status": "idle",
-        },
-    ]:
-        await server.send(event)
-
+async def test_connection_lost_before_any_answer_is_an_error(window):
+    session = await window.ask()
+    await window.server.drop()
     await window.wait_for(ReplyFinishedEvent)
-    # Assistant transcript is still held waiting for the late user transcript.
-    assert window.of_type(TranscriptDeltaEvent) == []
+    assert WindowHealthEvent(9, 1, "error", "eof") in window.events
+    await session.close("answered")
 
-    # User transcript arrives in two deltas, then stops.
-    for event in [
-        {
-            "event_type": "output.transcript.start",
-            "transcript_id": "u1",
-            "source": "user",
-        },
-        {
-            "event_type": "output.transcript.delta",
-            "transcript_id": "u1",
-            "text": "What is ",
-            "transcription_type": "final",
-        },
-        {
-            "event_type": "output.transcript.delta",
-            "transcript_id": "u1",
-            "text": "six times seven?",
-            "transcription_type": "final",
-        },
-    ]:
-        await server.send(event)
 
+async def test_connection_lost_after_the_answer_is_not_an_error(window):
+    await window.ask()
+    await window.send(status("in_progress"), status("idle"))
+    await window.wait_for(ReplyFinishedEvent)
+    await window.server.drop()
+    closed = await window.wait_for(WindowClosedEvent)
+    assert closed.result.local_reason == "answered"
+    assert WindowHealthEvent(9, 1, "error", "eof") not in window.events
+
+
+async def test_hangup_during_playback_still_completes_the_interaction(window):
+    session = await window.ask()
+    await window.send(*audio("a1"))
+    await asyncio.wait_for(window.audio_enqueued.wait(), 2)
+    await window.heard(0)
+    await window.send(status("idle"))
+    await asyncio.wait_for(window.stream_ended.wait(), 2)
+    assert (await session.close("user_hangup")).finalized is True
+    window.output.flush.assert_called_once()
+
+
+async def test_stream_name_may_be_used_again_after_an_interruption(window):
+    session = await window.open(owner=WAKE_OWNER)
+    await window.send(
+        *audio("a"), {"event_type": "output.interrupted"}, *audio("a"), status("idle")
+    )
+    await asyncio.wait_for(window.stream_ended.wait(), 2)
+    assert window.output.enqueue.call_count == 2
+    await session.close("idle")
+
+
+async def test_idle_from_before_the_question_does_not_end_its_answer(window):
+    session = await window.ask()
+    await window.send(status("idle"))
+    await asyncio.sleep(0.05)
+    assert window.of_type(ReplyFinishedEvent) == []
+    await window.send(
+        status("in_progress"), *said("u1", "user", "hi"), *audio("a1"), status("idle")
+    )
+    await window.wait_for(ReplyFinishedEvent)
+    window.output.begin.assert_called_once()
+    await session.close("answered")
+
+
+async def test_answer_waits_for_the_transcript_of_its_question(window):
+    session = await window.ask()
+    await window.send(*audio("a1"), *said("m1", "model", "Forty-two."), status("idle"))
+    await window.send(*said("u1", "user", "What is ", "six times seven?", stop=False))
     await window.wait_for(TranscriptDeltaEvent, 2)
-    # Still held until user transcript stops!
-    assert [e.role for e in window.of_type(TranscriptDeltaEvent)] == ["user", "user"]
+    await asyncio.sleep(0.05)
+    assert [role for role, _ in window.said] == ["user", "user"]
+    assert window.of_type(ReplyFinishedEvent) == []
 
-    await server.send({"event_type": "output.transcript.stop", "transcript_id": "u1"})
-    await window.wait_for(TranscriptDeltaEvent, 3)
-    assert window.of_type(TranscriptDeltaEvent) == [
-        TranscriptDeltaEvent(9, 1, "user", "What is ", None, None),
-        TranscriptDeltaEvent(9, 1, "user", "six times seven?", None, None),
-        TranscriptDeltaEvent(9, 1, "assistant", "Forty-two.", None, None),
+    await window.send({"event_type": "output.transcript.stop", "transcript_id": "u1"})
+    await window.wait_for(ReplyFinishedEvent)
+    assert window.said == [
+        ("user", "What is "),
+        ("user", "six times seven?"),
+        ("assistant", "Forty-two."),
     ]
     await session.close("answered")
 
 
-async def test_late_user_transcript_timeout_releases_assistant(window, monkeypatch):
-    monkeypatch.setattr(gemini_session_mod, "USER_TRANSCRIPT_HOLD_S", 0.1)
-    server = window.server
-    session = await window.open(owner=PTT_OWNER)
-    assert session.push(b"\x01\x00" * 640)
-    assert session.end_utterance() is True
-    await server.wait_for(ACTIVITY_END)
-
-    for event in [
-        {
-            "event_type": "output.transcript.start",
-            "transcript_id": "m1",
-            "source": "model",
-        },
-        {
-            "event_type": "output.transcript.delta",
-            "transcript_id": "m1",
-            "text": "Only assistant.",
-            "transcription_type": "final",
-        },
-        {"event_type": "output.transcript.stop", "transcript_id": "m1"},
-        {
-            "event_type": "interaction.status_update",
-            "interaction_id": "int_1",
-            "status": "idle",
-        },
-    ]:
-        await server.send(event)
-
+async def test_missing_question_transcript_does_not_hold_the_answer_forever(
+    window, monkeypatch
+):
+    monkeypatch.setattr(turn_session, "TRANSCRIPT_WAIT_S", 0.1)
+    session = await window.ask()
+    await window.send(*audio("a1"), *said("m1", "model", "Only this."), status("idle"))
     await window.wait_for(ReplyFinishedEvent)
-    assert window.of_type(TranscriptDeltaEvent) == []
-    emitted = await window.wait_for(TranscriptDeltaEvent)
-    assert emitted == TranscriptDeltaEvent(
-        9, 1, "assistant", "Only assistant.", None, None
-    )
+    assert window.said == [("assistant", "Only this.")]
     await session.close("answered")
 
 
-@pytest.mark.parametrize("stage", ["mid_answer", "grace_eof", "grace_timeout", "idle"])
-async def test_requires_reconnection_finishes_answer_and_closes_normally(window, stage):
-    server = window.server
-    owner = PTT_OWNER if stage != "idle" else WAKE_OWNER
-    session = await window.open(owner=owner)
-
-    if stage == "idle":
-        await server.send({"event_type": "interaction.requires_reconnection"})
-        closed = await window.wait_for(WindowClosedEvent)
-        assert closed.result.local_reason == "expired"
-        assert closed.result.finalized is True
-        assert closed.result.quarantined is False
-        assert window.of_type(WindowHealthEvent) == []
-        return
-
-    assert session.push(b"\x01\x00" * 640)
-    assert session.end_utterance() is True
-    await server.wait_for(ACTIVITY_END)
-
-    await server.send({"event_type": "output.audio.start", "stream_id": "a1"})
-    await server.send(
-        {"event_type": "output.audio.append", "stream_id": "a1", "data": "AQI="}
-    )
-    time_left = "0.1s" if stage == "grace_timeout" else "30s"
-    await server.send(
-        {
-            "event_type": "interaction.requires_reconnection",
-            "time_left": time_left,
-        }
-    )
-    await asyncio.sleep(0.03)
-    # Must NOT close yet while the current answer is still streaming.
-    assert window.of_type(WindowClosedEvent) == []
-
-    await server.send(
-        {"event_type": "output.audio.append", "stream_id": "a1", "data": "AwQ="}
-    )
-    if stage == "mid_answer":
-        await server.send(
-            {
-                "event_type": "interaction.status_update",
-                "interaction_id": "int_1",
-                "status": "idle",
-            }
-        )
-    elif stage == "grace_eof":
-        await server.close_normal()
-
-    await window.wait_for(ReplyFinishedEvent)
+async def test_requires_reconnection_while_listening_closes_normally(window):
+    await window.open(owner=WAKE_OWNER)
+    await window.send({"event_type": "interaction.requires_reconnection"})
     closed = await window.wait_for(WindowClosedEvent)
     assert closed.result.local_reason == "expired"
-    assert closed.result.quarantined is False
+    assert closed.result.finalized is True
     assert window.of_type(WindowHealthEvent) == []
-    h1 = PlaybackStreamHandle("a1", 1, (24000, 1), OutputProfile.TURN)
-    assert window.output.method_calls == [
-        call.begin("a1", (24000, 1), profile=OutputProfile.TURN),
-        call.enqueue(h1, b"\x01\x02"),
-        call.enqueue(h1, b"\x03\x04"),
-        call.end_stream(h1),
-    ]
-    if stage in ("mid_answer", "grace_timeout"):
-        assert closed.result.finalized is True
+
+
+@pytest.mark.parametrize("owner", [PTT_OWNER, WAKE_OWNER])
+@pytest.mark.parametrize("ending", ["idle", "eof", "grace_timeout"])
+async def test_requires_reconnection_finishes_the_answer_first(window, ending, owner):
+    if owner is PTT_OWNER:
+        session = await window.ask()
     else:
-        assert closed.result.server_reason == "expired"
-        assert await server.wait_for_cancel(1) == "int_1"
+        session = await window.open(owner=owner)
+    start, first = audio("a1")
+    await window.send(*said("u1", "user", "hi"), start, first)
+    await asyncio.wait_for(window.audio_enqueued.wait(), 2)
+    await window.heard(0)
+    time_left = "0.1s" if ending == "grace_timeout" else "30s"
+    await window.send(
+        {"event_type": "interaction.requires_reconnection", "time_left": time_left},
+        audio("a1", b"\x03\x04")[1],
+        *said("m1", "model", "hello"),
+    )
+    if ending == "idle":
+        await window.send(status("idle"))
+    elif ending == "eof":
+        await window.server.close_normal()
+    await asyncio.wait_for(window.stream_ended.wait(), 2)
+    # The caller goes on talking, into a connection that no longer listens.
+    session.push(b"\x02\x00" * 640)
+    await asyncio.sleep(0.05)
+    assert window.of_type(WindowClosedEvent) == []  # The answer still plays.
+    assert window.of_type(ReplyFinishedEvent) == []
+
+    await window.heard(1000)
+    if owner is PTT_OWNER:
+        await window.wait_for(ReplyFinishedEvent)
+        result = await session.close("answered")
+    else:
+        result = (await window.wait_for(WindowClosedEvent)).result
+        assert result.local_reason == "expired"
+    assert window.said == [("user", "hi"), ("assistant", "hello")]
+    assert window.of_type(WindowHealthEvent) == []
+    window.output.flush.assert_not_called()
+    if ending == "eof":
+        assert await window.server.wait_for_cancel(1) == "int_1"
+    else:
+        assert result.finalized is True
 
 
 @pytest.mark.parametrize(
@@ -954,16 +955,15 @@ async def test_server_closing_early_during_manual_answer(window, kind):
         await server.send({"event_type": kind})
 
     await window.wait_for(ReplyFinishedEvent)
-    closed = await window.wait_for(WindowClosedEvent)
-    assert len(window.of_type(ReplyFinishedEvent)) == 1
     window.output.end_stream.assert_called_once()
-    assert closed.result is await session.close("disconnect")
+    result = await session.close("answered")
+    assert len(window.of_type(ReplyFinishedEvent)) == 1
 
     if kind == "interaction.completed":
-        assert closed.result.finalized is True
+        assert result.finalized is True
         assert window.of_type(WindowHealthEvent) == []
     elif kind == "interaction.cancelled":
-        assert closed.result.server_reason == "cancelled"
+        assert result.server_reason == "cancelled"
         assert window.of_type(WindowHealthEvent) == [
             WindowHealthEvent(9, 1, "error", "cancelled")
         ]
@@ -1064,136 +1064,18 @@ async def test_cancelled_open(window, stage):
 
 
 async def test_quarantine_discards_held_transcript_and_blocks_reactivation(window):
-    server = window.server
-    session = await window.open(owner=PTT_OWNER)
-    assert session.push(b"\x01\x00" * 640)
-    assert session.end_utterance() is True
-    await server.wait_for(ACTIVITY_END)
+    session = await window.ask()
+    await window.send(*audio("a1"), *said("m1", "model", "secret"), status("idle"))
+    await asyncio.wait_for(window.stream_ended.wait(), 2)
 
-    # Answer finishes without user transcript -> held on 2 s timer.
-    for event in [
-        {
-            "event_type": "output.transcript.start",
-            "transcript_id": "m1",
-            "source": "model",
-        },
-        {
-            "event_type": "output.transcript.delta",
-            "transcript_id": "m1",
-            "text": "sensitive answer",
-            "transcription_type": "final",
-        },
-        {"event_type": "output.transcript.stop", "transcript_id": "m1"},
-        {
-            "event_type": "interaction.status_update",
-            "interaction_id": "int_1",
-            "status": "idle",
-        },
-    ]:
-        await server.send(event)
-
-    await window.wait_for(ReplyFinishedEvent)
-    assert window.of_type(TranscriptDeltaEvent) == []
-
-    # Quarantine must discard the held transcript, cancel server-side, and stay closed.
     result = await session.close("consent_revoked", quarantine=True)
+    await asyncio.sleep(0.05)
     assert result.quarantined is True and result.finalized is False
-    assert window.of_type(TranscriptDeltaEvent) == []
-    assert len(server.of_type("interaction.cancel")) == 1
-    assert server.of_type("interaction.complete") == []
+    assert window.said == [] and window.of_type(ReplyFinishedEvent) == []
+    window.output.flush.assert_called_once()  # It was still playing.
+    assert len(window.server.of_type("interaction.cancel")) == 1
+    assert window.server.of_type("interaction.complete") == []
 
     session.activate()
     assert session.push(b"\x01\x00" * 640) is False
     assert session.end_utterance() is False
-
-
-@pytest.mark.parametrize("played_ms, expected", [(None, []), (200, ["Already heard."])])
-async def test_interruption_reports_assistant_text_only_when_fully_played(
-    window, played_ms, expected
-):
-    server = window.server
-    session = await window.open(owner=WAKE_OWNER)
-    # 200 ms of 24 kHz mono PCM16 = 9600 bytes.
-    burst = b"\x07\x00" * 4800
-    window.output.flush.return_value = played_ms
-
-    for event in [
-        {"event_type": "output.audio.start", "stream_id": "a1"},
-        {
-            "event_type": "output.audio.append",
-            "stream_id": "a1",
-            "data": base64.b64encode(burst).decode("ascii"),
-        },
-        {
-            "event_type": "output.transcript.start",
-            "transcript_id": "m1",
-            "source": "model",
-        },
-        {
-            "event_type": "output.transcript.delta",
-            "transcript_id": "m1",
-            "text": "Already heard.",
-            "transcription_type": "final",
-        },
-        {"event_type": "output.interrupted"},
-        # Use a user transcript event as a sync barrier after output.interrupted.
-        {
-            "event_type": "output.transcript.start",
-            "transcript_id": "u2",
-            "source": "user",
-        },
-        {
-            "event_type": "output.transcript.delta",
-            "transcript_id": "u2",
-            "text": "next",
-            "transcription_type": "final",
-        },
-        {"event_type": "output.transcript.stop", "transcript_id": "u2"},
-    ]:
-        await server.send(event)
-
-    await window.wait_for(TranscriptDeltaEvent, 1 + len(expected))
-    assistant_texts = [
-        e.delta for e in window.of_type(TranscriptDeltaEvent) if e.role == "assistant"
-    ]
-    assert assistant_texts == expected
-    await session.close("idle")
-
-
-async def test_benign_close_flushes_completed_held_assistant_transcript(window):
-    server = window.server
-    session = await window.open(owner=PTT_OWNER)
-    assert session.push(b"\x01\x00" * 640)
-    assert session.end_utterance() is True
-    await server.wait_for(ACTIVITY_END)
-
-    for event in [
-        {
-            "event_type": "output.transcript.start",
-            "transcript_id": "m1",
-            "source": "model",
-        },
-        {
-            "event_type": "output.transcript.delta",
-            "transcript_id": "m1",
-            "text": "Completed answer.",
-            "transcription_type": "final",
-        },
-        {"event_type": "output.transcript.stop", "transcript_id": "m1"},
-        {
-            "event_type": "interaction.status_update",
-            "interaction_id": "int_1",
-            "status": "idle",
-        },
-    ]:
-        await server.send(event)
-
-    await window.wait_for(ReplyFinishedEvent)
-    assert window.of_type(TranscriptDeltaEvent) == []
-
-    # Normal close after playback finishes preserves the completed assistant transcript.
-    result = await session.close("answered")
-    assert result.finalized is True
-    assert window.of_type(TranscriptDeltaEvent) == [
-        TranscriptDeltaEvent(9, 1, "assistant", "Completed answer.", None, None)
-    ]

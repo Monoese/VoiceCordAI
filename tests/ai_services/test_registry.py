@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
 from src.ai_services import registry
-from src.ai_services.providers.gemini.manager import GeminiRealtimeManager
 from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
-from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
 from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
+from src.ai_services.providers.openai_realtime.provider import OpenAIRealtimeProvider
 from src.ai_services.registry import (
     GEMINI,
     GEMINI_LIVE,
@@ -33,12 +32,12 @@ from tests.support.providers import spec, specs
         (
             OPENAI,
             "openai",
-            "turn",
+            "live",
             "OpenAI",
             "OPENAI_API_KEY",
             "OPENAI_REALTIME_MODEL_NAME",
-            OpenAIRealtimeManager,
-            100,
+            OpenAIRealtimeProvider,
+            None,
             "OpenAI",
         ),
         (
@@ -55,12 +54,12 @@ from tests.support.providers import spec, specs
         (
             GEMINI,
             "gemini",
-            "turn",
+            "live",
             "Google Gemini",
             "GEMINI_API_KEY",
             "GEMINI_REALTIME_MODEL_NAME",
-            GeminiRealtimeManager,
-            100,
+            GeminiLiveProvider,
+            None,
             "Gemini",
         ),
         (
@@ -101,7 +100,7 @@ def test_spec_metadata(
     assert (
         provider.catalog is not None and provider.catalog.vendor_label == catalog_vendor
     )
-    if mode == "live":
+    if not provider.manual_turns:
         assert (
             provider.stored_retention_notice
             and vendor in provider.stored_retention_notice
@@ -203,6 +202,14 @@ def test_real_specs_build_distinct_settings_per_call(provider):
     assert provider.build_config() is not provider.build_config()
 
 
+@pytest.mark.parametrize("provider", list(PROVIDERS.values()), ids=list(PROVIDERS))
+def test_card_and_provider_agree(provider):
+    """The card speaks before a provider exists, so the spec repeats two facts."""
+    capabilities = provider.create(Mock()).capabilities
+    assert capabilities.manual_turns == provider.manual_turns
+    assert (capabilities.continuity != "none") == bool(provider.stored_retention_notice)
+
+
 def test_live_settings_follow_config_changes(monkeypatch):
     monkeypatch.setattr(Config, "OPENAI_API_KEY", "new-key")
     monkeypatch.setattr(Config, "LIVE_MODEL", "gpt-live-9")
@@ -234,28 +241,3 @@ def test_catalog_groups_one_call_per_vendor_with_usable_keys(monkeypatch):
     only_live = specs(spec("gemini-live"))
     ((endpoint, _key, models),) = catalog_groups(only_live)
     assert endpoint.vendor_label == "Gemini" and models == (Config.GEMINI_LIVE_MODEL,)
-
-
-@pytest.mark.parametrize(
-    "provider, key_attr, patch_target",
-    [
-        (
-            OPENAI,
-            "OPENAI_API_KEY",
-            "src.ai_services.providers.openai.manager.AsyncOpenAI",
-        ),
-        (
-            GEMINI,
-            "GEMINI_API_KEY",
-            "src.ai_services.providers.gemini.manager.genai.Client",
-        ),
-    ],
-)
-def test_turn_spec_create_sees_config_changes(
-    monkeypatch, provider, key_attr, patch_target
-):
-    """Regression: Turn settings were once frozen into a dict at import time."""
-    monkeypatch.setattr(Config, key_attr, "new")
-    with patch(patch_target) as client:
-        provider.create(MagicMock())
-    assert client.call_args.kwargs["api_key"] == "new"

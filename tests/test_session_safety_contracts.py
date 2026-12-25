@@ -627,32 +627,6 @@ async def test_wake_word_without_speech_is_discarded():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "provider_name,size,sent",
-    [
-        ("openai", 1920, False),
-        ("openai", 9600, True),
-        ("gemini", 1920, False),
-        ("gemini", 9600, True),
-    ],
-)
-async def test_turn_short_turn_dropped_locally(provider_name, size, sent, caplog):
-    """X12 + UX polish: sub-100 ms turns never reach OpenAI or Gemini commits; 200 ms turns do."""
-    manager = provider()
-    session = await live(manager)
-    session.ai_coordinator.provider_specs[provider_name] = spec(provider_name)
-    await session.bot_state.set_active_ai_provider_name(provider_name)
-    session.turns.audio_processor.convert = AsyncMock(return_value=bytes(size))
-    await session.handle_pushtotalk_reaction(1, True)
-    await session.handle_pushtotalk_reaction(1, False)
-    await drain(session)
-    assert manager.send_audio_turn.await_count == int(sent)
-    assert session.notices.send_notice.await_count == int(not sent)
-    assert session.bot_state.current_state == BotStateEnum.STANDBY
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("ack", ["ack", "reject", "no_ack"])
 async def test_openai_200ms_commit_acknowledgement(ack):
     wire = FaultTransport(None if ack == "ack" else ack)

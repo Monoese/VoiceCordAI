@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
+from functools import partial
 from itertools import count
 from typing import Any
 
@@ -28,6 +29,7 @@ from .config import (
     compute_config_fingerprint,
 )
 from .session import GeminiLiveWindowSession
+from .turn_session import GeminiTurnSession
 
 logger = get_logger(__name__)
 
@@ -160,8 +162,11 @@ class GeminiLiveProvider(LiveProviderBase):
             self._config.capabilities.manual_turns and owner.consent_source == "ptt"
         )
         vad_mode = "manual" if manual else "auto"
+        session_type = GeminiLiveWindowSession
+        if self._config.capabilities.turn_boundaries:
+            session_type = partial(GeminiTurnSession, manual=manual)
         while True:
-            session = GeminiLiveWindowSession(
+            session = session_type(
                 client=self._client,
                 window_epoch=window_epoch,
                 socket_epoch=next(self._socket_epoch),
@@ -171,7 +176,6 @@ class GeminiLiveProvider(LiveProviderBase):
                 on_orphaned_create=self._reap_create,
                 config=self._config,
                 stored=stored,
-                manual=manual,
             )
             timeout = self._config.start_timeout_s
             if previous:

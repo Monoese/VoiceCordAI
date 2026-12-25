@@ -18,14 +18,12 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal
 
-from src.ai_services.providers.gemini.config import GeminiRealtimeSettings
-from src.ai_services.providers.gemini.manager import GeminiRealtimeManager
 from src.ai_services.providers.gemini_live.config import GeminiLiveSettings
 from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
-from src.ai_services.providers.openai.config import OpenAIRealtimeSettings
-from src.ai_services.providers.openai.manager import OpenAIRealtimeManager
 from src.ai_services.providers.openai_live.config import OpenAILiveSettings
 from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
+from src.ai_services.providers.openai_realtime.config import OpenAIRealtimeSettings
+from src.ai_services.providers.openai_realtime.provider import OpenAIRealtimeProvider
 from src.audio.contracts import OutputPort
 from src.config.config import Config
 from src.exceptions import ConfigurationError
@@ -33,14 +31,6 @@ from src.core.preferences import SessionPreferences
 from src.core.tasks import DelegationMode, parse_delegation_mode
 
 ProviderMode = Literal["turn", "live"]
-
-# Minimum turn length for Turn providers; shorter activities are rejected or
-# mis-handled upstream, so they are dropped locally.
-TURN_MIN_MS = 100
-
-
-def _no_validation(preferences: SessionPreferences | None = None) -> None:
-    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,15 +106,18 @@ class ProviderSpec:
 
 OPENAI = ProviderSpec(
     name="openai",
-    mode="turn",
+    mode="live",
     vendor_label="OpenAI",
     key_env="OPENAI_API_KEY",
     model_env="OPENAI_REALTIME_MODEL_NAME",
     api_key=lambda: Config.OPENAI_API_KEY,
-    factory=OpenAIRealtimeManager,
-    build_config=lambda preferences=None: OpenAIRealtimeSettings.from_config(),
-    validate=_no_validation,
-    min_turn_ms=TURN_MIN_MS,
+    factory=OpenAIRealtimeProvider,
+    build_config=OpenAIRealtimeSettings.from_config,
+    validate=lambda preferences=None: OpenAIRealtimeSettings.from_config(
+        preferences
+    ).validate(),
+    manual_turns=True,
+    min_turn_ms=None,
     catalog_models=lambda: (Config.OPENAI_REALTIME_MODEL_NAME,),
     catalog=OPENAI_CATALOG,
     stored_retention_notice=None,
@@ -154,15 +147,18 @@ OPENAI_LIVE = ProviderSpec(
 
 GEMINI = ProviderSpec(
     name="gemini",
-    mode="turn",
+    mode="live",
     vendor_label="Google Gemini",
     key_env="GEMINI_API_KEY",
     model_env="GEMINI_REALTIME_MODEL_NAME",
     api_key=lambda: Config.GEMINI_API_KEY,
-    factory=GeminiRealtimeManager,
-    build_config=lambda preferences=None: GeminiRealtimeSettings.from_config(),
-    validate=_no_validation,
-    min_turn_ms=TURN_MIN_MS,
+    factory=GeminiLiveProvider,
+    build_config=lambda preferences=None: GeminiLiveSettings.from_gemini_config(),
+    validate=lambda preferences=None: (
+        GeminiLiveSettings.from_gemini_config().validate()
+    ),
+    manual_turns=True,
+    min_turn_ms=None,
     catalog_models=lambda: (Config.GEMINI_REALTIME_MODEL_NAME,),
     catalog=GEMINI_CATALOG,
     stored_retention_notice=None,

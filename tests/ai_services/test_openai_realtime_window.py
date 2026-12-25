@@ -421,6 +421,7 @@ async def test_barge_in_flushes_before_server_cancel_and_rejects_stale_audio(
     if played:
         assert server.frames[1] == {
             "type": "conversation.item.truncate",
+            "event_id": "interrupt",
             "item_id": "item_1",
             "content_index": 0,
             "audio_end_ms": played,
@@ -428,6 +429,7 @@ async def test_barge_in_flushes_before_server_cancel_and_rejects_stale_audio(
     else:
         assert server.frames[1] == {
             "type": "conversation.item.delete",
+            "event_id": "interrupt",
             "item_id": "item_1",
         }
     assert window.history == [("user", "question 1")]
@@ -452,6 +454,56 @@ async def test_barge_in_flushes_before_server_cancel_and_rejects_stale_audio(
     assert window.output.enqueue.call_args.args[0] != first
     assert not window.of(ReplyFinishedEvent) and not window.of(WindowHealthEvent)
     assert session.push(PCM)
+
+
+@pytest.mark.parametrize("answer", ["one two three four", None])
+async def test_interrupted_question_is_kept_when_its_transcript_comes_late(
+    window, answer
+):
+    await window.open(manual=False)
+    server = window.server
+    await server.committed()
+    await server.created()
+    window.output.get_played_ms.return_value = 550
+    await server.audio(PCM * 25)
+    if answer:
+        await server.assistant(text=answer)
+    await window.wait(PlaybackStreamHandle)
+    await server.speech("2")
+    await server.wait_frames(2)
+    await server.committed("2")
+    await server.user("2")
+    await server.user()
+    heard = [("assistant", "one two")] if answer else []
+    await window.wait(TranscriptDeltaEvent, 2 + len(heard))
+    assert window.history == [
+        ("user", "question 1"),
+        *heard,
+        ("user", "question 2"),
+    ]
+
+
+async def test_refused_interruption_does_not_end_the_call(window):
+    session = await window.open(manual=False)
+    server = window.server
+    await server.committed()
+    await server.created()
+    await server.audio(PCM)
+    await server.speech("2")
+    await server.wait_frames(2)
+    await server.send(
+        "error",
+        error={
+            "type": "invalid_request_error",
+            "code": "item_not_found",
+            "message": "gone",
+            "event_id": server.frames[-1]["event_id"],
+        },
+    )
+    await server.committed("2")
+    await server.user("2")
+    await window.wait(TranscriptDeltaEvent)
+    assert not window.of(WindowHealthEvent) and session.push(PCM)
 
 
 async def test_gate_closes_before_writer_runs(window):
@@ -481,6 +533,7 @@ async def test_interrupt_before_first_audio_deletes_announced_item(window):
     await server.wait_frames(2)
     assert server.frames[-1] == {
         "type": "conversation.item.delete",
+        "event_id": "interrupt",
         "item_id": "item_1",
     }
     await server.audio(PCM)
