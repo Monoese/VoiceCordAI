@@ -24,7 +24,7 @@ from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
 from tests.ai_services.fake_openai_realtime_server import RealtimeServer
 from tests.support.call_only_provider import CallOnlyProvider, FunctionCall
 from tests.support.fake_runner import TaskHarness
-from tests.support.live_harness import MANUAL_CAPS, FakeOutput, chunk, owner
+from tests.support.live_harness import MANUAL_CAPS, chunk, owner
 from tests.support.providers import gemini_settings, openai_realtime_settings
 from tests.support.realtime_windows import COMMIT, CREATE
 from tests.support.sessions import wait_until
@@ -37,7 +37,7 @@ class OpenAIPeer(RealtimeServer):
         settings = openai_realtime_settings(
             websocket_base_url=self.url, delegation_mode="local"
         )
-        return OpenAIRealtimeProvider(FakeOutput(), settings)
+        return OpenAIRealtimeProvider(settings)
 
     async def call(self, *tasks):
         """Hear the question, then ask for `tasks`."""
@@ -68,7 +68,7 @@ class OpenAIPeer(RealtimeServer):
 class GeminiPeer(FakeGeminiLiveServer):
     def provider(self):
         settings = gemini_settings(base_url=self.base_url, tools=(RUN_LOCAL_TASK,))
-        return GeminiLiveProvider(FakeOutput(), settings)
+        return GeminiLiveProvider(settings)
 
     async def say(self, *events):
         for kind, fields in events:
@@ -338,7 +338,7 @@ async def _seed(seed):
                 case 5 | 6 if running:
                     job = rng.choice(running)
                     text = job.request.text
-                    job.result = TaskResult(job.job_id, "completed", text, text, 0)
+                    job.result = TaskResult(job.job_id, "completed", text, text)
                     job.finish()
                 case 7 if window and window.ended_after is not None:
                     if not window.batches:

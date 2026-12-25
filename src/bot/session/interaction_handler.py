@@ -74,10 +74,6 @@ class InteractionHandler:
                     target.add(user.id)
         return consent, ptt
 
-    async def cleanup(self) -> None:
-        """No-op cleanup for the dispatcher. All resources are managed by GuildSession."""
-        pass
-
     def _is_status_message(self, guild_id: int | None, message_id: int) -> bool:
         status_id = self.ui_manager.get_message_id()
         return (

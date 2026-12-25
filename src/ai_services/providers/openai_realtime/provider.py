@@ -29,9 +29,7 @@ class OpenAIRealtimeProvider(LiveProvider):
     processing_audio_format: tuple[int, int] = capabilities.input_format
     response_audio_format: tuple[int, int] = capabilities.output_format
 
-    def __init__(
-        self, audio_playback_manager: OutputPort, service_config: OpenAIRealtimeSettings
-    ) -> None:
+    def __init__(self, service_config: OpenAIRealtimeSettings) -> None:
         self._config = service_config
         self._socket_epoch = count(1)
         self._client: AsyncOpenAI | None = None

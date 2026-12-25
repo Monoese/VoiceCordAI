@@ -356,7 +356,7 @@ async def test_credentials_redacted_on_both_surfaces(transport):
         await peer.request("hello")
         job = await peer.h.runner.started()
         result = r'''{"api_key":"sensitive marker", "password": "more \"sensitive\" data", 'access_token': 'sensitive password'} secret="sensitive"'''
-        job.result = TaskResult(job.job_id, "completed", result, result, 0)
+        job.result = TaskResult(job.job_id, "completed", result, result)
         job.finish()
         speech = (await peer.delivered())[-1]
         card = peer.h.cards[0].edit.await_args.kwargs["content"]

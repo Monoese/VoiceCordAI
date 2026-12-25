@@ -54,26 +54,6 @@ def _number(value: Any) -> TypeGuard[int | float]:
     return type(value) in (int, float) and 0 <= value < math.inf
 
 
-def _summary(response: dict[str, Any]) -> str | None:
-    for key in ("summary_text", "output_text", "summary"):
-        if isinstance(response.get(key), str):
-            return response[key]
-    parts = []
-    items = response.get("output")
-    if isinstance(items, list):
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            content = item.get("content") or item.get("summary")
-            if isinstance(content, list):
-                parts.extend(
-                    part["text"]
-                    for part in content
-                    if isinstance(part, dict) and isinstance(part.get("text"), str)
-                )
-    return "\n".join(parts) or None
-
-
 class OpenAILiveWindowSession:
     response_audio_format = OPENAI_LIVE_CAPABILITIES.output_format
 
@@ -583,9 +563,7 @@ class OpenAILiveWindowSession:
         response = payload.get("response", {})
         if not _identifier(kind) or not isinstance(response, dict):
             return False
-        return self._steps.receive(
-            delegation, payload, _summary(response) or _summary(payload)
-        )
+        return self._steps.receive(delegation, payload)
 
     def _request_close(
         self, reason: CloseReason, *, quarantine: bool = False

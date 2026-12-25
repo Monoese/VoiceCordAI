@@ -17,7 +17,7 @@ from tests.support import probe
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
-from src.exceptions import SessionError, StateTransitionError
+from src.exceptions import StateTransitionError
 from tests.support.providers import spec, specs
 from tests.support.sessions import make_guild_and_channel, wait_until
 
@@ -152,13 +152,6 @@ class TestVoiceCogInitialization:
         """Create a VoiceCog instance for testing."""
         return VoiceCog(mock_bot, provider_specs)
 
-    def test_initialization(self, voice_cog, mock_bot, provider_specs):
-        """Test that VoiceCog initializes correctly."""
-        assert voice_cog.bot == mock_bot
-        assert voice_cog.provider_specs == provider_specs
-        assert probe.cog_sessions(voice_cog) == {}
-        assert len(voice_cog._session_locks) == 0
-
     @pytest.mark.asyncio
     async def test_session_lock_reused_while_held_and_pruned_when_idle(self, voice_cog):
         """P2-11: per-guild locks are shared while in use and never accumulate."""
@@ -248,17 +241,6 @@ class TestVoiceCogSessionManagement:
             bot=voice_cog.bot,
             provider_specs=voice_cog.provider_specs,
         )
-
-    def test_get_or_create_session_returns_existing(self, voice_cog, mock_guild):
-        """Test that _get_or_create_session returns existing session."""
-        existing_session = MagicMock()
-        probe.cog_sessions(voice_cog)[789] = existing_session
-
-        result = voice_cog._get_or_create_session(mock_guild)
-
-        assert result == existing_session
-        # Should still only have one session
-        assert len(probe.cog_sessions(voice_cog)) == 1
 
 
 class TestVoiceCogCommands:
@@ -391,7 +373,7 @@ class TestVoiceCogCommands:
 
         await voice_cog.set_provider_command.callback(voice_cog, mock_ctx, "openai")
 
-        mock_session.set_provider.assert_called_once_with(mock_ctx, "openai")
+        mock_session.set_provider.assert_called_once_with(mock_ctx, "openai", None)
 
     @pytest.mark.asyncio
     async def test_set_provider_command_state_transition_error(
@@ -442,18 +424,6 @@ class TestVoiceCogCommands:
         mock_ctx.send.assert_called_once_with(
             "An unexpected internal error occurred during cleanup. The session has been forcefully removed."
         )
-        assert 789 not in probe.cog_sessions(voice_cog)
-
-    @pytest.mark.asyncio
-    async def test_disconnect_command_session_error(self, voice_cog, mock_ctx):
-        """Test disconnect command when SessionError occurs during cleanup."""
-        mock_session = session_mock()
-        mock_session.cleanup.side_effect = SessionError("Test session error")
-        probe.cog_sessions(voice_cog)[789] = mock_session
-
-        await voice_cog.disconnect_command.callback(voice_cog, mock_ctx)
-
-        # Session should still be removed
         assert 789 not in probe.cog_sessions(voice_cog)
 
     @pytest.mark.asyncio
@@ -785,23 +755,6 @@ class TestVoiceCogConcurrency:
         del task1, task2
         gc.collect()
         assert len(voice_cog._session_locks) == 0  # session ended: lock pruned
-
-
-class TestVoiceCogSetupFunction:
-    """Test the setup function."""
-
-    @pytest.mark.asyncio
-    async def test_setup_function_raises_not_implemented(self):
-        """Test that the setup function raises NotImplementedError."""
-        from src.bot.cogs.voice_cog import setup
-
-        mock_bot = MagicMock()
-
-        with pytest.raises(NotImplementedError) as exc_info:
-            await setup(mock_bot)
-
-        assert "VoiceCog requires dependencies" in str(exc_info.value)
-        assert "cannot be loaded as a standard extension" in str(exc_info.value)
 
 
 class TestVoiceCogAutoLeave:

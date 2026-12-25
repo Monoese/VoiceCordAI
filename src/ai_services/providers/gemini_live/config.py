@@ -51,7 +51,6 @@ class GeminiLiveSettings:
     model: str
     voice: str = "Kore"
     enable_google_search: bool = True
-    store_sessions: bool = False
     fork_timeout_ms: int = 1500
     preroll_max_ms: int = 10000
     start_timeout_s: float = 5.0
@@ -73,7 +72,6 @@ class GeminiLiveSettings:
             model=Config.GEMINI_LIVE_MODEL,
             voice=Config.GEMINI_LIVE_VOICE,
             enable_google_search=Config.GEMINI_LIVE_ENABLE_GOOGLE_SEARCH,
-            store_sessions=Config.LIVE_STORE_SESSIONS,
             fork_timeout_ms=Config.LIVE_FORK_TIMEOUT_MS,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
@@ -90,7 +88,6 @@ class GeminiLiveSettings:
             model=Config.GEMINI_REALTIME_MODEL_NAME.strip(),
             voice=Config.GEMINI_LIVE_VOICE,
             enable_google_search=Config.GEMINI_ENABLE_GOOGLE_SEARCH,
-            store_sessions=False,
             fork_timeout_ms=Config.LIVE_FORK_TIMEOUT_MS,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,

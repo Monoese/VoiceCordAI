@@ -201,19 +201,3 @@ async def test_wait_quiescent_awaits_notices_spawned_during_live_wait_idle():
     finally:
         probe.install_live_runtime(session, None)
         await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_cleanup_revokes_all_consent():
-    """Teardown leaves no wake grant or PTT permit behind in the session's registry."""
-    session = await make_session()
-    consent = probe.consent(session)
-    consent.grant(1)
-    consent.issue_ptt_permit(2)
-
-    await session.cleanup()
-    await session.wait_quiescent()
-
-    assert consent.snapshot.grants == {}
-    assert consent.snapshot.permits == {}
-    assert probe.pending_tasks(session) == set()

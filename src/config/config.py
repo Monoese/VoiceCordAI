@@ -195,10 +195,6 @@ def bytes_for_ms(
     return samples_for_ms(sample_rate, duration_ms) * channels * sample_width
 
 
-def _is_positive_int(value: object) -> bool:
-    return type(value) is int and value > 0
-
-
 def parse_log_level(name: str, value: int | str) -> int:
     """Resolve a registered logging level by name or numeric value."""
     levels = logging.getLevelNamesMapping()
@@ -580,35 +576,9 @@ class Config:
         # (validate_selected_provider), which main.py runs at import time.
 
         # Validate logging configuration
-        if not isinstance(cls.LOG_MAX_SIZE, int):
-            raise ConfigurationError(
-                f"LOG_MAX_SIZE must be an int, but got {type(cls.LOG_MAX_SIZE).__name__}."
-            )
-        if not isinstance(cls.LOG_BACKUP_COUNT, int):
-            raise ConfigurationError(
-                f"LOG_BACKUP_COUNT must be an int, but got {type(cls.LOG_BACKUP_COUNT).__name__}."
-            )
-
         parse_log_level("LOG_LEVEL", cls.LOG_LEVEL)
         parse_log_level("LOG_CONSOLE_LEVEL", cls.LOG_CONSOLE_LEVEL)
 
-        # Validate VAD & Wake Word settings
-        if cls.VAD_AGGRESSIVENESS not in (0, 1, 2, 3):
-            raise ConfigurationError(
-                "VAD_AGGRESSIVENESS must be an integer from 0 to 3."
-            )
-        if not (0.0 <= cls.WAKE_WORD_THRESHOLD <= 1.0):
-            raise ConfigurationError("WAKE_WORD_THRESHOLD must be between 0.0 and 1.0.")
-        if not (0.0 <= cls.WAKE_WORD_VAD_THRESHOLD <= 1.0):
-            raise ConfigurationError(
-                "WAKE_WORD_VAD_THRESHOLD must be between 0.0 and 1.0."
-            )
-        for name in (
-            "MAX_WAKE_WORD_DETECTORS_PER_GUILD",
-            "MAX_WAKE_WORD_DETECTORS_GLOBAL",
-        ):
-            if not _is_positive_int(getattr(cls, name)):
-                raise ConfigurationError(f"{name} must be a positive integer.")
         if cls.MAX_WAKE_WORD_DETECTORS_PER_GUILD > cls.MAX_WAKE_WORD_DETECTORS_GLOBAL:
             raise ConfigurationError(
                 "MAX_WAKE_WORD_DETECTORS_PER_GUILD must not exceed "

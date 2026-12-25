@@ -61,7 +61,7 @@ class ResponseSteps:
         if step.response_id:
             self.responses.add(step.response_id)
 
-    def _finish(self, key: str, status: str, summary: str | None = None) -> None:
+    def _finish(self, key: str, status: str) -> None:
         response = self.active[key].response_id
         logger.info(
             "OpenAI Live window=%s.%s delegation finished status=%s after_ms=%d.",
@@ -70,7 +70,7 @@ class ResponseSteps:
             (time.monotonic() - self.active[key].started_at) * 1000,
         )
         self._retire(key)
-        self.emit(DelegationFinishedEvent(*self.epochs, key, response, status, summary))
+        self.emit(DelegationFinishedEvent(*self.epochs, key, response, status))
 
     def _add(self, step: _Step, item: Any, index: Any) -> bool:
         if not isinstance(item, dict) or not isinstance(item.get("type"), str):
@@ -109,9 +109,7 @@ class ResponseSteps:
         step.calls[call.call_id] = (index, call)
         return True
 
-    def receive(
-        self, key: str | None, payload: dict[str, Any], summary: str | None
-    ) -> bool:
+    def receive(self, key: str | None, payload: dict[str, Any]) -> bool:
         kind = payload.get("type")
         response = payload.get("response", {})
         if not isinstance(kind, str) or not isinstance(response, dict):
@@ -139,7 +137,7 @@ class ResponseSteps:
                 self.responses.add(step.response_id)
             step.response_id = rid
         if kind in {"response.failed", "response.incomplete", "error"}:
-            self._finish(key, kind.removeprefix("response."), summary)
+            self._finish(key, kind.removeprefix("response."))
         elif step.batch_id:
             return True
         elif kind == "response.output_item.done":
@@ -154,7 +152,7 @@ class ResponseSteps:
                 self._finish(key, "failed")
                 return False
             if not step.calls:
-                self._finish(key, "completed", summary)
+                self._finish(key, "completed")
             elif self.steps >= 512:
                 self._finish(key, "failed")
             else:

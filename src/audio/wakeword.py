@@ -8,7 +8,6 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from weakref import WeakKeyDictionary
 
 import numpy as np
 
@@ -21,7 +20,7 @@ from src.audio.processing import (
 )
 from src.audio.wakeword_model import WakeWordModel
 from src.config.config import Config
-from src.core.consent import ConsentGrant, ConsentRegistry
+from src.core.consent import ConsentGrant
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -50,15 +49,10 @@ class WakeWordPool:
     reader, age and grant again under the session's action lock.
     """
 
-    # Old and replacement readers can briefly coexist for the same guild.
-    # They share the guild's registry, but never a detector or scan queue.
-    _budget_lock = threading.Lock()
-    _slots: WeakKeyDictionary[ConsentRegistry, int] = WeakKeyDictionary()
-
     def __init__(
         self,
         ingress: VoiceIngress,
-        on_detected: Callable[[int, int, int, float, int], None],
+        on_detected: Callable[[int, int, int, int], None],
         *,
         loop: asyncio.AbstractEventLoop | None = None,
         on_detector_failed: Callable[[int, int], None] | None = None,
@@ -85,13 +79,7 @@ class WakeWordPool:
                 return False
             if user_id in self._users:
                 return True
-            with self._budget_lock:
-                registry = self.ingress.registry
-                count = self._slots.get(registry, 0)
-                if count >= Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD:
-                    return False
-                self._users[user_id] = _Detector(self.ingress.add_scan(grant))
-                self._slots[registry] = count + 1
+            self._users[user_id] = _Detector(self.ingress.add_scan(grant))
             self.ingress.scan_ready.set()
             return True
 
@@ -113,8 +101,6 @@ class WakeWordPool:
             detector = self._users.pop(user_id, None)
             if detector is not None:
                 self.ingress.remove_scan(detector.queue)
-                with self._budget_lock:
-                    self._slots[self.ingress.registry] -= 1
                 self._retired.append(detector)
                 self.ingress.scan_ready.set()
 
@@ -243,13 +229,10 @@ class WakeWordPool:
                     self._deliver,
                     detector,
                     packet.arrival_at,
-                    time.monotonic(),
                     serial,
                 )
 
-    def _deliver(
-        self, detector: _Detector, arrival_at: float, detected_at: float, serial: int
-    ) -> None:
+    def _deliver(self, detector: _Detector, arrival_at: float, serial: int) -> None:
         with self._lock:
             if not self._current(detector):
                 return
@@ -263,9 +246,7 @@ class WakeWordPool:
             serial,
             (time.monotonic() - arrival_at) * 1000,  # Since its last packet arrived.
         )
-        self._on_detected(
-            grant.user_id, grant.token, grant.disclosure_epoch, detected_at, serial
-        )
+        self._on_detected(grant.user_id, grant.token, grant.disclosure_epoch, serial)
 
     def _process(
         self,

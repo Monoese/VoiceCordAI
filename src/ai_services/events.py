@@ -8,8 +8,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal, NamedTuple
 
-from src.core.tasks import Urgency
-
 
 CloseReason = Literal[
     "idle",
@@ -188,7 +186,6 @@ class DelegationFinishedEvent:
     delegation_id: str | None
     response_id: str | None
     status: str
-    summary_text: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,7 +199,6 @@ class ToolCall:
 class ToolOutput:
     call_id: str
     output: str = field(repr=False)
-    urgency: Urgency = "when_idle"
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,9 +242,7 @@ class WindowClosedEvent:
 class WindowHealthEvent:
     window_epoch: int
     socket_epoch: int
-    kind: Literal[
-        "output_overrun", "eof_without_closed", "error", "unknown_event", "open_failed"
-    ]
+    kind: Literal["eof_without_closed", "error", "unknown_event", "open_failed"]
     detail: str = ""
 
 

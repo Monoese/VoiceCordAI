@@ -147,10 +147,10 @@ async def test_wake_word_from_outside_the_channel_or_an_old_grant_opens_nothing(
     grant = consent.grant(1)
     for heard in (old, outside):
         session.live.on_wake_detected(
-            heard.user_id, heard.token, heard.disclosure_epoch, 0.0, 0
+            heard.user_id, heard.token, heard.disclosure_epoch, 0
         )
     assert session.live.runtime.state is LiveWindowState.STANDBY
-    session.live.on_wake_detected(1, grant.token, grant.disclosure_epoch, 0.0, 0)
+    session.live.on_wake_detected(1, grant.token, grant.disclosure_epoch, 0)
     await wait_until(lambda: provider.pending)
     await session.cleanup()
 

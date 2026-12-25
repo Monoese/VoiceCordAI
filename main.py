@@ -22,7 +22,7 @@ from src.ai_services import registry
 from src.ai_services.model_catalog import check_configured_models
 from src.ai_services.registry import PROVIDERS
 from src.bot.cogs.voice_cog import VoiceCog
-from src.bot.session.voice_connection_manager import verify_opus_available
+from src.audio.opus import verify_opus_available
 from src.audio.dave_adapter import verify_dave_receive_environment
 from src.config.config import Config
 from src.utils.logger import configure_logging, get_logger

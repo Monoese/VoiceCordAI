@@ -142,7 +142,6 @@ async def test_live_e2e_ptt_audio_output_hangup_and_local_continuity(monkeypatch
             backend_model="gpt-6-luna",
             backend_reasoning_effort="low",
             enable_web_search=True,
-            store_sessions=False,
             fork_timeout_ms=1500,
             instructions="Be concise.",
             log_provider_content=False,
@@ -283,7 +282,6 @@ async def test_live_e2e_consent_revoke_fences_and_wipes_memory(monkeypatch):
             backend_model="gpt-6-luna",
             backend_reasoning_effort="low",
             enable_web_search=True,
-            store_sessions=False,
             fork_timeout_ms=1500,
             instructions="",
             log_provider_content=False,
@@ -319,7 +317,6 @@ async def test_live_e2e_consent_revoke_fences_and_wipes_memory(monkeypatch):
                 member.id,
                 grant.token,
                 grant.disclosure_epoch,
-                0.0,
                 0,
             )
             await _wait_until(
@@ -348,7 +345,6 @@ async def test_live_e2e_consent_revoke_fences_and_wipes_memory(monkeypatch):
                 member.id,
                 grant2.token,
                 grant2.disclosure_epoch,
-                0.0,
                 0,
             )
             await _wait_until(lambda: len(server.connections) >= 2)
@@ -452,7 +448,6 @@ async def test_b2_voice_reconnect_a_none_a_restores_live_capture_and_memory(
             backend_model="gpt-6-luna",
             backend_reasoning_effort="low",
             enable_web_search=True,
-            store_sessions=False,
             fork_timeout_ms=1500,
             instructions="",
             log_provider_content=False,
@@ -694,7 +689,7 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
     # 1. B1 (user_ptt): PTT open inheriting Alice's wake history + wake revoke before I/O must NOT replay history.
     async with FakeLiveWSServer() as server:
         h = await make_harness(disclosure="live.v1", store=False, scope="user")
-        h.rt._provider = OpenAILiveProvider(h.output, LiveTestWindow(server).config)
+        h.rt._provider = OpenAILiveProvider(LiveTestWindow(server).config)
         try:
             key = await _seed_alice(h, server)
             h.consent.issue_ptt_permit(ALICE)
@@ -711,7 +706,7 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
     # 2. B1 (channel_revoke + descendant fork): Alice revoking during Bob's forked window must quarantine and block descendant fork.
     async with FakeLiveWSServer() as server:
         h = await make_harness(disclosure="live_stored.v1", store=True, scope="channel")
-        h.rt._provider = OpenAILiveProvider(h.output, LiveTestWindow(server).config)
+        h.rt._provider = OpenAILiveProvider(LiveTestWindow(server).config)
         try:
             key = await _seed_alice(h, server)
             g_bob = h.consent.grant(BOB)
@@ -739,7 +734,7 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
     # 3. B2: Foreign-thread revoke immediately sets signal.cancelled & signal.quarantine synchronously.
     async with FakeLiveWSServer() as server:
         h = await make_harness(disclosure="live.v1", store=False, scope="user")
-        h.rt._provider = OpenAILiveProvider(h.output, LiveTestWindow(server).config)
+        h.rt._provider = OpenAILiveProvider(LiveTestWindow(server).config)
         server.allow_started.clear()
         try:
             g = h.consent.grant(ALICE)
@@ -769,7 +764,7 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
                 scope="user",
                 settings=LiveWindowSettings(preroll_max_ms=preroll_ms),
             )
-            h.rt._provider = OpenAILiveProvider(h.output, cfg)
+            h.rt._provider = OpenAILiveProvider(cfg)
             server.allow_started.clear()
             try:
                 g = h.consent.grant(ALICE)
@@ -813,7 +808,7 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
     async with FakeLiveWSServer() as server:
         h = await make_harness(disclosure="live.v1", store=False, scope="user")
         h.clock.now = time.monotonic()
-        h.rt._provider = OpenAILiveProvider(h.output, LiveTestWindow(server).config)
+        h.rt._provider = OpenAILiveProvider(LiveTestWindow(server).config)
         try:
             g_a = h.consent.grant(ALICE)
             assert h.rt.on_wake_word_detected(ALICE, g_a.token) == "opened"
@@ -863,7 +858,6 @@ async def test_gemini_live_e2e_ptt_16k_audio_interrupted_hangup_and_continuity(
             model="gemini-live-duplex-1",
             voice="Kore",
             enable_google_search=True,
-            store_sessions=False,
             fork_timeout_ms=1500,
             preroll_max_ms=4000,
             instructions="Be concise.",
@@ -1068,7 +1062,6 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
             backend_model="gpt-6-luna",
             backend_reasoning_effort="low",
             enable_web_search=False,
-            store_sessions=False,
             fork_timeout_ms=1500,
             instructions="",
             log_provider_content=False,
@@ -1080,7 +1073,6 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
             model="gemini-live-duplex-1",
             voice="Kore",
             enable_google_search=True,
-            store_sessions=False,
             fork_timeout_ms=1500,
             instructions="",
             log_provider_content=False,
@@ -1171,22 +1163,6 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
             assert "OpenAI" in session.ui_manager.get_message_content()
         finally:
             await session.cleanup()
-
-
-def test_main_registers_gemini_live_and_validates_lazily(monkeypatch):
-    """main.provider_specs includes gemini-live; OpenAI-only startup does not fail when GEMINI_API_KEY is unset."""
-    import main as main_module
-    from src.exceptions import ConfigurationError
-
-    assert "gemini-live" in main_module.provider_specs
-    gemini_live = main_module.provider_specs["gemini-live"]
-    assert gemini_live.load() is GeminiLiveProvider
-    assert gemini_live.build_config().model == Config.GEMINI_LIVE_MODEL
-
-    monkeypatch.setattr(Config, "GEMINI_API_KEY", None)
-    provider = GeminiLiveProvider(MagicMock(), gemini_live.build_config())
-    with pytest.raises(ConfigurationError, match="GEMINI_API_KEY"):
-        provider.validate_ready()
 
 
 @pytest.mark.asyncio

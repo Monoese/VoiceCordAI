@@ -689,9 +689,7 @@ async def test_delegation_tool_and_instructions(window):
             }
         )
         finished = await window.wait_for(DelegationFinishedEvent, i)
-        assert finished == DelegationFinishedEvent(
-            45, 1, delegation, response, status, "done"
-        )
+        assert finished == DelegationFinishedEvent(45, 1, delegation, response, status)
         assert window.of_type(DelegationStartedEvent)[-1] == DelegationStartedEvent(
             45, 1, delegation, f"r{i}", "responses", 40
         )
@@ -816,7 +814,7 @@ async def test_speech_eagerness_only_sent_for_fresh_sessions(window, plan):
 @pytest.mark.asyncio
 async def test_settings_and_validation(window):
     config = window.config
-    provider = OpenAILiveProvider(window.output, config)
+    provider = OpenAILiveProvider(config)
     provider.validate_ready()
     fingerprint = provider.config_fingerprint()
     assert len(fingerprint) == 64 and fingerprint == compute_config_fingerprint(config)
@@ -841,12 +839,12 @@ async def test_settings_and_validation(window):
         ("api_key", "OPENAI_API_KEY"),
         ("backend_model", "LIVE_BACKEND_MODEL"),
     ):
-        invalid = OpenAILiveProvider(window.output, replace(config, **{key: " "}))
+        invalid = OpenAILiveProvider(replace(config, **{key: " "}))
         with pytest.raises(ConfigurationError, match=expected):
             invalid.validate_ready()
     disabled = replace(config, enable_web_search=False, backend_model="")
     assert build_delegation_param(disabled) is None
-    OpenAILiveProvider(window.output, disabled).validate_ready()
+    OpenAILiveProvider(disabled).validate_ready()
     assert compute_safety_identifier(1, 23, b"k") != compute_safety_identifier(
         12, 3, b"k"
     )
@@ -873,14 +871,13 @@ def test_conflicting_explicit_positions_retire_entire_step(call_id, index, caplo
                     "arguments": "{}",
                 },
             },
-            None,
         )
 
     assert receive("a", None)
     assert receive("a", 0)
     assert not receive(call_id, index)
     steps.receive(
-        "d", {"type": "response.completed", "response": {"id": "r", "output": []}}, None
+        "d", {"type": "response.completed", "response": {"id": "r", "output": []}}
     )
     assert len(events) == 1 and isinstance(events[0], DelegationFinishedEvent)
     assert events[0].status == "failed"

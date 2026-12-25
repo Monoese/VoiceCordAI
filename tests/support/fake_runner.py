@@ -42,7 +42,7 @@ class FakeHandle:
         self.closing = asyncio.Event()
         self.close_allowed = asyncio.Event()
         self.close_allowed.set()
-        self.result = TaskResult(self.job_id, "completed", "Done", "Done", 0)
+        self.result = TaskResult(self.job_id, "completed", "Done", "Done")
 
     async def wait_streaming(self):
         await self.ready.wait()

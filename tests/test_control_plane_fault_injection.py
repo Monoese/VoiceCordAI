@@ -77,7 +77,7 @@ async def test_shutdown_detaches_the_provider_even_if_closing_it_fails(
     monkeypatch, caplog
 ):
     monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
-    coord = AIServiceCoordinator(BotState(), MagicMock(), {}, 1)
+    coord = AIServiceCoordinator(BotState(), {}, 1)
     provider = MagicMock(spec=LiveProvider)
     provider.aclose = AsyncMock(side_effect=ValueError(MARKER))
     coord.active_ai_service_manager = provider

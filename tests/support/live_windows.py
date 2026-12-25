@@ -65,7 +65,7 @@ class Window:
 
     async def open(self, plan=FRESH_PLAN, ready=None):
         if self.provider is None:
-            self.provider = OpenAILiveProvider(self.output, self.config)
+            self.provider = OpenAILiveProvider(self.config)
         return await self.provider.open_window(
             window_epoch=45,
             continuity=plan,

@@ -45,7 +45,7 @@ RUN DISCORD_TOKEN=build_smoke_check python -c "\
 import numpy as np; \
 from src.audio.dave_adapter import verify_dave_receive_environment; \
 from src.audio.wakeword_model import WINDOW, WakeWordModel; \
-from src.bot.session.voice_connection_manager import verify_opus_available; \
+from src.audio.opus import verify_opus_available; \
 from src.config.config import Config; \
 verify_dave_receive_environment(); \
 verify_opus_available(); \

@@ -18,8 +18,6 @@ class FunctionCall:
 class FunctionResponse:
     id: str
     output: str
-    behavior: str
-    scheduling: str
 
 
 class CallOnlySession(FakeSession):
@@ -29,16 +27,11 @@ class CallOnlySession(FakeSession):
         self.responses = []
         self.invalid_calls = []
         self.batches = {}
-        self.behaviors = {}
 
     def request(self, *calls):
         batch = calls[0].id
         converted = tuple(ToolCall(c.id, c.name, json.dumps(c.args)) for c in calls)
         self.batches[batch] = tuple(c.id for c in calls)
-        for call in calls:
-            self.behaviors[call.id] = (
-                "NON_BLOCKING" if call.name in {"run_task", "post_card"} else "BLOCKING"
-            )
         self.emit(
             ToolBatchRequestedEvent(
                 self.window_epoch, self.socket_epoch, batch, None, None, converted
@@ -51,15 +44,7 @@ class CallOnlySession(FakeSession):
         assert not self.gated
         assert self.batches.pop(batch_id) == tuple(o.call_id for o in outputs)
         self.responses.append(
-            tuple(
-                FunctionResponse(
-                    o.call_id,
-                    o.output,
-                    self.behaviors.pop(o.call_id),
-                    o.urgency.upper(),
-                )
-                for o in outputs
-            )
+            tuple(FunctionResponse(o.call_id, o.output) for o in outputs)
         )
         return True
 

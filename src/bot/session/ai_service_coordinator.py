@@ -17,15 +17,13 @@ from src.ai_services.registry import (
 )
 from src.ai_services.harness import PiLaunch
 from src.core.preferences import SessionPreferences
-from src.audio.contracts import OutputPort
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
-from src.exceptions import AIAuthenticationError, AIModelError, ConfigurationError
+from src.exceptions import ConfigurationError
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
-_SAFE_CONFIG_ERRORS = (ConfigurationError, AIAuthenticationError, AIModelError)
 
 
 class AIServiceCoordinator:
@@ -34,12 +32,10 @@ class AIServiceCoordinator:
     def __init__(
         self,
         bot_state: BotState,
-        audio_playback_manager: OutputPort,
         provider_specs: Mapping[str, ProviderSpec],
         guild_id: int,
     ):
         self.bot_state = bot_state
-        self.audio_playback_manager = audio_playback_manager
         self.provider_specs = provider_specs
         self.guild_id = guild_id
         self.preferences = SessionPreferences(bot_state.active_ai_provider_name)
@@ -125,17 +121,12 @@ class AIServiceCoordinator:
     def _config_error_text(
         self,
         provider_name: str,
-        exc: ConfigurationError | AIAuthenticationError | AIModelError,
+        exc: ConfigurationError,
         initial: bool,
     ) -> str:
         spec = self.provider_specs.get(provider_name)
-        if spec is not None and (
-            isinstance(exc, AIAuthenticationError)
-            or (isinstance(exc, ConfigurationError) and not spec.is_usable())
-        ):
+        if spec is not None and not spec.is_usable():
             problem = f"Check `{spec.key_env}` in `.env` for `{provider_name}`."
-        elif spec is not None and isinstance(exc, AIModelError):
-            problem = f"Check `{spec.model_env}` in `.env` for `{provider_name}`."
         else:
             problem = exc.message
 
@@ -163,7 +154,7 @@ class AIServiceCoordinator:
         initial: bool = False,
     ) -> None:
         reference = secrets.token_hex(4)
-        if isinstance(exc, _SAFE_CONFIG_ERRORS):
+        if isinstance(exc, ConfigurationError):
             logger.error(
                 "AI configuration failed guild=%s provider=%s ref=%s: %s",
                 self.guild_id,
@@ -194,7 +185,7 @@ class AIServiceCoordinator:
             preferences = default_preferences(spec)
             spec.validate(preferences)
             launch = await self.preflight(preferences)
-            manager_instance = spec.create(self.audio_playback_manager, preferences)
+            manager_instance = spec.create(preferences)
             self.preferences = preferences
             self.active_pi_launch = launch
             self.active_ai_service_manager = manager_instance
@@ -249,7 +240,7 @@ class AIServiceCoordinator:
         try:
             spec = self.provider_specs[provider_name]
             spec.validate(preferences)
-            candidate = spec.create(self.audio_playback_manager, preferences)
+            candidate = spec.create(preferences)
             candidate.validate_ready()
             return candidate
         except Exception as exc:

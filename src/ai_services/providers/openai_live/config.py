@@ -43,7 +43,6 @@ class OpenAILiveSettings:
     backend_model: str = ""
     backend_reasoning_effort: str = "low"
     enable_web_search: bool = False
-    store_sessions: bool = False
     fork_timeout_ms: int = 1500
     preroll_max_ms: int = 10000
     start_timeout_s: float = 5.0
@@ -73,7 +72,6 @@ class OpenAILiveSettings:
             backend_model=Config.LIVE_BACKEND_MODEL,
             backend_reasoning_effort=Config.LIVE_BACKEND_REASONING_EFFORT,
             enable_web_search=Config.LIVE_ENABLE_WEB_SEARCH,
-            store_sessions=Config.LIVE_STORE_SESSIONS,
             fork_timeout_ms=Config.LIVE_FORK_TIMEOUT_MS,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,

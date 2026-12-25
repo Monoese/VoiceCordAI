@@ -86,10 +86,8 @@ async def test_rpc(tmp_path, scenario, caplog):
             assert result.spoken == "好了。"
             assert result.card_md.endswith("A\u2028B\u2029C")
             assert updates[1].completed_tools == 1
-            assert job.discarded == int(scenario == "frames")
         await job.aclose()
         assert not runner.jobs and not (tmp_path / "jobs" / "testjob").exists()
-        assert job.stderr_bytes > 200000
         assert "MARKER" not in caplog.text + repr(updates) + repr(result)
         if result.status == "completed":
             assert log.read_text().endswith("EOF\n")

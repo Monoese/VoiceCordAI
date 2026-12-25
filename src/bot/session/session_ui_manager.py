@@ -216,7 +216,7 @@ class SessionUIManager:
                 "- **Local tasks**: Pi can execute commands on the host. Requests plus up to 6 recent "
                 "user/assistant lines from this call (1,500 characters) go to Pi and its configured services. "
                 f"Results appear in {destination}. Hangup, PTT release or handoff ends voice only. "
-                f"Use `{Config.COMMAND_PREFIX}cancel` or Cancel on your card, revoke 👂 or leave voice to stop.\n"
+                f"Use `{Config.COMMAND_PREFIX}cancel` or Cancel on your card, revoke {Config.REACTION_GRANT_CONSENT} or leave voice to stop.\n"
             )
 
         stale_ptt_line = ""

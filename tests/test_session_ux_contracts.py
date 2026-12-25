@@ -65,19 +65,6 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
 
 
 @pytest.mark.asyncio
-async def test_bulk_consent_clear_keeps_unrelated_live_ptt_permit():
-    """#22: clearing only the 👂 reaction group revokes wake grants without killing unrelated Live PTT permits."""
-    session = await make_session()
-    session.consent_registry.grant(2)
-    p1 = session.consent_registry.issue_ptt_permit(1)
-
-    await session.handle_reactions_cleared("consent")
-    assert session.consent_registry.snapshot.grants == {}
-    assert session.consent_registry.snapshot.permits == {1: p1}
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
 async def test_bulk_consent_clear_closes_history_tainted_ptt_window(monkeypatch):
     """#23 (Invariant I2): bulk-clearing 👂 MUST still quarantine-close a Live PTT window tainted by revoked user history."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")

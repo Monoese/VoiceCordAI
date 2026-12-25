@@ -25,7 +25,6 @@ from src.ai_services.interface import LiveProvider
 from src.ai_services.providers.gemini_live.config import GeminiLiveSettings
 from src.ai_services.providers.openai_live.config import OpenAILiveSettings
 from src.ai_services.providers.openai_realtime.config import OpenAIRealtimeSettings
-from src.audio.contracts import OutputPort
 from src.config.config import Config
 from src.exceptions import ConfigurationError
 from src.core.preferences import SessionPreferences
@@ -65,9 +64,7 @@ class ProviderSpec:
     key_env: str
     model_env: str
     api_key: Callable[[], str | None]
-    factory: Callable[
-        ..., LiveProvider
-    ]  # factory(audio_playback_manager=..., service_config=...)
+    factory: Callable[..., LiveProvider]  # factory(service_config=...)
     load: Callable[[], object]  # Imports the vendor SDK. Blocks.
     build_config: Callable[
         [SessionPreferences | None], Any
@@ -81,15 +78,11 @@ class ProviderSpec:
     # Card copy: removing the push-to-talk reaction sends, it does not hang up.
     manual_turns: bool = False
 
-    def create(
-        self, output: OutputPort, preferences: SessionPreferences | None = None
-    ) -> LiveProvider:
+    def create(self, preferences: SessionPreferences | None = None) -> LiveProvider:
         """Build a new manager with settings read from `Config` now."""
         if preferences and preferences.provider_name != self.name:
             raise ConfigurationError("Preferences belong to another provider.")
-        return self.factory(
-            audio_playback_manager=output, service_config=self.build_config(preferences)
-        )
+        return self.factory(service_config=self.build_config(preferences))
 
     def is_usable(self) -> bool:
         return bool((self.api_key() or "").strip())
@@ -195,12 +188,6 @@ GEMINI_LIVE = ProviderSpec(
 PROVIDERS: Mapping[str, ProviderSpec] = MappingProxyType(
     {spec.name: spec for spec in (OPENAI, OPENAI_LIVE, GEMINI, GEMINI_LIVE)}
 )
-
-
-def get_spec(
-    name: str, specs: Mapping[str, ProviderSpec] = PROVIDERS
-) -> ProviderSpec | None:
-    return specs.get(name)
 
 
 def usable_provider_names(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> list[str]:

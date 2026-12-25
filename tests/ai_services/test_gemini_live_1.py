@@ -193,7 +193,7 @@ class Live1Window:
         ready=None,
     ):
         if self.provider is None:
-            self.provider = GeminiLiveProvider(self.output, self.config)
+            self.provider = GeminiLiveProvider(self.config)
         return await self.provider.open_window(
             window_epoch=9,
             continuity=plan,
@@ -232,7 +232,6 @@ async def test_settings_capabilities_and_sdk_schema(window, monkeypatch):
     assert settings.voice == "Aoede"
     assert settings.enable_google_search is False
     assert settings.instructions == "Stay brief."
-    assert settings.store_sessions is False
     assert settings.capabilities == GEMINI_LIVE_1_CAPABILITIES
     assert settings.capabilities.input_format == (16000, 1)
     assert settings.capabilities.output_format == (24000, 1)
@@ -245,7 +244,7 @@ async def test_settings_capabilities_and_sdk_schema(window, monkeypatch):
     with pytest.raises(ConfigurationError, match="GEMINI_REALTIME_MODEL_NAME"):
         replace(settings, model=" ").validate()
 
-    provider = GeminiLiveProvider(window.output, settings)
+    provider = GeminiLiveProvider(settings)
     assert isinstance(provider, LiveProvider) and isinstance(provider, LiveProvider)
     assert provider.capabilities == GEMINI_LIVE_1_CAPABILITIES
     assert provider.processing_audio_format == (16000, 1)
@@ -253,9 +252,7 @@ async def test_settings_capabilities_and_sdk_schema(window, monkeypatch):
     provider.validate_ready()
     for field_name in ("api_key", "model"):
         with pytest.raises(ConfigurationError):
-            GeminiLiveProvider(
-                window.output, replace(settings, **{field_name: " "})
-            ).validate_ready()
+            GeminiLiveProvider(replace(settings, **{field_name: " "})).validate_ready()
     await provider.aclose()
 
     for vad_mode in ("auto", "manual"):
@@ -1104,7 +1101,7 @@ async def test_withdrawal_before_the_request_starts_keeps_history_here(window):
     plan = replace(
         FRESH, mode="input", initial_input=(ContinuityMessage("user", "private"),)
     )
-    window.provider = GeminiLiveProvider(window.output, window.config)
+    window.provider = GeminiLiveProvider(window.config)
     opening = asyncio.create_task(window.open(plan=plan))
 
     def request_waits() -> bool:

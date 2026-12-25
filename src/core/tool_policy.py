@@ -3,23 +3,22 @@
 from dataclasses import dataclass
 from typing import Literal, get_args
 
-from src.core.access import AccessPolicy, Action
+from src.core.access import AccessPolicy
 from src.core.tasks import Principal
 
 Capability = Literal["run_task", "steer", "follow_up", "post_card", "publish_result"]
-type Decision = Literal["allow", "deny", "confirm"]
+type Decision = Literal["allow", "deny"]
 
 
 @dataclass(frozen=True, slots=True)
 class ToolPolicy:
     access: AccessPolicy
-    denied: frozenset[Capability] = frozenset()
 
 
 def authorize(
     principal: Principal, capability: Capability, policy: ToolPolicy
 ) -> Decision:
-    if capability not in get_args(Capability) or capability in policy.denied:
+    if capability not in get_args(Capability):
         return "deny"
     # Role membership can grant voice access, never host execution or its results.
     if (
@@ -29,8 +28,6 @@ def authorize(
         return "deny"
     return (
         "allow"
-        if policy.access.allows_ids(
-            principal.user_id, principal.role_ids, Action.INTERACT
-        )
+        if policy.access.allows_ids(principal.user_id, principal.role_ids)
         else "deny"
     )

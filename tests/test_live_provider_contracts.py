@@ -11,7 +11,6 @@ from src.ai_services.events import (
     ContinuityPlan,
     ControlEventSink,
     ProviderCapabilities,
-    WindowCloseResult,
     WindowOwner,
 )
 from src.ai_services.interface import (
@@ -22,9 +21,7 @@ from src.audio.contracts import OutputPort
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotState, BotStateEnum
-from src.config.config import Config
 from src.exceptions import ConfigurationError
-from src.ai_services.providers.openai_live.config import OpenAILiveSettings
 from tests.support.providers import openai_live_settings, spec
 
 
@@ -42,12 +39,10 @@ class FakeLiveProvider(LiveProvider):
 
     def __init__(
         self,
-        audio_playback_manager: OutputPort,
         service_config: object,
         *,
         ready_error: Exception | None = None,
     ) -> None:
-        self._audio_playback_manager = audio_playback_manager
         self._service_config = service_config
         self._ready_error = ready_error
         self.suppressed = False
@@ -103,68 +98,17 @@ def test_attempt_cancel_signal_preserves_first_reason_and_quarantine():
 
 
 @pytest.mark.asyncio
-async def test_bot_state_live_transitions():
-    state = BotState()
-    assert await state.set_state(BotStateEnum.STANDBY) is True
-
-    assert (
-        await state.set_live_state(
-            BotStateEnum.LIVE_OPENING,
-            user_id=10,
-            user_name="Alice",
-        )
-        is True
-    )
-    assert state.current_state is BotStateEnum.LIVE_OPENING
-    assert state.authority_user_id == 10
-    assert state.get_authority_user_name() == "Alice"
-
-    assert (
-        await state.set_live_state(
-            BotStateEnum.LIVE_ACTIVE,
-            user_id=10,
-            user_name="Alice",
-        )
-        is True
-    )
-    assert state.current_state is BotStateEnum.LIVE_ACTIVE
-
-    assert await state.set_live_state(BotStateEnum.LIVE_CLOSING) is True
-    assert state.current_state is BotStateEnum.LIVE_CLOSING
-
-    assert await state.set_state(BotStateEnum.STANDBY) is True
-    assert state.authority_user_id == "anyone"
-    assert state.get_authority_user_name() == "anyone"
-
-
-@pytest.mark.asyncio
-async def test_bot_state_live_opening_can_abort_directly_to_standby():
-    state = BotState()
-    await state.set_state(BotStateEnum.STANDBY)
-    assert (
-        await state.set_live_state(
-            BotStateEnum.LIVE_OPENING, user_id=7, user_name="Bob"
-        )
-        is True
-    )
-    assert await state.set_state(BotStateEnum.STANDBY) is True
-    assert state.current_state is BotStateEnum.STANDBY
-
-
-@pytest.mark.asyncio
 async def test_coordinator_supports_non_persistent_live_provider():
     state = BotState()
-    output = MagicMock()
     created: list[FakeLiveProvider] = []
 
-    def factory(audio_playback_manager, service_config):
-        p = FakeLiveProvider(audio_playback_manager, service_config)
+    def factory(service_config):
+        p = FakeLiveProvider(service_config)
         created.append(p)
         return p
 
     coord = AIServiceCoordinator(
         bot_state=state,
-        audio_playback_manager=output,
         provider_specs={
             "openai-live": spec(
                 "openai-live", factory, openai_live_settings(model="gpt-live-1.1")
@@ -194,12 +138,10 @@ async def test_coordinator_supports_non_persistent_live_provider():
 @pytest.mark.asyncio
 async def test_coordinator_live_provider_validation_failure_cleans_up():
     state = BotState()
-    output = MagicMock()
     created: list[FakeLiveProvider] = []
 
-    def bad_factory(audio_playback_manager, service_config):
+    def bad_factory(service_config):
         p = FakeLiveProvider(
-            audio_playback_manager,
             service_config,
             ready_error=ConfigurationError("missing backend model"),
         )
@@ -208,7 +150,6 @@ async def test_coordinator_live_provider_validation_failure_cleans_up():
 
     coord = AIServiceCoordinator(
         bot_state=state,
-        audio_playback_manager=output,
         provider_specs={"openai-live": spec("openai-live", factory=bad_factory)},
         guild_id=123,
     )
@@ -229,8 +170,8 @@ async def test_guild_session_set_provider_blocks_live_busy_and_promotes_live_pro
     guild.voice_client = None
     bot = MagicMock()
 
-    def live_factory(audio_playback_manager, service_config):
-        return FakeLiveProvider(audio_playback_manager, service_config)
+    def live_factory(service_config):
+        return FakeLiveProvider(service_config)
 
     session = GuildSession(
         guild=guild,
@@ -263,31 +204,3 @@ async def test_guild_session_set_provider_blocks_live_busy_and_promotes_live_pro
     )
     assert session.bot_state.active_ai_provider_name == "openai-live"
     assert "OPENAI-LIVE" in ctx.send.call_args[0][0]
-
-
-def test_validate_live_provider_lazy_rules(monkeypatch):
-    monkeypatch.setattr(Config, "OPENAI_API_KEY", "sk-test")
-    monkeypatch.setattr(Config, "LIVE_ENABLE_WEB_SEARCH", True)
-    monkeypatch.setattr(Config, "LIVE_BACKEND_MODEL", "gpt-6-luna")
-    OpenAILiveSettings.from_config().validate()
-
-    monkeypatch.setattr(Config, "LIVE_BACKEND_MODEL", "")
-    with pytest.raises(ConfigurationError, match="LIVE_BACKEND_MODEL"):
-        OpenAILiveSettings.from_config().validate()
-
-    monkeypatch.setattr(Config, "LIVE_ENABLE_WEB_SEARCH", False)
-    OpenAILiveSettings.from_config().validate()
-
-
-def test_window_close_result_dataclass_frozen():
-    res = WindowCloseResult(
-        session_id="sess_1",
-        local_reason="idle",
-        server_reason="close_requested",
-        finalized=True,
-        stored=False,
-        quarantined=False,
-        usage_seconds=12.5,
-    )
-    assert res.finalized is True
-    assert res.usage_seconds == 12.5

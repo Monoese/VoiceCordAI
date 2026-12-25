@@ -64,7 +64,7 @@ async def test_task_privacy_matrix(fault, caplog):
             else:
                 if fault == "edit":
                     card.edit.side_effect = RuntimeError(MARKER)
-                job.result = TaskResult(job.job_id, "completed", MARKER, MARKER, 0)
+                job.result = TaskResult(job.job_id, "completed", MARKER, MARKER)
                 job.finish()
         await h.gateway.wait_settled()
         if fault != "result":
@@ -158,7 +158,7 @@ async def test_live_status_callback_failure_logs_type_only(caplog):
 async def test_dispose_manager_failure_logs_type_only(caplog):
     manager = MagicMock(spec=LiveProvider)
     manager.aclose = AsyncMock(side_effect=RuntimeError(MARKER))
-    coord = AIServiceCoordinator(BotState(), MagicMock(), {}, guild_id=1)
+    coord = AIServiceCoordinator(BotState(), {}, guild_id=1)
     with caplog.at_level(
         logging.DEBUG, logger="src.bot.session.ai_service_coordinator"
     ):

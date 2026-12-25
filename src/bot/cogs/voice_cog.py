@@ -22,7 +22,7 @@ from src.config.config import Config
 from src.core.access import Action
 from src.core.consent import is_stored_disclosure
 from src.core.tasks import DELEGATION_MODES
-from src.exceptions import SessionError, StateTransitionError
+from src.exceptions import StateTransitionError
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -444,8 +444,8 @@ class VoiceCog(commands.Cog):
             return
         ui = session.ui_manager
         if channel_id is not None and channel_id not in (
-            getattr(ui, "channel_id", None),
-            getattr(ui, "parent_channel_id", None),
+            ui.channel_id,
+            ui.parent_channel_id,
         ):
             return
         session.fence_control_lost()
@@ -811,10 +811,7 @@ class VoiceCog(commands.Cog):
             return
 
         try:
-            if mode is None:
-                await session.set_provider(ctx, provider_name)
-            else:
-                await session.switcher.set_provider(ctx, provider_name, mode)
+            await session.set_provider(ctx, provider_name, mode)
         except StateTransitionError as e:
             log_unexpected(
                 logger,
@@ -873,7 +870,7 @@ class VoiceCog(commands.Cog):
         await ctx.send(
             f"**{spec.name}** · {spec.vendor_label}\n"
             f"Background tasks: {coord.preferences.delegation_mode}\n"
-            f"Live storage: {'on' if stored else 'off'} · Idle {Config.LIVE_WINDOW_IDLE_SECONDS:g}s · Handoff {Config.LIVE_HANDOFF_IDLE_S:g}s · Hold {Config.LIVE_DELEGATION_MAX_WAIT_S:g}s\n"
+            f"Live storage: {'on' if stored else 'off'} · Idle {Config.LIVE_WINDOW_IDLE_SECONDS:g}s · Handoff {Config.LIVE_HANDOFF_IDLE_S:g}s · Hold up to {Config.LIVE_DELEGATION_MAX_WAIT_S:g}s\n"
             f"Cards: {'configured channel' if Config.TASK_CARD_CHANNEL else 'status channel'} · Pi: {'ready' if coord.active_pi_launch else 'not ready'} · Pi profile: {'custom' if Config.PI_AGENT_DIR else 'default'} · Clean context: {'on' if Config.PI_CLEAN_CONTEXT else 'off'} · Your task: {'active' if active else 'none'}"
         )
 
@@ -946,23 +943,7 @@ class VoiceCog(commands.Cog):
                 "An unexpected internal error occurred during cleanup. "
                 "The session has been forcefully removed."
             )
-        elif error is not None and not isinstance(error, SessionError):
+        elif error is not None:
             await ctx.send(
                 "An error occurred during cleanup. The session has been forcefully removed."
             )
-
-
-async def setup(bot: commands.Bot) -> None:
-    """
-    Stub for the setup function to prevent loading this cog as a standard extension.
-
-    This cog requires a manual instantiation with specific dependencies and should not
-    be loaded via `bot.load_extension()`.
-
-    Args:
-        bot: The bot instance.
-    """
-    raise NotImplementedError(
-        "VoiceCog requires dependencies (provider_specs) and cannot be loaded as a standard extension. "
-        "Instantiate and add it manually in your main script."
-    )

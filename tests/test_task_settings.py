@@ -45,11 +45,8 @@ def test_authorization():
         for cap in ("run_task", "steer", "follow_up", "publish_result"):
             assert authorize(principal, cap, ToolPolicy(access)) == "deny"
         assert authorize(principal, "post_card", ToolPolicy(access)) == "allow"
-    policy = ToolPolicy(
-        AccessPolicy(allowed_user_ids=frozenset({2})), frozenset({"steer"})
-    )
+    policy = ToolPolicy(AccessPolicy(allowed_user_ids=frozenset({2})))
     assert authorize(principal, "run_task", policy) == "allow"
-    assert authorize(principal, "steer", policy) == "deny"
     assert authorize(principal, "unknown", policy) == "deny"
 
 

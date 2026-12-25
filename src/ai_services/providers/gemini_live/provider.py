@@ -41,9 +41,7 @@ class GeminiLiveOpenCancelledError(AIConnectionError):
 
 
 class GeminiLiveProvider(LiveProvider):
-    def __init__(
-        self, audio_playback_manager: OutputPort, service_config: GeminiLiveSettings
-    ) -> None:
+    def __init__(self, service_config: GeminiLiveSettings) -> None:
         # Frozen settings; nested containers are copied where they are handed out.
         self._config = service_config
         self._client: genai.Client | None = None

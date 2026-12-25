@@ -128,20 +128,14 @@ def test_realtime_chunked_output_matches_one_shot(chunk_frames):
     assert np.abs(a - b).max() <= 1
 
 
-def test_realtime_without_state_key_does_not_retain_state():
-    processor = RealtimeAudioProcessor()
-    processor.convert_sync(_stereo_tone(440, 0.04), DISCORD_FORMAT, WAKE_WORD_FORMAT)
-    assert processor._resample_states == {}
-
-
 def test_realtime_state_resets_when_format_changes():
     processor = RealtimeAudioProcessor()
     pcm = _stereo_tone(440, 0.04)
     processor.convert_sync(pcm, DISCORD_FORMAT, WAKE_WORD_FORMAT, state_key="k")
-    first = processor._resample_states["k"]
     out = processor.convert_sync(pcm, DISCORD_FORMAT, OPENAI_FORMAT, state_key="k")
     assert len(out) == 960 * 2
-    assert processor._resample_states["k"].ratio == (1, 2) != first.ratio
+    fresh = RealtimeAudioProcessor()
+    assert out == fresh.convert_sync(pcm, DISCORD_FORMAT, OPENAI_FORMAT, state_key="k")
 
 
 def test_downmix_clips_instead_of_wrapping():

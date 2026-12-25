@@ -69,7 +69,6 @@ class GuildSession:
         self.voice_connection = VoiceConnectionManager(self.guild, output)
         self.ai_coordinator = AIServiceCoordinator(
             bot_state=self.bot_state,
-            audio_playback_manager=output,
             provider_specs=provider_specs,
             guild_id=self.guild.id,
         )
@@ -118,14 +117,6 @@ class GuildSession:
     @property
     def audio_playback_manager(self) -> OutputPort:
         return self.voice_connection.audio_playback_manager
-
-    @property
-    def provider_epoch(self) -> int:
-        return self.flags.provider_epoch
-
-    @property
-    def voice_epoch(self) -> int:
-        return self.flags.voice_epoch
 
     @property
     def voice_ok(self) -> bool:
@@ -203,7 +194,6 @@ class GuildSession:
             for teardown in (
                 self.live.teardown_live_mode,
                 self.ui_manager.cleanup,
-                self.interaction_handler.cleanup,
                 self.ai_coordinator.shutdown,
                 self.voice_connection.disconnect,
                 self.audio_playback_manager.stop,
@@ -470,5 +460,7 @@ class GuildSession:
         logger.info("Guild %s connected in STANDBY.", self.guild.id)
         return True
 
-    async def set_provider(self, ctx: commands.Context, provider_name: str) -> None:
-        await self.switcher.set_provider(ctx, provider_name)
+    async def set_provider(
+        self, ctx: commands.Context, provider_name: str, mode: str | None = None
+    ) -> None:
+        await self.switcher.set_provider(ctx, provider_name, mode)
