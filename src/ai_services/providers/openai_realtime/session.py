@@ -31,8 +31,14 @@ from src.ai_services.events import (
     WindowHealthEvent,
     WindowStartedEvent,
 )
+from src.ai_services.heard_reply import (
+    BYTES_PER_MS,
+    PLAYBACK_TICK_S,
+    TRANSCRIPT_WAIT_S,
+    HeardReply,
+)
 from src.ai_services.live_uplink import GatedPcmUplink
-from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
+from src.audio.contracts import OutputPort, OutputProfile
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
 
@@ -45,9 +51,8 @@ from .config import (
 
 logger = get_logger(__name__)
 
-_TRANSCRIPT_WAIT_S = 2.0
-_PLAYBACK_TICK_S = 0.25
-_PCM_BYTES_PER_MS = 48
+# Answers to these must not end the call: the item may be gone already.
+_INTERRUPT_ID = "interrupt"
 
 
 def _safe_identifier(value: object) -> str | None:
@@ -56,48 +61,20 @@ def _safe_identifier(value: object) -> str | None:
     return None
 
 
-@dataclass(slots=True, repr=False)
-class _Turn:
+@dataclass(slots=True, repr=False, kw_only=True)
+class _Turn(HeardReply):
     user_id: str
     requested_at: float
     response_id: str | None = None
     item_id: str | None = None
-    handle: PlaybackStreamHandle | None = None
-    audio_bytes: int = 0
     audio_done: bool = False
     user: str | None = None
-    assistant: str = ""
-    reported: int = 0
-    done: bool = False
-    deadline: float = 0
-
-    def heard(self, played_ms: int | None) -> bool:
-        return bool(
-            self.audio_bytes
-            and played_ms
-            and played_ms >= self.audio_bytes // _PCM_BYTES_PER_MS
-        )
+    interrupted: bool = False
 
     def end_audio(self, output: OutputPort) -> None:
         if self.handle and not self.audio_done:
             output.end_stream(self.handle)
         self.audio_done = True
-
-    def take_played(self, played_ms: int | None) -> str:
-        if not self.assistant or not self.audio_bytes or not played_ms:
-            return ""
-        end = len(self.assistant)
-        if not self.heard(played_ms):
-            # Without word timings, estimate the heard prefix from PCM duration.
-            end = end * played_ms * _PCM_BYTES_PER_MS // self.audio_bytes
-            if re.search(r"\s", self.assistant.strip()):
-                while end > self.reported and not self.assistant[end].isspace():
-                    end -= 1
-        if end <= self.reported:
-            return ""
-        delta = self.assistant[self.reported : end]
-        self.reported = end
-        return delta
 
 
 class OpenAIRealtimeWindowSession:
@@ -290,12 +267,14 @@ class OpenAIRealtimeWindowSession:
                 if not self._uplink.is_open:
                     return
                 if event["type"] == "error":
+                    cause = event["error"].get("event_id")
                     fallback = (
-                        "commit_rejected"
-                        if event["error"].get("event_id") == "commit"
-                        else "realtime_error"
+                        "commit_rejected" if cause == "commit" else "realtime_error"
                     )
-                    self._fail(self._error_detail(event["error"], fallback))
+                    detail = self._error_detail(event["error"], fallback)
+                    if cause == _INTERRUPT_ID:
+                        continue
+                    self._fail(detail)
                     return
                 outgoing: list[ControlEvent] = []
                 with self._uplink.lock:
@@ -316,7 +295,7 @@ class OpenAIRealtimeWindowSession:
         kind = event["type"]
         turn = self._turn
         if kind == "input_audio_buffer.speech_started" and not self._manual:
-            return self._interrupt()
+            return self._interrupt(outgoing)
         if kind == "input_audio_buffer.committed":
             if self._manual and (
                 self._phase != "committing" or self._committed.is_set()
@@ -324,8 +303,8 @@ class OpenAIRealtimeWindowSession:
                 return None
             # VAD has no user item ID on response.created. Only the next response
             # after a commit is eligible, until speech_started revokes that turn.
-            control = self._interrupt() if turn else None
-            self._turn = _Turn(event["item_id"], self._loop.time())
+            control = self._interrupt(outgoing)
+            self._turn = _Turn(user_id=event["item_id"], requested_at=self._loop.time())
             self._history[self._turn.user_id] = self._turn
             self._committed.set()
             return control
@@ -355,7 +334,7 @@ class OpenAIRealtimeWindowSession:
                     self._done(turn, response, outgoing)
             elif event.get("response_id") == turn.response_id:
                 self._response_event(turn, event)
-                if turn.audio_done and turn.assistant:
+                if turn.audio_done and turn.text:
                     self._publish(outgoing)
         return None
 
@@ -385,8 +364,8 @@ class OpenAIRealtimeWindowSession:
             return
         turn.item_id = item_id
         if kind == "response.output_audio_transcript.done":
-            turn.assistant = event["transcript"]
-            turn.deadline = self._loop.time() + _TRANSCRIPT_WAIT_S
+            turn.text = event["transcript"]
+            turn.deadline = self._loop.time() + TRANSCRIPT_WAIT_S
             return
         if kind == "response.output_audio.done":
             turn.end_audio(self._output)
@@ -411,22 +390,34 @@ class OpenAIRealtimeWindowSession:
         self._output.enqueue(turn.handle, pcm)
         turn.audio_bytes += len(pcm)
 
-    def _interrupt(self) -> RealtimeClientEventParam | None:
+    def _interrupt(
+        self, outgoing: list[ControlEvent]
+    ) -> RealtimeClientEventParam | None:
         turn, self._turn = self._turn, None
         if not turn:
             return None
         played = self._output.flush(turn.handle) if turn.handle else None
         if turn.done and turn.heard(played):
             return None
-        self._history.pop(turn.user_id, None)
+        # The question stays, even if its transcript is still to come.
+        turn.text = turn.take_played(played)
+        turn.handle = None
+        turn.interrupted = turn.audio_done = turn.done = True
+        turn.deadline = self._loop.time() + TRANSCRIPT_WAIT_S
+        self._publish(outgoing)
         if not turn.item_id:
             return None
         # Zero is not specified as a valid truncation point. Remove unheard items.
-        cutoff = min(played or 0, turn.audio_bytes // _PCM_BYTES_PER_MS)
+        cutoff = min(played or 0, turn.audio_bytes // BYTES_PER_MS)
         if cutoff <= 0:
-            return {"type": "conversation.item.delete", "item_id": turn.item_id}
+            return {
+                "type": "conversation.item.delete",
+                "event_id": _INTERRUPT_ID,
+                "item_id": turn.item_id,
+            }
         return {
             "type": "conversation.item.truncate",
+            "event_id": _INTERRUPT_ID,
             "item_id": turn.item_id,
             "content_index": 0,
             "audio_end_ms": cutoff,
@@ -464,29 +455,23 @@ class OpenAIRealtimeWindowSession:
                     TranscriptDeltaEvent(*self._epochs, "user", turn.user, None, None)
                 )
                 turn.user = ""
-            if not turn.audio_done or not (turn.assistant or turn.done):
+            if not turn.audio_done or not (turn.text or turn.done):
                 return
-            if turn.handle:
-                if turn.assistant and turn.user is None:
-                    if turn.deadline > self._loop.time():
-                        self._timer = self._loop.call_at(turn.deadline, self._tick)
-                        return
-                    turn.user = ""  # Never append a delayed question after its answer.
-                stream_id = turn.handle.stream_id
-                played = self._output.get_played_ms(stream_id)
-                if delta := turn.take_played(played):
-                    outgoing.append(
-                        TranscriptDeltaEvent(
-                            *self._epochs, "assistant", delta, None, None
-                        )
-                    )
-                if (
-                    not turn.heard(played)
-                    and not self._output.stream_overflowed(stream_id)
-                    and self._output.snapshot().active_handle == turn.handle
-                ):
-                    self._timer = self._loop.call_later(_PLAYBACK_TICK_S, self._tick)
+            if turn.user is None and (turn.interrupted or turn.handle and turn.text):
+                if turn.deadline > self._loop.time():
+                    self._timer = self._loop.call_at(turn.deadline, self._tick)
                     return
+                turn.user = ""  # Never append a delayed question after its answer.
+            heard, playing = turn.advance(self._output)
+            if turn.interrupted:
+                heard = turn.text
+            if heard:
+                outgoing.append(
+                    TranscriptDeltaEvent(*self._epochs, "assistant", heard, None, None)
+                )
+            if playing:
+                self._timer = self._loop.call_later(PLAYBACK_TICK_S, self._tick)
+                return
             if not turn.done:
                 return
             self._history.pop(turn.user_id)
@@ -525,7 +510,7 @@ class OpenAIRealtimeWindowSession:
                 outgoing.append(WindowHealthEvent(*self._epochs, "error", detail))
             if self._turn:
                 if not self._turn.audio_done:
-                    self._turn.assistant = ""
+                    self._turn.text = ""
                 self._turn.end_audio(self._output)
                 self._turn.done = True
             if self._manual and self._turn:
