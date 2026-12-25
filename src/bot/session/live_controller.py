@@ -38,6 +38,7 @@ from src.bot.session.turn_controller import TurnController
 from src.bot.session.task_gateway import TaskGateway
 from src.bot.state import BotStateEnum
 from src.config.config import Config
+from src.core.consent import is_local_disclosure
 from src.core.tasks import CancelCause
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -250,10 +251,12 @@ class LiveModeController:
                 cause = f": {reason.format(vendor=vendor)} (`{detail}`)"
             else:
                 cause = f" (`{detail}`)"
-            text = (
-                f"The Live call hit an error{cause}. "
-                "If you didn't get an answer, please ask again."
+            advice = (
+                "If you asked for a task, check its card before asking again."
+                if is_local_disclosure(self._deps.consent.disclosure_version)
+                else "If you didn't get an answer, please ask again."
             )
+            text = f"The Live call hit an error{cause}. {advice}"
         elif notice.kind == "eof_without_closed":
             text = "The Live connection dropped unexpectedly."
         elif notice.kind == "delegation_timeout":
