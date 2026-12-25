@@ -91,6 +91,8 @@ class ProviderSpec:
     catalog: CatalogEndpoint | None
     stored_retention_notice: str | None  # stored Live card copy
     supported_delegation_modes: frozenset[DelegationMode] = frozenset({"cloud"})
+    # Card copy: removing the push-to-talk reaction sends, it does not hang up.
+    manual_turns: bool = False
 
     def supports(self, mode: DelegationMode) -> bool:
         return mode in self.supported_delegation_modes

@@ -130,6 +130,8 @@ class SessionUIManager:
         state = self.bot_state.current_state
         wake_word = wake_word_name()
         ls = self.live_status
+        spec = self._spec_lookup()
+        manual = spec is not None and spec.manual_turns
         # Two separate connections: a Live provider is attached only during a call.
         voice_info = "🟢 In channel"
         ai_info = "Initializing..."
@@ -172,11 +174,14 @@ class SessionUIManager:
             )
             src = ls.consent_source if ls is not None else None
             trigger = wake_word if src == "wake_word" else Config.REACTION_TRIGGER_PTT
-            end_hint = (
-                f"{Config.COMMAND_PREFIX}hangup to end"
-                if src == "wake_word"
-                else f"remove {Config.REACTION_TRIGGER_PTT} or {Config.COMMAND_PREFIX}hangup"
-            )
+            if src == "wake_word":
+                end_hint = f"{Config.COMMAND_PREFIX}hangup to end"
+            elif not manual:
+                end_hint = f"remove {trigger} or {Config.COMMAND_PREFIX}hangup"
+            elif ls is not None and ls.answering:
+                end_hint = f"{trigger} again asks something new"
+            else:
+                end_hint = f"remove {trigger} to send"
             extra = ""
             if ls is not None:
                 parts = []
@@ -190,11 +195,12 @@ class SessionUIManager:
                     )
                 if parts:
                     extra = f" ({', '.join(parts)})"
-            ai_info = f"🟢 Live ({trigger}) with {name}{extra} · {end_hint}"[:100]
+            answering = ls is not None and ls.answering
+            phase = "⏳ Answering" if answering else f"🟢 Live ({trigger}) with"
+            ai_info = f"{phase} {name}{extra} · {end_hint}"[:100]
         elif state == BotStateEnum.LIVE_CLOSING:
             ai_info = "🟠 Closing Live window..."
 
-        spec = self._spec_lookup()
         provider_label = spec.vendor_label if spec is not None else "the AI provider"
         disclosure_lines = f"- **Turn Privacy (`turn.v1`)**: Recorded turns are sent to {provider_label} when triggered.\n"
         if is_live_disclosure(self.disclosure_version) and not is_stored_disclosure(
@@ -261,7 +267,10 @@ class SessionUIManager:
 
         if is_live_disclosure(self.disclosure_version):
             ptt_line = (
-                f"- **Push-to-Talk**: React with {Config.REACTION_TRIGGER_PTT} to open a Live call "
+                f"- **Push-to-Talk**: Add {Config.REACTION_TRIGGER_PTT} and speak; remove it to send. "
+                f"Add it again to interrupt the answer.\n"
+                if manual
+                else f"- **Push-to-Talk**: React with {Config.REACTION_TRIGGER_PTT} to open a Live call "
                 f"(keep it on through the reply; removing it or `{Config.COMMAND_PREFIX}hangup` ends the call).\n"
             )
             wake_line = (

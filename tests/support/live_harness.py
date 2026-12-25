@@ -6,7 +6,7 @@ import asyncio
 import dataclasses
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from src.ai_services.interface import LiveProviderBase
 from src.ai_services.events import (
@@ -274,7 +274,9 @@ class _PendingOpen:
     kwargs: dict[str, Any]
 
 
-def _capabilities(*, manual_turns: bool) -> ProviderCapabilities:
+def capabilities(
+    *, manual_turns: bool = False, continuity: Literal["fork", "none"] = "fork"
+) -> ProviderCapabilities:
     return ProviderCapabilities(
         modes=frozenset({"live_window"}),
         input_format=(24000, 1),
@@ -283,15 +285,15 @@ def _capabilities(*, manual_turns: bool) -> ProviderCapabilities:
         turn_boundaries=False,
         interruption_signal="none",
         output_pacing="server_paced",
-        continuity="fork",
+        continuity=continuity,
         continuity_locks_config=True,
         abort_semantics="close",
         manual_turns=manual_turns,
     )
 
 
-LIVE_CAPS = _capabilities(manual_turns=False)
-MANUAL_CAPS = _capabilities(manual_turns=True)
+LIVE_CAPS = capabilities()
+MANUAL_CAPS = capabilities(manual_turns=True)
 
 
 class FakeProvider(LiveProviderBase):

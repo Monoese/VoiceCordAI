@@ -72,7 +72,9 @@ class ProviderSwitcher:
         if not is_live_provider(provider):
             return "turn.v1"
         return live_disclosure(
-            stored=Config.LIVE_STORE_SESSIONS,
+            # Without server-side continuity there is nothing to ask the vendor to keep.
+            stored=Config.LIVE_STORE_SESSIONS
+            and provider.capabilities.continuity != "none",
             local=preferences.delegation_mode == "local",
         )
 
