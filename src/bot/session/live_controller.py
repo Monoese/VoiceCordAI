@@ -490,6 +490,17 @@ class LiveModeController:
         else:
             await ctx.send("Ending the call...")
 
+    def forget_sync(self, users: set[int] | None) -> None:
+        """Wipe the history these people had a part in. None means everyone's."""
+        memory, guild_id = self._deps.memory, self._deps.guild.id
+        if users is not None:
+            for user_id in users:
+                memory.clear_user(guild_id, user_id)
+            return
+        if self.runtime is not None:
+            self.runtime.discard_history()
+        memory.clear_guild(guild_id)
+
     async def clear_history(self, ctx: commands.Context) -> None:
         """Forget the caller's earlier calls. Under channel scope that is everyone's."""
         if self.runtime is None or self.runtime.state is not LiveWindowState.STANDBY:
@@ -499,11 +510,18 @@ class LiveModeController:
                 f"End the call first (`{prefix}hangup`), then `{prefix}clear`."
             )
             return
-        consent = self._deps.consent
+        consent, memory = self._deps.consent, self._deps.memory
+        guild_id, user_id = self._deps.guild.id, ctx.author.id
         with consent.publication_lock:
-            known = self._deps.memory.clear_user(self._deps.guild.id, ctx.author.id)
+            known = bool(memory.clear_user(guild_id, user_id))
+            channel = self._deps.voice.current_channel()
+            if channel is not None and user_id in channel.voice_states:
+                # A shared history would reach them even if they never spoke in it.
+                key = memory.key_for(guild_id, user_id=user_id, channel_id=channel.id)
+                known |= key in memory
+                memory.wipe(key)
         if not known:
-            text = "There is no earlier conversation of yours to forget."
+            text = "There is no earlier conversation to forget."
         else:
             text = "Done. The next call starts without the earlier conversation."
             if is_stored_disclosure(consent.disclosure_version):

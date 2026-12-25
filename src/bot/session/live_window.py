@@ -703,6 +703,12 @@ class LiveWindowRuntime:
         # withdrawal: fence audio, but keep continuity.
         return "ptt_released", False
 
+    def discard_history(self) -> None:
+        """An open or closing call must not write its history back."""
+        with self._consent.publication_lock:
+            if self._ctx is not None:
+                self._ctx.discard_memory = True
+
     def _on_consent_revoked_sync(self, grant: ConsentGrant) -> None:
         """Registry revoke listener: synchronous fence, zero awaits.
 

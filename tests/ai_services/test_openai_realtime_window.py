@@ -7,7 +7,8 @@ import logging
 import re
 import threading
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -15,6 +16,7 @@ from openai.resources.realtime.realtime import AsyncRealtimeConnection
 from websockets.exceptions import ConnectionClosedError
 
 from src.ai_services.events import (
+    AttemptCancelSignal,
     ContinuityMessage,
     ContinuityPlan,
     ReplyFinishedEvent,
@@ -24,8 +26,11 @@ from src.ai_services.events import (
     WindowStartedEvent,
 )
 from src.ai_services.interface import ManualTurnSession
+from src.ai_services.providers.openai_realtime import provider as realtime_provider
 from src.ai_services.providers.openai_realtime import session as realtime_session
+from src.ai_services.providers.openai_realtime.config import OpenAIRealtimeSettings
 from src.audio.contracts import OutputProfile, PlaybackStreamHandle
+from src.config.config import Config
 from src.exceptions import AIConnectionError, ConfigurationError
 from tests.support.realtime_windows import (
     APPEND,
@@ -888,3 +893,50 @@ async def test_logs_connection_setup_and_the_wait_since_the_release(window, capl
     )
     assert int(latency) >= 20
     assert "question 1" not in caplog.text and "offline-key" not in caplog.text
+
+
+async def test_shutdown_waits_for_a_socket_whose_opening_was_cancelled_twice(
+    monkeypatch,
+):
+    monkeypatch.setattr(Config, "OPENAI_API_KEY", "offline-key")
+    ready, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def receive():
+        ready.set()
+        await asyncio.Event().wait()
+
+    async def close():
+        closing.set()
+        await release.wait()
+
+    connection = SimpleNamespace(
+        session=SimpleNamespace(update=AsyncMock()), recv_bytes=receive, close=close
+    )
+    client = MagicMock(close=AsyncMock())
+    client.realtime.connect.return_value.enter = AsyncMock(return_value=connection)
+    monkeypatch.setattr(realtime_provider, "AsyncOpenAI", lambda **_: client)
+    manager = realtime_provider.OpenAIRealtimeProvider(
+        OpenAIRealtimeSettings.from_config()
+    )
+    opening = asyncio.create_task(
+        manager.open_window(
+            window_epoch=1,
+            owner=SimpleNamespace(consent_source="ptt"),
+            continuity=ContinuityPlan("fresh"),
+            output=MagicMock(),
+            events=MagicMock(),
+            cancel_signal=AttemptCancelSignal(),
+        )
+    )
+    await ready.wait()
+    opening.cancel()
+    await closing.wait()
+    opening.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await opening
+    shutdown = asyncio.create_task(manager.aclose())
+    await asyncio.sleep(0.01)
+    assert not shutdown.done() and not client.close.await_count
+    release.set()
+    await shutdown
+    client.close.assert_awaited_once()

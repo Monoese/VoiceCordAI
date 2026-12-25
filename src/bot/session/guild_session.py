@@ -316,7 +316,6 @@ class GuildSession:
         self, user_id: int | None = None, *, wake_only: bool = False
     ) -> set[int]:
         """Fence grants, calls and tasks before waiting behind any session action."""
-        memory = self.conversation_memory
         if user_id is None:
             users = self.bot_state.get_consented_user_ids()
             if wake_only:
@@ -330,10 +329,8 @@ class GuildSession:
             lambda: self.live.revoke_tasks_sync(user_id),
             # Last, because an open window first compares its own history. During
             # a handoff there is no window to do this.
-            lambda: (
-                memory.clear_guild(self.guild.id)
-                if user_id is None and not wake_only
-                else [memory.clear_user(self.guild.id, uid) for uid in users]
+            lambda: self.live.forget_sync(
+                None if user_id is None and not wake_only else users
             ),
         )
         return users
@@ -353,7 +350,7 @@ class GuildSession:
             if context.add_denied(flags, self.guild, user_id, member):
                 return
             self.consent_registry.grant(user_id)
-            self.links.consent_seen(user_id)
+            self.links.reaction_seen(user_id, "wake_word")
             self._ensure_detector(user_id)
         else:
             self._evict_detectors(self._revoke_sync(user_id))
@@ -399,6 +396,8 @@ class GuildSession:
     ) -> None:
         if added and context.add_denied(self.flags, self.guild, user_id, member):
             return
+        if added:
+            self.links.reaction_seen(user_id, "ptt")
         self.live.handle_pushtotalk_reaction(user_id, added, member)
 
     async def handle_member_voice_update(

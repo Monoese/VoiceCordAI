@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -468,3 +469,39 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             assert "OPENAI-LIVE" in err_card
         finally:
             await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_clearing_all_reactions_beats_a_call_that_is_still_closing(monkeypatch):
+    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", True)
+    session = await make_session()
+    provider = session.ai_coordinator.active_ai_service_manager
+    session.consent_registry.advance_disclosure_epoch("live_stored.v1")
+    await session.live.start_live_mode(provider)
+    await open_call(session, provider)
+    provider.may_close.clear()
+    await session.handle_pushtotalk_reaction(1, False)
+    await asyncio.sleep(0)
+    await session.handle_reactions_cleared(None)
+    provider.may_close.set()
+    await session.live.runtime.wait_idle()
+    await open_call(session, provider)
+    assert provider.calls[-1]["continuity"].mode == "fresh"
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_clear_covers_a_shared_history_the_caller_has_not_joined(monkeypatch):
+    monkeypatch.setattr(Config, "LIVE_CONTEXT_SCOPE", "channel")
+    session, provider = await live_session()
+    session.voice_connection.current_channel().voice_states[2] = None
+    await open_call(session, provider)
+    session.conversation_memory.record_transcript_delta((1, 7), "user", "private")
+    await session.handle_pushtotalk_reaction(1, False)
+    await session.live.runtime.wait_idle()
+    ctx = SimpleNamespace(author=SimpleNamespace(id=2), send=AsyncMock())
+    await session.live.clear_history(ctx)
+    assert "Done." in ctx.send.await_args.args[0]
+    await open_call(session, provider, 2)
+    assert provider.calls[-1]["continuity"].mode == "fresh"
+    await session.cleanup()

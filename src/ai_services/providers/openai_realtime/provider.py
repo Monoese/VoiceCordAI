@@ -73,6 +73,8 @@ class OpenAIRealtimeProvider(WindowProvider[OpenAIRealtimeWindowSession]):
             events=self._unless_suppressed(events),
             on_settled=self._sessions.discard,
         )
+        # Before it is open, so that `aclose` also waits for a failed attempt to end.
+        self._sessions.add(session)
         settled = asyncio.get_running_loop().create_future()
         self._opening[settled] = cancel_signal
         try:
@@ -96,7 +98,6 @@ class OpenAIRealtimeProvider(WindowProvider[OpenAIRealtimeWindowSession]):
                     cancel_signal.cancel()
             if cancel_signal.cancelled:
                 raise AIConnectionError("Realtime opening cancelled.")
-            self._sessions.add(session)
             session.activate()
             return session
         except asyncio.CancelledError:
