@@ -64,7 +64,6 @@ class SessionNotices:
         self.ui_manager = ui
         self.flags = flags
         self.task_registry = tasks
-        self._detector_notice_sent = False
         self.notice_at: dict[tuple, float] = {}
 
     async def send_notice(self, text: str) -> None:
@@ -113,12 +112,13 @@ class SessionNotices:
         except Exception:
             logger.warning("Failed to send reply in guild %s", self.guild.id)
 
-    async def detector_failed_notice(self) -> None:
-        if self._detector_notice_sent or self.flags.closed:
-            return
-        self._detector_notice_sent = True
-        await self.send_notice(
-            "Wake word detection could not start for a user. Push-to-talk still works."
+    def no_detector(self, user_id: int) -> None:
+        """The card lists this person as opted in, yet nobody listens for them."""
+        self.throttled_notice(
+            ("no_detector", user_id),
+            f"{self.member_name(user_id)}: I can't listen for the wake word for you "
+            f"right now. {Config.REACTION_TRIGGER_PTT} still works.",
+            600.0,
         )
 
     @staticmethod

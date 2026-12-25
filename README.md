@@ -130,7 +130,7 @@ Update: `git pull && uv sync --no-dev && sudo systemctl restart voicecordai`.
 | **👂 + say `"Alexa"`** | Add 👂 once to opt in, then say `"Alexa"`. Auto-hangs up after 30 s of silence (`$0` while idle). | The same: a call you can talk in freely until it goes quiet. |
 
 **Good to know:**
-- **One speaker at a time (soft handoff):** a call serves one speaker at a time so background voices don't hijack it. If another user says `"Alexa"` or clicks 🎙️, the bot notifies them and hands off automatically after ~8 s of quiet (or immediately on `/hangup`).
+- **One speaker at a time (soft handoff):** a call serves one speaker at a time so background voices don't hijack it. If another user says `"Alexa"` or clicks 🎙️, the bot tells them so. There is no queue: they try again once the answer is over and it has been quiet for ~8 s, or right after `/hangup`.
 - **Standby costs `$0`:** calls open on demand and auto-close after `LIVE_WINDOW_IDLE_SECONDS` (default 30 s; hard cap 15 min).
 - **Lit 🎙️ after auto-hangup:** Discord does not let the bot remove your reaction without `Manage Messages`. If a Live call auto-closed or ended via `/hangup`, **remove and re-add 🎙️** to start the next call. In `openai` and `gemini` you have already removed it.
 

@@ -263,8 +263,8 @@ class LiveModeController:
         wake = wake_word_name()
         self._deps.notices.throttled_notice(
             ("busy", notice.user_id, notice.active_owner_user_id),
-            f"{requester}: {owner} is in a call. It frees up after ~{idle_s}s of quiet; "
-            f"then say '{wake}' again or remove and re-add {Config.REACTION_TRIGGER_PTT}. "
+            f"{requester}: {owner} is in a call, and there is no queue. After the answer "
+            f"and ~{idle_s}s of quiet, say '{wake}' again or remove and re-add {Config.REACTION_TRIGGER_PTT}. "
             f"({owner} can end it with `{Config.COMMAND_PREFIX}hangup`.)",
             20.0,
         )
@@ -363,7 +363,7 @@ class LiveModeController:
             ):
                 return
             self.budget.release(self._deps.guild.id, user_id)
-            self._deps.tasks.spawn(self._deps.notices.detector_failed_notice())
+            self._deps.notices.no_detector(user_id)
 
         if self._flags.control_link_down:
             ingress.suspend_wake()  # A replacement reader inherits the suspension.
@@ -521,6 +521,7 @@ class LiveModeController:
                 self._deps.guild.id,
                 user_id,
             )
+            self._deps.notices.no_detector(user_id)
             return
         if not pool.add_user(user_id, grant.token):
             self.budget.release(self._deps.guild.id, user_id)

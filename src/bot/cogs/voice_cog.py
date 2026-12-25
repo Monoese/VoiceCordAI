@@ -96,7 +96,7 @@ class VoiceCog(commands.Cog):
             The GuildSession instance for the specified guild.
         """
         if guild.id not in self._sessions:
-            logger.info("Creating new session for guild %s (%s)", guild.id, guild.name)
+            logger.info("Creating new session for guild %s", guild.id)
             session = GuildSession(
                 guild=guild,
                 bot=self.bot,

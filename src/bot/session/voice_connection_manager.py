@@ -71,7 +71,7 @@ class VoiceConnectionManager:
             if voice_client and voice_client.is_connected():
                 if voice_client.channel != voice_channel:
                     await voice_client.move_to(voice_channel)
-                    logger.info("Moved to voice channel: %s", voice_channel.name)
+                    logger.info("Moved to voice channel %s", voice_channel.id)
             else:
                 # Install version-guarded in-repo DAVE inbound receive adapter before voice connect.
                 install_dave_receive_adapter()
@@ -86,7 +86,7 @@ class VoiceConnectionManager:
                     if isinstance(partial, voice_recv.VoiceRecvClient):
                         self._owned_client = partial
                     raise
-                logger.info("Connected to voice channel: %s", voice_channel.name)
+                logger.info("Connected to voice channel %s", voice_channel.id)
 
             # After connecting/moving, get the authoritative client again to start playback.
             current_vc = self._get_voice_client()
