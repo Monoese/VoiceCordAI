@@ -437,22 +437,25 @@ class SessionUIManager:
     async def cleanup(self) -> None:
         """Cleans up UI resources, like deleting the standby message."""
         await self.stop()
-        if self.standby_message:
-            try:
-                # Leaving voice waits for this, so a slow Discord must not hold it.
-                async with asyncio.timeout(DELETE_TIMEOUT_S):
-                    await self.standby_message.delete()
-            except discord.NotFound:
-                pass  # Message was already deleted
-            except (TimeoutError, discord.DiscordException) as e:
-                log_unexpected(
-                    logger,
-                    "Failed to delete standby message during cleanup for guild %s",
-                    self.guild_id,
-                    exc=e,
-                )
-            finally:
-                self.standby_message = None
+        message, self.standby_message = self.standby_message, None
+        await self._delete_card(message)
+
+    async def _delete_card(self, message: discord.Message | None) -> None:
+        """Best effort. Leaving voice waits for this, so it must not take long."""
+        if message is None:
+            return
+        try:
+            async with asyncio.timeout(DELETE_TIMEOUT_S):
+                await message.delete()
+        except discord.NotFound:
+            pass  # Already deleted.
+        except (TimeoutError, discord.DiscordException) as exc:
+            log_unexpected(
+                logger,
+                "Failed to delete a status card in guild %s",
+                self.guild_id,
+                exc=exc,
+            )
 
     async def send_notice(self, text: str) -> None:
         """Posts a one-off message in the channel that holds the status message."""
@@ -494,21 +497,14 @@ class SessionUIManager:
         old_message: discord.Message | None,
         channel: discord.abc.MessageableChannel | None,
         on_posted: Callable[[], None] | None = None,
+        wanted: Callable[[], bool] = lambda: True,
     ) -> bool:
-        """Delete the detached message and post a fresh one with the new disclosure."""
-        if old_message is not None:
-            try:
-                await old_message.delete()
-            except discord.NotFound:
-                pass
-            except discord.DiscordException as e:
-                log_unexpected(
-                    logger,
-                    "Failed to delete superseded standby message in guild %s",
-                    self.guild_id,
-                    exc=e,
-                )
-        if channel is None:
+        """Delete the detached message and post a fresh one with the new disclosure.
+
+        Nothing is posted if `wanted` turned false meanwhile: shutdown waits here.
+        """
+        await self._delete_card(old_message)
+        if channel is None or not wanted():
             return True
         return await self.create(channel, on_posted)
 

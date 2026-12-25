@@ -12,7 +12,7 @@ import pytest_asyncio
 
 from src.ai_services.interface import LiveProviderBase
 from tests.support.fakes import FakeTurnManager
-from src.bot.session import live_controller, turn_controller
+from src.bot.session import live_controller, session_ui_manager, turn_controller
 from src.bot.state import BotStateEnum
 from src.audio import sinks, wakeword
 from src.config.config import Config
@@ -782,3 +782,28 @@ async def test_click_on_the_new_card_counts_before_the_switch_command_ends(outco
     assert session.bot_state.get_consented_user_ids() == kept
     assert session.flags.control_lost is (outcome != "ok")
     await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_old_card_does_not_hold_shutdown_during_a_switch(monkeypatch):
+    monkeypatch.setattr(session_ui_manager, "DELETE_TIMEOUT_S", 0.05)
+    session = await make_turn_session()
+    session.ai_coordinator.provider_specs["openai-live"] = spec(
+        "openai-live", factory=lambda **_: FakeLive()
+    )
+    session.live.start_live_mode = AsyncMock(return_value=True)
+    session.voice_connection.disconnect = AsyncMock()
+    deleting = asyncio.Event()
+
+    async def stall():
+        deleting.set()
+        await asyncio.Event().wait()
+
+    channel = MagicMock(send=AsyncMock())
+    session.ui_manager.standby_message = MagicMock(delete=stall, channel=channel)
+    switch = asyncio.create_task(session.set_provider(_ctx(), "openai-live"))
+    await asyncio.wait_for(deleting.wait(), 1)
+    await asyncio.wait_for(session.cleanup(), 1)
+    await asyncio.wait_for(switch, 1)
+    session.voice_connection.disconnect.assert_awaited_once()
+    channel.send.assert_not_awaited()  # No new card for a session that is gone.

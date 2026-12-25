@@ -262,3 +262,30 @@ async def test_loop_and_command_errors_log_type_only(caplog):
     await main.on_command_error(ctx, error)
     assert "Unhandled command error in connect (RuntimeError" in caplog.text
     _assert_type_only(caplog)
+
+
+@pytest.mark.asyncio
+async def test_debug_mode_does_not_log_callback_arguments(caplog):
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(main.log_loop_error)
+    loop.set_debug(True)
+    try:
+        loop.call_soon(lambda _: _raise_marker(), "private")  # Short: not elided.
+        await asyncio.sleep(0)
+    finally:
+        loop.set_debug(False)
+    assert "Exception in callback" in caplog.text and "private" not in caplog.text
+    _assert_type_only(caplog)
+
+
+def test_a_fatal_error_exits_without_printing_its_text(monkeypatch, caplog, capsys):
+    async def fail():
+        _raise_marker()
+
+    monkeypatch.setattr(main, "main", fail)
+    with pytest.raises(SystemExit) as stopped:
+        main.run()
+    assert stopped.value.code == 1
+    assert "The bot stopped (RuntimeError at " in caplog.text
+    assert MARKER not in "".join(capsys.readouterr())
+    _assert_type_only(caplog)

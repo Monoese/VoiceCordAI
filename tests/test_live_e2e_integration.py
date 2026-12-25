@@ -663,10 +663,10 @@ async def test_b3_consent_reaction_during_disclosure_switch_gap_rejected(monkeyp
         release_gap = asyncio.Event()
         orig_finish = session.ui_manager.finish_disclosure_rebuild
 
-        async def slow_finish(old_msg, ch, on_posted):
+        async def slow_finish(*args):
             entered_gap.set()
             await release_gap.wait()
-            return await orig_finish(old_msg, ch, on_posted)
+            return await orig_finish(*args)
 
         session.ui_manager.finish_disclosure_rebuild = slow_finish  # type: ignore[method-assign]
 

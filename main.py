@@ -12,6 +12,7 @@ and events by delegating to per-guild session managers.
 import asyncio
 import logging
 import signal
+import sys
 from typing import Any
 
 import discord
@@ -66,12 +67,28 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError) 
 
 def log_loop_error(_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
     """asyncio's own handler prints the exception text and the failed task's repr."""
-    message = context.get("message", "Unhandled event loop error")
+    # In debug mode the message ends with the callback's arguments. Drop them.
+    message = context.get("message", "Unhandled event loop error").partition("(")[0]
     exc = context.get("exception")
     if exc is None:
         logger.error("asyncio: %s", message)
     else:
         log_unexpected(logger, "asyncio: %s", message, exc=exc, level=logging.ERROR)
+
+
+def _voice_preflight() -> str | None:
+    """Name the first missing voice requirement. These messages are our own text."""
+    failed = None
+    for name, check in (
+        ("DAVE", verify_dave_receive_environment),
+        ("libopus", verify_opus_available),
+    ):
+        try:
+            check()
+        except Exception as exc:
+            failed = failed or name
+            logger.error("%s preflight failed (%s): %s", name, type(exc).__name__, exc)
+    return failed
 
 
 async def main() -> None:
@@ -93,17 +110,7 @@ async def main() -> None:
             "ALLOWED_ROLE_IDS is set without the Server Members intent: a role removed "
             "mid-session blocks new grants, but existing ones last until removed or the session ends."
         )
-    voice_preflight_error = None
-    try:
-        verify_dave_receive_environment()
-    except Exception as exc:
-        voice_preflight_error = "DAVE"
-        logger.error("DAVE preflight failed (%s): %s", type(exc).__name__, exc)
-    try:
-        verify_opus_available()
-    except Exception as exc:
-        voice_preflight_error = voice_preflight_error or "libopus"
-        logger.error("libopus preflight failed (%s): %s", type(exc).__name__, exc)
+    voice_preflight_error = _voice_preflight()
 
     loop = asyncio.get_running_loop()
     loop.set_exception_handler(log_loop_error)
@@ -151,5 +158,14 @@ async def main() -> None:
             loop.remove_signal_handler(sig)
 
 
+def run() -> None:
+    """Exit with status 1 on failure, without printing the exception's text."""
+    try:
+        asyncio.run(main())
+    except Exception as exc:
+        log_unexpected(logger, "The bot stopped", exc=exc, level=logging.CRITICAL)
+        sys.exit(1)
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    run()
