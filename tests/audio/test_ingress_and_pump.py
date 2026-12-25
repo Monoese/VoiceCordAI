@@ -721,3 +721,20 @@ def test_a_withdrawal_after_the_release_drops_the_end_too(sink):
     sink.registry.revoke_ptt_permit_sync(1)
     tick(pump, 20)
     assert not drain(pump.chunks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale", ["token", "reader", "disclosure"])
+async def test_capture_never_starts_on_an_old_permission(sink, stale):
+    old = sink.registry.grant(1)
+    sink.registry.revoke_sync(1)
+    current = sink.registry.grant(1)
+    wrong = {
+        "token": {"grant_token": old.token},
+        "reader": {"reader_epoch": sink.reader_epoch + 1},
+        "disclosure": {"disclosure_epoch": current.disclosure_epoch + 1},
+    }[stale]
+    pump = OwnerStreamPump(sink)
+    with pytest.raises(ValueError, match="Stale"):
+        pump.activate(replace(identity(sink, current), **wrong))
+    pump.activate(identity(sink, current))

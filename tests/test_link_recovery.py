@@ -702,3 +702,18 @@ async def test_a_lit_reaction_added_again_during_the_read_is_kept():
     assert await session.reconcile_after_gateway_reset()
     assert not session.bot_state.get_consented_user_ids()
     await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_wake_word_already_heard_opens_nothing_while_the_gateway_is_down(
+    short_grace,
+):
+    """The detector's callback was on its way when capture was suspended."""
+    session, provider = await live_session()
+    grant = session.consent_registry.grant(1)
+    session.links.gateway_lost()
+    await wait_until(lambda: session.flags.control_link_down)
+    session.live.on_wake_detected(1, grant.token, grant.disclosure_epoch, 0)
+    await session.wait_quiescent()
+    assert not provider.pending and not provider.sessions
+    await session.cleanup()
