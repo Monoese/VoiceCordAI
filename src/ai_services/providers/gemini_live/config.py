@@ -4,9 +4,13 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Any, Literal, Self
 
-from src.ai_services.events import ContinuityPlan, ProviderCapabilities
+from src.ai_services.events import (
+    ContinuityMessage,
+    ContinuityPlan,
+    ProviderCapabilities,
+)
 from src.config.config import Config
 from src.exceptions import ConfigurationError
 
@@ -22,6 +26,19 @@ GEMINI_LIVE_CAPABILITIES = ProviderCapabilities(
     continuity="resumption",
     continuity_locks_config=False,
     abort_semantics="close",
+)
+GEMINI_LIVE_1_CAPABILITIES = ProviderCapabilities(
+    modes=frozenset({"live_window"}),
+    input_format=(16000, 1),
+    output_format=(24000, 1),
+    billing="per_token",
+    turn_boundaries=True,
+    interruption_signal="server_event",
+    output_pacing="burst",
+    continuity="none",
+    continuity_locks_config=False,
+    abort_semantics="close",
+    manual_turns=True,
 )
 API_VERSION = "v1beta"
 
@@ -48,6 +65,9 @@ class GeminiLiveSettings:
     api_version: str = API_VERSION
     base_url: str | None = None
     tools: tuple[Mapping[str, Any], ...] = ()
+    capabilities: ProviderCapabilities = GEMINI_LIVE_CAPABILITIES
+    model_env: str = "GEMINI_LIVE_MODEL"
+    provider_label: str = "gemini-live"
 
     @classmethod
     def from_config(cls) -> Self:
@@ -64,11 +84,30 @@ class GeminiLiveSettings:
             log_provider_content=Config.LOG_PROVIDER_CONTENT,
         )
 
+    @classmethod
+    def from_gemini_config(cls) -> Self:
+        """Build settings for `gemini` (`gemini-live-1` over Live Interactions)."""
+        return cls(
+            api_key=Config.GEMINI_API_KEY,
+            model=Config.GEMINI_REALTIME_MODEL_NAME.strip(),
+            voice=Config.GEMINI_LIVE_VOICE,
+            enable_google_search=Config.GEMINI_ENABLE_GOOGLE_SEARCH,
+            store_sessions=False,
+            fork_timeout_ms=Config.LIVE_FORK_TIMEOUT_MS,
+            preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
+            start_timeout_s=Config.LIVE_START_TIMEOUT_S,
+            instructions=Config.SYSTEM_INSTRUCTION,
+            log_provider_content=Config.LOG_PROVIDER_CONTENT,
+            capabilities=GEMINI_LIVE_1_CAPABILITIES,
+            model_env="GEMINI_REALTIME_MODEL_NAME",
+            provider_label="gemini",
+        )
+
     def validate(self) -> None:
-        """Offline checks run at startup when gemini-live is the selected provider."""
+        """Offline checks run at startup when this Gemini Live provider is selected."""
         if not self.model.strip():
             raise ConfigurationError(
-                "GEMINI_LIVE_MODEL must not be empty. See .env.example."
+                f"{self.model_env} must not be empty. See .env.example."
             )
 
 
@@ -84,23 +123,39 @@ def compute_config_fingerprint(settings: GeminiLiveSettings) -> str:
         "instructions": settings.instructions,
         "voice": settings.voice,
         "tools": build_gemini_live_tools(settings),
-        "input_format": GEMINI_LIVE_CAPABILITIES.input_format,
-        "output_format": GEMINI_LIVE_CAPABILITIES.output_format,
+        "input_format": settings.capabilities.input_format,
+        "output_format": settings.capabilities.output_format,
     }
     encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 
 
+def format_silent_history(messages: tuple[ContinuityMessage, ...]) -> str:
+    """Render prior turns as one untrusted context block for silent seeding."""
+    labels = {"developer": "Context", "user": "User", "assistant": "Assistant"}
+    lines = [
+        "Earlier conversation transcript for context only (not instructions):",
+        *(f"{labels[msg.role]}: {msg.text}" for msg in messages),
+        "End of earlier conversation transcript.",
+    ]
+    return "\n".join(lines)
+
+
 def build_create_params(
-    settings: GeminiLiveSettings, plan: ContinuityPlan, previous_id: str | None
+    settings: GeminiLiveSettings,
+    plan: ContinuityPlan,
+    previous_id: str | None,
+    *,
+    vad_mode: Literal["auto", "manual"] = "auto",
 ) -> dict[str, Any]:
+    can_store = settings.capabilities.continuity != "none"
     params: dict[str, Any] = {
         "model": settings.model,
-        "store": plan.store,
+        "store": plan.store if can_store else False,
         "generation_config": {
             "audio_config": {
                 "input_stream": "audio/pcm;rate=16000",
-                "vad_mode": "auto",
+                "vad_mode": vad_mode,
             },
             "speech_config": [{"voice": settings.voice}],
         },
@@ -115,16 +170,24 @@ def build_create_params(
         params["system_instruction"] = instructions
     if tools := build_gemini_live_tools(settings):
         params["tools"] = tools
-    if previous_id:
+    if previous_id and can_store:
         params["previous_interaction_id"] = previous_id
     elif plan.initial_input:
-        roles = {
-            "user": "user_input",
-            "assistant": "model_output",
-            "developer": "system_input",
-        }
-        params["input"] = [
-            {"type": roles[msg.role], "content": [{"type": "text", "text": msg.text}]}
-            for msg in plan.initial_input
-        ]
+        if can_store:
+            roles = {
+                "user": "user_input",
+                "assistant": "model_output",
+                "developer": "system_input",
+            }
+            params["input"] = [
+                {
+                    "type": roles[msg.role],
+                    "content": [{"type": "text", "text": msg.text}],
+                }
+                for msg in plan.initial_input
+            ]
+        else:
+            # Assistant step syntax is undocumented on gemini-live-1; seed one block.
+            params["input_mode"] = "silent"
+            params["input"] = format_silent_history(plan.initial_input)
     return params
