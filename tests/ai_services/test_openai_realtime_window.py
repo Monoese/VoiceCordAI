@@ -6,10 +6,12 @@ import json
 import logging
 import re
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
+from openai.resources.realtime.realtime import AsyncRealtimeConnection
+from websockets.exceptions import ConnectionClosedError
 
 from src.ai_services.events import (
     AttemptCancelSignal,
@@ -26,6 +28,7 @@ from src.ai_services.providers.openai_realtime import (
     OpenAIRealtimeProvider,
     OpenAIRealtimeSettings,
 )
+from src.ai_services.providers.openai_realtime import session as realtime_session
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.config.config import Config
 from src.exceptions import AIConnectionError, ConfigurationError
@@ -463,6 +466,7 @@ async def test_interrupted_question_is_kept_when_its_transcript_comes_late(
     await server.audio(PCM * 25)
     if answer:
         await server.assistant(text=answer)
+        await server.audio_done()
     await window.wait(PlaybackStreamHandle)
     await server.speech("2")
     await server.wait_frames(2)
@@ -539,6 +543,59 @@ async def test_interrupt_before_first_audio_deletes_announced_item(window):
     window.output.flush.assert_not_called()
 
 
+async def test_interruption_before_all_audio_arrived_claims_nothing(window):
+    """The text comes whole, and its share of the audio is still unknown."""
+    await window.open(manual=False)
+    server = window.server
+    await server.committed()
+    await server.created()
+    await server.user()
+    window.output.get_played_ms.return_value = 400
+    await server.audio(PCM * 10)
+    await server.assistant(text="one two three four")
+    await server.speech("2")
+    await server.wait_frames(2)
+    assert server.frames[-1]["audio_end_ms"] == 400
+    assert window.history == [("user", "question 1")]
+
+
+async def test_connection_lost_after_the_answer_is_not_an_error(window):
+    await window.answering()
+    await window.server.user()
+    await window.server.audio(PCM)
+    await window.server.assistant()
+    await window.server.done()
+    await window.wait(ReplyFinishedEvent)
+    await window.server.conn.close()
+    closed = await window.wait(WindowClosedEvent)
+    assert closed.result.local_reason == "answered" and closed.result.finalized
+    assert not window.of(WindowHealthEvent)
+
+
+async def test_connection_lost_while_sending_is_reported_as_such(window, monkeypatch):
+    session = await window.open()
+    lost = AsyncMock(side_effect=ConnectionClosedError(None, None))
+    monkeypatch.setattr(AsyncRealtimeConnection, "send_raw", lost)
+    assert session.push(PCM)
+    closed = await window.wait(WindowClosedEvent)
+    assert closed.result.local_reason == "error"
+    assert [(e.kind, e.detail) for e in window.of(WindowHealthEvent)] == [
+        ("eof_without_closed", ""),
+        ("error", "socket_closed"),
+    ]
+
+
+async def test_question_arriving_before_any_answer_text_is_kept(window, monkeypatch):
+    monkeypatch.setattr(realtime_session, "TRANSCRIPT_WAIT_S", 0.0)
+    await window.answering()
+    await window.server.assistant()
+    await window.server.user()
+    await window.server.audio(PCM)
+    await window.server.done()
+    await window.wait(ReplyFinishedEvent)
+    assert window.history == [("user", "question 1"), ("assistant", "answer 1")]
+
+
 async def test_cancelling_close_waiter_does_not_cancel_settlement(window):
     session = await window.open()
     waiter = asyncio.create_task(session.close("idle"))
@@ -555,8 +612,11 @@ async def test_gate_while_awaiting_commit_closes_without_request(window):
     session = await window.commit()
     await window.server.committed()
     session.gate_close_sync(quarantine=True)
+    await asyncio.sleep(0.05)  # The writer wakes before the runtime closes.
+    await session.close("consent_revoked", quarantine=True)
     closed = await window.wait(WindowClosedEvent)
     assert closed.result.quarantined
+    assert closed.result.local_reason == "consent_revoked"
     assert window.server.types[-1] == COMMIT
     assert not window.of(ReplyFinishedEvent)
 
@@ -570,9 +630,11 @@ async def test_off_thread_quarantine_drops_late_events_and_settles_once(window):
 
     def withdraw():
         session.gate_close_sync(quarantine=True)
-        window.output.flush.assert_called_once_with(handle)
+        window.output.flush.assert_not_called()  # It belongs to the event loop.
 
     await asyncio.to_thread(withdraw)
+    await asyncio.sleep(0)
+    window.output.flush.assert_called_once_with(handle)
     await server.audio(PCM)
     await server.assistant()
     await server.done()

@@ -102,13 +102,7 @@ def validate_session_updated(session: dict[str, Any], manual: bool) -> None:
         fmt = (audio.get(side) or {}).get("format")
         if fmt is None:
             continue
-        if isinstance(fmt, str):
-            fmt = {"type": fmt}
-        if (
-            fmt.get("type") != "audio/pcm"
-            or fmt.get("rate", 24000) != 24000
-            or fmt.get("codec", "pcm") not in ("pcm", "pcm16", "audio/pcm")
-        ):
+        if fmt.get("type") != "audio/pcm" or fmt.get("rate", 24000) != 24000:
             raise AIConnectionError("Realtime PCM format mismatch.")
 
 

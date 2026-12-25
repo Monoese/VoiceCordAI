@@ -76,7 +76,7 @@ class OpenAIRealtimeProvider(LiveProvider):
         session = OpenAIRealtimeWindowSession(
             window_epoch=window_epoch,
             socket_epoch=next(self._socket_epoch),
-            manual=self.capabilities.manual_turns and owner.consent_source == "ptt",
+            manual=owner.consent_source == "ptt",
             config=self._config,
             output=output,
             events=emit,

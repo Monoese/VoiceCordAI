@@ -45,9 +45,12 @@ class AIServiceError(VoiceCordAIError):
 
 
 class AIConnectionError(AIServiceError):
-    """Raised when AI service connection fails."""
+    """Raised when AI service connection fails.
 
-    pass
+    `status_code` keeps the HTTP status of a vendor error whose text we drop.
+    """
+
+    status_code: int | None = None
 
 
 class AIAuthenticationError(AIServiceError):

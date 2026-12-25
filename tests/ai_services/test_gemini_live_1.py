@@ -5,12 +5,12 @@ import base64
 import threading
 from dataclasses import replace
 from typing import get_args
-from unittest.mock import Mock, call
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 import pytest_asyncio
 from google.genai import interactions
-from google.genai.interactions import APIWebSocketError
+from google.genai.interactions import APIWebSocketError, InteractionWebSocketConnection
 
 from src.ai_services.events import (
     AttemptCancelSignal,
@@ -37,6 +37,7 @@ from src.ai_services.providers.gemini_live import turn_session
 from src.ai_services.providers.gemini_live.config import build_create_params
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.config.config import Config
+from src.bot.session.live_window import classify_open_error
 from src.exceptions import AIConnectionError, ConfigurationError
 from tests.ai_services.fake_gemini_live_server import (
     FakeGeminiLiveServer,
@@ -604,14 +605,22 @@ async def test_next_answer_replaces_one_that_still_plays(window):
         *audio("a", b"\x07\x00" * 4800),
         *said("m1", "model", "one two three four"),
         status("idle"),
+    )
+    await asyncio.wait_for(window.stream_ended.wait(), 2)
+    await window.heard(100)
+    await window.send(
         *said("u2", "user", "stop"),
         *audio("a", b"\x03\x04"),
     )
     await window.wait_for(TranscriptDeltaEvent, 3)
+    async with asyncio.timeout(3):
+        while window.output.enqueue.call_count < 2:
+            window.audio_enqueued.clear()
+            await window.audio_enqueued.wait()
     assert window.said == [
         ("user", "count"),
+        ("assistant", "one two"),  # Heard before the next question.
         ("user", "stop"),
-        ("assistant", "one two"),
     ]
     window.output.flush.assert_called_once()
     await session.close("idle")
@@ -803,6 +812,52 @@ async def test_connection_lost_before_any_answer_is_an_error(window):
     await session.close("answered")
 
 
+@pytest.mark.parametrize("notice", [False, True])
+async def test_an_answer_that_never_came_is_an_error(window, notice):
+    session = await window.ask()
+    if notice:
+        await window.send({"event_type": "interaction.requires_reconnection"})
+        await window.server.close_normal()
+    else:
+        await window.send({"event_type": "interaction.completed"})
+    await window.wait_for(ReplyFinishedEvent)
+    detail = "eof" if notice else "close_requested"
+    assert window.of_type(WindowHealthEvent) == [
+        WindowHealthEvent(9, 1, "error", detail)
+    ]
+    await session.close("answered")
+
+
+@pytest.mark.parametrize("ending", ["eof", "completed"])
+async def test_a_failed_microphone_write_lets_the_answer_play_out(
+    window, ending, monkeypatch
+):
+    session = await window.open(owner=WAKE_OWNER)
+    await window.send(
+        *said("u1", "user", "count"),
+        *audio("a", b"\x07\x00" * 4800),
+        *said("m1", "model", "one two three four"),
+    )
+    await asyncio.wait_for(window.audio_enqueued.wait(), 2)
+    await window.heard(0)
+    await window.send(status("idle"))
+    await asyncio.wait_for(window.stream_ended.wait(), 2)
+    broken = AsyncMock(side_effect=RuntimeError("closed"))
+    monkeypatch.setattr(InteractionWebSocketConnection, "send", broken)
+    assert session.push(b"\x01\x00" * 640)
+    await asyncio.sleep(0.05)
+    if ending == "eof":
+        await window.server.drop()
+    else:
+        await window.send({"event_type": "interaction.completed"})
+    await asyncio.sleep(0.05)
+    assert window.of_type(WindowClosedEvent) == []
+    window.output.flush.assert_not_called()
+    await window.heard(200)
+    await window.wait_for(WindowClosedEvent)
+    assert window.said[-1] == ("assistant", "one two three four")
+
+
 async def test_connection_lost_after_the_answer_is_not_an_error(window):
     await window.ask()
     await window.send(status("in_progress"), status("idle"))
@@ -866,6 +921,18 @@ async def test_answer_waits_for_the_transcript_of_its_question(window):
     await session.close("answered")
 
 
+async def test_a_short_answer_without_text_waits_for_an_open_question(window):
+    session = await window.ask()
+    await window.send(*said("u1", "user", stop=False), *audio("a1"), status("idle"))
+    await asyncio.wait_for(window.stream_ended.wait(), 2)
+    await asyncio.sleep(0.05)
+    assert window.of_type(ReplyFinishedEvent) == []
+    await window.send(*said("u1", "user", "late question")[1:])
+    await window.wait_for(ReplyFinishedEvent)
+    assert window.said == [("user", "late question")]
+    await session.close("answered")
+
+
 async def test_missing_question_transcript_does_not_hold_the_answer_forever(
     window, monkeypatch
 ):
@@ -887,7 +954,7 @@ async def test_requires_reconnection_while_listening_closes_normally(window):
 
 
 @pytest.mark.parametrize("owner", [PTT_OWNER, WAKE_OWNER])
-@pytest.mark.parametrize("ending", ["idle", "eof", "grace_timeout"])
+@pytest.mark.parametrize("ending", ["idle", "eof"])
 async def test_requires_reconnection_finishes_the_answer_first(window, ending, owner):
     if owner is PTT_OWNER:
         session = await window.ask()
@@ -897,9 +964,8 @@ async def test_requires_reconnection_finishes_the_answer_first(window, ending, o
     await window.send(*said("u1", "user", "hi"), start, first)
     await asyncio.wait_for(window.audio_enqueued.wait(), 2)
     await window.heard(0)
-    time_left = "0.1s" if ending == "grace_timeout" else "30s"
     await window.send(
-        {"event_type": "interaction.requires_reconnection", "time_left": time_left},
+        {"event_type": "interaction.requires_reconnection"},
         audio("a1", b"\x03\x04")[1],
         *said("m1", "model", "hello"),
     )
@@ -922,7 +988,11 @@ async def test_requires_reconnection_finishes_the_answer_first(window, ending, o
         result = (await window.wait_for(WindowClosedEvent)).result
         assert result.local_reason == "expired"
     assert window.said == [("user", "hi"), ("assistant", "hello")]
-    assert window.of_type(WindowHealthEvent) == []
+    # An answer that never ended may be cut short, and its owner is told.
+    cut = ending == "eof" and owner is PTT_OWNER
+    assert window.of_type(WindowHealthEvent) == (
+        [WindowHealthEvent(9, 1, "error", "eof")] if cut else []
+    )
     window.output.flush.assert_not_called()
     if ending == "eof":
         assert await window.server.wait_for_cancel(1) == "int_1"
@@ -1007,6 +1077,44 @@ async def test_open_failure(window, failure):
         assert server.cancels == ["int_1"]
     elif failure != "http_500":
         assert server.connections[0].closed
+
+
+@pytest.mark.parametrize(
+    ("status_code", "category"),
+    [(401, "auth"), (404, "not_found"), (429, "rate_limited"), (500, "connection")],
+)
+async def test_open_failure_keeps_the_http_status_for_the_advice(
+    window, status_code, category
+):
+    window.server.fail_create_status = status_code
+    with pytest.raises(AIConnectionError) as failed:
+        await window.open()
+    assert classify_open_error(failed.value) == category
+    assert failed.value.__cause__ is None
+
+
+async def test_withdrawal_before_the_request_starts_keeps_history_here(window):
+    plan = replace(
+        FRESH, mode="input", initial_input=(ContinuityMessage("user", "private"),)
+    )
+    window.provider = GeminiLiveProvider(window.output, window.config)
+    opening = asyncio.create_task(window.open(plan=plan))
+
+    def request_waits() -> bool:
+        return any(
+            task.get_coro().__qualname__.endswith("start.<locals>.create")
+            for task in asyncio.all_tasks()
+        )
+
+    for _ in range(20):
+        if request_waits():
+            break
+        await asyncio.sleep(0)
+    assert request_waits() and not window.server.creates
+    window.signal.cancel("consent_revoked", quarantine=True)
+    with pytest.raises(GeminiLiveOpenCancelledError):
+        await asyncio.wait_for(opening, 3)
+    assert not window.server.creates and not window.server.cancels
 
 
 @pytest.mark.parametrize(

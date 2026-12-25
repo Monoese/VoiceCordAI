@@ -329,15 +329,21 @@ async def test_duplex(window):
 async def test_log_shows_which_opening_step_was_slow(window, slow, caplog):
     gate = getattr(window.server, f"allow_{slow}")
     gate.clear()
-    asyncio.get_running_loop().call_later(0.2, gate.set)
+    asyncio.get_running_loop().call_later(0.4, gate.set)
     with caplog.at_level("INFO"):
         await window.open()
     create_ms, connect_ms, ack_ms = (
         int(re.search(rf"{step}_ms=(\d+)", caplog.text)[1])
         for step in ("create", "connect", "ack")
     )
-    assert connect_ms < 150
-    assert (create_ms >= 150, ack_ms >= 150) == (slow == "create", slow == "connected")
+    # Relative, because the machine may be slow as well.
+    assert (
+        max(create_ms, connect_ms, ack_ms)
+        == {
+            "create": create_ms,
+            "connected": ack_ms,
+        }[slow]
+    )
 
 
 async def test_interrupted_and_inline_audio(window):
