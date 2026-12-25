@@ -276,7 +276,8 @@ async def test_prompt_ack_timeout_is_not_job_deadline(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["refused", "never_sent"])
-async def test_only_a_task_that_never_started_invites_a_retry(tmp_path, case):
+async def test_only_a_prompt_that_never_left_invites_a_retry(tmp_path, case):
+    """Pi runs input extensions before it refuses, so a refusal proves nothing."""
     runner, job, req, *_ = build(tmp_path, case)
     if case == "never_sent":
         await job.aclose()
@@ -288,5 +289,8 @@ async def test_only_a_task_that_never_started_invites_a_retry(tmp_path, case):
         )
     result = await asyncio.wait_for(job.run(), 5)
     await runner.aclose()
-    assert result.status == "failed" and result.detail == NOT_STARTED
-    assert "Please retry" in result.card_md and "may have run" not in result.card_md
+    sent = case == "refused"
+    assert result.status == "failed"
+    assert result.detail == (OUTCOME_UNKNOWN if sent else NOT_STARTED)
+    assert ("Please retry" in result.card_md) is not sent
+    assert ("may have run" in result.card_md) is sent
