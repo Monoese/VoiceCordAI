@@ -23,7 +23,6 @@ from src.exceptions import AIConnectionError, ConfigurationError
 from src.utils.logger import get_logger
 
 from .config import (
-    GEMINI_LIVE_CAPABILITIES,
     GeminiLiveSettings,
     build_create_params,
     compute_config_fingerprint,
@@ -40,10 +39,6 @@ class GeminiLiveOpenCancelledError(AIConnectionError):
 
 
 class GeminiLiveProvider(LiveProviderBase):
-    capabilities: ProviderCapabilities = GEMINI_LIVE_CAPABILITIES
-    processing_audio_format: tuple[int, int] = capabilities.input_format
-    response_audio_format: tuple[int, int] = capabilities.output_format
-
     def __init__(
         self, audio_playback_manager: OutputPort, service_config: GeminiLiveSettings
     ) -> None:
@@ -58,11 +53,27 @@ class GeminiLiveProvider(LiveProviderBase):
         self._reapers: set[asyncio.Task[None]] = set()
         self._suppressed = False
 
+    @property
+    def capabilities(self) -> ProviderCapabilities:
+        return self._config.capabilities
+
+    @property
+    def processing_audio_format(self) -> tuple[int, int]:
+        return self._config.capabilities.input_format
+
+    @property
+    def response_audio_format(self) -> tuple[int, int]:
+        return self._config.capabilities.output_format
+
     def validate_ready(self) -> None:
         if not (self._config.api_key or "").strip():
-            raise ConfigurationError("GEMINI_API_KEY is required for gemini-live.")
+            raise ConfigurationError(
+                f"GEMINI_API_KEY is required for {self._config.provider_label}."
+            )
         if not (self._config.model or "").strip():
-            raise ConfigurationError("GEMINI_LIVE_MODEL is required for gemini-live.")
+            raise ConfigurationError(
+                f"{self._config.model_env} is required for {self._config.provider_label}."
+            )
 
     def config_fingerprint(self) -> str:
         return compute_config_fingerprint(self._config)
@@ -100,7 +111,13 @@ class GeminiLiveProvider(LiveProviderBase):
         # Never interrupt create before we have the ID needed to cancel it.
         attempt = asyncio.create_task(
             self._open(
-                window_epoch, continuity, output, emit, cancel_signal, on_ready_check
+                window_epoch,
+                continuity,
+                output,
+                emit,
+                owner,
+                cancel_signal,
+                on_ready_check,
             )
         )
         self._opening[attempt] = cancel_signal
@@ -131,11 +148,18 @@ class GeminiLiveProvider(LiveProviderBase):
         plan: ContinuityPlan,
         output: OutputPort,
         events: ControlEventSink,
+        owner: WindowOwner,
         signal: AttemptCancelSignal,
         ready: Callable[[], bool] | None,
     ) -> GeminiLiveWindowSession:
         assert self._client is not None
-        previous = plan.fork_session_id if plan.store and plan.mode == "fork" else None
+        can_store = self._config.capabilities.continuity != "none"
+        stored = plan.store and can_store
+        previous = plan.fork_session_id if stored and plan.mode == "fork" else None
+        manual = (
+            self._config.capabilities.manual_turns and owner.consent_source == "ptt"
+        )
+        vad_mode = "manual" if manual else "auto"
         while True:
             session = GeminiLiveWindowSession(
                 client=self._client,
@@ -146,7 +170,8 @@ class GeminiLiveProvider(LiveProviderBase):
                 on_settled=self._sessions.discard,
                 on_orphaned_create=self._reap_create,
                 config=self._config,
-                stored=plan.store,
+                stored=stored,
+                manual=manual,
             )
             timeout = self._config.start_timeout_s
             if previous:
@@ -154,7 +179,9 @@ class GeminiLiveProvider(LiveProviderBase):
             try:
                 async with asyncio.timeout(timeout):
                     if not signal.cancelled:
-                        params = build_create_params(self._config, plan, previous)
+                        params = build_create_params(
+                            self._config, plan, previous, vad_mode=vad_mode
+                        )
                         await session.start(params, timeout, signal)
             except Exception:
                 if not signal.cancelled:

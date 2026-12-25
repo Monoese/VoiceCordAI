@@ -4,8 +4,10 @@ import asyncio
 from typing import Any, Literal
 
 from aiohttp import WSMsgType, web
-from google.genai.interactions import CreateModelInteraction
-from pydantic import BaseModel, ValidationError
+from google.genai.interactions import ClientEvent, CreateModelInteraction
+from pydantic import BaseModel, TypeAdapter, ValidationError
+
+CLIENT_EVENT_ADAPTER: TypeAdapter[Any] = TypeAdapter(ClientEvent)
 
 
 def find_pydantic_extras(obj: Any, path: str = "$") -> list[str]:
@@ -32,6 +34,9 @@ class FakeGeminiLiveServer:
         self.cancels: list[str] = []
         self.frames: list[dict[str, Any]] = []
         self.connections: list[web.WebSocketResponse] = []
+        self.invalid_frames: list[str] = []
+        self.fail_create_status: int | None = None
+        self.reject_connect: dict[str, Any] | Literal["eof"] | None = None
         self.reject_resumption: Literal[400, 404, 500, "ws"] | None = None
         self.connected_event = "interaction.connected"
         self.final_seconds = 7
@@ -77,6 +82,11 @@ class FakeGeminiLiveServer:
         if extras:
             raise web.HTTPBadRequest(text=f"Unexpected extra fields: {extras}")
         await self.allow_create.wait()
+        if self.fail_create_status is not None:
+            return web.json_response(
+                {"error": {"message": "Create failed"}},
+                status=self.fail_create_status,
+            )
         if body.get("previous_interaction_id"):
             if isinstance(self.reject_resumption, int):
                 return web.json_response(
@@ -111,10 +121,24 @@ class FakeGeminiLiveServer:
                 if message.type != WSMsgType.TEXT:
                     break
                 frame = message.json()
+                try:
+                    validated_frame = CLIENT_EVENT_ADAPTER.validate_python(frame)
+                    extras = find_pydantic_extras(validated_frame)
+                    if extras:
+                        self.invalid_frames.append(f"Unexpected extra fields: {extras}")
+                except ValidationError as exc:
+                    self.invalid_frames.append(str(exc))
                 self.frames.append(frame)
                 self._frame_received.set()
                 if frame["event_type"] == "interaction.connect":
-                    if frame["id"] in self._resumed and self.reject_resumption == "ws":
+                    if self.reject_connect == "eof":
+                        await ws.close(code=1000)
+                        break
+                    if isinstance(self.reject_connect, dict):
+                        await ws.send_json(self.reject_connect)
+                    elif (
+                        frame["id"] in self._resumed and self.reject_resumption == "ws"
+                    ):
                         await ws.send_json(
                             {"event_type": "error", "error": {"code": "not_found"}}
                         )
@@ -152,6 +176,9 @@ class FakeGeminiLiveServer:
 
     async def drop(self) -> None:
         self._transport.abort()
+
+    async def close_normal(self) -> None:
+        await self.connections[-1].close(code=1000)
 
     def of_type(self, kind: str) -> list[dict[str, Any]]:
         return [frame for frame in self.frames if frame["event_type"] == kind]
