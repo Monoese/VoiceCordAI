@@ -13,60 +13,115 @@ from src.ai_services.events import (
     DelegationStartedEvent,
     ReplyFinishedEvent,
 )
+from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
 from src.ai_services.providers.openai_realtime.provider import OpenAIRealtimeProvider
+from src.ai_services.local_tools import RUN_LOCAL_TASK
 from src.bot.session.live_policy import LiveWindowPolicy
 from src.bot.session.live_policy import LiveWindowState as S
 from src.config.config import Config
 from src.core.tasks import TaskResult
+from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
 from tests.ai_services.fake_openai_realtime_server import RealtimeServer
 from tests.support.call_only_provider import CallOnlyProvider, FunctionCall
 from tests.support.fake_runner import TaskHarness
 from tests.support.live_harness import MANUAL_CAPS, FakeOutput, chunk, owner
-from tests.support.providers import openai_realtime_settings
+from tests.support.providers import gemini_settings, openai_realtime_settings
 from tests.support.realtime_windows import COMMIT, CREATE
 from tests.support.sessions import wait_until
 
 ITEM = "conversation.item.create"
 
 
-@asynccontextmanager
-async def asked(*tasks):
-    """The real `openai` adapter on a loopback server, asked for `tasks`."""
-    async with RealtimeServer() as server:
+class OpenAIPeer(RealtimeServer):
+    def provider(self):
         settings = openai_realtime_settings(
-            websocket_base_url=server.url, delegation_mode="local"
+            websocket_base_url=self.url, delegation_mode="local"
         )
-        h = TaskHarness(provider=OpenAIRealtimeProvider(FakeOutput(), settings))
+        return OpenAIRealtimeProvider(FakeOutput(), settings)
+
+    async def call(self, *tasks):
+        """Hear the question, then ask for `tasks`."""
+        await wait_until(lambda: COMMIT in self.types)
+        await self.committed()
+        await wait_until(lambda: CREATE in self.types)
+        await self.created()
+        await self.user()
+        await self.calls("1", *tasks)
+
+    @property
+    def outputs(self):
+        return [
+            frame["item"]["output"]
+            for frame in self.frames
+            if frame["type"] == ITEM and frame["item"]["type"] == "function_call_output"
+        ]
+
+    async def speak_result(self):
+        """Answer the output that was just sent."""
+        await wait_until(lambda: self.types[-1] == CREATE)
+        metadata = self.frames[-1]["response"]["metadata"]
+        await self.created("2", metadata=metadata)
+        await self.assistant("2", text="All done.")
+        await self.done("2")
+
+
+class GeminiPeer(FakeGeminiLiveServer):
+    def provider(self):
+        settings = gemini_settings(base_url=self.base_url, tools=(RUN_LOCAL_TASK,))
+        return GeminiLiveProvider(FakeOutput(), settings)
+
+    async def say(self, *events):
+        for kind, fields in events:
+            await self.send({"event_type": kind, **fields})
+
+    async def status(self, value):
+        fields = {"interaction_id": "int_1", "status": value}
+        await self.say(("interaction.status_update", fields))
+
+    async def transcript(self, key, source, text):
+        kind, tid = "output.transcript.", {"transcript_id": key}
+        await self.say(
+            (kind + "start", tid | {"source": source}),
+            (kind + "delta", tid | {"text": text, "transcription_type": "final"}),
+            (kind + "stop", tid),
+        )
+
+    async def call(self, *tasks):
+        await self.wait_for("input.audio.activity_end")
+        await self.status("in_progress")
+        await self.transcript("u1", "user", "question")
+        for index, text in enumerate(tasks):
+            fields = {"call_id": f"c{index}", "name": "run_task"}
+            await self.say(("function_call", fields | {"arguments": {"text": text}}))
+        await self.status("requires_action")
+
+    @property
+    def outputs(self):
+        return [frame["result"] for frame in self.of_type("function_result")]
+
+    async def speak_result(self):
+        await self.status("in_progress")
+        await self.transcript("a1", "assistant", "All done.")
+        await self.status("idle")
+
+
+@asynccontextmanager
+async def asked(peer, *tasks):
+    """A real adapter on a loopback server, asked for `tasks` by one press."""
+    async with peer() as server:
+        h = TaskHarness(provider=server.provider())
         try:
             await h.open()
             assert h.pump.feed(chunk(1))
             assert h.rt.on_ptt_released(42)
             h.pump.end(speech=True)
-            await wait_until(lambda: COMMIT in server.types)
-            await server.committed()
-            await wait_until(lambda: CREATE in server.types)
-            await server.created()
-            await server.user()
-            await server.calls("1", *tasks)
+            await server.call(*tasks)
             yield h, server
         finally:
             await h.close()
 
 
-def outputs(server):
-    return [
-        frame["item"]["output"]
-        for frame in server.frames
-        if frame["type"] == ITEM and frame["item"]["type"] == "function_call_output"
-    ]
-
-
-async def speak_result(server, key="2"):
-    """The server answers the output it was just sent."""
-    await wait_until(lambda: server.types[-1] == CREATE)
-    await server.created(key, metadata=server.frames[-1]["response"]["metadata"])
-    await server.assistant(key, text="All done.")
-    await server.done(key)
+both = pytest.mark.parametrize("peer", [OpenAIPeer, GeminiPeer])
 
 
 def closed(h):
@@ -75,19 +130,20 @@ def closed(h):
 
 
 @pytest.mark.asyncio
-async def test_the_window_waits_for_the_task_and_speaks_its_result():
-    async with asked("tidy up") as (h, server):
+@both
+async def test_the_window_waits_for_the_task_and_speaks_its_result(peer):
+    async with asked(peer, "tidy up") as (h, server):
         job = await h.runner.started()
         assert job.request.text == "tidy up" and not job.request.context
         h.clock.advance(60)  # Longer than an answer or a silence may take.
         h.rt.tick()
-        assert h.rt.state is S.ACTIVE and not outputs(server)
+        assert h.rt.state is S.ACTIVE and not server.outputs
         job.finish()
-        await wait_until(lambda: outputs(server) == ["Done"])
+        await wait_until(lambda: server.outputs == ["Done"])
         h.clock.advance(20)  # The model gets its time from now on.
         h.rt.tick()
         assert h.rt.state is S.ACTIVE
-        await speak_result(server)
+        await server.speak_result()
         await wait_until(lambda: closed(h))
         assert h.rt.status.last_close_reason == "answered"
         h.cards[0].edit.assert_awaited_once()
@@ -95,27 +151,29 @@ async def test_the_window_waits_for_the_task_and_speaks_its_result():
 
 @pytest.mark.asyncio
 async def test_a_refused_task_is_said_in_the_same_window():
-    async with asked("one", "two") as (h, server):
-        await wait_until(lambda: len(outputs(server)) == 2)
-        await speak_result(server)
+    async with asked(OpenAIPeer, "one", "two") as (h, server):
+        await wait_until(lambda: len(server.outputs) == 2)
+        await server.speak_result()
         await wait_until(lambda: closed(h))
         assert not h.runner.jobs and not h.cards
         assert h.rt.status.last_close_reason == "answered"
 
 
 @pytest.mark.asyncio
-async def test_cancelling_the_task_ends_the_window():
-    async with asked("tidy up") as (h, server):
+@both
+async def test_cancelling_the_task_ends_the_window(peer):
+    async with asked(peer, "tidy up") as (h, server):
         job = await h.runner.started()
         assert h.session.live.cancel_task(42)
         await wait_until(lambda: closed(h))
-        assert job.abort == "user_cancel" and not outputs(server)
+        assert job.abort == "user_cancel" and not server.outputs
         assert h.rt.status.last_close_reason == "answered"
 
 
 @pytest.mark.asyncio
-async def test_a_task_longer_than_the_hold_reports_on_its_card():
-    async with asked("tidy up") as (h, server):
+@both
+async def test_a_task_longer_than_the_hold_reports_on_its_card(peer):
+    async with asked(peer, "tidy up") as (h, server):
         job = await h.runner.started()
         h.clock.advance(Config.LIVE_DELEGATION_MAX_WAIT_S)
         await wait_until(lambda: closed(h))
@@ -123,12 +181,13 @@ async def test_a_task_longer_than_the_hold_reports_on_its_card():
         job.finish()
         await h.gateway.wait_settled()
         h.cards[0].edit.assert_awaited_once()
-        assert not outputs(server)
+        assert not server.outputs
 
 
 @pytest.mark.asyncio
-async def test_a_new_press_leaves_the_task_running():
-    async with asked("tidy up") as (h, server):
+@both
+async def test_a_new_press_leaves_the_task_running(peer):
+    async with asked(peer, "tidy up") as (h, server):
         job = await h.runner.started()
         h.rt.on_ptt_removed(42)
         h.consent.revoke_ptt_permit_sync(42)
@@ -140,7 +199,7 @@ async def test_a_new_press_leaves_the_task_running():
         job.finish()
         await h.gateway.wait_settled()
         h.cards[0].edit.assert_awaited_once()
-        assert not outputs(server)
+        assert not server.outputs
 
 
 @pytest.mark.asyncio
@@ -164,9 +223,10 @@ async def test_one_press_never_runs_a_task_twice():
 
 
 @pytest.mark.asyncio
+@both
 @pytest.mark.parametrize("stop", ["ear", "leave"])
-async def test_a_withdrawal_during_the_wait_says_nothing(stop):
-    async with asked("tidy up") as (h, server):
+async def test_a_withdrawal_during_the_wait_says_nothing(peer, stop):
+    async with asked(peer, "tidy up") as (h, server):
         job = await h.runner.started()
         if stop == "ear":
             await h.session.handle_consent_reaction(42, False)
@@ -177,7 +237,7 @@ async def test_a_withdrawal_during_the_wait_says_nothing(stop):
         assert job.abort
         job.finish()
         await h.gateway.wait_settled()
-        assert not outputs(server)
+        assert not server.outputs
         h.cards[0].delete.assert_awaited_once()
 
 
