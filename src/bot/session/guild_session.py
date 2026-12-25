@@ -164,11 +164,8 @@ class GuildSession:
         """Drain tasks and Live callbacks to a fixpoint."""
         live_idle = False
         while True:
-            pending = {
-                *self.task_registry.background,
-                *self.task_registry.control,
-            }
-            if pending := {t for t in pending if not t.done()}:
+            tasks = (*self.task_registry.background, *self.task_registry.control)
+            if pending := {t for t in tasks if not t.done()}:
                 live_idle = False
                 await asyncio.shield(asyncio.gather(*pending, return_exceptions=True))
             elif live_idle or self.live.runtime is None:
@@ -328,6 +325,7 @@ class GuildSession:
             if wake_only:
                 self.consent_registry.revoke_all_grants_sync()
             else:
+                users |= self.consent_registry.snapshot.permits.keys()
                 self.consent_registry.revoke_all_sync()
         else:
             users = {user_id}

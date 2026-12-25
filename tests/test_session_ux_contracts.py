@@ -261,6 +261,17 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
         await session.wait_quiescent()
         assert expected in session.notices.send_notice.call_args[0][0]
 
+    for kind, expected in (
+        ("eof_without_closed", "dropped unexpectedly"),
+        ("no_answer", "did not answer in time"),
+        ("delegation_timeout", "web search took too long"),
+    ):
+        epoch += 1
+        session.notices.notice_at.clear()
+        await session.live.on_health(LiveHealthNotice(epoch, kind))
+        await session.wait_quiescent()
+        assert expected in session.notices.send_notice.call_args[0][0]
+
     # Wake-opened Live call + PTT add explains /hangup
     fake_rt = MagicMock()
     fake_rt.wait_idle = AsyncMock()

@@ -17,9 +17,9 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
 GS = ROOT / "src/bot/session/guild_session.py"
 
-GS_MAX_LOC = 466
+GS_MAX_LOC = 464
 GS_MAX_METHODS = 32
-TESTS_PRIVATE_MAX = 134
+TESTS_PRIVATE_MAX = 128
 SESSION_GETATTR_MAX = 26
 
 TEST_MODULE_IMPORT = re.compile(r"^tests(\.\w+)*\.test_\w+$")

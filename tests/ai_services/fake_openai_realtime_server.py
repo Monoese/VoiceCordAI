@@ -76,12 +76,12 @@ class RealtimeServer:
             "input_audio_buffer.speech_started", audio_start_ms=0, item_id="user_" + key
         )
 
-    async def user(self, key="1"):
+    async def user(self, key="1", *, text=None):
         await self.send(
             "conversation.item.input_audio_transcription.completed",
             item_id="user_" + key,
             content_index=0,
-            transcript="question " + key,
+            transcript=text if text is not None else "question " + key,
             usage={"type": "duration", "seconds": 0.12},
         )
 
