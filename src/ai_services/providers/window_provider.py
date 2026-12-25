@@ -76,7 +76,8 @@ class WindowProvider[S: ProviderWindow](LiveProvider):
                 await self._cancel_opened(session, signal)
             raise
         finally:
-            self._opening.pop(attempt, None)
+            # After a second cancellation it is still running, and `aclose` waits for it.
+            attempt.add_done_callback(lambda done: self._opening.pop(done, None))
 
     def suppress_callbacks(self) -> None:
         self._suppressed = True
@@ -92,7 +93,10 @@ class WindowProvider[S: ProviderWindow](LiveProvider):
             *(asyncio.shield(attempt) for attempt in self._opening),
             return_exceptions=True,
         )
-        await asyncio.gather(
+        results = await asyncio.gather(
             *(session.close("disconnect") for session in self._sessions),
             return_exceptions=True,
         )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result

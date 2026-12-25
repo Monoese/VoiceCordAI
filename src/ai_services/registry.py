@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from types import MappingProxyType
 from typing import Any
 
@@ -88,6 +89,15 @@ class ProviderSpec:
         return bool((self.api_key() or "").strip())
 
 
+def _build(
+    load: Callable[[], type[LiveProvider]], *, service_config: Any
+) -> LiveProvider:
+    if not (service_config.api_key or "").strip():
+        # Not left to the provider: loading its SDK takes 200 ms and 60 MB.
+        raise ConfigurationError("The API key is missing.")
+    return load()(service_config=service_config)
+
+
 def _openai_realtime() -> type[LiveProvider]:
     from src.ai_services.providers.openai_realtime.provider import (
         OpenAIRealtimeProvider,
@@ -114,7 +124,7 @@ OPENAI = ProviderSpec(
     key_env="OPENAI_API_KEY",
     model_env="OPENAI_REALTIME_MODEL_NAME",
     api_key=lambda: Config.OPENAI_API_KEY,
-    factory=lambda **kwargs: _openai_realtime()(**kwargs),
+    factory=partial(_build, _openai_realtime),
     load=_openai_realtime,
     build_config=OpenAIRealtimeSettings.from_config,
     validate=lambda preferences=None: OpenAIRealtimeSettings.from_config(
@@ -132,7 +142,7 @@ OPENAI_LIVE = ProviderSpec(
     key_env="OPENAI_API_KEY",
     model_env="LIVE_MODEL",
     api_key=lambda: Config.OPENAI_API_KEY,
-    factory=lambda **kwargs: _openai_live()(**kwargs),
+    factory=partial(_build, _openai_live),
     load=_openai_live,
     build_config=OpenAILiveSettings.from_config,
     validate=lambda preferences=None: OpenAILiveSettings.from_config(
@@ -152,7 +162,7 @@ GEMINI = ProviderSpec(
     key_env="GEMINI_API_KEY",
     model_env="GEMINI_REALTIME_MODEL_NAME",
     api_key=lambda: Config.GEMINI_API_KEY,
-    factory=lambda **kwargs: _gemini_live()(**kwargs),
+    factory=partial(_build, _gemini_live),
     load=_gemini_live,
     build_config=GeminiLiveSettings.from_gemini_config,
     validate=lambda preferences=None: GeminiLiveSettings.from_gemini_config(
@@ -170,7 +180,7 @@ GEMINI_LIVE = ProviderSpec(
     key_env="GEMINI_API_KEY",
     model_env="GEMINI_LIVE_MODEL",
     api_key=lambda: Config.GEMINI_API_KEY,
-    factory=lambda **kwargs: _gemini_live()(**kwargs),
+    factory=partial(_build, _gemini_live),
     load=_gemini_live,
     build_config=GeminiLiveSettings.from_config,
     validate=lambda preferences=None: GeminiLiveSettings.from_config(

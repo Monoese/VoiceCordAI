@@ -68,6 +68,7 @@ from tests.support.providers import spec, specs
     ],
 )
 def test_spec_metadata(
+    monkeypatch,
     provider,
     name,
     vendor,
@@ -81,6 +82,7 @@ def test_spec_metadata(
     assert provider.key_env == key_env
     assert provider.model_env == model_env
     assert provider.load() is factory
+    monkeypatch.setattr(Config, key_env, "a-key")
     assert isinstance(provider.create(), factory)
     assert (
         provider.catalog is not None and provider.catalog.vendor_label == catalog_vendor
@@ -146,8 +148,8 @@ def test_missing_key_warns_at_startup_and_blocks_live_readiness(monkeypatch, pro
     validate_selected_provider(provider)
     selected = PROVIDERS[provider]
     assert selected.key_env in registry.startup_warnings()[0]
-    with pytest.raises(ConfigurationError, match=selected.key_env):
-        selected.create().validate_ready()
+    with pytest.raises(ConfigurationError, match="API key is missing"):
+        selected.create()
 
 
 def test_invalid_live_model_fails_at_startup_even_without_key(monkeypatch):
@@ -196,8 +198,9 @@ def test_real_specs_build_distinct_settings_per_call(provider):
 
 
 @pytest.mark.parametrize("provider", list(PROVIDERS.values()), ids=list(PROVIDERS))
-def test_card_and_provider_agree(provider):
+def test_card_and_provider_agree(monkeypatch, provider):
     """The card speaks before a provider exists, so the spec repeats two facts."""
+    monkeypatch.setattr(Config, provider.key_env, "a-key")
     capabilities = provider.create().capabilities
     assert capabilities.manual_turns == provider.manual_turns
     assert (capabilities.continuity != "none") == bool(provider.stored_retention_notice)

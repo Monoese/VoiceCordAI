@@ -1760,6 +1760,7 @@ class LiveWindowRuntime:
         if ctx is not None:
             ctx.signal.cancel("disconnect")
             ctx.capture.pump.gate_close_sync()
+            self._reset_output_owner_vad()
         if clear_memory:
             self._memory.clear_guild(self.guild_id)
         await self.wait_idle()

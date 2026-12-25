@@ -35,7 +35,8 @@ async def test_hanging_up_ends_the_call_and_keeps_the_history(
 ):
     async with stack(model, trigger, monkeypatch) as bot:
         await bot.open()
-        await bot.ask()
+        bot.pace = 0.02
+        await bot.ask(seconds=4)
         await bot.session.live.hangup_live_window(bot.ctx)
         assert bot.standby and await bot.silent()
         assert "ended" in bot.ctx.send.await_args.args[0]
@@ -126,8 +127,13 @@ async def test_a_lost_gateway_stops_listening_until_the_reactions_are_read(
         bot.session.links.gateway_lost()
         await wait_until(lambda: bot.standby)
         heard, calls = bot.model.heard, bot.model.calls
+        await bot.release()
+        await bot.session.handle_pushtotalk_reaction(USER, True, bot.member)
         await bot.frames(*VOICE)
+        await asyncio.sleep(0.05)
         assert (bot.model.heard, bot.model.calls) == (heard, calls)
+        assert bot.standby
+        await bot.release()
         Card(bot.session, ear={USER} if trigger == "wake" else ())
         assert await bot.session.reconcile_after_gateway_reset()
         await bot.open()
@@ -161,6 +167,7 @@ async def test_silence_asks_nothing(model, trigger, monkeypatch):
         await bot.open()
         await bot.frames(*[QUIET] * 20)
         if not bot.manual:
+            await wait_until(lambda: bot.model.heard)  # It decides what silence is.
             assert bot.active and not bot.notices
             return
         await bot.release()

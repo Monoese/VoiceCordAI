@@ -892,7 +892,7 @@ class OutputController:
             self._paused = False
         self._priming_timer.cancel()
         self._hangover_timer.cancel()
-        self._state = "playing"
+        self._now_playing()
         active = self._active
         if active is not None:
             logger.debug(
@@ -921,11 +921,17 @@ class OutputController:
                 self._ensure_loop(), self._hangover_s(), self._on_hangover
             )
 
+    def _now_playing(self) -> None:
+        self._state = "playing"
+        if self._owner_speaking and not self._ducked and not self._duck_timer.armed:
+            # They were talking before the answer began, so count from here.
+            self._watch_for_barge(self._now())
+
     def _on_audio_available(self) -> None:
         if self._player_running():
             self._hangover_timer.cancel()
             self._priming_timer.cancel()
-            self._state = "playing"
+            self._now_playing()
             return
         if self._state != "priming":
             self._state = "priming"
@@ -947,7 +953,7 @@ class OutputController:
         if self._closed or not self._player_running():
             return
         if self._source.queued_ms() > 0:
-            self._state = "playing"
+            self._now_playing()
             return
         if (cue_ms := self._source.cue_ms()) > 0:
             self._hangover_timer.arm(
@@ -1233,8 +1239,6 @@ class OutputController:
         self._ducked = False
         self._duck_at = None
         self._limit_live_queue(LIVE_MAX_BUFFER_MS)
-        if self._owner_speaking and not self._closed:
-            self._watch_for_barge(self._now())
 
     def _limit_live_queue(self, limit_ms: float) -> None:
         if self._active is not None:
@@ -1268,6 +1272,8 @@ class OutputController:
                 self._schedule_unduck()
 
     def _watch_for_barge(self, since: float) -> None:
+        if not self._barge_eligible():
+            return  # `_now_playing` looks again.
         due = since + Config.LIVE_BARGE_MIN_SPEECH_MS / 1000.0
         self._duck_timer.arm(
             self._ensure_loop(), max(0.0, due - self._now()), self._on_duck_timer
@@ -1277,8 +1283,6 @@ class OutputController:
         if self._closed or not self._owner_speaking or self._ducked:
             return
         if not self._barge_eligible():
-            # An answer may start while they are still talking.
-            self._watch_for_barge(self._now())
             return
         now = self._now()
         self._source.set_gain(DUCK_GAIN, DUCK_RAMP_SAMPLES)
@@ -1332,8 +1336,6 @@ class OutputController:
         self._limit_live_queue(LIVE_MAX_BUFFER_MS)
         self._source.set_gain(1.0, 0)  # The fade starts from the ducked last sample.
         self.barge_flushes += 1
-        if self._owner_speaking:
-            self._watch_for_barge(self._now())
         self._priming_timer.cancel()
         if self._player_running():
             self._state = "draining"
