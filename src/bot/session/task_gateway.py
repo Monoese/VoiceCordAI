@@ -702,7 +702,8 @@ class TaskGateway:
                 # enqueue the frozen request once any correction is pending.
                 can_prompt=lambda: not j.pending,
             )
-            self._acted.add(j.window)
+            if j.window.current():  # A call that ended has been forgotten already.
+                self._acted.add(j.window)
         return True
 
     async def _run(self, j: _Job) -> None:

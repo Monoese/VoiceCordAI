@@ -1,5 +1,7 @@
 import asyncio
+import gc
 import threading
+import weakref
 from src.bot.session import task_cards
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -360,3 +362,28 @@ async def test_a_repeated_delegation_never_asks_to_run_the_task_again(offset):
         await h.gateway.wait_settled()
     finally:
         await h.close()
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_ended_before_its_task_began_is_not_remembered():
+    """What was said earlier in the call must go when consent is withdrawn."""
+    h = TaskHarness(provider=ClientProvider(ConsentRegistry("live.v1")))
+    h.consent.grant(42)
+    call = await h.open()
+    h.sent.clear()
+    call.delegate("do it")
+    await h.sending.wait()
+    h.rt.on_ptt_removed(42)
+    h.consent.revoke_ptt_permit_sync(42)
+    await wait_until(lambda: h.rt.session is None)
+    h.sent.set()
+    (await h.runner.started()).finish()
+    await h.gateway.wait_settled()
+    await h.session.handle_consent_reaction(42, False)
+
+    ref = weakref.ref(call)
+    h.provider.sessions.clear()  # The fakes keep everything they made.
+    h.runner.jobs.clear()
+    del call
+    await wait_until(lambda: gc.collect() >= 0 and ref() is None)
+    await h.close()

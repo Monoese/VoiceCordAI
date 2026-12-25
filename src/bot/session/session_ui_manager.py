@@ -414,20 +414,30 @@ class SessionUIManager:
         """Post the status message, then its two reactions, within one deadline.
 
         `on_posted` runs as soon as the message is current. A reaction may arrive
-        from then on, before the second one has been added.
+        from then on, before the second one has been added. A message that `/set`
+        overtook names the wrong provider and must never become current.
         """
         self.channel_id = channel.id
         self.parent_channel_id = getattr(channel, "parent_id", None)
+        epoch = self.message_epoch
+        posted = False
         try:
             async with asyncio.timeout(CREATE_TIMEOUT_S):
                 message = await channel.send(self.get_message_content())
+                while epoch != self.message_epoch:
+                    epoch = self.message_epoch
+                    await self._delete_card(message)
+                    message = await channel.send(self.get_message_content())
                 self.standby_message = message
+                posted = True
                 if on_posted is not None:
                     on_posted()
                 await message.add_reaction(Config.REACTION_GRANT_CONSENT)
                 await message.add_reaction(Config.REACTION_TRIGGER_PTT)
             return True
         except (TimeoutError, discord.DiscordException) as e:
+            if posted and epoch != self.message_epoch:
+                return True  # `/set` replaced the card and answers for the new one.
             log_unexpected(
                 logger,
                 "Failed to create standby message for guild %s",
