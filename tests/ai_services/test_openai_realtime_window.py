@@ -3,6 +3,8 @@
 import asyncio
 import base64
 import json
+import logging
+import re
 from dataclasses import replace
 from unittest.mock import Mock
 
@@ -225,10 +227,12 @@ async def test_late_user_transcript_waits_for_matching_item_and_playback(window)
     await window.wait(PlaybackStreamHandle, 2)
     assert not window.history and not window.of(ReplyFinishedEvent)
     await server.user()
-    await window.wait(ReplyFinishedEvent)
-    assert not window.history
+    await window.wait(TranscriptDeltaEvent)
+    assert window.history == [("user", "question 1")]
+    assert not window.of(ReplyFinishedEvent)
     window.output.get_played_ms.return_value = 40
-    await window.wait(TranscriptDeltaEvent, 2)
+    finished = await window.wait(ReplyFinishedEvent)
+    assert window.events[-1] is finished
     assert window.history == [("user", "question 1"), ("assistant", "answer 1")]
 
 
@@ -257,7 +261,96 @@ async def test_audio_done_seals_only_its_own_item_before_response_done(window):
     assert window.history == [("user", "question 1"), ("assistant", "answer 1")]
 
 
-async def test_missing_user_transcript_bounded_and_no_orphan_answer(window):
+@pytest.mark.parametrize("manual", [True, False])
+async def test_interruption_preserves_question_and_played_words_only(window, manual):
+    server = window.server
+    if manual:
+        session = await window.answering()
+    else:
+        session = await window.open(manual=False)
+        await server.committed()
+        await server.created()
+    await server.user()
+    await window.wait(TranscriptDeltaEvent)
+    assert window.history == [("user", "question 1")]
+    window.output.get_played_ms.return_value = 0
+    await server.audio(PCM * 25)
+    await server.assistant(text="one two three four")
+    await server.done()
+    await window.wait(PlaybackStreamHandle, 2)
+    assert not window.of(ReplyFinishedEvent)
+    window.output.get_played_ms.return_value = 550
+    await window.wait(TranscriptDeltaEvent, 2)
+    assert not window.of(ReplyFinishedEvent)
+    if manual:
+        session.gate_close_sync()
+    else:
+        await server.speech("2")
+        await server.wait_frames(2)
+        assert server.frames[-1]["audio_end_ms"] == 550
+    window.output.get_played_ms.return_value = 1000
+    await asyncio.sleep(0.3)  # Cross the next playback tick with the old stream fenced.
+    assert window.history == [("user", "question 1"), ("assistant", "one two")]
+    assert not window.of(ReplyFinishedEvent)
+
+
+@pytest.mark.parametrize(
+    "text,first,second",
+    [
+        ("one two three four", "one", " two"),
+        ("一二三四五六七八", "一二", "三四"),
+    ],
+)
+async def test_estimate_needs_complete_audio_then_advances_to_last_text_before_finish(
+    window, text, first, second
+):
+    await window.answering()
+    server = window.server
+    await server.user()
+    window.output.get_played_ms.return_value = 250
+    await server.audio(PCM * 10)
+    await server.assistant(text=text)
+    await server.audio(PCM * 15)
+    await window.wait(PlaybackStreamHandle, 2)
+    await asyncio.sleep(0.3)
+    assert window.history == [("user", "question 1")]
+    await server.audio_done()
+    await window.wait(TranscriptDeltaEvent, 2)
+    assert window.history[-1] == ("assistant", first)
+    await server.done()
+    window.output.get_played_ms.return_value = 550
+    await window.wait(TranscriptDeltaEvent, 3)
+    assert window.history[-1] == ("assistant", second)
+    assert not window.of(ReplyFinishedEvent)
+    window.output.get_played_ms.return_value = 1000
+    finished = await window.wait(ReplyFinishedEvent)
+    assert window.events[-1] is finished
+    assert len(window.history) == 4
+    assert "".join(part for role, part in window.history if role == "assistant") == text
+
+
+@pytest.mark.parametrize("outcome", ["inactive", "overflow"])
+async def test_stopped_or_overflowed_stream_finishes_without_claiming_unplayed_audio(
+    window, outcome
+):
+    await window.answering()
+    server = window.server
+    await server.user()
+    window.output.get_played_ms.return_value = 0
+    await server.audio(PCM)
+    await server.assistant()
+    await server.done()
+    await window.wait(PlaybackStreamHandle, 2)
+    assert not window.of(ReplyFinishedEvent)
+    if outcome == "inactive":
+        window.output.snapshot.return_value.active_handle = None
+    else:
+        window.output.stream_overflowed.return_value = True
+    await window.wait(ReplyFinishedEvent)
+    assert window.history == [("user", "question 1")]
+
+
+async def test_missing_user_transcript_releases_answer_then_drops_late_question(window):
     await window.answering()
     await window.server.audio(PCM)
     await window.server.assistant()
@@ -268,7 +361,7 @@ async def test_missing_user_transcript_bounded_and_no_orphan_answer(window):
     await window.server.user()
     await window.server.conn.close()
     await window.wait(WindowClosedEvent)
-    assert not window.history
+    assert window.history == [("assistant", "answer 1")]
 
 
 async def test_server_vad_two_turns_and_late_transcripts_in_commit_order(window):
@@ -337,7 +430,7 @@ async def test_barge_in_flushes_before_server_cancel_and_rejects_stale_audio(
             "type": "conversation.item.delete",
             "item_id": "item_1",
         }
-    assert not window.history
+    assert window.history == [("user", "question 1")]
     window.output.get_played_ms.return_value = 40
     await server.audio(PCM)
     await server.committed("2")
@@ -349,8 +442,12 @@ async def test_barge_in_flushes_before_server_cancel_and_rejects_stale_audio(
     await server.audio(PCM, "2")
     await server.assistant("2")
     await server.done("2")
-    await window.wait(TranscriptDeltaEvent, 2)
-    assert window.history == [("user", "question 2"), ("assistant", "answer 2")]
+    await window.wait(TranscriptDeltaEvent, 3)
+    assert window.history == [
+        ("user", "question 1"),
+        ("user", "question 2"),
+        ("assistant", "answer 2"),
+    ]
     assert window.output.enqueue.call_count == 2
     assert window.output.enqueue.call_args.args[0] != first
     assert not window.of(ReplyFinishedEvent) and not window.of(WindowHealthEvent)
@@ -436,7 +533,8 @@ async def test_off_thread_quarantine_drops_late_events_and_settles_once(window):
     assert a is b and a.quarantined
     assert window.of(WindowClosedEvent) == [WindowClosedEvent(17, 1, a)]
     assert not session.push(PCM) and not session.end_utterance()
-    assert not window.of(ReplyFinishedEvent) and not window.history
+    assert not window.of(ReplyFinishedEvent)
+    assert window.history == [("user", "question 1")]
     window.output.enqueue.assert_called_once_with(handle, PCM)
     window.output.end_stream.assert_not_called()
 
@@ -476,7 +574,7 @@ async def test_commit_error_or_missing_ack_settles_without_answer(
             },
         )
     closed = await window.wait(WindowClosedEvent)
-    detail = "commit_timeout" if missing_ack else "commit_rejected"
+    detail = "commit_timeout" if missing_ack else "invalid_request_error"
     assert window.events[-3:] == [
         WindowHealthEvent(17, 1, "error", detail),
         ReplyFinishedEvent(17, 1),
@@ -500,6 +598,29 @@ async def test_server_closing_mid_answer_seals_output_and_settles_once(window):
     assert window.of(WindowHealthEvent)[-1].kind == "error"
     assert await session.close("idle") is closed.result
     assert len(window.of(WindowClosedEvent)) == 1
+
+
+@pytest.mark.parametrize("complete", [True, False])
+async def test_eof_during_playback_does_not_race_finish_or_guess_missing_duration(
+    window, complete
+):
+    await window.answering()
+    server = window.server
+    window.output.get_played_ms.return_value = 0
+    await server.user()
+    await server.audio(PCM)
+    await server.assistant()
+    if complete:
+        await server.done()
+    await server.conn.close()
+    await window.wait(WindowHealthEvent)
+    assert not window.of(ReplyFinishedEvent)
+    window.output.get_played_ms.return_value = 40
+    closed = await window.wait(WindowClosedEvent)
+    assert window.events[-2:] == [ReplyFinishedEvent(17, 1), closed]
+    assert window.history == [("user", "question 1")] + (
+        [("assistant", "answer 1")] if complete else []
+    )
 
 
 @pytest.mark.parametrize(
@@ -578,3 +699,113 @@ async def test_invalid_credentials_before_connect(window):
     with pytest.raises(ConfigurationError):
         await window.open()
     assert not window.server.frames
+
+
+@pytest.mark.parametrize(
+    "status,details,expected",
+    [
+        (
+            "failed",
+            {
+                "error": {
+                    "code": "insufficient_quota",
+                    "type": "server_error",
+                    "message": "private content",
+                }
+            },
+            "insufficient_quota",
+        ),
+        (
+            "failed",
+            {"error": {"code": "private detail", "type": "rate_limit_exceeded"}},
+            "rate_limit_exceeded",
+        ),
+        (
+            "failed",
+            {"error": {"code": "private detail", "type": "private type"}},
+            "response_failed",
+        ),
+        ("incomplete", {"reason": "max_output_tokens"}, "max_output_tokens"),
+    ],
+)
+async def test_response_health_uses_only_safe_status_details(
+    window, status, details, expected, caplog
+):
+    await window.answering()
+    await window.server.done(status=status, status_details=details)
+    finished = await window.wait(ReplyFinishedEvent)
+    assert window.events[-2:] == [WindowHealthEvent(17, 1, "error", expected), finished]
+    assert "private" not in caplog.text and "private" not in repr(window.events)
+
+
+@pytest.mark.parametrize("opening", [True, False])
+async def test_server_error_logs_only_safe_identifiers_and_reports_code(
+    window, caplog, opening
+):
+    server = window.server
+    if opening:
+        server.auto_update = False
+        attempt = asyncio.create_task(window.open())
+        await server.wait_frames(1)
+    else:
+        await window.answering()
+    await server.send(
+        "error",
+        error={
+            "code": "rate_limit_exceeded",
+            "type": "server_error",
+            "param": "audio.input.format",
+            "message": "private transcript",
+        },
+    )
+    if opening:
+        with pytest.raises(AIConnectionError):
+            await attempt
+    else:
+        await window.wait(WindowClosedEvent)
+    assert window.of(WindowHealthEvent) == [
+        WindowHealthEvent(17, 1, "error", "rate_limit_exceeded")
+    ]
+    assert (
+        "code=rate_limit_exceeded type=server_error param=audio.input.format"
+        in caplog.text
+    )
+    assert "private" not in caplog.text and "private" not in repr(window.events)
+
+
+async def test_invalid_server_error_identifiers_use_fallback(window, caplog):
+    await window.commit()
+    await window.server.send(
+        "error",
+        error={
+            "event_id": "commit",
+            "code": "private detail",
+            "type": "private type",
+            "param": "private param",
+            "message": "private content",
+        },
+    )
+    closed = await window.wait(WindowClosedEvent)
+    assert closed.result.error == "commit_rejected"
+    assert "code=None type=None param=None" in caplog.text
+    assert "private" not in caplog.text and "private" not in repr(window.events)
+
+
+async def test_logs_connection_setup_and_first_audio_per_request(window, caplog):
+    caplog.set_level(
+        logging.INFO, logger="src.ai_services.providers.openai_realtime.session"
+    )
+    await window.answering()
+    await window.server.user()
+    await asyncio.sleep(0.025)
+    await window.server.audio(PCM)
+    await window.server.audio(PCM)
+    await window.wait(PlaybackStreamHandle, 2)
+    assert re.search(r"window=17\.1 socket open connect_ms=\d+", caplog.text)
+    assert re.search(r"window=17\.1 session ready start_ms=\d+", caplog.text)
+    (latency,) = re.findall(
+        r"window=17\.1 first audio output received ttfa_ms=(\d+) bytes=1920",
+        caplog.text,
+    )
+    assert int(latency) >= 20
+    assert "question 1" not in caplog.text and "offline-key" not in caplog.text

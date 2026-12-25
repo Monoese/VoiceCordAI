@@ -100,17 +100,26 @@ class RealtimeServer:
             delta=base64.b64encode(pcm).decode(),
         )
 
-    async def assistant(self, key="1"):
+    async def audio_done(self, key="1"):
+        await self.send(
+            "response.output_audio.done",
+            response_id="resp_" + key,
+            item_id="item_" + key,
+            content_index=0,
+            output_index=0,
+        )
+
+    async def assistant(self, key="1", *, text=None):
         await self.send(
             "response.output_audio_transcript.done",
             response_id="resp_" + key,
             item_id="item_" + key,
             content_index=0,
             output_index=0,
-            transcript="answer " + key,
+            transcript=text if text is not None else "answer " + key,
         )
 
-    async def done(self, key="1", status="completed"):
+    async def done(self, key="1", status="completed", **fields):
         await self.send(
-            "response.done", response={"id": "resp_" + key, "status": status}
+            "response.done", response={"id": "resp_" + key, "status": status, **fields}
         )
