@@ -29,7 +29,7 @@ from src.audio.contracts import OutputPort
 from src.config.config import Config
 from src.exceptions import ConfigurationError
 from src.core.preferences import SessionPreferences
-from src.core.tasks import DelegationMode, parse_delegation_mode
+from src.core.tasks import parse_delegation_mode
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,22 +77,15 @@ class ProviderSpec:
     catalog_models: Callable[[], tuple[str, ...]]
     catalog: CatalogEndpoint | None
     stored_retention_notice: str | None  # stored Live card copy
-    supported_delegation_modes: frozenset[DelegationMode] = frozenset({"cloud"})
     # Card copy: removing the push-to-talk reaction sends, it does not hang up.
     manual_turns: bool = False
-
-    def supports(self, mode: DelegationMode) -> bool:
-        return mode in self.supported_delegation_modes
 
     def create(
         self, output: OutputPort, preferences: SessionPreferences | None = None
     ) -> LiveProvider:
         """Build a new manager with settings read from `Config` now."""
-        if preferences and (
-            preferences.provider_name != self.name
-            or not self.supports(preferences.delegation_mode)
-        ):
-            raise ConfigurationError("Provider does not support requested preferences.")
+        if preferences and preferences.provider_name != self.name:
+            raise ConfigurationError("Preferences belong to another provider.")
         return self.factory(
             audio_playback_manager=output, service_config=self.build_config(preferences)
         )
@@ -129,7 +122,6 @@ OPENAI_LIVE = ProviderSpec(
     validate=lambda preferences=None: OpenAILiveSettings.from_config(
         preferences
     ).validate(),
-    supported_delegation_modes=frozenset({"cloud", "local"}),
     catalog_models=lambda: (Config.LIVE_MODEL, Config.LIVE_BACKEND_MODEL),
     catalog=OPENAI_CATALOG,
     stored_retention_notice=(
@@ -145,10 +137,10 @@ GEMINI = ProviderSpec(
     model_env="GEMINI_REALTIME_MODEL_NAME",
     api_key=lambda: Config.GEMINI_API_KEY,
     factory=GeminiLiveProvider,
-    build_config=lambda preferences=None: GeminiLiveSettings.from_gemini_config(),
-    validate=lambda preferences=None: (
-        GeminiLiveSettings.from_gemini_config().validate()
-    ),
+    build_config=GeminiLiveSettings.from_gemini_config,
+    validate=lambda preferences=None: GeminiLiveSettings.from_gemini_config(
+        preferences
+    ).validate(),
     manual_turns=True,
     catalog_models=lambda: (Config.GEMINI_REALTIME_MODEL_NAME,),
     catalog=GEMINI_CATALOG,
@@ -162,8 +154,10 @@ GEMINI_LIVE = ProviderSpec(
     model_env="GEMINI_LIVE_MODEL",
     api_key=lambda: Config.GEMINI_API_KEY,
     factory=GeminiLiveProvider,
-    build_config=lambda preferences=None: GeminiLiveSettings.from_config(),
-    validate=lambda preferences=None: GeminiLiveSettings.from_config().validate(),
+    build_config=GeminiLiveSettings.from_config,
+    validate=lambda preferences=None: GeminiLiveSettings.from_config(
+        preferences
+    ).validate(),
     catalog_models=lambda: (Config.GEMINI_LIVE_MODEL,),
     catalog=GEMINI_CATALOG,
     stored_retention_notice=(
@@ -205,29 +199,20 @@ def validate_selected_provider(
 def default_preferences(spec: ProviderSpec) -> SessionPreferences:
     return resolve_preferences(
         spec, SessionPreferences(spec.name), Config.DELEGATION_MODE
-    )[0]
+    )
 
 
 def resolve_preferences(
     spec: ProviderSpec, current: SessionPreferences, requested_mode: str | None
-) -> tuple[SessionPreferences, bool]:
+) -> SessionPreferences:
     mode = (
         parse_delegation_mode(requested_mode)
         if requested_mode is not None
         else current.delegation_mode
     )
-    fallback = (
-        not spec.supports(mode) and requested_mode is None and spec.supports("cloud")
-    )
-    if fallback:
-        mode = "cloud"
-    if not spec.supports(mode):
-        raise ConfigurationError(
-            f"Unsupported DELEGATION_MODE for {spec.name}. Available: {', '.join(sorted(spec.supported_delegation_modes))}."
-        )
     if mode == "local":
         Config.validate_local_tasks()
-    return SessionPreferences(spec.name, mode), fallback
+    return SessionPreferences(spec.name, mode)
 
 
 def startup_warnings(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> list[str]:

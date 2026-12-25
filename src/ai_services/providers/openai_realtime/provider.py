@@ -46,7 +46,9 @@ class OpenAIRealtimeProvider(LiveProvider):
 
     def config_fingerprint(self) -> str:
         config = self._config
-        identity = json.dumps([config.model, config.instructions, config.voice])
+        identity = json.dumps(
+            [config.model, config.instructions, config.voice, config.delegation_mode]
+        )
         return hashlib.sha256(identity.encode()).hexdigest()
 
     async def open_window(

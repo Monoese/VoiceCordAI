@@ -11,7 +11,10 @@ from src.ai_services.events import (
     ContinuityPlan,
     ProviderCapabilities,
 )
+from src.ai_services.local_tools import RUN_LOCAL_TASK
 from src.config.config import Config
+from src.core.preferences import SessionPreferences
+from src.core.tasks import DelegationMode
 from src.exceptions import ConfigurationError
 
 
@@ -33,12 +36,15 @@ GEMINI_LIVE_1_CAPABILITIES = ProviderCapabilities(
 API_VERSION = "v1beta"
 
 
+def _local_tools(mode: DelegationMode) -> tuple[Mapping[str, Any], ...]:
+    return (RUN_LOCAL_TASK,) if mode == "local" else ()
+
+
 @dataclass(frozen=True, slots=True)
 class GeminiLiveSettings:
     """Settings for one Gemini Live provider, read from `Config` at build time.
 
-    `base_url` and `tools` have no `Config` source; tests set them with
-    `dataclasses.replace`.
+    `base_url` has no `Config` source; tests set it with `dataclasses.replace`.
     """
 
     api_key: str | None
@@ -60,8 +66,9 @@ class GeminiLiveSettings:
     provider_label: str = "gemini-live"
 
     @classmethod
-    def from_config(cls) -> Self:
+    def from_config(cls, preferences: SessionPreferences | None = None) -> Self:
         return cls(
+            tools=_local_tools(preferences.delegation_mode if preferences else "cloud"),
             api_key=Config.GEMINI_API_KEY,
             model=Config.GEMINI_LIVE_MODEL,
             voice=Config.GEMINI_LIVE_VOICE,
@@ -75,9 +82,10 @@ class GeminiLiveSettings:
         )
 
     @classmethod
-    def from_gemini_config(cls) -> Self:
+    def from_gemini_config(cls, preferences: SessionPreferences | None = None) -> Self:
         """Build settings for `gemini` (`gemini-live-1` over Live Interactions)."""
         return cls(
+            tools=_local_tools(preferences.delegation_mode if preferences else "cloud"),
             api_key=Config.GEMINI_API_KEY,
             model=Config.GEMINI_REALTIME_MODEL_NAME.strip(),
             voice=Config.GEMINI_LIVE_VOICE,

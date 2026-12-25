@@ -695,8 +695,7 @@ async def test_delegation_tool_and_instructions(window):
         assert window.of_type(DelegationStartedEvent)[-1] == DelegationStartedEvent(
             45, 1, delegation, f"r{i}", "responses", 40
         )
-    await session.inject_context("new context")
-    await server.wait_frames(4)
+    await server.wait_frames(3)
     assert server.frames[1:] == [
         {
             "type": "response.item.create",
@@ -707,11 +706,6 @@ async def test_delegation_tool_and_instructions(window):
             },
         },
         {"type": "response.create"},
-        {
-            "type": "session.instructions.append",
-            "content": "new context",
-            "delegation_id": None,
-        },
     ]
 
 

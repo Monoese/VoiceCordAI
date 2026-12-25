@@ -192,17 +192,6 @@ class DelegationFinishedEvent:
 
 
 @dataclass(frozen=True, slots=True)
-class ToolCallRequestedEvent:
-    window_epoch: int
-    socket_epoch: int
-    delegation_id: str | None
-    response_id: str | None
-    call_id: str
-    name: str
-    arguments_json: str
-
-
-@dataclass(frozen=True, slots=True)
 class ToolCall:
     call_id: str
     name: str
@@ -235,10 +224,11 @@ class UsageUpdatedEvent:
 
 @dataclass(frozen=True, slots=True)
 class ReplyFinishedEvent:
-    """The answer to a manual turn is complete and all its audio is queued.
+    """The answer to a manual turn is complete and was played.
 
     Sent exactly once per `end_utterance()`, also for an empty, failed or
-    incomplete answer, unless the window closes first.
+    incomplete answer, unless the window closes first. An answer that called a
+    tool is complete only after the reply to the tool's output.
     """
 
     window_epoch: int
@@ -267,7 +257,6 @@ ControlEvent = (
     | TranscriptDeltaEvent
     | DelegationStartedEvent
     | DelegationFinishedEvent
-    | ToolCallRequestedEvent
     | ToolBatchRequestedEvent
     | UsageUpdatedEvent
     | ReplyFinishedEvent

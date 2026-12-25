@@ -47,6 +47,7 @@ class GeminiTurnSession(GeminiLiveWindowSession):
         self._dropped: set[str | None] = set()
         self._timer: asyncio.TimerHandle | None = None
         self._close_after: CloseReason | None = None
+        self._owed = False  # A tool result was sent that no reply covers yet.
 
     def end_utterance(self) -> bool:
         return self._manual and self._uplink.finish()
@@ -76,6 +77,24 @@ class GeminiTurnSession(GeminiLiveWindowSession):
         super().gate_close_sync(quarantine=quarantine)
         self._uplink.call_on_loop(self._drop_reply)
 
+    def _tool_call(self, event: Any) -> None:
+        if self._reply is not None:
+            self._reply.begun = True
+        super()._tool_call(event)
+
+    def _wait_for_result(self, call_id: str) -> None:
+        pass  # This model waits in silence.
+
+    async def _answer_call(self, call_id: str, result: str) -> bool:
+        self._owed = self._owed or call_id in self._calls
+        return await super()._answer_call(call_id, result)
+
+    def finish_client_delegation(self, delegation_id: str) -> None:
+        if not self._manual:
+            super().finish_client_delegation(delegation_id)
+        elif self._take_call(delegation_id) and self._reply is None:
+            self._settle_reply()  # Nothing more to wait for.
+
     def _drop_reply(self) -> None:
         reply, self._reply = self._reply, None
         if reply is not None and not reply.done:
@@ -98,8 +117,16 @@ class GeminiTurnSession(GeminiLiveWindowSession):
             if reply is not None:
                 self._cut_reply()
             reply = self._reply = _Reply()
-            reply.question_known = self._question_known
+            # The question of a reply to a tool result was reported long ago.
+            reply.question_known = self._question_known or self._owed
             self._question_known = False
+        return reply
+
+    def _reacting(self) -> _Reply:
+        """The model has begun to answer, also what it was last sent."""
+        reply = self._begin_reply()
+        reply.begun = True
+        self._owed = False
         return reply
 
     def _cut_reply(self) -> None:
@@ -151,7 +178,8 @@ class GeminiTurnSession(GeminiLiveWindowSession):
     def _settle_reply(self) -> None:
         if not self._uplink.is_open:
             return
-        if self._asked_at is not None:
+        waiting = bool(self._calls) or self._owed  # For the reply to a tool result.
+        if self._asked_at is not None and not waiting:
             if not self._finished:
                 self._finished = True
                 self._events(ReplyFinishedEvent(*self._epochs))
@@ -171,13 +199,19 @@ class GeminiTurnSession(GeminiLiveWindowSession):
 
     def _fail(self, detail: str) -> None:
         self._events(WindowHealthEvent(*self._epochs, "error", detail))
+        self._owed = False
         if self._asked_at is not None:
             self._end_reply()
 
     def _on_stream_end(self) -> None:
         reply = self._reply
-        if self._asked_at is not None and reply is not None and not reply.done:
-            whole = self._server_reason == "close_requested" and reply.handle
+        replying = reply is not None and not reply.done
+        if self._asked_at is not None and (replying or self._owed):
+            whole = (
+                self._server_reason == "close_requested"
+                and reply is not None
+                and reply.handle
+            )
             if not whole and self._error is None:
                 self._fail(self._server_reason or "eof")
         self._close_after_reply("disconnect")
@@ -205,13 +239,12 @@ class GeminiTurnSession(GeminiLiveWindowSession):
                 return
             self._interrupted_stream = None
         if kind == "output.audio.start":
-            self._begin_reply().begun = True
+            self._reacting()
             return
         pcm = self._decode_pcm(event)
         if not pcm:
             return
-        reply = self._begin_reply()
-        reply.begun = True
+        reply = self._reacting()
         self._stream_id = stream
         if reply.handle is None:
             handle = self._output.begin(
@@ -251,6 +284,7 @@ class GeminiTurnSession(GeminiLiveWindowSession):
             # Text can trail its audio, so it never replaces a playing reply.
             reply = self._reply or self._begin_reply()
             reply.begun = True
+            self._owed = self._owed and reply.done
             reply.text += event.text
 
     def _question_ended(self) -> None:
@@ -268,13 +302,13 @@ class GeminiTurnSession(GeminiLiveWindowSession):
         status = _field(event, "status")
         reply = self._reply
         if status == "in_progress":
-            self._begin_reply().begun = True
+            self._reacting()
         elif status in ("failed", "budget_exceeded"):
             self._fail(status)
             self._end_reply()
         elif status == "cancelled" and self._asked_at is not None:
             self._fail(status)
-        elif status in ("idle", "incomplete", "cancelled"):
+        elif status in ("idle", "incomplete", "cancelled", "requires_action"):
             # An idle from before the question must not end its answer.
             if reply is not None and (reply.begun or status != "idle"):
                 self._end_reply()
@@ -304,6 +338,7 @@ class GeminiTurnSession(GeminiLiveWindowSession):
                 self._close_after = "expired"
             case "error":
                 super()._dispatch(event)
+                self._owed = False
                 if self._asked_at is not None:
                     self._end_reply()
             case _:

@@ -71,9 +71,12 @@ class CallOnlySession(FakeSession):
         self.invalid_calls.append("thinking")
         raise AssertionError
 
-    def finish_client_delegation(self, *args, **kwargs):
-        self.invalid_calls.append("client_finish")
-        raise AssertionError
+    def finish_client_delegation(self, delegation_id):
+        self.batches = {
+            batch: calls
+            for batch, calls in self.batches.items()
+            if delegation_id not in calls
+        }
 
 
 class CallOnlyProvider(FakeProvider):

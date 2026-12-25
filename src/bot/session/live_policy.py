@@ -19,7 +19,6 @@ from src.ai_services.events import (
     DelegationStartedEvent,
     ReplyFinishedEvent,
     ToolBatchRequestedEvent,
-    ToolCallRequestedEvent,
     TranscriptDeltaEvent,
     UsageUpdatedEvent,
     WindowCloseResult,
@@ -210,10 +209,17 @@ class LiveWindowPolicy:
         )
 
     def can_handoff(self, now: float) -> bool:
-        """Soft handoff: ACTIVE, idle long enough, nothing pending, output idle."""
+        """Soft handoff: ACTIVE, idle long enough, nothing pending, output idle.
+
+        A manual press keeps its turn until it is answered, except while it only
+        waits for a background task: that one reports on its card as well.
+        """
+        waits_for_task = self.released and any(
+            d.background for d in self.pending_delegations.values()
+        )
         return (
             self.state is LiveWindowState.ACTIVE
-            and not self.manual
+            and (not self.manual or waits_for_task)
             and not self.owner_speaking
             and not self.output_busy
             and not any(not d.background for d in self.pending_delegations.values())
@@ -500,7 +506,7 @@ class LiveWindowPolicy:
             case TranscriptDeltaEvent():
                 self.last_voice_activity_at = now
                 self._touch(now)
-            case ToolCallRequestedEvent() | ToolBatchRequestedEvent():
+            case ToolBatchRequestedEvent():
                 self._touch(now)
             case DelegationStartedEvent():
                 self.pending_delegations[event.delegation_id] = _Delegation(
@@ -520,6 +526,8 @@ class LiveWindowPolicy:
                     )
                 if key is not None:
                     self.pending_delegations.pop(key, None)
+                if self.awaiting_since is not None:
+                    self.awaiting_since = now  # Now the model can answer.
                 self._touch(now)
             case ReplyFinishedEvent():
                 self.reply_done = True
@@ -575,6 +583,8 @@ class LiveWindowPolicy:
             waited = now - delegation.started_at
             if waited >= s.delegation_max_wait_s:
                 del self.pending_delegations[did]
+                if delegation.background:
+                    self.reply_done = True  # Only the card still gets the result.
                 actions.append(
                     DelegationExpiredAction(
                         self.window_epoch, did, waited, delegation.background

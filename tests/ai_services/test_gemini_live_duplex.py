@@ -3,7 +3,6 @@
 import re
 import asyncio
 import base64
-import json
 import threading
 from dataclasses import replace
 from typing import get_args
@@ -21,7 +20,9 @@ from src.ai_services.events import (
     ContinuityPlan,
     DelegationFinishedEvent,
     DelegationStartedEvent,
-    ToolCallRequestedEvent,
+    ToolBatchRequestedEvent,
+    ToolCall,
+    ToolOutput,
     TranscriptDeltaEvent,
     UsageUpdatedEvent,
     WindowClosedEvent,
@@ -30,6 +31,8 @@ from src.ai_services.events import (
     WindowStartedEvent,
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession
+from src.ai_services.local_tools import STILL_RUNNING
+from src.ai_services.providers.gemini_live import session as duplex_session
 from src.ai_services.providers.gemini_live import (
     GeminiLiveOpenCancelledError,
     GeminiLiveProvider,
@@ -495,7 +498,6 @@ async def test_thread_safe_gate(window):
     thread.join(timeout=1)
     assert not thread.is_alive() and not session.push(b"cd")
     session.gate_close_sync()
-    await session.inject_context("blocked")
     await server.send(APPEND)
     await server.send({"event_type": "output.transcript.delta", "text": "second"})
     await window.wait_for(TranscriptDeltaEvent, 2)
@@ -510,7 +512,7 @@ async def test_thread_safe_gate(window):
     ]
 
 
-async def test_function_context_health_and_expiry(window):
+async def test_function_health_and_expiry(window):
     server = window.server
     session = await window.open()
     for event in [
@@ -529,20 +531,23 @@ async def test_function_context_health_and_expiry(window):
         },
     ]:
         await server.send(event)
-    tool = await window.wait_for(ToolCallRequestedEvent)
-    assert tool.call_id == "c" and tool.name == "weather"
-    assert json.loads(tool.arguments_json) == {"city": "Tokyo"}
-    await session.submit_tool_output("c", "sunny")
-    await session.inject_context("context")
+    assert await window.wait_for(ToolBatchRequestedEvent) == ToolBatchRequestedEvent(
+        45, 1, "c", None, None, (ToolCall("c", "weather", '{"city": "Tokyo"}'),)
+    )
+    outputs = (ToolOutput("c", "sunny"),)
+    assert not await session.submit_tool_outputs(
+        "c", outputs, can_publish=lambda: False
+    )
+    for sent in (True, False):  # Only once.
+        assert sent is await session.submit_tool_outputs(
+            "c", outputs, can_publish=lambda: True
+        )
     assert await server.wait_for("function_result") == {
         "event_type": "function_result",
         "call_id": "c",
         "name": "weather",
+        "is_error": False,
         "result": "sunny",
-    }
-    assert await server.wait_for("input") == {
-        "event_type": "input",
-        "content": [{"type": "text", "text": "context"}],
     }
     await server.send(
         {"event_type": "error", "error": {"code": "bad", "message": "sensitive"}}
@@ -695,3 +700,62 @@ async def test_activate_is_monotonic_after_quarantine(window):
     session.activate()
     assert not session.push(b"ab")
     await session.close("consent_revoked", quarantine=True)
+
+
+async def test_a_long_task_leaves_the_result_to_its_card(window, monkeypatch):
+    """The duplex model invents a result if it waits too long for one."""
+    monkeypatch.setattr(duplex_session, "TOOL_WAIT_S", 0.05)
+    session = await window.open()
+    call = {"event_type": "function_call", "name": "run_task", "arguments": {}}
+    await window.server.send({**call, "call_id": "quick"})
+    await window.wait_for(ToolBatchRequestedEvent)
+    assert await session.submit_tool_outputs(
+        "quick", (ToolOutput("quick", "Done"),), can_publish=lambda: True
+    )
+    await window.server.send({**call, "call_id": "long"})
+    assert await window.wait_for(DelegationFinishedEvent) == DelegationFinishedEvent(
+        45, 1, "long", None, "expired"
+    )
+    await window.server.wait_for("function_result", 2)
+    assert not await session.submit_tool_outputs(
+        "long", (ToolOutput("long", "Done"),), can_publish=lambda: True
+    )
+    session.finish_client_delegation("long")
+    await asyncio.sleep(0.05)
+    assert [
+        (frame["call_id"], frame["result"])
+        for frame in window.server.of_type("function_result")
+    ] == [("quick", "Done"), ("long", STILL_RUNNING)]
+
+
+async def test_a_withdrawal_ends_the_wait_for_a_task(window, monkeypatch):
+    monkeypatch.setattr(duplex_session, "TOOL_WAIT_S", 0.05)
+    session = await window.open()
+    await window.server.send(
+        {
+            "event_type": "function_call",
+            "call_id": "c",
+            "name": "run_task",
+            "arguments": {},
+        }
+    )
+    await window.wait_for(ToolBatchRequestedEvent)
+    session.gate_close_sync()
+    await asyncio.sleep(0.1)
+    assert not window.server.of_type("function_result")
+    assert not window.of_type(DelegationFinishedEvent)
+
+
+async def test_a_function_step_is_not_reported_twice(window):
+    await window.open()
+    for index, kind in enumerate(("function_call", "google_search_call")):
+        step = {"type": kind, "id": kind, "arguments": {}}
+        if kind == "function_call":
+            step["name"] = "run_task"
+        await window.server.send(
+            {"event_type": "step.start", "index": index, "step": step}
+        )
+    await window.wait_for(DelegationStartedEvent)
+    assert [e.target for e in window.of_type(DelegationStartedEvent)] == [
+        "google_search_call"
+    ]

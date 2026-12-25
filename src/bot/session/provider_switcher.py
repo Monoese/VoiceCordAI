@@ -16,6 +16,7 @@ from src.bot.state import BotStateEnum
 from src.config.config import Config
 from src.core.consent import live_disclosure
 from src.core.preferences import SessionPreferences
+from src.core.tasks import DELEGATION_MODES
 from src.ai_services.registry import resolve_preferences
 from src.exceptions import ConfigurationError
 from src.bot.session.live_policy import LiveWindowState
@@ -147,20 +148,13 @@ class ProviderSwitcher:
             return
         try:
             try:
-                preferences, fallback = resolve_preferences(
-                    spec, coord.preferences, mode
-                )
+                preferences = resolve_preferences(spec, coord.preferences, mode)
             except ConfigurationError:
-                if (
-                    spec.supports("local")
-                    and (mode or coord.preferences.delegation_mode) == "local"
-                ):
-                    await ctx.send(
-                        "Local tasks unavailable. Check ALLOWED_USER_IDS and Pi configuration on the host."
-                    )
-                    return
+                asked = mode or coord.preferences.delegation_mode
                 await ctx.send(
-                    f"Unsupported mode for {spec.name}. Available: {', '.join(sorted(spec.supported_delegation_modes))}."
+                    "Local tasks unavailable. Check ALLOWED_USER_IDS and Pi configuration on the host."
+                    if asked.strip().lower() == "local"
+                    else f"Background tasks run in one of: {', '.join(DELEGATION_MODES)}."
                 )
                 return
             try:
@@ -278,11 +272,7 @@ class ProviderSwitcher:
                 )
                 return
             notice = (
-                f" Background tasks: cloud (local unsupported on {spec.name})."
-                if fallback
-                else f" Background tasks: {preferences.delegation_mode}."
-                if mode
-                else ""
+                f" Background tasks: {preferences.delegation_mode}." if mode else ""
             )
             if disclosure_changed:
                 url = self._deps.ui.status_jump_url()

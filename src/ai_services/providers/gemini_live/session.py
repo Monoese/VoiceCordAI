@@ -20,7 +20,9 @@ from src.ai_services.events import (
     ControlEventSink,
     DelegationFinishedEvent,
     DelegationStartedEvent,
-    ToolCallRequestedEvent,
+    ToolBatchRequestedEvent,
+    ToolCall,
+    ToolOutput,
     TranscriptDeltaEvent,
     UsageUpdatedEvent,
     WindowClosedEvent,
@@ -28,7 +30,9 @@ from src.ai_services.events import (
     WindowHealthEvent,
     WindowStartedEvent,
 )
+from src.ai_services.interface import PublishCheck
 from src.ai_services.live_uplink import GatedPcmUplink
+from src.ai_services.local_tools import STILL_RUNNING, STOPPED
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
@@ -36,6 +40,10 @@ from src.utils.logger import get_logger
 from .config import GEMINI_LIVE_CAPABILITIES, GeminiLiveSettings
 
 logger = get_logger(__name__)
+
+# Left waiting for more than about 20 s, the duplex model fills the silence or
+# invents a result.
+TOOL_WAIT_S = 15.0
 
 
 def _field(obj: Any, name: str) -> Any:
@@ -88,7 +96,9 @@ class GeminiLiveWindowSession:
         self._interrupted_stream: str | None = None
         self._roles: dict[str, Literal["user", "assistant"]] = {}
         self._steps: dict[int, str] = {}
-        self._calls: dict[str, str] = {}
+        self._calls: dict[str, str] = {}  # Names of the calls without a result yet.
+        self._call_timers: dict[str, asyncio.TimerHandle] = {}
+        self._sends: set[asyncio.Task[bool]] = set()
         self._server_reason: str | None = None
         self._eof = False
         self._eof_expected = False
@@ -260,29 +270,99 @@ class GeminiLiveWindowSession:
         data = base64.b64encode(pcm).decode("ascii")
         return [{"event_type": "input.audio.append", "data": data}]
 
-    async def _send_if_open(self, event: dict[str, Any]) -> None:
+    async def _send_if_open(self, event: dict[str, Any]) -> bool:
         with self._uplink.lock:
             if not self._uplink.is_open or self._conn is None:
-                return
+                return False
             conn = self._conn
         await conn.send(event)
+        return True
 
-    async def inject_context(self, text: str) -> None:
-        await self._send_if_open(
-            {"event_type": "input", "content": [{"type": "text", "text": text}]}
-        )
+    async def submit_tool_outputs(
+        self,
+        batch_id: str,
+        outputs: tuple[ToolOutput, ...],
+        *,
+        can_publish: PublishCheck,
+    ) -> bool:
+        for output in outputs:
+            if not can_publish() or not await self._answer_call(
+                output.call_id, output.output
+            ):
+                return False
+        return True
 
-    async def submit_tool_output(self, call_id: str, output: str) -> None:
-        name = self._calls.pop(call_id, None)
-        if name:
-            await self._send_if_open(
+    async def append_commentary(
+        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
+    ) -> bool:
+        return False
+
+    async def append_thinking(
+        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
+    ) -> bool:
+        return False
+
+    def finish_client_delegation(self, delegation_id: str) -> None:
+        self._answer_soon(delegation_id, STOPPED)
+
+    async def _answer_call(self, call_id: str, result: str) -> bool:
+        name = self._take_call(call_id)
+        if name is None:
+            return False
+        try:
+            return await self._send_if_open(
                 {
                     "event_type": "function_result",
                     "call_id": call_id,
                     "name": name,
-                    "result": output,
+                    "is_error": False,
+                    "result": result,
                 }
             )
+        except Exception as exc:
+            self._on_write_error(type(exc).__name__)
+            return False
+
+    def _take_call(self, call_id: str) -> str | None:
+        if timer := self._call_timers.pop(call_id, None):
+            timer.cancel()
+        return self._calls.pop(call_id, None)
+
+    def _answer_soon(self, call_id: str, result: str) -> None:
+        if call_id not in self._calls or not self._uplink.is_open:
+            return
+
+        task = asyncio.create_task(self._answer_call(call_id, result))
+        self._sends.add(task)
+        task.add_done_callback(self._sends.discard)
+
+    def _wait_for_result(self, call_id: str) -> None:
+        self._call_timers[call_id] = asyncio.get_running_loop().call_later(
+            TOOL_WAIT_S, self._stop_waiting, call_id
+        )
+
+    def _stop_waiting(self, call_id: str) -> None:
+        self._answer_soon(call_id, STILL_RUNNING)
+        if self._uplink.is_open:
+            self._events(
+                DelegationFinishedEvent(*self._epochs, call_id, None, "expired")
+            )
+
+    def _tool_call(self, event: Any) -> None:
+        if not event.call_id or not event.name:
+            return
+        self._calls[event.call_id] = event.name
+        self._wait_for_result(event.call_id)
+        arguments = json.dumps(event.arguments or {}, ensure_ascii=False)
+        self._events(
+            ToolBatchRequestedEvent(
+                *self._epochs,
+                event.call_id,
+                None,
+                None,
+                (ToolCall(event.call_id, event.name, arguments),),
+            )
+        )
 
     async def _read(self) -> None:
         assert self._conn is not None
@@ -450,7 +530,11 @@ class GeminiLiveWindowSession:
                 self._roles.pop(event.transcript_id, None)
             case "step.start":
                 target = _field(event.step, "type")
-                if isinstance(target, str) and target.endswith("_call"):
+                if (
+                    isinstance(target, str)
+                    and target.endswith("_call")
+                    and target != "function_call"  # Reported with its arguments.
+                ):
                     identifier = _field(event.step, "id") or f"step-{event.index}"
                     self._steps[event.index] = identifier
                     logger.info(
@@ -485,18 +569,7 @@ class GeminiLiveWindowSession:
                 ):
                     self._audio_event("output.audio.append", event.delta)
             case "function_call":
-                if event.call_id and event.name:
-                    self._calls[event.call_id] = event.name
-                    self._events(
-                        ToolCallRequestedEvent(
-                            *self._epochs,
-                            None,
-                            None,
-                            event.call_id,
-                            event.name,
-                            json.dumps(event.arguments or {}),
-                        )
-                    )
+                self._tool_call(event)
             case "media.standby" | "media.active" | "interaction.status_update":
                 pass
             case "interaction.connected" | "interaction.created":
@@ -593,9 +666,12 @@ class GeminiLiveWindowSession:
         await self._exit_transport()
 
     async def _settle(self, reason: CloseReason) -> WindowCloseResult:
-        if self._writer is not None:
-            self._writer.cancel()
-            await asyncio.gather(self._writer, return_exceptions=True)
+        for timer in self._call_timers.values():
+            timer.cancel()
+        senders = [*self._sends, *([self._writer] if self._writer else ())]
+        for sender in senders:
+            sender.cancel()
+        await asyncio.gather(*senders, return_exceptions=True)
         reader = self._reader
         quarantined = self._uplink.quarantined
         abandoned = quarantined or self._abort_requested.is_set()

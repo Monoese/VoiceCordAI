@@ -44,7 +44,6 @@ from src.ai_services.events import (
     DelegationFinishedEvent,
     DelegationStartedEvent,
     ToolBatchRequestedEvent,
-    ToolCallRequestedEvent,
     TranscriptDeltaEvent,
     WindowClosedEvent,
     WindowCloseResult,
@@ -273,7 +272,6 @@ _TASK_EVENTS = (
     DelegationStartedEvent,
     DelegationFinishedEvent,
     ToolBatchRequestedEvent,
-    ToolCallRequestedEvent,
 )
 
 
