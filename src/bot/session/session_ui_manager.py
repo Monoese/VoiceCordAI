@@ -419,12 +419,14 @@ class SessionUIManager:
         self,
         channel: discord.abc.MessageableChannel,
         on_posted: Callable[[], None] | None = None,
+        wanted: Callable[[], bool] = lambda: True,
     ) -> bool:
         """Post the status message, then its two reactions, within one deadline.
 
         `on_posted` runs as soon as the message is current. A reaction may arrive
         from then on, before the second one has been added. A message that `/set`
-        overtook names the wrong provider and must never become current.
+        overtook names the wrong provider and must never become current. Once
+        `wanted` turns false the session is ending and deletes what was posted.
         """
         self.channel_id = channel.id
         self.parent_channel_id = getattr(channel, "parent_id", None)
@@ -441,8 +443,12 @@ class SessionUIManager:
                 posted = True
                 if on_posted is not None:
                     on_posted()
-                await message.add_reaction(Config.REACTION_GRANT_CONSENT)
-                await message.add_reaction(Config.REACTION_TRIGGER_PTT)
+                for emoji in (
+                    Config.REACTION_GRANT_CONSENT,
+                    Config.REACTION_TRIGGER_PTT,
+                ):
+                    if wanted():
+                        await message.add_reaction(emoji)
             return True
         except (TimeoutError, discord.DiscordException) as e:
             if posted and epoch != self.message_epoch:
@@ -528,7 +534,7 @@ class SessionUIManager:
         await self._delete_card(old_message)
         if channel is None or not wanted():
             return True
-        return await self.create(channel, on_posted)
+        return await self.create(channel, on_posted, wanted)
 
     async def rebuild_for_disclosure(self, new_version: str) -> bool:
         """Replace the status message when disclosure tier changes so prior reactions cannot carry over."""

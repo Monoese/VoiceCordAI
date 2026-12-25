@@ -805,7 +805,7 @@ async def test_a_switch_that_fails_after_consent_was_reset_ends_the_session():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stalls", ["delete", "send", "reaction"])
+@pytest.mark.parametrize("stalls", ["delete", "send", "reaction", "late_send"])
 async def test_a_stalled_card_does_not_hold_shutdown_during_a_switch(
     monkeypatch, stalls
 ):
@@ -830,6 +830,14 @@ async def test_a_stalled_card_does_not_hold_shutdown_during_a_switch(
 
     card = MagicMock(add_reaction=step("reaction"), delete=AsyncMock())
     channel = MagicMock(send=step("send", card))
+    if stalls == "late_send":
+
+        async def send(_text):
+            stalled.set()
+            await wait_until(lambda: session.is_closed)
+            return card
+
+        channel.send = send
     session.ui_manager.standby_message = MagicMock(
         delete=step("delete"), channel=channel
     )
@@ -843,6 +851,9 @@ async def test_a_stalled_card_does_not_hold_shutdown_during_a_switch(
     if stalls == "reaction":
         card.add_reaction.assert_awaited_once()
         card.delete.assert_awaited_once()  # The posted card does not stay behind.
+    if stalls == "late_send":
+        card.add_reaction.assert_not_awaited()
+        card.delete.assert_awaited_once()
 
 
 async def _connecting(monkeypatch):

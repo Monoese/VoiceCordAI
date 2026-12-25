@@ -419,6 +419,7 @@ class GuildSession:
             if context.add_denied(flags, self.guild, user_id, member):
                 return
             self.consent_registry.grant(user_id)
+            self.links.consent_seen(user_id)
         else:
             evictions = self._evict_detectors(self._revoke_sync(user_id))
             async with self._action_lock:

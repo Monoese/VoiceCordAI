@@ -828,3 +828,24 @@ async def test_a_reply_that_cannot_be_suppressed_ends_the_session():
     await session.handle_consent_reaction(2, True)
     assert len(ended) == 1 and not session.consent_registry.snapshot.grants
     await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_lit_reaction_added_again_during_the_read_is_kept():
+    """Removed during the outage, unseen, and added again while we were reading."""
+    session = await make_turn_session()
+    await session.handle_consent_reaction(1, True)
+    await session.handle_consent_reaction(2, True)
+    card = Card(session)
+    card.finish_listing.clear()
+    reread = asyncio.create_task(session.reconcile_after_gateway_reset())
+    await card.listing.wait()
+    await session.handle_consent_reaction(1, True)
+    card.finish_listing.set()
+    assert await reread
+    assert session.bot_state.get_consented_user_ids() == {1}
+
+    # The next read starts over: an old sighting proves nothing.
+    assert await session.reconcile_after_gateway_reset()
+    assert not session.bot_state.get_consented_user_ids()
+    await session.cleanup()

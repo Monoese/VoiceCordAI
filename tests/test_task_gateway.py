@@ -387,3 +387,18 @@ async def test_a_call_that_ended_before_its_task_began_is_not_remembered():
     del call
     await wait_until(lambda: gc.collect() >= 0 and ref() is None)
     await h.close()
+
+
+@pytest.mark.asyncio
+async def test_a_wrong_tool_after_the_task_does_not_invite_a_repeat():
+    h = TaskHarness()
+    try:
+        window = await h.open()
+        window.request(FunctionCall("job", "run_task", {"text": "work"}))
+        (await h.runner.started()).finish()
+        await h.gateway.wait_settled()
+        window.request(FunctionCall("other", "unknown_tool", {}))
+        await h.gateway.wait_settled()
+        assert "no new task" in str(window.responses[-1])
+    finally:
+        await h.close()

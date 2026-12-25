@@ -63,6 +63,7 @@ class LinkRecovery:
         self._on_voice_restored = on_voice_restored
         self._generation = 0  # Counts gateway losses, so an old re-read cannot win.
         self._grace: asyncio.TimerHandle | None = None
+        self._readded: set[int] = set()  # 👂 seen since the current re-read began.
         self._interrupted = False
         self._ptt_discarded = False
         self._expired_recording: int | None = None
@@ -195,6 +196,10 @@ class LinkRecovery:
             return alive
         return False
 
+    def consent_seen(self, user_id: int) -> None:
+        """A repeated add keeps its old grant, but proves the reaction is lit now."""
+        self._readded.add(user_id)
+
     async def _reread_card(self) -> bool | None:
         """Act only on grants and recordings that existed before the read began.
 
@@ -205,6 +210,7 @@ class LinkRecovery:
         if ui.standby_message is None:
             return True
         card = ui.message_epoch
+        self._readded.clear()
         before = self._deps.consent.snapshot
         recording = self._ptt_recording()
         try:
@@ -272,7 +278,11 @@ class LinkRecovery:
     ) -> tuple[bool, bool] | None:
         """Revoke unchanged entries of `before`. None if the session has ended."""
         now = self._deps.consent.snapshot
-        revoked = {uid for uid in grants if now.grants.get(uid) == before.grants[uid]}
+        revoked = {
+            uid
+            for uid in grants - self._readded
+            if now.grants.get(uid) == before.grants[uid]
+        }
         released = {
             uid
             for uid, permit in before.permits.items()
