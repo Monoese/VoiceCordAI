@@ -64,9 +64,11 @@ _UNCLEAR = (
     "任务已中断，可能执行了一部分，重试前请先检查。"
 )
 # The task's own result follows and says whether anything ran.
-_NOT_CHANGED = (
-    "The change was not applied and the task was stopped. / 修改未生效，任务已停止。"
+_CHANGE_UNCLEAR = (
+    "The change could not be confirmed and the task was stopped. / "
+    "无法确认修改是否生效，任务已停止。"
 )
+_RUNNING = "The task is still running. / 任务仍在进行。"
 
 
 def amendment(text: str) -> TaskAction:
@@ -441,7 +443,11 @@ class TaskGateway:
                 interval = timeline.reserve(event.offset_ms)
                 t = _Ticket(event.delegation_id, interval)
                 if not interval:
-                    self._reject(w, t, _REPEAT)
+                    # Asking for a repeat while the task runs could run it twice.
+                    j = self.jobs.get(w.owner.user_id)
+                    text = _RUNNING if j and j.window is w else _REPEAT
+                    heard = 0 < (event.offset_ms or 0) <= timeline.offset
+                    self._reject(w, t, text, silent=heard)
                     return
             elif isinstance(event, ToolBatchRequestedEvent) and event.calls:
                 seen = self._seen.setdefault(w, set())
@@ -593,7 +599,7 @@ class TaskGateway:
             await self._reply(
                 j.window,
                 t,
-                "Queued" if accepted else _NOT_CHANGED if j.handle else _REPEAT,
+                "Queued" if accepted else _CHANGE_UNCLEAR if j.handle else _REPEAT,
                 lambda: self._voice(j),
             )
         elif accepted:

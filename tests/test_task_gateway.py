@@ -9,9 +9,11 @@ from src.bot.session.task_gateway import Transcript, amendment
 from src.bot.session.task_cards import safe_card
 from src.bot.session.live_window import LiveWindowPolicy
 from src.config.config import Config
+from src.core.consent import ConsentRegistry
 from tests.support.live_harness import owner
-from tests.support.fake_runner import TaskHarness
+from tests.support.fake_runner import ClientProvider, TaskHarness
 from tests.support.call_only_provider import FunctionCall
+from tests.support.sessions import wait_until
 
 
 def _task_log(caplog) -> list[str]:
@@ -300,5 +302,32 @@ async def test_final_card_is_retried_once_then_reported(failures, caplog):
         assert card.edit.await_count == 2
         assert ("result not delivered" in caplog.text) is (failures == 2)
         assert window.responses  # The voice reply does not depend on the card.
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offset", ["same", None])
+async def test_a_repeated_delegation_never_asks_to_run_the_task_again(offset):
+    h = TaskHarness(provider=ClientProvider(ConsentRegistry("live.v1")))
+    try:
+        window = await h.open()
+        window.delegate("do it")
+        job = await h.runner.started()
+        at = window.offset if offset == "same" else None
+        window.emit(
+            DelegationStartedEvent(
+                window.window_epoch, 1, "again", None, "client", at, True
+            )
+        )
+        await wait_until(lambda: "again" not in h.rt.policy.pending_delegations)
+        await asyncio.sleep(0.01)
+        if offset == "same":
+            assert not window.spoken  # The running task already has these words.
+        else:
+            assert len(window.spoken) == 1 and "still running" in window.spoken[0]
+        assert job.streaming and not job.amendments
+        job.finish()
+        await h.gateway.wait_settled()
     finally:
         await h.close()

@@ -298,7 +298,7 @@ async def test_queued_refusal_revoked(transport, monkeypatch):
             await peer.server.send(
                 {
                     "type": "session.delegation.created",
-                    "offset_ms": 100,
+                    "offset_ms": 0,
                     "delegation": {"id": "bad", "target": "client"},
                 }
             )
@@ -396,6 +396,7 @@ async def test_rejected_steer_stops_host_work_immediately(transport):
         replies = await peer.delivered()
         assert any("may have run" in text for text in replies)
         assert not any("Please repeat" in text for text in replies)
+        assert not any("not applied" in text for text in replies)  # It may have been.
         assert "may have run" in peer.h.cards[0].edit.await_args.kwargs["content"]
 
 

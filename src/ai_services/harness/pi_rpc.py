@@ -387,9 +387,9 @@ class PiProcess:
                     and result.get("disposition") == expected
                 )
                 if command == "prompt":
+                    # A refusal proves nothing: input extensions run before
+                    # Pi checks the model and its login.
                     self._accepted = accepted
-                    if data.get("success") is False:
-                        self._sent = False  # Refused, so nothing ran.
                 elif not accepted:
                     self._uncertified = True
                 future.set_result(accepted)
