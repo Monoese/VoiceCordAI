@@ -36,7 +36,7 @@ async def test_hanging_up_ends_the_call_and_keeps_the_history(
     async with stack(model, trigger, monkeypatch) as bot:
         await bot.open()
         await bot.ask()
-        await bot.session.hangup_live_window(bot.ctx)
+        await bot.session.live.hangup_live_window(bot.ctx)
         assert bot.standby and await bot.silent()
         assert "ended" in bot.ctx.send.await_args.args[0]
         await wait_until(lambda: bot.model.ended == 1)
@@ -80,6 +80,18 @@ async def test_withdrawal_ends_everything_at_once(model, trigger, monkeypatch):
         assert bot.played <= played + 1  # One frame to fade out.
         assert bot.model.heard == heard
         await bot.release()
+        await bot.opt_in()
+        await bot.open()
+        assert not bot.model.told
+
+
+async def test_withdrawal_after_a_call_forgets_it(model, trigger, monkeypatch):
+    async with stack(model, trigger, monkeypatch) as bot:
+        await bot.open()
+        await bot.ask("a secret", "a long answer", seconds=4)
+        await bot.session.live.hangup_live_window(bot.ctx)
+        await bot.release()
+        await bot.withdraw()
         await bot.opt_in()
         await bot.open()
         assert not bot.model.told

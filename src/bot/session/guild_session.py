@@ -312,9 +312,6 @@ class GuildSession:
             f"`{Config.COMMAND_PREFIX}connect` if it does not recover."
         )
 
-    async def hangup_live_window(self, ctx: commands.Context) -> None:
-        await self.live.hangup_live_window(ctx)
-
     def _revoke_sync(
         self, user_id: int | None = None, *, wake_only: bool = False
     ) -> set[int]:
@@ -325,7 +322,6 @@ class GuildSession:
             if wake_only:
                 self.consent_registry.revoke_all_grants_sync()
             else:
-                users |= self.consent_registry.snapshot.permits.keys()
                 self.consent_registry.revoke_all_sync()
         else:
             users = {user_id}
@@ -334,7 +330,11 @@ class GuildSession:
             lambda: self.live.revoke_tasks_sync(user_id),
             # Last, because an open window first compares its own history. During
             # a handoff there is no window to do this.
-            lambda: [memory.clear_user(self.guild.id, uid) for uid in users],
+            lambda: (
+                memory.clear_guild(self.guild.id)
+                if user_id is None and not wake_only
+                else [memory.clear_user(self.guild.id, uid) for uid in users]
+            ),
         )
         return users
 

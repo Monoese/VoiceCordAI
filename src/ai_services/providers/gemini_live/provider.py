@@ -34,6 +34,8 @@ from .turn_session import GeminiTurnSession
 
 logger = get_logger(__name__)
 
+REAP_TIMEOUT_S = 60.0  # The SDK itself never gives up on a request.
+
 
 class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
     def __init__(self, service_config: GeminiLiveSettings) -> None:
@@ -189,7 +191,8 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
 
         async def _reap() -> None:
             try:
-                interaction = await create_task
+                async with asyncio.timeout(REAP_TIMEOUT_S):
+                    interaction = await create_task
             except BaseException:
                 return
             interaction_id = getattr(interaction, "id", None)
