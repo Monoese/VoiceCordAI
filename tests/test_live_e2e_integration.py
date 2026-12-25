@@ -891,7 +891,7 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
                     assert h.pump.feed(chunk(i % 251))
                 await _wait_until(
                     lambda h=h, count=count: (
-                        h.rt._ctx is not None and len(h.rt._ctx.preroll) == count
+                        h.rt._ctx is not None and len(h.rt._ctx.preroll.chunks) == count
                     )
                 )
                 server.allow_started.set()

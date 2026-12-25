@@ -1,6 +1,7 @@
 """One push-to-talk press is one utterance and its answer."""
 
 import asyncio
+import os
 import random
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,8 +25,10 @@ from src.core.consent import is_stored_disclosure
 from tests.support.live_harness import (
     ALICE,
     BOB,
+    CHANNEL,
     MANUAL_CAPS,
     SETTINGS,
+    FakePump,
     capabilities,
     chunk,
     closed_result,
@@ -49,17 +52,23 @@ async def press(h, user=ALICE, *, opened=True):
     return admission
 
 
+async def breathe():
+    """Let the loop run without waiting for a close that a test holds back."""
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
 async def speak(h, chunks=2):
     for i in range(chunks):
         assert h.pump.feed(chunk(i + 1))
-    await h.settle()
+    await breathe()
 
 
 async def release(h, user=ALICE, *, speech=True):
     assert h.rt.on_ptt_released(user)
     assert h.pump.finished
     h.pump.end(speech=speech)
-    await h.settle()
+    await breathe()
 
 
 def finish_reply(h):
@@ -213,6 +222,133 @@ async def test_a_missing_answer_ends_the_window_only_after_silence():
     await h.rt.shutdown()
 
 
+async def press_while_closing(h):
+    """Ask, then press again while the socket of the first window still closes."""
+    h.consent.grant(ALICE)
+    await press(h)
+    await speak(h)
+    await release(h)
+    h.provider.may_close.clear()
+    h.consent.revoke_ptt_permit_sync(ALICE)
+    h.pump.finished = 0
+    assert await press(h, opened=False) == "handoff"
+    await breathe()
+    assert h.rt.state is S.CLOSING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("released_before", [False, True])
+async def test_a_press_is_recorded_while_the_last_window_closes(released_before):
+    h = await make_harness(manual=True)
+    await press_while_closing(h)
+    await speak(h, 3)
+    if released_before:
+        await release(h)
+        assert h.rt.answers(ALICE)
+    assert len(h.provider.sessions) == 1  # Never two connections.
+    h.provider.may_close.set()
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    if not released_before:
+        await release(h)
+    second = h.provider.sessions[1]
+    assert second.pushes == [chunk(1), chunk(2), chunk(3)]
+    assert second.ended_after == 3 and h.rt.status.answering
+    assert not h.provider.violations
+    finish_reply(h)
+    h.rt.tick()
+    await h.settle()
+    assert h.rt.state is S.STANDBY and not h.consent.snapshot.permits
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_silent_press_during_the_close_opens_nothing():
+    h = await make_harness(manual=True)
+    await press_while_closing(h)
+    await release(h, speech=False)
+    h.provider.may_close.set()
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    assert h.rt.state is S.STANDBY and not h.consent.snapshot.permits
+    assert [n.kind for n in h.health] == ["no_speech"]
+    assert all(not s.pushes for s in h.provider.sessions[1:])
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("released", [False, True])
+@pytest.mark.parametrize("stop", ["abort", "ear", "hangup", "left", "voice"])
+async def test_a_stop_during_the_close_forgets_the_waiting_press(released, stop):
+    h = await make_harness(manual=True)
+    await press_while_closing(h)
+    await speak(h)
+    if released:
+        assert h.rt.on_ptt_released(ALICE)
+    match stop:
+        case "abort":
+            h.rt.on_ptt_removed(ALICE)
+            h.consent.revoke_ptt_permit_sync(ALICE)
+        case "ear":
+            h.consent.revoke_sync(ALICE)
+        case "hangup":
+            h.rt.hangup()
+        case "left":
+            h.rt.on_member_left(ALICE)
+        case "voice":
+            h.rt.on_voice_lost()
+    assert h.pump.identity is None  # Recording stops before anything is awaited.
+    assert not h.rt.answers(ALICE)
+    h.provider.may_close.set()
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    assert h.rt.state is S.STANDBY and len(h.provider.sessions) == 1
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_reader_replaced_during_the_close_ends_the_waiting_press():
+    """Its recording is incomplete, and a released press cannot start over."""
+    h = await make_harness(manual=True)
+    await press_while_closing(h)
+    await speak(h)
+    assert h.rt.on_ptt_released(ALICE)
+    h.rt.attach_capture(
+        FakePump(asyncio.get_running_loop()),
+        guild_session_id=7,
+        voice_epoch=1,
+        reader_epoch=2,
+        channel_id=CHANNEL,
+    )
+    h.provider.may_close.set()
+    await h.settle()
+    assert h.rt.state is S.STANDBY and len(h.provider.calls) == 1
+    assert not h.consent.snapshot.permits and h.pump.identity is None
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_the_last_owner_cannot_cut_the_next_speaker():
+    h = await make_harness(manual=True)
+    h.consent.grant(ALICE)
+    await h.open_active(ALICE)  # By wake word, and quiet for long enough.
+    h.clock.advance(SETTINGS.handoff_idle_s)
+    h.provider.may_close.clear()
+    assert await press(h, BOB, opened=False) == "handoff"
+    await speak(h)
+    h.consent.revoke_sync(ALICE)
+    await speak(h, 1)
+    h.provider.may_close.set()
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    assert h.provider.sessions[1].pushes == [chunk(1), chunk(2), chunk(1)]
+    await h.rt.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_a_new_press_stops_the_rest_of_the_last_answer():
     h = await make_harness(manual=True)
@@ -295,13 +431,13 @@ async def test_a_long_outage_stops_an_answer(monkeypatch):
 # ------------------------------------------------------------------ interleavings
 @pytest.mark.asyncio
 async def test_random_interleavings_never_send_without_permission():
-    for seed in range(150):
+    for seed in range(int(os.getenv("VCAI_FUZZ_SEEDS", "150"))):
         rng = random.Random(seed)
         h = await make_harness(manual=True)
         held: set[int] = set()
         for _ in range(40):
             user = rng.choice([ALICE, BOB])
-            match rng.randrange(11):
+            match rng.randrange(12):
                 case 0 | 1:
                     if user not in held:
                         held.add(user)
@@ -331,6 +467,11 @@ async def test_random_interleavings_never_send_without_permission():
                     h.rt.tick()
                 case 9:
                     h.rt.hangup()
+                case 11:
+                    if h.provider.may_close.is_set():
+                        h.provider.may_close.clear()
+                    else:
+                        h.provider.may_close.set()
                 case 10:
                     held.discard(user)
                     h.rt.on_ptt_removed(user)
@@ -339,6 +480,7 @@ async def test_random_interleavings_never_send_without_permission():
                 await asyncio.sleep(0)
         assert not h.provider.violations, (seed, h.provider.violations)
         h.output.state = "idle"
+        h.provider.may_close.set()
         for user in list(held):
             if not h.rt.on_ptt_released(user):
                 h.rt.on_ptt_removed(user)
