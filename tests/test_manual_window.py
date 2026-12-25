@@ -2,6 +2,7 @@
 
 import asyncio
 import random
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -17,17 +18,22 @@ from src.audio.contracts import (
 )
 from src.bot.session import link_recovery
 from src.bot.session.live_policy import LiveWindowState as S
+from src.bot.state import BotStateEnum
+from src.config.config import Config
+from src.core.consent import is_stored_disclosure
 from tests.support.live_harness import (
     ALICE,
     BOB,
     MANUAL_CAPS,
     SETTINGS,
+    capabilities,
     chunk,
     closed_result,
     identity_for,
     make_harness,
 )
-from tests.support.live_sessions import Card, live_session
+from tests.support.live_sessions import MIC, Card, live_session
+from tests.support.providers import spec
 from tests.support.sessions import wait_until
 
 REPLY = PlaybackStreamHandle("reply", 7, (24000, 1), OutputProfile.TURN)
@@ -347,3 +353,40 @@ async def test_random_interleavings_never_send_without_permission():
         assert not h.consent.snapshot.permits, seed
         assert not h.provider.violations, (seed, h.provider.violations)
         await h.rt.shutdown()
+
+
+# ------------------------------------------------------------------ status card
+@pytest.mark.asyncio
+async def test_the_card_says_what_removing_the_reaction_does():
+    session, _provider = await manual_session()
+    session.ai_coordinator.provider_specs["openai"] = spec("openai", manual_turns=True)
+    session.consent_registry.advance_disclosure_epoch("live.v1")
+    session.ui_manager.disclosure_version = "live.v1"
+    card = session.ui_manager.get_message_content
+    assert "remove it to send" in card() and "keep it on" not in card()
+
+    await session.handle_pushtotalk_reaction(1, True)
+    runtime = session.live.runtime
+    await wait_until(lambda: runtime.state is not S.STANDBY)
+    await session.bot_state.set_state(BotStateEnum.LIVE_OPENING)
+    await session.bot_state.set_state(BotStateEnum.LIVE_ACTIVE)
+    session.ui_manager.live_status = runtime.status
+    assert f"remove {MIC} to send" in card()
+    await session.handle_pushtotalk_reaction(1, False)
+    session.ui_manager.live_status = runtime.status
+    assert "⏳ Answering" in card()
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("continuity", ["none", "fork"])
+async def test_a_provider_that_stores_nothing_is_never_labelled_stored(
+    monkeypatch, continuity
+):
+    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", True)
+    session, provider = await live_session(capabilities(continuity=continuity))
+    session.live.start_live_mode = AsyncMock(return_value=True)
+    assert await session.switcher.initialize_capture(MagicMock())
+    version = session.consent_registry.disclosure_version
+    assert is_stored_disclosure(version) is (continuity == "fork")
+    await session.cleanup()
