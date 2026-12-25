@@ -41,7 +41,7 @@ from src.ai_services.heard_reply import (
 )
 from src.ai_services.interface import PublishCheck
 from src.ai_services.live_uplink import GatedPcmUplink
-from src.ai_services.local_tools import STOPPED
+from src.ai_services.local_tools import NO_RESULT
 from src.audio.contracts import OutputPort, OutputProfile
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
@@ -74,13 +74,20 @@ def _tool_output(call_id: str, output: str) -> RealtimeClientEventParam:
     }
 
 
+@dataclass(slots=True, repr=False)
+class _Message:
+    audio_bytes: int = 0
+    text: str = ""
+
+
 @dataclass(slots=True, repr=False, kw_only=True)
 class _Turn(HeardReply):
     user_id: str
     requested_at: float
     response_id: str | None = None
-    items: dict[str, int] = field(default_factory=dict)  # Audio bytes by message.
+    messages: dict[str, _Message] = field(default_factory=dict)
     audio_done: bool = False
+    called: bool = False  # It asked for a tool.
     user: str | None = None
     interrupted: bool = False
 
@@ -88,6 +95,16 @@ class _Turn(HeardReply):
         if self.handle and not self.audio_done:
             output.end_stream(self.handle)
         self.audio_done = True
+
+    def heard_messages(self, played_ms: int) -> str:
+        """The messages heard to their end. Only the last one can still grow."""
+        texts = []
+        for message in list(self.messages.values())[:-1]:
+            played_ms -= message.audio_bytes // BYTES_PER_MS
+            if played_ms < 0:
+                break
+            texts.append(message.text)
+        return " ".join(filter(None, texts))
 
 
 class OpenAIRealtimeWindowSession:
@@ -133,6 +150,7 @@ class OpenAIRealtimeWindowSession:
         self._active: str | None = None  # The response the server is generating.
         self._user_speaking = False
         self._calls: set[str] = set()  # Tool calls still waiting for their output.
+        self._answering = 0  # Outputs being sent.
         self._owed = False  # An output was sent that no response covers yet.
 
     def _error_detail(self, error: dict[str, Any], fallback: str) -> str:
@@ -244,19 +262,46 @@ class OpenAIRealtimeWindowSession:
         *,
         can_publish: PublishCheck,
     ) -> bool:
+        left = [output.call_id for output in outputs]
+        with self._uplink.lock:
+            if not self._calls.issuperset(left):
+                return False
+            self._calls.difference_update(left)
+            self._answering += 1
+
+        def begin() -> bool:
+            if not can_publish():
+                return False
+            left.pop(0)  # From here on it may have arrived.
+            return True
+
+        spoken = False
         try:
             for output in outputs:
-                if output.call_id not in self._calls or not await self._send(
-                    _tool_output(output.call_id, output.output), can_publish
+                if not await self._send(
+                    _tool_output(output.call_id, output.output), begin
                 ):
-                    return False
+                    break
+            else:
+                spoken = can_publish()  # The task may be cancelled by now.
         except ConnectionClosed:
-            return False  # The reader reports it.
+            pass  # The reader reports it.
+        finally:
+            self._answered(spoken, left)
+        return spoken
+
+    def _answered(self, spoken: bool, left: list[str]) -> None:
+        outgoing: list[ControlEvent] = []
         with self._uplink.lock:
-            self._calls.difference_update(output.call_id for output in outputs)
-            self._owed = True
-            self._follow_up()
-        return True
+            self._answering -= 1
+            if not self._uplink.is_open:
+                return
+            if spoken:
+                self._owed = True
+                self._follow_up()
+            else:
+                self._give_up(left, outgoing)
+        self._emit(outgoing)
 
     async def append_commentary(
         self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
@@ -274,12 +319,16 @@ class OpenAIRealtimeWindowSession:
             if delegation_id not in self._calls or not self._uplink.is_open:
                 return
             self._calls.remove(delegation_id)
-            if self._manual:
-                self._publish(outgoing)  # Nothing more to wait for.
-            else:
-                # So that the model does not say later that it still runs.
-                self._send_soon(_tool_output(delegation_id, STOPPED))
+            self._give_up([delegation_id], outgoing)
         self._emit(outgoing)
+
+    def _give_up(self, call_ids: list[str], outgoing: list[ControlEvent]) -> None:
+        """These calls get no result."""
+        if self._manual:
+            self._publish(outgoing)  # Nothing more to wait for.
+            return
+        for call_id in call_ids:  # The model must not say later that they still run.
+            self._send_soon(_tool_output(call_id, NO_RESULT))
 
     def _follow_up(self) -> None:
         """Ask for the answer to a tool output once everyone is silent."""
@@ -292,20 +341,24 @@ class OpenAIRealtimeWindowSession:
             return
         self._owed = False
         key = f"{_FOLLOW_UP_ID}_{len(self._seen)}"
-        self._turn = _Turn(user_id=key, user="", requested_at=self._loop.time())
-        self._history[key] = self._turn
+        turn = _Turn(user_id=key, user="", requested_at=self._loop.time())
+        self._turn = self._history[key] = turn
         self._send_soon(
             {
                 "type": "response.create",
                 "event_id": _FOLLOW_UP_ID,
-                "response": {"metadata": {"turn": key}},
-            }
+                # Nobody asked for another task. Repeating this one could do harm.
+                "response": {"metadata": {"turn": key}, "tool_choice": "none"},
+            },
+            lambda: self._turn is turn,  # Until the user speaks again.
         )
 
-    def _send_soon(self, event: RealtimeClientEventParam) -> None:
+    def _send_soon(
+        self, event: RealtimeClientEventParam, check: PublishCheck = lambda: True
+    ) -> None:
         async def send() -> None:
             try:
-                await self._send(event)
+                await self._send(event, check)
             except ConnectionClosed:
                 pass  # The reader reports it.
             except Exception as exc:
@@ -323,7 +376,7 @@ class OpenAIRealtimeWindowSession:
         async with self._send_lock:
             if event["type"] == "response.create" and (turn := self._turn):
                 turn.requested_at = self._loop.time()
-            if not check() or not self._uplink.is_open or self._conn is None:
+            if not self._uplink.is_open or self._conn is None or not check():
                 return False
             await self._conn.send_raw(payload)
             return True
@@ -440,6 +493,7 @@ class OpenAIRealtimeWindowSession:
             self._active = None
             batch = self._tool_calls(response)
             if turn and turn.response_id == response["id"] and not turn.done:
+                turn.called = batch is not None
                 self._done(turn, response, outgoing)
             if batch:
                 outgoing.append(batch)
@@ -493,7 +547,7 @@ class OpenAIRealtimeWindowSession:
             # A tool call can follow a message, and an answer can have two.
             item = event["item"]
             if item["type"] == "message" and item.get("role") == "assistant":
-                turn.items.setdefault(item["id"], 0)
+                turn.messages.setdefault(item["id"], _Message())
             return
         if kind not in (
             "response.output_audio.delta",
@@ -503,9 +557,10 @@ class OpenAIRealtimeWindowSession:
         item_id = event["item_id"]
         if not item_id or event["content_index"] != 0:
             return
-        turn.items.setdefault(item_id, 0)
+        message = turn.messages.setdefault(item_id, _Message())
         if kind == "response.output_audio_transcript.done":
-            turn.text = f"{turn.text} {event['transcript']}".strip()
+            message.text = event["transcript"]
+            turn.text = " ".join(m.text for m in turn.messages.values() if m.text)
             turn.deadline = self._loop.time() + TRANSCRIPT_WAIT_S
             return
         pcm = base64.b64decode(event["delta"], validate=True)
@@ -525,7 +580,7 @@ class OpenAIRealtimeWindowSession:
             )
         self._output.enqueue(turn.handle, pcm)
         turn.audio_bytes += len(pcm)
-        turn.items[item_id] += len(pcm)
+        message.audio_bytes += len(pcm)
 
     def _interrupt(
         self, outgoing: list[ControlEvent]
@@ -537,19 +592,23 @@ class OpenAIRealtimeWindowSession:
         if turn.done and turn.heard(played):
             return []
         # The question stays, even if its transcript is still to come.
-        # Without all of its audio there is no telling how much was heard.
-        turn.text = turn.take_played(played) if turn.audio_done else ""
+        # Without all of its audio there is no telling how much of it was heard.
+        turn.text = (
+            turn.take_played(played)
+            if turn.audio_done
+            else turn.heard_messages(played or 0)
+        )
         turn.handle = None
         turn.interrupted = turn.audio_done = turn.done = True
         turn.deadline = self._loop.time() + TRANSCRIPT_WAIT_S
         self._publish(outgoing)
         controls: list[RealtimeClientEventParam] = []
         left = played or 0
-        for position, (item_id, size) in enumerate(turn.items.items(), 1):
-            cutoff = min(left, size // BYTES_PER_MS)
+        for position, (item_id, message) in enumerate(turn.messages.items(), 1):
+            cutoff = min(left, message.audio_bytes // BYTES_PER_MS)
             left -= cutoff
             # The last one can be longer on the server than what has arrived.
-            if left and cutoff and position < len(turn.items):
+            if left and cutoff and position < len(turn.messages):
                 continue
             # Zero is not specified as a valid truncation point. Remove unheard items.
             controls.append(
@@ -574,6 +633,8 @@ class OpenAIRealtimeWindowSession:
     ) -> None:
         turn.done = True
         turn.end_audio(self._output)
+        if turn.called:
+            turn.deadline = self._loop.time() + TRANSCRIPT_WAIT_S
         status = response["status"]
         if status != "completed":
             details = response.get("status_details") or {}
@@ -603,7 +664,9 @@ class OpenAIRealtimeWindowSession:
                 turn.user = ""
             if not turn.audio_done or not (turn.text or turn.done):
                 return
-            if turn.user is None and (turn.interrupted or turn.handle and turn.text):
+            if turn.user is None and (
+                turn.interrupted or turn.called or turn.handle and turn.text
+            ):
                 if turn.deadline > self._loop.time():
                     self._timer = self._loop.call_at(turn.deadline, self._tick)
                     return
@@ -636,7 +699,7 @@ class OpenAIRealtimeWindowSession:
             self._request_close("error", error=self._terminal_error)
 
     def _finish(self, outgoing: list[ControlEvent]) -> None:
-        if self._calls or self._owed:
+        if self._calls or self._answering or self._owed:
             return  # The answer to a tool output is still to come.
         if self._manual and self._phase not in ("held", "finished"):
             self._phase = "finished"

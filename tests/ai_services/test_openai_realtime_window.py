@@ -389,6 +389,34 @@ async def test_barge_in_flushes_before_server_cancel_and_rejects_stale_audio(
     assert session.push(PCM)
 
 
+@pytest.mark.parametrize(
+    "played,heard",
+    [(39, []), (40, ["First."]), (79, ["First."]), (80, ["First. Second."])],
+)
+async def test_whole_messages_heard_before_an_interruption_are_kept(
+    window, played, heard
+):
+    await window.open(manual=False)
+    server = window.server
+    await server.committed()
+    await server.user()
+    await server.created()
+    for item, text in (("m1", "First."), ("m2", "Second."), ("m3", "Third.")):
+        await server.audio(PCM, item=item)
+        await server.assistant(text=text, item=item)
+    await window.wait(PlaybackStreamHandle, 3)
+    window.output.get_played_ms.return_value = played
+    await server.speech("2")
+    await server.committed("2")
+    await server.user("2")
+    await window.wait(TranscriptDeltaEvent, 2 + len(heard))
+    assert window.history == [
+        ("user", "question 1"),
+        *(("assistant", text) for text in heard),
+        ("user", "question 2"),
+    ]
+
+
 @pytest.mark.parametrize("answer", ["one two three four", None])
 async def test_interrupted_question_is_kept_when_its_transcript_comes_late(
     window, answer

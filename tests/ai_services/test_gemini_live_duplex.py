@@ -31,7 +31,7 @@ from src.ai_services.events import (
     WindowStartedEvent,
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession
-from src.ai_services.local_tools import STILL_RUNNING
+from src.ai_services.local_tools import NO_RESULT
 from src.ai_services.providers.gemini_live import session as duplex_session
 from src.ai_services.providers.gemini_live import (
     GeminiLiveOpenCancelledError,
@@ -725,7 +725,7 @@ async def test_a_long_task_leaves_the_result_to_its_card(window, monkeypatch):
     assert [
         (frame["call_id"], frame["result"])
         for frame in window.server.of_type("function_result")
-    ] == [("quick", "Done"), ("long", STILL_RUNNING)]
+    ] == [("quick", "Done"), ("long", NO_RESULT)]
 
 
 async def test_a_withdrawal_ends_the_wait_for_a_task(window, monkeypatch):

@@ -261,6 +261,7 @@ class TaskWindow:
     socket_epoch: int
     current: Callable[[], bool]
     apply: Callable[[ControlEvent], None]
+    one_question: bool = False  # A manual press: no user input follows.
 
     @property
     def owner(self) -> WindowOwner:
@@ -1349,6 +1350,7 @@ class LiveWindowRuntime:
                         and self.state is LiveWindowState.ACTIVE
                     ),
                     self._event_sink,
+                    self._policy.manual,
                 )
             early, ctx.admission.early = ctx.admission.early, []
             for event in early:

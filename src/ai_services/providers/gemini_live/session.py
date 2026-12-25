@@ -32,7 +32,7 @@ from src.ai_services.events import (
 )
 from src.ai_services.interface import PublishCheck
 from src.ai_services.live_uplink import GatedPcmUplink
-from src.ai_services.local_tools import STILL_RUNNING, STOPPED
+from src.ai_services.local_tools import NO_RESULT
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
@@ -286,9 +286,19 @@ class GeminiLiveWindowSession:
         can_publish: PublishCheck,
     ) -> bool:
         for output in outputs:
-            if not can_publish() or not await self._answer_call(
-                output.call_id, output.output
-            ):
+            if not can_publish():
+                return False
+            name = self._take_call(output.call_id)
+            if name is None:
+                return False
+            spoken = False
+            try:
+                sent = await self._send_result(output.call_id, name, output.output)
+                spoken = sent and can_publish()  # The task may be cancelled by now.
+            finally:
+                if not spoken:
+                    self._give_up()
+            if not spoken:
                 return False
         return True
 
@@ -303,12 +313,16 @@ class GeminiLiveWindowSession:
         return False
 
     def finish_client_delegation(self, delegation_id: str) -> None:
-        self._answer_soon(delegation_id, STOPPED)
+        if not self._uplink.is_open or (name := self._take_call(delegation_id)) is None:
+            return
+        task = asyncio.create_task(self._send_result(delegation_id, name, NO_RESULT))
+        self._sends.add(task)
+        task.add_done_callback(self._sends.discard)
 
-    async def _answer_call(self, call_id: str, result: str) -> bool:
-        name = self._take_call(call_id)
-        if name is None:
-            return False
+    def _give_up(self) -> None:
+        """The model will not speak about a result."""
+
+    async def _send_result(self, call_id: str, name: str, result: str) -> bool:
         try:
             return await self._send_if_open(
                 {
@@ -328,25 +342,16 @@ class GeminiLiveWindowSession:
             timer.cancel()
         return self._calls.pop(call_id, None)
 
-    def _answer_soon(self, call_id: str, result: str) -> None:
-        if call_id not in self._calls or not self._uplink.is_open:
-            return
-
-        task = asyncio.create_task(self._answer_call(call_id, result))
-        self._sends.add(task)
-        task.add_done_callback(self._sends.discard)
-
     def _wait_for_result(self, call_id: str) -> None:
         self._call_timers[call_id] = asyncio.get_running_loop().call_later(
             TOOL_WAIT_S, self._stop_waiting, call_id
         )
 
     def _stop_waiting(self, call_id: str) -> None:
-        self._answer_soon(call_id, STILL_RUNNING)
-        if self._uplink.is_open:
-            self._events(
-                DelegationFinishedEvent(*self._epochs, call_id, None, "expired")
-            )
+        if not self._uplink.is_open:
+            return
+        self._events(DelegationFinishedEvent(*self._epochs, call_id, None, "expired"))
+        self.finish_client_delegation(call_id)
 
     def _tool_call(self, event: Any) -> None:
         if not event.call_id or not event.name:

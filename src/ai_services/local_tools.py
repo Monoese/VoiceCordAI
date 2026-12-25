@@ -39,11 +39,10 @@ RUN_LOCAL_TASK = _schema(
     text=4000,
 )
 
-# What the model is told about a task that ends without a result for this call.
-STOPPED = "The task was stopped."
-STILL_RUNNING = (
-    "Still running. The result will be posted as a card in the Discord channel, "
-    "not said in this call. Tell the user that briefly."
+# The output of a call that gets no result: stopped, or left to its card.
+NO_RESULT = (
+    "No result will be given in this call. If the task finishes, its card in the "
+    "Discord channel shows the result. Tell the user that briefly if they wait for it."
 )
 
 

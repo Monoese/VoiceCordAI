@@ -226,7 +226,8 @@ class TaskGateway:
         self._timelines: dict[TaskWindow, Transcript] = {}
         self._static: dict[TaskWindow, deque[float]] = {}
         self._seen: dict[TaskWindow, set[str]] = {}
-        self._acted: set[TaskWindow] = set()  # Calls with a task that may have run.
+        # Calls with a task that may have run, and whether the user spoke since.
+        self._acted: dict[TaskWindow, bool] = {}
         self._posted: dict[TaskWindow, set[str]] = {}
         self._admissions: WeakSet[TaskAdmission] = WeakSet()
         self._reply_rights: dict[TaskWindow, object] = {}
@@ -379,7 +380,7 @@ class TaskGateway:
         self._timelines.pop(w, None)
         self._static.pop(w, None)
         self._seen.pop(w, None)
-        self._acted.discard(w)
+        self._acted.pop(w, None)
         self._posted.pop(w, None)
 
     def on_task_start(self, admission: TaskAdmission) -> None:
@@ -441,8 +442,12 @@ class TaskGateway:
                     j.voice = False
                     if j.thinking:
                         j.thinking.cancel()
+                    if j.root.batch:
+                        self._close_calls(w, j.root.batch)
                 return
             if isinstance(event, TranscriptDeltaEvent):
+                if event.role == "user" and w in self._acted:
+                    self._acted[w] = True
                 if local:
                     self._timelines.setdefault(w, Transcript()).add(event)
                 return
@@ -517,6 +522,11 @@ class TaskGateway:
             self._reject(w, t, _BUSY)
             return
         root = j is None
+        if root and t.batch and w in self._acted:
+            # The model may repeat a call after its result. Nobody asked for that.
+            if w.one_question or not self._acted[w]:
+                self._reject(w, t, _NOTHING_NEW)
+                return
         if not j:
             j = _Job(
                 secrets.token_hex(16),
@@ -619,13 +629,15 @@ class TaskGateway:
 
     async def _ack_amendment(self, j: _Job, t: _Ticket, accepted: bool) -> None:
         if t.batch:
-            await self._reply(
-                j.window,
-                t,
-                "Queued" if accepted else _CHANGE_UNCLEAR if j.handle else _REPEAT,
-                lambda: self._voice(j),
-            )
-            j.window.session.finish_client_delegation(t.request_id)
+            try:
+                await self._reply(
+                    j.window,
+                    t,
+                    "Queued" if accepted else _CHANGE_UNCLEAR if j.handle else _REPEAT,
+                    lambda: self._voice(j),
+                )
+            finally:
+                self._close_calls(j.window, t.batch)
         elif accepted:
             j.window.session.finish_client_delegation(j.latest)
             j.latest = t.request_id
@@ -714,7 +726,7 @@ class TaskGateway:
                 can_prompt=lambda: not j.pending,
             )
             if j.window.current():  # A call that ended has been forgotten already.
-                self._acted.add(j.window)
+                self._acted[j.window] = False
         return True
 
     async def _run(self, j: _Job) -> None:
