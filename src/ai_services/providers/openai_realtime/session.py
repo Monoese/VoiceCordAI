@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ from src.ai_services.events import (
 from src.ai_services.live_uplink import GatedPcmUplink
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError
+from src.utils.logger import get_logger
 
 from .config import (
     OPENAI_REALTIME_CAPABILITIES,
@@ -41,13 +43,23 @@ from .config import (
     validate_session_updated,
 )
 
+logger = get_logger(__name__)
+
 _TRANSCRIPT_WAIT_S = 2.0
+_PLAYBACK_TICK_S = 0.25
 _PCM_BYTES_PER_MS = 48
+
+
+def _safe_identifier(value: object) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_.]{0,63}", value):
+        return value
+    return None
 
 
 @dataclass(slots=True, repr=False)
 class _Turn:
     user_id: str
+    requested_at: float
     response_id: str | None = None
     item_id: str | None = None
     handle: PlaybackStreamHandle | None = None
@@ -55,6 +67,7 @@ class _Turn:
     audio_done: bool = False
     user: str | None = None
     assistant: str = ""
+    reported: int = 0
     done: bool = False
     deadline: float = 0
 
@@ -69,6 +82,22 @@ class _Turn:
         if self.handle and not self.audio_done:
             output.end_stream(self.handle)
         self.audio_done = True
+
+    def take_played(self, played_ms: int | None) -> str:
+        if not self.assistant or not self.audio_bytes or not played_ms:
+            return ""
+        end = len(self.assistant)
+        if not self.heard(played_ms):
+            # Without word timings, estimate the heard prefix from PCM duration.
+            end = end * played_ms * _PCM_BYTES_PER_MS // self.audio_bytes
+            if re.search(r"\s", self.assistant.strip()):
+                while end > self.reported and not self.assistant[end].isspace():
+                    end -= 1
+        if end <= self.reported:
+            return ""
+        delta = self.assistant[self.reported : end]
+        self.reported = end
+        return delta
 
 
 class OpenAIRealtimeWindowSession:
@@ -109,11 +138,26 @@ class OpenAIRealtimeWindowSession:
         self._seen: set[str] = set()
         self._history: dict[str, _Turn] = {}
         self._timer: asyncio.TimerHandle | None = None
+        self._terminal_error: str | None = None
+
+    def _error_detail(self, error: dict[str, Any], fallback: str) -> str:
+        code, category, param = (
+            _safe_identifier(error.get(key)) for key in ("code", "type", "param")
+        )
+        logger.warning(
+            "OpenAI Realtime window=%s.%s server error code=%s type=%s param=%s.",
+            *self._epochs,
+            code,
+            category,
+            param,
+        )
+        return code or category or fallback
 
     async def start(
         self, client: AsyncOpenAI, plan: ContinuityPlan, signal: AttemptCancelSignal
     ) -> None:
         options = cast(WebSocketConnectionOptions, {"close_timeout": 1})
+        began = self._loop.time()
         self._conn = await client.realtime.connect(
             model=self._config.model,
             max_retries=0,
@@ -122,12 +166,20 @@ class OpenAIRealtimeWindowSession:
         ).enter()
         if signal.cancelled:
             return
+        connected = self._loop.time()
+        logger.info(
+            "OpenAI Realtime window=%s.%s socket open connect_ms=%d.",
+            *self._epochs,
+            (connected - began) * 1000,
+        )
         await self._conn.session.update(
             session=self._config.session_params(self._manual)
         )
         while not signal.cancelled:
             event = json.loads(await self._conn.recv_bytes())
             if event["type"] == "error":
+                detail = self._error_detail(event["error"], "realtime_error")
+                self._events(WindowHealthEvent(*self._epochs, "error", detail))
                 raise AIConnectionError("Realtime setup rejected.")
             if event["type"] not in ("session.created", "session.updated"):
                 continue
@@ -146,6 +198,12 @@ class OpenAIRealtimeWindowSession:
             if signal.cancelled:
                 return
             await self._conn.send_raw(payload)
+        if not signal.cancelled:
+            logger.info(
+                "OpenAI Realtime window=%s.%s session ready start_ms=%d.",
+                *self._epochs,
+                (self._loop.time() - connected) * 1000,
+            )
 
     def activate(self) -> None:
         assert self.session_id is not None
@@ -191,6 +249,8 @@ class OpenAIRealtimeWindowSession:
         # Encode before the gate check. Never replay uncertain writes on another socket.
         payload = json.dumps(event)
         async with self._send_lock:
+            if event["type"] == "response.create" and (turn := self._turn):
+                turn.requested_at = self._loop.time()
             if not self._uplink.is_open or self._conn is None:
                 return False
             await self._conn.send_raw(payload)
@@ -230,11 +290,12 @@ class OpenAIRealtimeWindowSession:
                 if not self._uplink.is_open:
                     return
                 if event["type"] == "error":
-                    self._fail(
+                    fallback = (
                         "commit_rejected"
                         if event["error"].get("event_id") == "commit"
                         else "realtime_error"
                     )
+                    self._fail(self._error_detail(event["error"], fallback))
                     return
                 outgoing: list[ControlEvent] = []
                 with self._uplink.lock:
@@ -264,7 +325,8 @@ class OpenAIRealtimeWindowSession:
             # VAD has no user item ID on response.created. Only the next response
             # after a commit is eligible, until speech_started revokes that turn.
             control = self._interrupt() if turn else None
-            self._turn = _Turn(event["item_id"])
+            self._turn = _Turn(event["item_id"], self._loop.time())
+            self._history[self._turn.user_id] = self._turn
             self._committed.set()
             return control
         if kind in (
@@ -272,10 +334,9 @@ class OpenAIRealtimeWindowSession:
             "conversation.item.input_audio_transcription.failed",
         ):
             target = self._history.get(event["item_id"])
-            if turn and turn.user_id == event["item_id"]:
-                target = turn
             if target and target.user is None:
-                target.user = event.get("transcript", "")
+                if not target.deadline or self._loop.time() < target.deadline:
+                    target.user = event.get("transcript", "")
                 self._publish(outgoing)
         elif kind == "response.created":
             response_id = event["response"]["id"]
@@ -291,9 +352,11 @@ class OpenAIRealtimeWindowSession:
             if kind == "response.done":
                 response = event["response"]
                 if response["id"] == turn.response_id:
-                    self._done(turn, response["status"], outgoing)
+                    self._done(turn, response, outgoing)
             elif event.get("response_id") == turn.response_id:
                 self._response_event(turn, event)
+                if turn.audio_done and turn.assistant:
+                    self._publish(outgoing)
         return None
 
     def _response_event(self, turn: _Turn, event: dict[str, Any]) -> None:
@@ -323,6 +386,7 @@ class OpenAIRealtimeWindowSession:
         turn.item_id = item_id
         if kind == "response.output_audio_transcript.done":
             turn.assistant = event["transcript"]
+            turn.deadline = self._loop.time() + _TRANSCRIPT_WAIT_S
             return
         if kind == "response.output_audio.done":
             turn.end_audio(self._output)
@@ -333,6 +397,12 @@ class OpenAIRealtimeWindowSession:
         if not pcm:
             return
         if turn.handle is None:
+            logger.info(
+                "OpenAI Realtime window=%s.%s first audio output received ttfa_ms=%d bytes=%d.",
+                *self._epochs,
+                (self._loop.time() - turn.requested_at) * 1000,
+                len(pcm),
+            )
             turn.handle = self._output.begin(
                 f"realtime-{self.socket_epoch}-{turn.response_id}",
                 self.response_audio_format,
@@ -362,18 +432,25 @@ class OpenAIRealtimeWindowSession:
             "audio_end_ms": cutoff,
         }
 
-    def _done(self, turn: _Turn, status: str, outgoing: list[ControlEvent]) -> None:
+    def _done(
+        self, turn: _Turn, response: dict[str, Any], outgoing: list[ControlEvent]
+    ) -> None:
         turn.done = True
         turn.end_audio(self._output)
+        status = response["status"]
         if status != "completed":
-            detail = {
-                "incomplete": "response_incomplete",
-                "cancelled": "response_cancelled",
-            }.get(status, "response_failed")
+            details = response.get("status_details") or {}
+            if status == "incomplete":
+                detail = (
+                    _safe_identifier(details.get("reason")) or "response_incomplete"
+                )
+            elif status == "cancelled":
+                detail = "response_cancelled"
+            else:
+                detail = self._error_detail(
+                    details.get("error") or {}, "response_failed"
+                )
             outgoing.append(WindowHealthEvent(*self._epochs, "error", detail))
-        elif turn.assistant and turn.handle:
-            turn.deadline = self._loop.time() + _TRANSCRIPT_WAIT_S
-            self._history[turn.user_id] = turn
         self._publish(outgoing)
 
     def _publish(self, outgoing: list[ControlEvent]) -> None:
@@ -382,28 +459,36 @@ class OpenAIRealtimeWindowSession:
             self._timer = None
         while self._history:
             turn = next(iter(self._history.values()))
-            assert turn.handle is not None
-            remaining = turn.deadline - self._loop.time()
-            if turn.user is None and remaining > 0:
-                self._timer = self._loop.call_later(remaining, self._tick)
+            if turn.user:
+                outgoing.append(
+                    TranscriptDeltaEvent(*self._epochs, "user", turn.user, None, None)
+                )
+                turn.user = ""
+            if not turn.audio_done or not (turn.assistant or turn.done):
                 return
-            # OpenAI provides no word timings. Only remember a fully played answer.
-            stream_id = turn.handle.stream_id
-            if turn.user and not self._output.stream_overflowed(stream_id):
-                if turn.heard(self._output.get_played_ms(stream_id)):
+            if turn.handle:
+                if turn.assistant and turn.user is None:
+                    if turn.deadline > self._loop.time():
+                        self._timer = self._loop.call_at(turn.deadline, self._tick)
+                        return
+                    turn.user = ""  # Never append a delayed question after its answer.
+                stream_id = turn.handle.stream_id
+                played = self._output.get_played_ms(stream_id)
+                if delta := turn.take_played(played):
                     outgoing.append(
                         TranscriptDeltaEvent(
-                            *self._epochs, "user", turn.user, None, None
+                            *self._epochs, "assistant", delta, None, None
                         )
                     )
-                    outgoing.append(
-                        TranscriptDeltaEvent(
-                            *self._epochs, "assistant", turn.assistant, None, None
-                        )
-                    )
-                elif self._output.snapshot().active_handle == turn.handle:
-                    self._timer = self._loop.call_later(0.02, self._tick)
-                    break
+                if (
+                    not turn.heard(played)
+                    and not self._output.stream_overflowed(stream_id)
+                    and self._output.snapshot().active_handle == turn.handle
+                ):
+                    self._timer = self._loop.call_later(_PLAYBACK_TICK_S, self._tick)
+                    return
+            if not turn.done:
+                return
             self._history.pop(turn.user_id)
         if self._turn and self._turn.done:
             self._finish(outgoing)
@@ -415,6 +500,8 @@ class OpenAIRealtimeWindowSession:
                 return
             self._publish(outgoing)
         self._emit(outgoing)
+        if self._terminal_error and self._phase == "finished":
+            self._request_close("error", error=self._terminal_error)
 
     def _finish(self, outgoing: list[ControlEvent]) -> None:
         if self._manual and self._phase not in ("held", "finished"):
@@ -437,10 +524,18 @@ class OpenAIRealtimeWindowSession:
             if self._phase != "finished":
                 outgoing.append(WindowHealthEvent(*self._epochs, "error", detail))
             if self._turn:
+                if not self._turn.audio_done:
+                    self._turn.assistant = ""
                 self._turn.end_audio(self._output)
-            self._finish(outgoing)
+                self._turn.done = True
+            if self._manual and self._turn:
+                self._terminal_error = detail
+                self._publish(outgoing)
+            else:
+                self._finish(outgoing)
         self._emit(outgoing)
-        self._request_close("error", error=detail)
+        if not self._terminal_error or self._phase == "finished":
+            self._request_close("error", error=detail)
 
     def _request_close(
         self, reason: CloseReason, *, error: str | None = None
