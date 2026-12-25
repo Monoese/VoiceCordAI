@@ -19,7 +19,6 @@ from src.ai_services.events import (
     AttemptCancelSignal,
     DelegationFinishedEvent,
     DelegationStartedEvent,
-    ToolCallRequestedEvent,
     TranscriptDeltaEvent,
     UsageUpdatedEvent,
     WindowClosedEvent,
@@ -1038,7 +1037,6 @@ async def test_health_and_usage_events_are_forwarded():
     h = await make_harness()
     await h.open_active(ALICE)
     epoch = h.rt.window_epoch
-    h.emit(ToolCallRequestedEvent(epoch, 1, None, "r", "call_1", "lookup", "{}"))
     h.emit(WindowHealthEvent(epoch, 1, "output_overrun", "late"))
     h.emit(UsageUpdatedEvent(epoch, 1, 12.5))
     await h.settle()

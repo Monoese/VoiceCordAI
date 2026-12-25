@@ -359,14 +359,19 @@ class TaskGateway:
             )
         )
 
+    @staticmethod
+    def _close_calls(w: TaskWindow, batch: ToolBatchRequestedEvent) -> None:
+        """No output will follow, so the model must not wait for one."""
+        for call in batch.calls:
+            w.session.finish_client_delegation(call.call_id)
+
     def _release(self, j: _Job) -> None:
         if j.thinking:
             j.thinking.cancel()
-        if not j.root.batch:
-            j.window.session.finish_client_delegation(j.latest)
-            for ticket in j.pending:
-                if ticket.request_id != j.latest:
-                    j.window.session.finish_client_delegation(ticket.request_id)
+        open_requests = {j.root.request_id, j.latest}
+        open_requests.update(ticket.request_id for ticket in j.pending)
+        for request_id in open_requests:
+            j.window.session.finish_client_delegation(request_id)
         self._hold(j.window, j.root.request_id)
 
     def _forget(self, w: TaskWindow) -> None:
@@ -426,6 +431,8 @@ class TaskGateway:
                 ):
                     w.session.finish_client_delegation(event.delegation_id)
                     self._hold(w, event.delegation_id)
+                elif isinstance(event, ToolBatchRequestedEvent):
+                    self._close_calls(w, event)
                 return
             local = is_local_disclosure(w.owner.disclosure_version)
             if isinstance(event, DelegationFinishedEvent) and event.status == "expired":
@@ -570,7 +577,9 @@ class TaskGateway:
             try:
                 await self._reply(w, t, text, current)
             finally:
-                if not t.batch:
+                if t.batch:
+                    self._close_calls(w, t.batch)
+                else:
                     w.session.finish_client_delegation(t.request_id)
                     self._hold(w, t.request_id)
 
@@ -616,6 +625,7 @@ class TaskGateway:
                 "Queued" if accepted else _CHANGE_UNCLEAR if j.handle else _REPEAT,
                 lambda: self._voice(j),
             )
+            j.window.session.finish_client_delegation(t.request_id)
         elif accepted:
             j.window.session.finish_client_delegation(j.latest)
             j.latest = t.request_id

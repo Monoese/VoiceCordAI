@@ -267,24 +267,6 @@ class OpenAILiveWindowSession:
             self._events(WindowHealthEvent(*self._epochs, "error", self._error))
             self._request_close("error")
 
-    async def inject_context(self, text: str) -> None:
-        if self._uplink.is_open and self._conn is not None:
-            await self._conn.session.instructions.append(
-                content=text, delegation_id=None
-            )
-
-    async def submit_tool_output(self, call_id: str, output: str) -> None:
-        if self._uplink.is_open and self._conn is not None:
-            await self._conn.response.item.create(
-                item={
-                    "type": "function_call_output",
-                    "call_id": call_id,
-                    "output": output,
-                }
-            )
-            if self._uplink.is_open:
-                await self._conn.response.create()
-
     async def submit_tool_outputs(
         self,
         batch_id: str,

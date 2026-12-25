@@ -9,6 +9,7 @@ from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from src.core.consent import is_local_disclosure
+from src.core.preferences import SessionPreferences
 from tests.support.call_only_provider import FunctionCall
 from tests.support.fake_runner import TaskHarness
 
@@ -19,7 +20,7 @@ def context(h):
     return SimpleNamespace(guild=h.session.guild, author=h.member, send=AsyncMock())
 
 
-async def test_mode_reset_fallback_and_isolation(tmp_path, monkeypatch):
+async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "PI_COMMAND", sys.executable)
     monkeypatch.setattr(Config, "PI_WORKDIR", tmp_path)
     monkeypatch.setattr(Config, "OPENAI_API_KEY", "SECRETMARKER")
@@ -79,11 +80,12 @@ async def test_mode_reset_fallback_and_isolation(tmp_path, monkeypatch):
             and "Pi profile: custom" in ctx.send.await_args.args[0]
             and str(tmp_path) not in ctx.send.await_args.args[0]
         )
-        await cog.set_provider_command.callback(cog, ctx, "gemini-live", "local")
-        assert "Unsupported" in ctx.send.await_args.args[0]
-        assert coord.preferences.delegation_mode == "local"
-        await s.set_provider(ctx, "gemini-live")
-        assert "local unsupported" in ctx.send.await_args.args[0]
+        await s.switcher.set_brain(ctx, "remote")
+        assert "cloud, local" in ctx.send.await_args.args[0]
+        await cog.set_provider_command.callback(cog, ctx, "gemini-live")
+        assert coord.preferences == SessionPreferences("gemini-live", "local")
+        assert coord.active_pi_launch
+        await s.switcher.set_brain(ctx, "cloud")
         assert (
             not coord.active_pi_launch and coord.preferences.delegation_mode == "cloud"
         )

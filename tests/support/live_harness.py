@@ -236,14 +236,6 @@ class FakeSession:
         if quarantine:
             self.provider.tainted.add(self.session_id)
 
-    async def inject_context(self, text: str) -> None:  # pragma: no cover
-        pass
-
-    async def submit_tool_output(
-        self, call_id: str, output: str
-    ) -> None:  # pragma: no cover
-        pass
-
     async def close(self, reason, *, quarantine: bool = False) -> WindowCloseResult:
         self.close_calls.append((reason, quarantine))
         self.gated = True

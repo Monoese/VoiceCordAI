@@ -21,6 +21,7 @@ from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
 from src.core.access import Action
 from src.core.consent import is_stored_disclosure
+from src.core.tasks import DELEGATION_MODES
 from src.exceptions import SessionError, StateTransitionError
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -847,7 +848,7 @@ class VoiceCog(commands.Cog):
         self, ctx: commands.Context, mode: str | None = None
     ) -> None:
         session = self.session_for(ctx)
-        if not session or not (spec := session.ai_coordinator.active_spec):
+        if not session or not session.ai_coordinator.active_spec:
             await ctx.send(f"Use `{Config.COMMAND_PREFIX}connect` first.")
             return
         if mode is not None:
@@ -855,7 +856,7 @@ class VoiceCog(commands.Cog):
             return
         prefs = session.ai_coordinator.preferences
         await ctx.send(
-            f"Background tasks: {prefs.delegation_mode}. Available: {', '.join(sorted(spec.supported_delegation_modes))}."
+            f"Background tasks: {prefs.delegation_mode}. Available: {', '.join(DELEGATION_MODES)}."
         )
 
     @commands.command(name="settings", ignore_extra=False)
@@ -871,7 +872,7 @@ class VoiceCog(commands.Cog):
         stored = is_stored_disclosure(session.consent_registry.disclosure_version)
         await ctx.send(
             f"**{spec.name}** · {spec.vendor_label}\n"
-            f"Background tasks: {coord.preferences.delegation_mode} (supported: {', '.join(sorted(spec.supported_delegation_modes))})\n"
+            f"Background tasks: {coord.preferences.delegation_mode}\n"
             f"Live storage: {'on' if stored else 'off'} · Idle {Config.LIVE_WINDOW_IDLE_SECONDS:g}s · Handoff {Config.LIVE_HANDOFF_IDLE_S:g}s · Hold {Config.LIVE_DELEGATION_MAX_WAIT_S:g}s\n"
             f"Cards: {'configured channel' if Config.TASK_CARD_CHANNEL else 'status channel'} · Pi: {'ready' if coord.active_pi_launch else 'not ready'} · Pi profile: {'custom' if Config.PI_AGENT_DIR else 'default'} · Clean context: {'on' if Config.PI_CLEAN_CONTEXT else 'off'} · Your task: {'active' if active else 'none'}"
         )
@@ -881,8 +882,7 @@ class VoiceCog(commands.Cog):
     async def help_command(self, ctx: commands.Context) -> None:
         p = Config.COMMAND_PREFIX
         providers = "\n".join(
-            f"• `{s.name}` · {s.vendor_label}: {', '.join(sorted(s.supported_delegation_modes))}"
-            for s in self.provider_specs.values()
+            f"• `{s.name}` · {s.vendor_label}" for s in self.provider_specs.values()
         )
         await ctx.send(
             f"**Voice / 语音**  `{p}connect` join · `{p}disconnect` leave · `{p}hangup` end call only\n"

@@ -85,35 +85,27 @@ class RealtimeServer:
             usage={"type": "duration", "seconds": 0.12},
         )
 
-    async def created(self, key="1"):
+    async def created(self, key="1", **fields):
         await self.send(
-            "response.created", response={"id": "resp_" + key, "status": "in_progress"}
+            "response.created",
+            response={"id": "resp_" + key, "status": "in_progress", **fields},
         )
 
-    async def audio(self, pcm, key="1"):
+    async def audio(self, pcm, key="1", *, item=None):
         await self.send(
             "response.output_audio.delta",
             response_id="resp_" + key,
-            item_id="item_" + key,
+            item_id=item or "item_" + key,
             content_index=0,
             output_index=0,
             delta=base64.b64encode(pcm).decode(),
         )
 
-    async def audio_done(self, key="1"):
-        await self.send(
-            "response.output_audio.done",
-            response_id="resp_" + key,
-            item_id="item_" + key,
-            content_index=0,
-            output_index=0,
-        )
-
-    async def assistant(self, key="1", *, text=None):
+    async def assistant(self, key="1", *, text=None, item=None):
         await self.send(
             "response.output_audio_transcript.done",
             response_id="resp_" + key,
-            item_id="item_" + key,
+            item_id=item or "item_" + key,
             content_index=0,
             output_index=0,
             transcript=text if text is not None else "answer " + key,
@@ -123,3 +115,16 @@ class RealtimeServer:
         await self.send(
             "response.done", response={"id": "resp_" + key, "status": status, **fields}
         )
+
+    async def calls(self, key="1", *texts, status="completed"):
+        """The response ends with one call of `run_task` for each text."""
+        output = [
+            {
+                "type": "function_call",
+                "name": "run_task",
+                "call_id": f"call_{key}_{n}",
+                "arguments": json.dumps({"text": text}),
+            }
+            for n, text in enumerate(texts, 1)
+        ]
+        await self.done(key, status, output=output)

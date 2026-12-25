@@ -5,7 +5,8 @@ Gemini each offer a manual model (`openai`, `gemini`: releasing push-to-talk ask
 then the answer plays) and a full-duplex one (`openai-live`, `gemini-live`). All
 four stream over one pipeline, one caller at a time. `/set <provider>` switches.
 Commands use the configurable `COMMAND_PREFIX` (default `/`), not Discord slash
-commands. Live calls can delegate background tasks to the cloud or a local Pi.
+commands. Every model can hand background tasks to a local Pi, and `openai-live`
+also to the cloud.
 
 ## Where things live
 
@@ -57,6 +58,9 @@ commands. Live calls can delegate background tasks to the cloud or a local Pi.
 
 ## Local tasks
 
+- `openai-live` delegates to the client; the other models call `run_task`. Every call
+  gets one output, or `finish_client_delegation` when none will come. A manual answer
+  is finished only after the reply to that output.
 - A job can outlive its call. PTT release, hangup, idle close or handoff ends
   voice delivery, not the job; only the original call may hear results. Recheck
   access before execution and each publication. Cards are channel-visible.

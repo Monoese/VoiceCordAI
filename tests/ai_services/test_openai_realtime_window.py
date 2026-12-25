@@ -5,8 +5,9 @@ import base64
 import json
 import logging
 import re
+import threading
 from dataclasses import replace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -14,7 +15,6 @@ from openai.resources.realtime.realtime import AsyncRealtimeConnection
 from websockets.exceptions import ConnectionClosedError
 
 from src.ai_services.events import (
-    AttemptCancelSignal,
     ContinuityMessage,
     ContinuityPlan,
     ReplyFinishedEvent,
@@ -24,114 +24,26 @@ from src.ai_services.events import (
     WindowStartedEvent,
 )
 from src.ai_services.interface import ManualTurnSession
-from src.ai_services.providers.openai_realtime import (
-    OpenAIRealtimeProvider,
-    OpenAIRealtimeSettings,
-)
 from src.ai_services.providers.openai_realtime import session as realtime_session
-from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
-from src.config.config import Config
+from src.audio.contracts import OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError, ConfigurationError
-from tests.ai_services.fake_openai_realtime_server import RealtimeServer
-from tests.support.live_windows import FRESH_PLAN, OWNER
+from tests.support.realtime_windows import (
+    APPEND,
+    COMMIT,
+    CREATE,
+    FORMAT,
+    PCM,
+    UPDATE,
+    realtime_window,
+)
 
 pytestmark = pytest.mark.asyncio
-PCM = b"\x01\x02" * 960
-FORMAT = {"type": "audio/pcm", "rate": 24000}
-UPDATE = "session.update"
-APPEND = "input_audio_buffer.append"
-COMMIT = "input_audio_buffer.commit"
-CREATE = "response.create"
-
-
-class Window:
-    def __init__(self, server):
-        self.server = server
-        self.config = replace(
-            OpenAIRealtimeSettings.from_config(), websocket_base_url=server.url
-        )
-        self.provider = None
-        self.signal = AttemptCancelSignal()
-        self.events = []
-        self.changed = asyncio.Event()
-        self.output = Mock(spec=OutputPort)
-        self.output.stream_overflowed.return_value = False
-        self.output.get_played_ms.return_value = 40
-        self.output.flush.side_effect = lambda handle: self.output.get_played_ms(
-            handle.stream_id
-        )
-        self.output.begin.side_effect = self.begin
-        self.output.enqueue.side_effect = self.record
-        self.output.end_stream.side_effect = self.record
-
-    def begin(self, stream, fmt, *, profile):
-        handle = PlaybackStreamHandle(
-            stream, self.output.begin.call_count, fmt, profile
-        )
-        self.output.snapshot.return_value.active_handle = handle
-        return handle
-
-    def record(self, event, *args):
-        self.events.append(event)
-        self.changed.set()
-
-    def of(self, kind):
-        return [event for event in self.events if isinstance(event, kind)]
-
-    async def wait(self, kind, count=1):
-        async with asyncio.timeout(3):
-            while len(self.of(kind)) < count:
-                self.changed.clear()
-                await self.changed.wait()
-        return self.of(kind)[count - 1]
-
-    @property
-    def history(self):
-        return [(event.role, event.delta) for event in self.of(TranscriptDeltaEvent)]
-
-    async def open(self, *, manual=True, plan=FRESH_PLAN, ready=None):
-        self.provider = OpenAIRealtimeProvider(self.output, self.config)
-        return await self.provider.open_window(
-            window_epoch=17,
-            continuity=plan,
-            output=self.output,
-            events=self.record,
-            owner=OWNER if manual else replace(OWNER, consent_source="wake_word"),
-            cancel_signal=self.signal,
-            on_ready_check=ready,
-        )
-
-    async def commit(self):
-        session = await self.open()
-        for _ in range(3):
-            assert session.push(PCM)
-        assert session.end_utterance()
-        await self.server.wait_frames(5)
-        assert self.server.types == [UPDATE, APPEND, APPEND, APPEND, COMMIT]
-        return session
-
-    async def answering(self):
-        session = await self.commit()
-        await self.server.committed()
-        await self.server.wait_frames(6)
-        assert self.server.types[-1] == CREATE
-        await self.server.created()
-        return session
 
 
 @pytest_asyncio.fixture
 async def window(monkeypatch):
-    monkeypatch.setattr(Config, "OPENAI_API_KEY", "offline-key")
-    monkeypatch.setattr(Config, "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-2.1-mini")
-    monkeypatch.setattr(Config, "LIVE_VOICE", "cedar")
-    monkeypatch.setattr(Config, "SYSTEM_INSTRUCTION", "Speak briefly")
-    async with RealtimeServer() as server:
-        window = Window(server)
-        try:
-            yield window
-        finally:
-            if window.provider:
-                await window.provider.aclose()
+    async with realtime_window(monkeypatch) as window:
+        yield window
 
 
 async def test_manual_wire_history_and_one_answer(window):
@@ -234,29 +146,53 @@ async def test_late_user_transcript_waits_for_matching_item_and_playback(window)
     assert window.history == [("user", "question 1"), ("assistant", "answer 1")]
 
 
-async def test_audio_done_seals_only_its_own_item_before_response_done(window):
+async def test_an_answer_can_have_two_messages(window):
     await window.answering()
     server = window.server
     await server.user()
-    await server.audio(PCM)
-    for item in ("stale", "item_1"):
-        await server.send(
-            "response.output_audio.done",
-            response_id="resp_1",
-            item_id=item,
-            content_index=0,
-            output_index=0,
-        )
-        await server.audio(PCM)
-    await window.wait(PlaybackStreamHandle, 3)
-    assert not window.of(ReplyFinishedEvent)
     window.output.get_played_ms.return_value = 80
-    await server.assistant()
+    for item, text in (("m1", "One moment."), ("m2", "It is noon.")):
+        await server.audio(PCM, item=item)
+        await server.assistant(text=text, item=item)
     await server.done()
     await window.wait(ReplyFinishedEvent)
     assert window.output.enqueue.call_count == 2
+    window.output.begin.assert_called_once()
     window.output.end_stream.assert_called_once()
-    assert window.history == [("user", "question 1"), ("assistant", "answer 1")]
+    assert window.history == [
+        ("user", "question 1"),
+        ("assistant", "One moment. It is noon."),
+    ]
+
+
+@pytest.mark.parametrize(
+    "played,expected",
+    [
+        (30, [("m1", 30), ("m2", None), ("m3", None)]),
+        (40, [("m1", 40), ("m2", None), ("m3", None)]),
+        (50, [("m2", 10), ("m3", None)]),
+        (115, [("m3", 35)]),
+        (999, [("m3", 40)]),
+    ],
+)
+async def test_interruption_cuts_the_message_being_heard(window, played, expected):
+    await window.open(manual=False)
+    server = window.server
+    await server.committed()
+    await server.created()
+    for item in ("m1", "m2", "m3"):
+        await server.audio(PCM, item=item)
+    await window.wait(PlaybackStreamHandle, 3)
+    window.output.get_played_ms.return_value = played
+    await server.speech("2")
+    await server.wait_frames(1 + len(expected))
+    assert [
+        (frame["item_id"], frame.get("audio_end_ms")) for frame in server.frames[1:]
+    ] == expected
+    assert server.types[1:] == [
+        "conversation.item.delete" if ms is None else "conversation.item.truncate"
+        for _, ms in expected
+    ]
 
 
 @pytest.mark.parametrize("manual", [True, False])
@@ -312,10 +248,9 @@ async def test_estimate_needs_complete_audio_then_advances_to_last_text_before_f
     await window.wait(PlaybackStreamHandle, 2)
     await asyncio.sleep(0.3)
     assert window.history == [("user", "question 1")]
-    await server.audio_done()
+    await server.done()
     await window.wait(TranscriptDeltaEvent, 2)
     assert window.history[-1] == ("assistant", first)
-    await server.done()
     window.output.get_played_ms.return_value = 550
     await window.wait(TranscriptDeltaEvent, 3)
     assert window.history[-1] == ("assistant", second)
@@ -466,7 +401,7 @@ async def test_interrupted_question_is_kept_when_its_transcript_comes_late(
     await server.audio(PCM * 25)
     if answer:
         await server.assistant(text=answer)
-        await server.audio_done()
+        await server.done()
     await window.wait(PlaybackStreamHandle)
     await server.speech("2")
     await server.wait_frames(2)
@@ -628,13 +563,12 @@ async def test_off_thread_quarantine_drops_late_events_and_settles_once(window):
     await server.audio(PCM)
     handle = await window.wait(PlaybackStreamHandle)
 
-    def withdraw():
-        session.gate_close_sync(quarantine=True)
-        window.output.flush.assert_not_called()  # It belongs to the event loop.
-
-    await asyncio.to_thread(withdraw)
+    threads = []
+    window.output.flush.side_effect = lambda _: threads.append(threading.get_ident())
+    await asyncio.to_thread(session.gate_close_sync, quarantine=True)
     await asyncio.sleep(0)
     window.output.flush.assert_called_once_with(handle)
+    assert threads == [threading.get_ident()]  # It belongs to the event loop.
     await server.audio(PCM)
     await server.assistant()
     await server.done()

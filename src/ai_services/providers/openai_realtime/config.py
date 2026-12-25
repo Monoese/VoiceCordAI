@@ -1,17 +1,20 @@
 """OpenAI Realtime conversation settings, frozen per provider."""
 
 from dataclasses import dataclass, field
-from typing import Any, Self
+from typing import Any, Self, cast
 
 from openai.types.realtime import (
     ConversationItemCreateEventParam,
     RealtimeAudioFormatsParam,
+    RealtimeFunctionToolParam,
     RealtimeSessionCreateRequestParam,
 )
 
 from src.ai_services.events import ContinuityMessage, ProviderCapabilities
+from src.ai_services.local_tools import RUN_LOCAL_TASK
 from src.config.config import Config
 from src.core.preferences import SessionPreferences
+from src.core.tasks import DelegationMode
 from src.exceptions import AIConnectionError, ConfigurationError
 
 
@@ -35,6 +38,7 @@ class OpenAIRealtimeSettings:
     start_timeout_s: float
     request_timeout_s: float
     websocket_base_url: str | None = None
+    delegation_mode: DelegationMode = "cloud"
 
     @classmethod
     def from_config(cls, preferences: SessionPreferences | None = None) -> Self:
@@ -46,6 +50,7 @@ class OpenAIRealtimeSettings:
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
             request_timeout_s=Config.OPENAI_REQUEST_TIMEOUT,
+            delegation_mode=preferences.delegation_mode if preferences else "cloud",
         )
 
     def validate(self) -> None:
@@ -56,7 +61,7 @@ class OpenAIRealtimeSettings:
 
     def session_params(self, manual: bool) -> RealtimeSessionCreateRequestParam:
         pcm: RealtimeAudioFormatsParam = {"type": "audio/pcm", "rate": 24000}
-        return {
+        params: RealtimeSessionCreateRequestParam = {
             "type": "realtime",
             "instructions": self.instructions,
             "output_modalities": ["audio"],
@@ -75,6 +80,9 @@ class OpenAIRealtimeSettings:
                 "output": {"format": pcm, "voice": self.voice},
             },
         }
+        if self.delegation_mode == "local":
+            params["tools"] = [cast(RealtimeFunctionToolParam, RUN_LOCAL_TASK)]
+        return params
 
 
 def validate_session_updated(session: dict[str, Any], manual: bool) -> None:

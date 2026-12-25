@@ -34,14 +34,6 @@ class LiveWindowSession(Protocol):
         """Synchronously close the audio ingress gate before any lock wait."""
         ...
 
-    async def inject_context(self, text: str) -> None:
-        """Append trusted mid-session instructions (e.g. <= 500 tokens)."""
-        ...
-
-    async def submit_tool_output(self, call_id: str, output: str) -> None:
-        """Submit a local function tool result back to the delegated backend."""
-        ...
-
     async def close(
         self, reason: CloseReason, *, quarantine: bool = False
     ) -> WindowCloseResult:
@@ -78,14 +70,23 @@ class TaskWindowSession(LiveWindowSession, Protocol):
         outputs: tuple[ToolOutput, ...],
         *,
         can_publish: PublishCheck,
-    ) -> bool: ...
+    ) -> bool:
+        """Answer a `ToolBatchRequestedEvent`, and let the model speak about it."""
+        ...
+
+    # Only for client delegations. A tool call has its output and nothing else.
     async def append_commentary(
         self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
     ) -> bool: ...
     async def append_thinking(
         self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
     ) -> bool: ...
-    def finish_client_delegation(self, delegation_id: str) -> None: ...
+    def finish_client_delegation(self, delegation_id: str) -> None:
+        """Nothing more follows for this delegation or tool call.
+
+        A tool call that still has no output is then over without a result.
+        """
+        ...
 
 
 class LocalTaskHandle(Protocol):

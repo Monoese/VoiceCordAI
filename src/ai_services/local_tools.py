@@ -10,7 +10,6 @@ def _schema(name: str, description: str, **limits: int) -> dict:
         "type": "function",
         "name": name,
         "description": description,
-        "strict": True,
         "parameters": {
             "type": "object",
             "properties": {
@@ -28,9 +27,23 @@ POST_CARD = _schema(
     "Post a short reference card in Discord when requested.",
     title=80,
     body=1400,
-)
+) | {"strict": True}
+# The voice APIs have no `strict` field, and some ignore the length limits.
 RUN_LOCAL_TASK = _schema(
-    "run_task", "Delegate a task or amend the current task.", text=4000
+    "run_task",
+    "Hand a task to an agent on the user's computer, or correct or extend the one "
+    "that is running. Use it for anything that needs their files, programs or "
+    "lengthy work. The agent cannot hear the conversation, so put everything it "
+    "needs in `text`. Say in a few words that you are on it. The result comes "
+    "later: never guess it.",
+    text=4000,
+)
+
+# What the model is told about a task that ends without a result for this call.
+STOPPED = "The task was stopped."
+STILL_RUNNING = (
+    "Still running. The result will be posted as a card in the Discord channel, "
+    "not said in this call. Tell the user that briefly."
 )
 
 
@@ -46,7 +59,9 @@ def _unique(items: list[tuple[str, object]]) -> dict:
     return dict(items)
 
 
-def _parse(raw: str, schema: dict) -> dict[str, str]:
+def _parse(raw: str, schema: dict, *, lines: bool = False) -> dict[str, str]:
+    """`lines` allows line breaks and tabs in the values."""
+    control = r"[\x00-\x08\x0b\x0c\x0e-\x1f" if lines else r"[\x00-\x1f"
     try:
         if len(raw.encode()) <= 8192:
             data = json.loads(raw, object_pairs_hook=_unique)
@@ -58,7 +73,7 @@ def _parse(raw: str, schema: dict) -> dict[str, str]:
                     isinstance(v, str)
                     and v.strip()
                     and len(v) <= fields[k]["maxLength"]
-                    and not re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", v)
+                    and not re.search(control + r"\x7f-\x9f\ud800-\udfff]", v)
                     for k, v in data.items()
                 )
             ):
@@ -73,4 +88,4 @@ def parse_card(raw: str) -> CardInput:
 
 
 def parse_task(raw: str) -> str:
-    return _parse(raw, RUN_LOCAL_TASK)["text"]
+    return _parse(raw, RUN_LOCAL_TASK, lines=True)["text"]

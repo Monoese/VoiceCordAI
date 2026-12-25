@@ -17,6 +17,9 @@ from src.ai_services.events import (
     ContinuityMessage,
     ContinuityPlan,
     ReplyFinishedEvent,
+    ToolBatchRequestedEvent,
+    ToolCall,
+    ToolOutput,
     TranscriptDeltaEvent,
     WindowClosedEvent,
     WindowHealthEvent,
@@ -26,7 +29,9 @@ from src.ai_services.events import (
 from src.ai_services.interface import (
     LiveProvider,
     ManualTurnSession,
+    TaskWindowSession,
 )
+from src.ai_services.local_tools import STOPPED
 from src.ai_services.providers.gemini_live import (
     GEMINI_LIVE_1_CAPABILITIES,
     GeminiLiveOpenCancelledError,
@@ -1184,3 +1189,188 @@ async def test_quarantine_discards_held_transcript_and_blocks_reactivation(windo
     session.activate()
     assert session.push(b"\x01\x00" * 640) is False
     assert session.end_utterance() is False
+
+
+FUNCTION_CALL = {
+    "event_type": "function_call",
+    "call_id": "c1",
+    "name": "run_task",
+    "arguments": {"text": "整理 tidy"},
+}
+RESULT = (ToolOutput("c1", "Done"),)
+
+
+def yes() -> bool:
+    return True
+
+
+async def calling(window, *before: dict, owner=PTT_OWNER):
+    """A question whose answer is a tool call."""
+    if owner is PTT_OWNER:
+        session = await window.ask()
+    else:
+        session = await window.open(owner=owner)
+    await window.send(status("in_progress"), *before, FUNCTION_CALL)
+    await window.wait_for(ToolBatchRequestedEvent)
+    return session
+
+
+# The documentation does not say which status surrounds a call.
+@pytest.mark.parametrize("pause", ["idle", "requires_action", None])
+@pytest.mark.parametrize("resume", ["in_progress", None])
+async def test_a_manual_answer_ends_after_the_result_was_spoken(window, pause, resume):
+    session = await calling(window, *said("u", "user", "tidy up"))
+    assert isinstance(session, TaskWindowSession)
+    assert window.of_type(ToolBatchRequestedEvent) == [
+        ToolBatchRequestedEvent(
+            9,
+            1,
+            "c1",
+            None,
+            None,
+            (ToolCall("c1", "run_task", '{"text": "整理 tidy"}'),),
+        )
+    ]
+    if pause:
+        await window.send(status(pause))
+    await asyncio.sleep(0.05)
+    assert not window.of_type(ReplyFinishedEvent)
+    assert await session.submit_tool_outputs("c1", RESULT, can_publish=yes)
+    assert await window.server.wait_for("function_result") == {
+        "event_type": "function_result",
+        "call_id": "c1",
+        "name": "run_task",
+        "is_error": False,
+        "result": "Done",
+    }
+    await asyncio.sleep(0.05)
+    assert not window.of_type(ReplyFinishedEvent)
+    if resume:
+        await window.send(status(resume))
+    await window.send(*audio("a"), *said("m", "model", "It is done."), status("idle"))
+    await window.wait_for(ReplyFinishedEvent)
+    assert window.said == [("user", "tidy up"), ("assistant", "It is done.")]
+    assert len(window.of_type(ReplyFinishedEvent)) == 1
+
+
+@pytest.mark.parametrize("pause", ["idle", "requires_action"])
+async def test_first_words_and_result_are_two_replies(window, pause, monkeypatch):
+    # Nothing here has to wait for a transcript.
+    monkeypatch.setattr(turn_session, "TRANSCRIPT_WAIT_S", 30)
+    question = said("u", "user", "tidy up")
+    session = await calling(
+        window, *question, *audio("a"), *said("m1", "model", "On it.")
+    )
+    await window.send(status(pause))
+    await window.wait_for(TranscriptDeltaEvent, 2)
+    assert not window.of_type(ReplyFinishedEvent)
+    assert await session.submit_tool_outputs("c1", RESULT, can_publish=yes)
+    await window.send(*audio("b"), *said("m2", "model", "Done."), status("idle"))
+    await window.wait_for(ReplyFinishedEvent)
+    assert window.said[1:] == [("assistant", "On it."), ("assistant", "Done.")]
+    assert window.output.begin.call_count == 2
+
+
+async def test_a_task_without_a_result_ends_the_manual_answer(window):
+    session = await calling(window)
+    await window.send(status("idle"))
+    await asyncio.sleep(0.05)
+    assert not await session.submit_tool_outputs(
+        "c1", RESULT, can_publish=lambda: False
+    )
+    assert not window.of_type(ReplyFinishedEvent)
+    session.finish_client_delegation("other")
+    assert not window.of_type(ReplyFinishedEvent)
+    session.finish_client_delegation("c1")
+    session.finish_client_delegation("c1")
+    assert len(window.of_type(ReplyFinishedEvent)) == 1
+    await asyncio.sleep(0.05)
+    assert not window.server.of_type("function_result")
+
+
+async def test_a_stopped_task_is_told_to_a_running_conversation(window):
+    session = await calling(window, owner=WAKE_OWNER)
+    session.finish_client_delegation("c1")
+    assert (await window.server.wait_for("function_result"))["result"] == STOPPED
+    assert not await session.submit_tool_outputs("c1", RESULT, can_publish=yes)
+
+
+async def test_a_closed_gate_sends_no_result(window):
+    session = await calling(window)
+    session.gate_close_sync()
+    assert not await session.submit_tool_outputs("c1", RESULT, can_publish=yes)
+    session.finish_client_delegation("c1")
+    await asyncio.sleep(0.05)
+    assert not window.server.of_type("function_result")
+    assert not window.of_type(ReplyFinishedEvent)
+
+
+@pytest.mark.parametrize("sent", [False, True])
+async def test_connection_lost_before_the_result_was_spoken(window, sent):
+    session = await calling(window)
+    await window.send(status("idle"))
+    if sent:
+        assert await session.submit_tool_outputs("c1", RESULT, can_publish=yes)
+        await window.server.wait_for("function_result")
+    await window.server.close_normal()
+    closed = await window.wait_for(WindowClosedEvent) if not sent else None
+    if sent:
+        # The answer is known to be missing. The caller closes the window.
+        await window.wait_for(ReplyFinishedEvent)
+        assert [e.kind for e in window.of_type(WindowHealthEvent)][0] == "error"
+    else:
+        assert closed.result.local_reason == "disconnect"
+
+
+async def test_a_result_that_cannot_be_sent_closes_the_call(window, monkeypatch):
+    session = await calling(window, owner=WAKE_OWNER)
+    await window.send(status("idle"))
+    await asyncio.sleep(0.05)
+    monkeypatch.setattr(
+        InteractionWebSocketConnection, "send", AsyncMock(side_effect=OSError("x"))
+    )
+    assert not await session.submit_tool_outputs("c1", RESULT, can_publish=yes)
+    closed = await window.wait_for(WindowClosedEvent)
+    assert closed.result.error == "OSError"
+
+
+@pytest.mark.parametrize(
+    "reaction",
+    [
+        [status("in_progress"), status("idle")],
+        [*said("m", "model", "Done."), status("idle")],
+        [{"event_type": "error", "error": {"code": "bad", "message": "x"}}],
+        [status("failed")],
+    ],
+)
+async def test_any_end_after_a_result_ends_the_manual_answer(window, reaction):
+    session = await calling(window)
+    await window.send(status("idle"))
+    await asyncio.sleep(0.05)
+    assert await session.submit_tool_outputs("c1", RESULT, can_publish=yes)
+    await window.send(*reaction)
+    await window.wait_for(ReplyFinishedEvent)
+
+
+async def test_a_call_alone_counts_as_the_reaction(window):
+    session = await window.ask()
+    await window.send(FUNCTION_CALL, status("idle"))
+    await window.wait_for(ToolBatchRequestedEvent)
+    await asyncio.sleep(0.05)
+    session.finish_client_delegation("c1")
+    await window.wait_for(ReplyFinishedEvent)
+
+
+async def test_connection_lost_while_the_first_words_play(window):
+    await window.ask()
+    await window.send(*audio("a"))
+    await window.audio_enqueued.wait()
+    await window.heard(0)
+    await window.send(FUNCTION_CALL, status("idle"))
+    await window.wait_for(ToolBatchRequestedEvent)
+    await window.server.close_normal()
+    await asyncio.sleep(0.1)
+    assert not window.of_type(WindowClosedEvent)
+    await window.heard(1000)
+    closed = await window.wait_for(WindowClosedEvent)
+    assert closed.result.local_reason == "disconnect"

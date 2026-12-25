@@ -22,15 +22,12 @@ from src.exceptions import ConfigurationError
 
 def test_capabilities_and_modes(monkeypatch):
     assert config.DELEGATION_MODES == DELEGATION_MODES
-    assert OPENAI_LIVE.supported_delegation_modes == {"cloud", "local"}
-    monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
-    with pytest.raises(ConfigurationError, match="DELEGATION_MODE"):
-        validate_selected_provider(GEMINI_LIVE.name)
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({7}))
     prefs = SessionPreferences(OPENAI_LIVE.name, "local")
     assert OPENAI_LIVE.build_config(prefs).delegation_mode == "local"
-    assert resolve_preferences(GEMINI_LIVE, prefs, None) == (
-        SessionPreferences(GEMINI_LIVE.name),
-        True,
+    # The mode follows the user to another provider.
+    assert resolve_preferences(GEMINI_LIVE, prefs, None) == SessionPreferences(
+        GEMINI_LIVE.name, "local"
     )
     monkeypatch.setenv("VAD_AGGRESSIVENESS", "0")
     assert parse_int_range_env("VAD_AGGRESSIVENESS", 1, lo=0, hi=3) == 0
