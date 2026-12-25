@@ -101,6 +101,10 @@ class FakeLoop:
             self.run_pending()
         self.now = target
 
+    @property
+    def armed(self) -> int:
+        return sum(not handle.cancelled for handle in self._timers)
+
 
 class FakeVoiceClient:
     """Tracks play/pause/resume/stop_playing like discord.py's VoiceClient."""
@@ -694,6 +698,28 @@ def test_an_answer_that_starts_while_the_owner_talks_is_cut_too(
     ctrl.enqueue(h, st(20000, 2000))
     loop.advance(1)
     assert not ctrl.ducked and ctrl.barge_flushes == 2
+
+
+@pytest.mark.parametrize("before", [0.06, 1.07])
+def test_the_end_of_a_question_does_not_duck_the_answer(ctrl, vc, loop, before):
+    """The end of speech is noticed late, when the answer may already play."""
+    h = ctrl.begin("live", (48000, 2), profile=OutputProfile.LIVE)
+    ctrl.on_owner_vad(vad(True, loop.now))
+    loop.advance(before)
+    ctrl.enqueue(h, st(20000, 2000))
+    loop.advance(0.1)
+    ctrl.on_owner_vad(vad(False, loop.now))
+    assert not ctrl.ducked and ctrl.source.gain_target == 1.0
+    loop.advance(0.5)
+    assert not ctrl.ducked
+
+
+def test_nothing_is_timed_while_the_owner_talks_and_nothing_plays(ctrl, vc, loop):
+    h = _live_playing(ctrl, vc, loop)
+    ctrl.on_owner_vad(vad(True, loop.now))
+    ctrl.flush(h)
+    loop.advance(0.5)
+    assert not loop.armed
 
 
 def test_turn_profile_never_ducks(ctrl, vc, loop):
