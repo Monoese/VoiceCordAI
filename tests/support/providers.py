@@ -56,3 +56,9 @@ def openai_live_settings(**overrides: Any) -> OpenAILiveSettings:
 
 def gemini_live_settings(**overrides: Any) -> GeminiLiveSettings:
     return _local(GeminiLiveSettings, overrides)
+
+
+def gemini_settings(**overrides: Any) -> GeminiLiveSettings:
+    """The manual `gemini` model."""
+    values = {"api_key": "local-only", **overrides}
+    return dataclasses.replace(GeminiLiveSettings.from_gemini_config(), **values)
