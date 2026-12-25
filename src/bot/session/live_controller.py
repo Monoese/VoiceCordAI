@@ -23,11 +23,11 @@ from src.bot.session.context import (
     SessionFlags,
     in_voice_channel,
 )
+from src.bot.session.live_policy import LiveWindowState
 from src.bot.session.live_window import (
     BusyNotice,
     LiveHealthNotice,
     LiveWindowRuntime,
-    LiveWindowState,
     LiveWindowStatus,
 )
 from src.bot.session.notices import SAFE_CODE, escape_inline, member_display_name

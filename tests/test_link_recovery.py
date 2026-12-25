@@ -12,7 +12,7 @@ from src.audio import sinks, wakeword
 from src.bot.cogs import voice_cog
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session import link_recovery
-from src.bot.session.live_window import LiveWindowState
+from src.bot.session.live_policy import LiveWindowState
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.support import probe

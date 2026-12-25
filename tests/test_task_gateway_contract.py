@@ -11,7 +11,7 @@ import pytest
 
 from src.config.config import Config
 from src.core.tasks import TaskResult
-from src.bot.session.live_window import LiveWindowState
+from src.bot.session.live_policy import LiveWindowState
 from src.ai_services.harness import PiLaunch, PiSupervisor
 from src.ai_services.events import TranscriptDeltaEvent
 from src.bot.cogs.voice_cog import VoiceCog

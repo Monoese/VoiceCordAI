@@ -17,7 +17,7 @@ commands. Live calls can delegate background tasks to the cloud or a local Pi.
   provider identity and capabilities; `harness/pi_rpc.py` supervises Pi.
 - `src/bot/session/`: `GuildSession` routes events, owns the action lock and fans
   out revocation. Put behavior in a collaborator: `TurnController`,
-  `LiveModeController` (+ `live_window.py`), `ProviderSwitcher`, `SessionNotices`,
+  `LiveModeController` (+ `live_window.py`, `live_policy.py`), `ProviderSwitcher`, `SessionNotices`,
   `TaskGateway` / `TaskCards`, `LinkRecovery`, `SessionFence` (fail closed).
 
 ## Consent and privacy

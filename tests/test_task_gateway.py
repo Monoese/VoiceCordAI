@@ -7,7 +7,7 @@ import pytest
 from src.ai_services.events import DelegationStartedEvent, TranscriptDeltaEvent
 from src.bot.session.task_gateway import Transcript, amendment
 from src.bot.session.task_cards import safe_card
-from src.bot.session.live_window import LiveWindowPolicy
+from src.bot.session.live_policy import LiveWindowPolicy
 from src.config.config import Config
 from src.core.consent import ConsentRegistry
 from tests.support.live_harness import owner

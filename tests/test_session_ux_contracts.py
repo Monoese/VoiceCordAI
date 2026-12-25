@@ -15,12 +15,8 @@ from src.ai_services.interface import TurnSendResult
 from src.ai_services.providers.openai_live import OpenAILiveProvider, OpenAILiveSettings
 from src.audio.output import OutputController
 from src.bot.session.guild_session import GuildSession
-from src.bot.session.live_window import (
-    BusyNotice,
-    LiveHealthNotice,
-    LiveWindowState,
-    LiveWindowStatus,
-)
+from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.live_window import BusyNotice, LiveHealthNotice, LiveWindowStatus
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.ai_services.fake_live_server import FakeLiveWSServer

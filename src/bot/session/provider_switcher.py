@@ -23,7 +23,7 @@ from src.core.consent import live_disclosure
 from src.core.preferences import SessionPreferences
 from src.ai_services.registry import resolve_preferences
 from src.exceptions import ConfigurationError
-from src.bot.session.live_window import LiveWindowState
+from src.bot.session.live_policy import LiveWindowState
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 

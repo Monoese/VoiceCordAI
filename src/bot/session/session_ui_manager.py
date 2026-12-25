@@ -13,7 +13,8 @@ from typing import Literal
 import discord
 
 from src.ai_services.registry import ProviderSpec
-from src.bot.session.live_window import LiveWindowState, LiveWindowStatus
+from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.live_window import LiveWindowStatus
 from src.bot.session.notices import code_span_safe, escape_inline
 from src.config.config import Config
 from src.core.consent import (
