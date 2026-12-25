@@ -275,8 +275,10 @@ def test_a_wrong_setting_stops_the_bot_with_one_clear_line(setting):
         timeout=30,
     )
     assert result.returncode == 78
-    (line,) = result.stderr.splitlines()
+    # On Linux, ONNX Runtime may first complain about missing GPUs.
+    line = result.stderr.splitlines()[-1]
     assert "Configuration error: " in line and next(iter(setting)) in line
+    assert "Traceback" not in result.stderr
 
 
 @pytest.mark.asyncio
