@@ -767,21 +767,57 @@ async def test_turn_wake_ignores_packets_that_arrived_before_the_resume(
 
 
 @pytest.mark.asyncio
-async def test_a_grant_queued_before_an_outage_does_not_survive_it(short_grace):
-    """Its reaction may have been removed while nobody could tell us."""
+@pytest.mark.parametrize("on_card", [False, True])
+@pytest.mark.parametrize("when", ["before", "suspended", "during_read"])
+async def test_a_consent_click_around_an_outage_follows_the_card(
+    short_grace, when, on_card
+):
+    """The re-read sees every earlier click, even while an action holds the lock."""
     session = await make_turn_session()
-    card = Card(session)  # The re-read shows no reaction.
-    async with session.deps.lock:
-        add = asyncio.create_task(session.handle_consent_reaction(1, True))
-        await asyncio.sleep(0)
+    card = Card(session, ear={1} if on_card else ())
+    card.release.clear()
+    if when == "suspended":  # Discord replays missed events before RESUMED.
         session.links.gateway_lost()
         await wait_until(lambda: session.flags.control_link_down)
+        await session.wait_quiescent()
+    clicks = []
+
+    async def click():
+        clicks.append(asyncio.create_task(session.handle_consent_reaction(1, True)))
+        await asyncio.sleep(0)
+
+    async with session.deps.lock:
+        if when != "during_read":
+            await click()
+        if when != "suspended":
+            session.links.gateway_lost()
         reread = asyncio.create_task(session.reconcile_after_gateway_reset())
         await card.reading.wait()
-    await asyncio.gather(reread, add)
-    assert not session.consent_registry.snapshot.grants
-    await session.handle_consent_reaction(1, True)
-    assert 1 in session.consent_registry.snapshot.grants
+        if when == "during_read":
+            await click()
+    card.release.set()
+    assert await reread
+    await asyncio.gather(*clicks)
+    # A click newer than the read is right whatever the read says.
+    kept = on_card or when == "during_read"
+    assert (1 in session.consent_registry.snapshot.grants) is kept
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_sent_turn_is_not_answered_during_an_outage(short_grace):
+    manager = fake_turn_provider()
+    session = await make_turn_session(manager)
+    Card(session, mic={1})
+    await session.handle_pushtotalk_reaction(1, True)
+    await session.handle_pushtotalk_reaction(1, False)
+    await session.wait_quiescent()
+    manager.send_audio_turn.assert_awaited_once()
+    manager.suppress_owner.reset_mock()
+
+    session.links.gateway_lost()
+    await wait_until(lambda: session.flags.control_link_down)
+    manager.suppress_owner.assert_called_once()
     await session.cleanup()
 
 

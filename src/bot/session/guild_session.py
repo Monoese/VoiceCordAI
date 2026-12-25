@@ -48,7 +48,6 @@ class GuildSession:
         self.flags = context.SessionFlags()
         self.task_registry = context.TaskRegistry()
         self.budget = context.DetectorBudget()
-        self._pending_grants: dict[int, object] = {}
         self.consent_registry = ConsentRegistry(disclosure_version="turn.v1")
         self.conversation_memory = ConversationMemory()
         self._cleanup_task: asyncio.Task | None = None
@@ -391,14 +390,12 @@ class GuildSession:
         """Fence grants and responses before waiting behind any session action."""
         if user_id is None:
             users = self.bot_state.get_consented_user_ids()
-            self._pending_grants.clear()
             if wake_only:
                 self.consent_registry.revoke_all_grants_sync()
             else:
                 self.consent_registry.revoke_all_sync()
         else:
             users = {user_id}
-            self._pending_grants.pop(user_id, None)
             self.consent_registry.revoke_sync(user_id)
         self.fence.require(
             lambda: self.live.revoke_tasks_sync(user_id),
@@ -409,32 +406,26 @@ class GuildSession:
     async def handle_consent_reaction(
         self, user_id: int, added: bool, member: discord.Member | None = None
     ) -> None:
-        """A queued grant cannot survive a later remove, clear or gateway loss."""
+        """Record the change before the first await, in the order Discord sent it.
+
+        A change waiting for the action lock would be invisible to a withdrawal
+        or to the re-read after a gateway loss.
+        """
         flags = self.flags
-        if flags.closed or flags.control_lost or (added and flags.switching_provider):
+        if flags.closed or flags.control_lost:
             return
-        epochs = self.ui_manager.message_epoch, self.links.generation
-        ticket = object()
+        evictions: tuple[asyncio.Future, ...] = ()
         if added:
-            self._pending_grants[user_id] = ticket
-            evictions = ()
+            if context.add_denied(flags, self.guild, user_id, member):
+                return
+            self.consent_registry.grant(user_id)
         else:
             evictions = self._evict_detectors(self._revoke_sync(user_id))
-        async with self._action_lock:
-            if self.flags.closed or self.flags.control_lost:
-                return
-            if added:
-                if (
-                    context.add_denied(self.flags, self.guild, user_id, member)
-                    or (self.ui_manager.message_epoch, self.links.generation) != epochs
-                    or self._pending_grants.get(user_id) is not ticket
-                ):
+            async with self._action_lock:
+                if flags.closed or flags.control_lost:
                     return
-                del self._pending_grants[user_id]
-                await self.bot_state.grant_consent(user_id)
-            else:
                 await self.turns.abort_wake_recording_locked(user_id)
-            self.ui_manager.schedule_update()
+        self.ui_manager.schedule_update()
         if added:
             await self._ensure_detector(user_id)
         else:

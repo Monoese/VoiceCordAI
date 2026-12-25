@@ -253,6 +253,8 @@ class ProviderSwitcher:
                             or vendor_changed
                         )
                         self._flags.provider_epoch += 1
+                        # From here a grant would be for the provider being replaced.
+                        self._flags.switching_provider = True
                         self._turns.abort_turns(lambda _: True)
                         self._turns.clear_turn_phase()
                         self._turns.last_sent_turn = None
@@ -268,7 +270,6 @@ class ProviderSwitcher:
                         )
                         self._flags.ai_ok = True
                         promoted = True
-                        self._flags.switching_provider = True
                         await self._deps.reconcile_under_lock()
             finally:
                 if promoted:
@@ -287,8 +288,13 @@ class ProviderSwitcher:
                     )
                     self._handoff = handoff
                     self._deps.tasks.track_control(handoff)
-                elif dispose is not None:
-                    await coord.dispose_manager(dispose)
+                else:
+                    if self._flags.switching_provider:
+                        # Consent and the card are already gone; there is no way back.
+                        self._flags.switching_provider = False
+                        self._deps.on_ui_control_lost()
+                    if dispose is not None:
+                        await coord.dispose_manager(dispose)
             if not promoted:
                 logger.info(
                     "Provider switch to %s cancelled in guild %s: %s.",

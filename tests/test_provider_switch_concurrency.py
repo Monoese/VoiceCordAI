@@ -785,25 +785,64 @@ async def test_click_on_the_new_card_counts_before_the_switch_command_ends(outco
 
 
 @pytest.mark.asyncio
-async def test_a_stalled_old_card_does_not_hold_shutdown_during_a_switch(monkeypatch):
+async def test_a_switch_that_fails_after_consent_was_reset_ends_the_session():
+    session = await make_turn_session()
+    session.on_session_lost = MagicMock()
+    coord = session.ai_coordinator
+    coord.provider_specs["openai-live"] = spec(
+        "openai-live", factory=lambda **_: FakeLive()
+    )
+
+    async def fail(*_):
+        # A click now would be for the provider being replaced.
+        await session.handle_consent_reaction(1, True)
+        assert not session.consent_registry.snapshot.grants
+        raise asyncio.CancelledError
+
+    coord.promote_candidate_provider = fail
+    with pytest.raises(asyncio.CancelledError):
+        await session.set_provider(_ctx(), "openai-live")
+    assert session.flags.control_lost and not session.flags.switching_provider
+    session.on_session_lost.assert_called_once()
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalls", ["delete", "send", "reaction"])
+async def test_a_stalled_card_does_not_hold_shutdown_during_a_switch(
+    monkeypatch, stalls
+):
     monkeypatch.setattr(session_ui_manager, "DELETE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(session_ui_manager, "CREATE_TIMEOUT_S", 0.05)
     session = await make_turn_session()
     session.ai_coordinator.provider_specs["openai-live"] = spec(
         "openai-live", factory=lambda **_: FakeLive()
     )
     session.live.start_live_mode = AsyncMock(return_value=True)
     session.voice_connection.disconnect = AsyncMock()
-    deleting = asyncio.Event()
+    stalled = asyncio.Event()
 
-    async def stall():
-        deleting.set()
+    async def stall(*_):
+        stalled.set()
         await asyncio.Event().wait()
 
-    channel = MagicMock(send=AsyncMock())
-    session.ui_manager.standby_message = MagicMock(delete=stall, channel=channel)
+    def step(name, result=None):
+        return AsyncMock(
+            side_effect=stall if stalls == name else None, return_value=result
+        )
+
+    card = MagicMock(add_reaction=step("reaction"), delete=AsyncMock())
+    channel = MagicMock(send=step("send", card))
+    session.ui_manager.standby_message = MagicMock(
+        delete=step("delete"), channel=channel
+    )
     switch = asyncio.create_task(session.set_provider(_ctx(), "openai-live"))
-    await asyncio.wait_for(deleting.wait(), 1)
+    await asyncio.wait_for(stalled.wait(), 1)
     await asyncio.wait_for(session.cleanup(), 1)
     await asyncio.wait_for(switch, 1)
     session.voice_connection.disconnect.assert_awaited_once()
-    channel.send.assert_not_awaited()  # No new card for a session that is gone.
+    if stalls == "delete":
+        channel.send.assert_not_awaited()  # No new card for a session that is gone.
+    if stalls == "reaction":
+        card.add_reaction.assert_awaited_once()
+        card.delete.assert_awaited_once()  # The posted card does not stay behind.

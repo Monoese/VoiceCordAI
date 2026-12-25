@@ -120,7 +120,7 @@ class LinkRecovery:
             self._live.suspend_wake,
             lambda: self._live.revoke_tasks_sync(cause="voice_lost"),
             self._hang_up,
-            lambda: self._turns.abort_turns(lambda _sub: True),
+            lambda: self._turns.revoke_sync(None, all_turns=True),
         )
         self._deps.tasks.spawn(self._settle_suspension())
 
