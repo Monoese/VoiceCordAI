@@ -1,12 +1,16 @@
 """Suite-wide determinism: no .env, no Config bleed, fresh global detector budget."""
 
 import os
+import re
+from pathlib import Path
 
-os.environ.setdefault(
-    "PYTHON_DOTENV_DISABLED", "1"
-)  # must run before src.config is imported
-os.environ.setdefault("DISCORD_TOKEN", "test")
-os.environ.pop("PI_MODEL", None)  # Pi exports its own unqualified model name.
+# Before src.config is imported: drop every setting this shell happens to have.
+_CONFIG_SOURCE = Path(__file__).parents[1] / "src/config/config.py"
+for _name in set(re.findall(r'"([A-Z][A-Z0-9_]+)"', _CONFIG_SOURCE.read_text())):
+    if _name not in ("HOME", "PATH"):
+        os.environ.pop(_name, None)
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+os.environ["DISCORD_TOKEN"] = "test"
 
 import pytest  # noqa: E402
 

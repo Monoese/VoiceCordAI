@@ -175,6 +175,7 @@ async def test_a_write_given_up_before_it_began_settles_the_call(window, held_wr
     await server.committed()
     await server.created()
     await server.user()
+    await server.user()
     await server.calls("1", "one", "two")
     await window.wait(ToolBatchRequestedEvent)
     outputs = result() + result("No", "call_1_2")
@@ -242,6 +243,7 @@ async def test_a_closed_gate_sends_no_result(window):
 async def test_every_call_of_a_batch_gets_its_output(window):
     session = await window.answering()
     server = window.server
+    await server.user()
     await server.calls("1", "one", "two")
     batch = await window.wait(ToolBatchRequestedEvent)
     assert [call.call_id for call in batch.calls] == ["call_1_1", "call_1_2"]
