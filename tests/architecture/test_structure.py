@@ -152,9 +152,9 @@ PRIVACY_SCOPE = ("src/bot", "src/ai_services", "src/audio", "src/core", "main.py
 # Keyed by (relative_path, enclosing_function_qualname). Expected to stay empty;
 # any entry needs a one-line justification comment.
 PRIVACY_ALLOWLIST: set[tuple[str, str]] = {
-    # Startup preflight: our own version and library messages, before any user,
-    # credential or provider data is in use. The operator needs the exact text.
-    ("main.py", "main"),
+    # Both checks raise only our own fixed text and package versions, which the
+    # operator needs.
+    ("main.py", "_voice_preflight"),
 }
 
 _LOG_METHODS = {

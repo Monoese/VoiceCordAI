@@ -399,7 +399,10 @@ class ProviderSwitcher:
             if disclosure_changed:
                 # Everything is ready, so a click on the new card counts at once.
                 rebuild_ok = await self._deps.ui.finish_disclosure_rebuild(
-                    old_status_msg, rebuild_channel, self._open_gate
+                    old_status_msg,
+                    rebuild_channel,
+                    self._open_gate,
+                    lambda: not self._flags.closed,
                 )
             if self._flags.closed:
                 return None
