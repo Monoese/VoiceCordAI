@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from itertools import count
 from typing import TYPE_CHECKING
 
 import discord
@@ -22,13 +24,22 @@ if TYPE_CHECKING:
     from src.bot.session.context import SessionDeps, SessionFlags
     from src.bot.session.fence import SessionFence
     from src.bot.session.live_controller import LiveModeController
-    from src.core.consent import ConsentSnapshot
+    from src.core.consent import ConsentSnapshot, Source
 
 logger = get_logger(__name__)
 
 # Discord routinely asks a healthy bot to reconnect. Most resumes take under a second.
 GATEWAY_GRACE_S = 5.0
 VOICE_POLL_S = 0.1
+
+
+@dataclass(eq=False, slots=True)
+class _Read:
+    """One running re-read of the card, and the reactions added since it began."""
+
+    number: int
+    ears: set[int] = field(default_factory=set)
+    mics: set[int] = field(default_factory=set)
 
 
 class LinkRecovery:
@@ -60,7 +71,9 @@ class LinkRecovery:
         self._on_voice_restored = on_voice_restored
         self._generation = 0  # Counts gateway losses, so an old re-read cannot win.
         self._grace: asyncio.TimerHandle | None = None
-        self._reads: list[set[int]] = []  # Per running re-read: 👂 seen since it began.
+        self._reads: set[_Read] = set()  # Two losses can make two reads overlap.
+        self._read_numbers = count(1)
+        self._newest_read = 0  # The latest one that has been acted on.
         self._interrupted = False
         self._waiter: asyncio.Task[None] | None = None
         self._waiter_epoch = -1
@@ -160,10 +173,10 @@ class LinkRecovery:
             return alive
         return False
 
-    def consent_seen(self, user_id: int) -> None:
+    def reaction_seen(self, user_id: int, source: Source) -> None:
         """A repeated add keeps its old grant, but proves the reaction is lit now."""
-        for readded in self._reads:
-            readded.add(user_id)
+        for read in self._reads:
+            (read.ears if source == "wake_word" else read.mics).add(user_id)
 
     async def _reread_card(self) -> bool | None:
         """Act only on grants and presses that existed before the read began.
@@ -173,15 +186,14 @@ class LinkRecovery:
         """
         if self._deps.ui.standby_message is None:
             return True
-        # Another loss can start a second read before this one has finished.
-        readded: set[int] = set()
-        self._reads.append(readded)
+        read = _Read(next(self._read_numbers))
+        self._reads.add(read)
         try:
-            return await self._compare_card(readded)
+            return await self._compare_card(read)
         finally:
-            self._reads = [r for r in self._reads if r is not readded]
+            self._reads.discard(read)
 
-    async def _compare_card(self, readded: set[int]) -> bool | None:
+    async def _compare_card(self, read: _Read) -> bool | None:
         ui = self._deps.ui
         card = ui.message_epoch
         before = self._deps.consent.snapshot
@@ -190,6 +202,8 @@ class LinkRecovery:
         except (discord.NotFound, discord.Forbidden):
             if ui.message_epoch != card:
                 return None
+            if read.number < self._newest_read:
+                return True
             await self._on_status_deleted()
             return False
         except Exception:
@@ -199,7 +213,7 @@ class LinkRecovery:
                 "Could not fetch the status message in guild %s; failing closed.",
                 self._deps.guild.id,
             )
-            return await self._fail_closed(before, readded)
+            return await self._fail_closed(before, read)
         if ui.message_epoch != card:
             return None
         if message is None:
@@ -213,22 +227,22 @@ class LinkRecovery:
                 "Could not read status reactions in guild %s; failing closed.",
                 self._deps.guild.id,
             )
-            return await self._fail_closed(before, readded)
+            return await self._fail_closed(before, read)
         if ui.message_epoch != card:
             return None
         outcome = self._withdraw(
             before,
-            readded=readded,
+            read,
             grants=before.grants.keys() - consenting,
             holding=holding,
         )
         return outcome is not None
 
-    async def _fail_closed(self, before: ConsentSnapshot, readded: set[int]) -> bool:
+    async def _fail_closed(self, before: ConsentSnapshot, read: _Read) -> bool:
         """Discard every grant and permit we could not verify."""
-        revoked = self._withdraw(
-            before, readded=readded, grants=set(before.grants), holding=set()
-        )
+        if read.number < self._newest_read:
+            return True
+        revoked = self._withdraw(before, read, grants=set(before.grants), holding=set())
         if revoked is None:
             return False
         if revoked or before.permits:
@@ -239,20 +253,25 @@ class LinkRecovery:
     def _withdraw(
         self,
         before: ConsentSnapshot,
+        read: _Read,
         *,
-        readded: set[int],
         grants: set[int],
         holding: set[int],
     ) -> bool | None:
         """Revoke unchanged entries of `before`. None if the session has ended."""
+        if read.number < self._newest_read:
+            return False  # A read that began later has already been acted on.
+        self._newest_read = read.number
         now = self._deps.consent.snapshot
         revoked = {
-            uid for uid in grants - readded if now.grants.get(uid) == before.grants[uid]
+            uid
+            for uid in grants - read.ears
+            if now.grants.get(uid) == before.grants[uid]
         }
         released = {
             uid
             for uid, permit in before.permits.items()
-            if uid not in holding
+            if uid not in holding | read.mics
             and now.permits.get(uid) == permit
             and not self._live.answers(uid)  # Released on purpose.
         }

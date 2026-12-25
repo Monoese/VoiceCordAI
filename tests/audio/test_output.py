@@ -714,6 +714,22 @@ def test_the_end_of_a_question_does_not_duck_the_answer(ctrl, vc, loop, before):
     assert not ctrl.ducked
 
 
+def test_silence_before_an_answer_does_not_count_as_talking_over_it(ctrl, vc, loop):
+    h = ctrl.begin("live", (48000, 2), profile=OutputProfile.LIVE)
+    ctrl.on_owner_vad(vad(True, loop.now))
+    ctrl.enqueue(h, st(0, 200))
+    for _ in range(9):
+        vc.pump()
+        loop.advance(0.02)
+    ctrl.enqueue(h, st(20000, 600))
+    loop.advance(0.05)
+    ctrl.on_owner_vad(vad(False, loop.now))
+    assert not ctrl.ducked
+    ctrl.on_owner_vad(vad(True, loop.now))
+    loop.advance(0.13)
+    assert ctrl.ducked
+
+
 def test_nothing_is_timed_while_the_owner_talks_and_nothing_plays(ctrl, vc, loop):
     h = _live_playing(ctrl, vc, loop)
     ctrl.on_owner_vad(vad(True, loop.now))

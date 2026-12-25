@@ -21,6 +21,9 @@ from tests.support.live_sessions import Card, ask, live_session, open_call
 from tests.support.sessions import make_session, wait_until
 
 
+FORBIDDEN = discord.Forbidden(MagicMock(status=403), "no access")
+
+
 @pytest.fixture
 def short_grace(monkeypatch):
     monkeypatch.setattr(link_recovery, "GATEWAY_GRACE_S", 0.02)
@@ -735,4 +738,42 @@ async def test_a_wake_word_already_heard_opens_nothing_while_the_gateway_is_down
     session.live.on_wake_detected(1, grant.token, grant.disclosure_epoch, 0)
     await session.wait_quiescent()
     assert not provider.pending and not provider.sessions
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [None, TimeoutError(), FORBIDDEN])
+async def test_an_older_read_cannot_undo_a_newer_one(error):
+    session = await make_session()
+    await session.handle_consent_reaction(1, True)
+    slow = Card(session)
+    slow.release.clear()
+    slow.error = error
+    first = asyncio.create_task(session.reconcile_after_gateway_reset())
+    await slow.reading.wait()
+    session.links.gateway_lost()
+    Card(session, ear={1})
+    assert await session.reconcile_after_gateway_reset()
+    slow.release.set()
+    assert await first
+    assert session.bot_state.get_consented_user_ids() == {1}
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_press_during_the_read_keeps_its_call():
+    """The old press was still lit after a hang-up, and taken off unseen."""
+    session, provider = await live_session()
+    await open_call(session, provider)
+    session.live.runtime.hangup()
+    await session.live.runtime.wait_idle()
+    session.links.gateway_lost()
+    card = Card(session)
+    card.release.clear()
+    read = asyncio.create_task(session.reconcile_after_gateway_reset())
+    await card.reading.wait()
+    call = await open_call(session, provider)
+    card.release.set()
+    assert await read
+    assert not call.gated
     await session.cleanup()

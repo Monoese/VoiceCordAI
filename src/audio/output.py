@@ -1228,6 +1228,7 @@ class OutputController:
             self._active is not None
             and self._active.profile is OutputProfile.LIVE
             and self._state == "playing"
+            and bool(self._audible())  # Streamed silence cannot be interrupted.
         )
 
     def _reset_barge(self) -> None:
