@@ -210,8 +210,7 @@ class ProviderSwitcher:
                         # From here a grant would be for the provider being replaced.
                         self._flags.switching_provider = True
                         if disclosure_changed:
-                            self._revoke_sync()
-                            self._deps.memory.clear_guild(self._deps.guild.id)
+                            self._revoke_sync()  # Clears all history as well.
                             self._deps.consent.advance_disclosure_epoch(new_version)
                             old_status_msg, rebuild_channel = (
                                 self._deps.ui.detach_for_disclosure(new_version)

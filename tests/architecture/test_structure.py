@@ -18,7 +18,7 @@ TESTS = ROOT / "tests"
 GS = ROOT / "src/bot/session/guild_session.py"
 
 GS_MAX_LOC = 464
-GS_MAX_METHODS = 32
+GS_MAX_METHODS = 31
 TESTS_PRIVATE_MAX = 128
 SESSION_GETATTR_MAX = 26
 

@@ -49,7 +49,7 @@ also to the cloud.
 - One manual press is one window. Release seals capture and queues `UtteranceEnd`;
   the permit stays until that window has settled (`retire_permit`), so a later
   withdrawal still reaches it. A new press replaces the answer to the last one.
-- History keeps a question once its transcript arrives, and an answer only as far
+- History keeps a question once its transcript arrives, and a manual answer only as far
   as it was played (`heard_reply.py`).
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under
   `publication_lock` with the exact grant. Take that lock before the policy lock.

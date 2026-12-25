@@ -60,7 +60,7 @@ class LinkRecovery:
         self._on_voice_restored = on_voice_restored
         self._generation = 0  # Counts gateway losses, so an old re-read cannot win.
         self._grace: asyncio.TimerHandle | None = None
-        self._readded: set[int] = set()  # 👂 seen since the current re-read began.
+        self._reads: list[set[int]] = []  # Per running re-read: 👂 seen since it began.
         self._interrupted = False
         self._waiter: asyncio.Task[None] | None = None
         self._waiter_epoch = -1
@@ -162,7 +162,8 @@ class LinkRecovery:
 
     def consent_seen(self, user_id: int) -> None:
         """A repeated add keeps its old grant, but proves the reaction is lit now."""
-        self._readded.add(user_id)
+        for readded in self._reads:
+            readded.add(user_id)
 
     async def _reread_card(self) -> bool | None:
         """Act only on grants and presses that existed before the read began.
@@ -170,11 +171,19 @@ class LinkRecovery:
         Reactions keep arriving while the REST calls run, so anything newer than
         the read is already known to be right. None if the card was replaced.
         """
-        ui = self._deps.ui
-        if ui.standby_message is None:
+        if self._deps.ui.standby_message is None:
             return True
+        # Another loss can start a second read before this one has finished.
+        readded: set[int] = set()
+        self._reads.append(readded)
+        try:
+            return await self._compare_card(readded)
+        finally:
+            self._reads = [r for r in self._reads if r is not readded]
+
+    async def _compare_card(self, readded: set[int]) -> bool | None:
+        ui = self._deps.ui
         card = ui.message_epoch
-        self._readded.clear()
         before = self._deps.consent.snapshot
         try:
             message = await ui.fetch_status_message()
@@ -190,7 +199,7 @@ class LinkRecovery:
                 "Could not fetch the status message in guild %s; failing closed.",
                 self._deps.guild.id,
             )
-            return await self._fail_closed(before)
+            return await self._fail_closed(before, readded)
         if ui.message_epoch != card:
             return None
         if message is None:
@@ -204,19 +213,22 @@ class LinkRecovery:
                 "Could not read status reactions in guild %s; failing closed.",
                 self._deps.guild.id,
             )
-            return await self._fail_closed(before)
+            return await self._fail_closed(before, readded)
         if ui.message_epoch != card:
             return None
         outcome = self._withdraw(
             before,
+            readded=readded,
             grants=before.grants.keys() - consenting,
             holding=holding,
         )
         return outcome is not None
 
-    async def _fail_closed(self, before: ConsentSnapshot) -> bool:
+    async def _fail_closed(self, before: ConsentSnapshot, readded: set[int]) -> bool:
         """Discard every grant and permit we could not verify."""
-        revoked = self._withdraw(before, grants=set(before.grants), holding=set())
+        revoked = self._withdraw(
+            before, readded=readded, grants=set(before.grants), holding=set()
+        )
         if revoked is None:
             return False
         if revoked or before.permits:
@@ -225,14 +237,17 @@ class LinkRecovery:
         return True
 
     def _withdraw(
-        self, before: ConsentSnapshot, *, grants: set[int], holding: set[int]
+        self,
+        before: ConsentSnapshot,
+        *,
+        readded: set[int],
+        grants: set[int],
+        holding: set[int],
     ) -> bool | None:
         """Revoke unchanged entries of `before`. None if the session has ended."""
         now = self._deps.consent.snapshot
         revoked = {
-            uid
-            for uid in grants - self._readded
-            if now.grants.get(uid) == before.grants[uid]
+            uid for uid in grants - readded if now.grants.get(uid) == before.grants[uid]
         }
         released = {
             uid

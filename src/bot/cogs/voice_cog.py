@@ -915,7 +915,7 @@ class VoiceCog(commands.Cog):
                 f"Use `{Config.COMMAND_PREFIX}connect` first."
             )
             return
-        await session.hangup_live_window(ctx)
+        await session.live.hangup_live_window(ctx)
 
     @commands.command(name="disconnect", ignore_extra=False)
     @commands.guild_only()

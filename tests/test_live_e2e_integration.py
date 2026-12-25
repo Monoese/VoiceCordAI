@@ -138,10 +138,10 @@ async def test_voice_cog_hangup_command_routes_to_session():
     # Active session
     fake_session = MagicMock()
     fake_session.is_closed = False
-    fake_session.hangup_live_window = AsyncMock()
+    fake_session.live.hangup_live_window = AsyncMock()
     cog._sessions[1234] = fake_session
     await cog.hangup_command.callback(cog, ctx)
-    fake_session.hangup_live_window.assert_awaited_once_with(ctx)
+    fake_session.live.hangup_live_window.assert_awaited_once_with(ctx)
 
 
 @pytest.mark.asyncio
@@ -592,7 +592,7 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
                 guild.id, user_id=member.id, channel_id=voice_channel.id
             )
             await _wait_until(lambda: key in session.conversation_memory)
-            await session.hangup_live_window(ctx)
+            await session.live.hangup_live_window(ctx)
             await session.handle_pushtotalk_reaction(member.id, False, member)
             assert session.consent_registry.snapshot.grants == {}
             assert session.consent_registry.snapshot.permits == {}
@@ -617,7 +617,7 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
                 )
             )
             assert "input" not in gemini_server.creates[0]
-            await session.hangup_live_window(ctx)
+            await session.live.hangup_live_window(ctx)
             await session.handle_pushtotalk_reaction(member.id, False, member)
 
             # Grant wake consent under gemini-live, then switch back to openai-live -> consent revoked & pump back to 24 kHz.

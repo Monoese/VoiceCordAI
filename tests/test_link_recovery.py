@@ -705,6 +705,25 @@ async def test_a_lit_reaction_added_again_during_the_read_is_kept():
 
 
 @pytest.mark.asyncio
+async def test_a_second_read_does_not_hide_the_new_reaction_from_the_first():
+    session = await make_session()
+    await session.handle_consent_reaction(1, True)
+    card = Card(session)
+    card.release.clear()
+    first = asyncio.create_task(session.reconcile_after_gateway_reset())
+    await card.reading.wait()
+    await session.handle_consent_reaction(1, True)
+    card.ear.add(1)
+    session.links.gateway_lost()
+    second = asyncio.create_task(session.reconcile_after_gateway_reset())
+    await asyncio.sleep(0)
+    card.release.set()
+    assert await first and await second
+    assert session.bot_state.get_consented_user_ids() == {1}
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_a_wake_word_already_heard_opens_nothing_while_the_gateway_is_down(
     short_grace,
 ):

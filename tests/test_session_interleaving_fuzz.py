@@ -580,7 +580,7 @@ async def _run_fuzz_seed(
             elif op == "hangup":
                 if probe.live_runtime(session) is not None:
                     ctx = SimpleNamespace(send=AsyncMock(), channel=MagicMock())
-                    _spawn(session.hangup_live_window(ctx))
+                    _spawn(session.live.hangup_live_window(ctx))
 
             if scripted:
                 draining[0] = True

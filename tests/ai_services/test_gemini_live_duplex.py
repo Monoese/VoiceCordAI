@@ -366,6 +366,7 @@ async def test_interrupted_and_inline_audio(window):
             "delta": {"type": "audio", "data": "AwQ="},
         },
         {"event_type": "output.audio.stop", "stream_id": "b"},
+        {"event_type": "output.interrupted"},  # Its end may still be playing.
         {"event_type": "output.transcript.delta", "text": "done"},
     ]:
         await window.server.send(event)
@@ -379,6 +380,7 @@ async def test_interrupted_and_inline_audio(window):
         call.begin("b", (24000, 1), profile=OutputProfile.LIVE),
         call.enqueue(second, b"\x03\x04"),
         call.end_stream(second),
+        call.flush(second),
     ]
     await session.close("idle")
 

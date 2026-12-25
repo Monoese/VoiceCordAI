@@ -439,7 +439,7 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             assert "Tip" not in wake_card  # Never shown while ACTIVE!
 
             # In STANDBY, truthful idle stale tip appears.
-            await session.hangup_live_window(ctx)
+            await session.live.hangup_live_window(ctx)
             session.ui_manager.live_status = LiveWindowStatus(
                 state=LiveWindowState.STANDBY,
                 owner_user_id=None,

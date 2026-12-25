@@ -94,6 +94,7 @@ class GeminiLiveWindowSession:
         self._output_handle: PlaybackStreamHandle | None = None
         self._stream_id: str | None = None
         self._interrupted_stream: str | None = None
+        self._ended_handle: PlaybackStreamHandle | None = None  # May still play.
         self._roles: dict[str, Literal["user", "assistant"]] = {}
         self._steps: dict[int, str] = {}
         self._calls: dict[str, str] = {}  # Names of the calls without a result yet.
@@ -418,7 +419,7 @@ class GeminiLiveWindowSession:
             if kind == "output.interrupted":
                 if handle is not None:
                     self._interrupted_stream = self._stream_id
-                    flush_handle = handle
+                flush_handle = handle or self._ended_handle
                 self._output_handle = None
                 self._stream_id = None
             elif kind == "output.audio.stop":
@@ -428,7 +429,7 @@ class GeminiLiveWindowSession:
                 ):
                     return
                 if handle is not None:
-                    end_handle = handle
+                    end_handle = self._ended_handle = handle
                 self._output_handle = None
                 self._stream_id = None
             else:
