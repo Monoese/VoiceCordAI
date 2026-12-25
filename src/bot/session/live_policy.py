@@ -17,6 +17,7 @@ from src.ai_services.events import (
     ControlEvent,
     DelegationFinishedEvent,
     DelegationStartedEvent,
+    ReplyFinishedEvent,
     ToolBatchRequestedEvent,
     ToolCallRequestedEvent,
     TranscriptDeltaEvent,
@@ -56,6 +57,7 @@ class LiveWindowSettings:
     open_timeout_s: float = 30.0
     close_timeout_s: float = 20.0
     context_ttl_s: float = 1800.0
+    answer_timeout_s: float = 30.0
 
     @classmethod
     def from_config(cls) -> LiveWindowSettings:
@@ -141,10 +143,16 @@ class LiveWindowPolicy:
     Every transition takes the monotonic ``now`` from the caller and returns
     the actions the runtime must perform. Instances are not thread-safe. The
     runtime serializes access with its own lock.
+
+    With `manual_ptt`, a push-to-talk window is one utterance and its answer:
+    it is held while the reaction is lit, and closes once the answer has played.
     """
 
-    def __init__(self, settings: LiveWindowSettings | None = None) -> None:
+    def __init__(
+        self, settings: LiveWindowSettings | None = None, *, manual_ptt: bool = False
+    ) -> None:
         self.settings = settings or LiveWindowSettings()
+        self.manual_ptt = manual_ptt
         self.state = LiveWindowState.STANDBY
         self.window_epoch = 0
         self.owner: WindowOwner | None = None
@@ -173,8 +181,16 @@ class LiveWindowPolicy:
         self.pending_delegations: dict[str, _Delegation] = {}
         self.close_reason: CloseReason | None = None
         self.close_quarantine = False
+        self.released = False  # Manual windows: the utterance is complete.
+        self.reply_done = False
+        self.awaiting_since: float | None = None  # Silent since; None until asked.
 
     # ------------------------------------------------------------- queries
+    @property
+    def manual(self) -> bool:
+        owner = self.owner
+        return self.manual_ptt and owner is not None and owner.consent_source == "ptt"
+
     @property
     def is_open(self) -> bool:
         return self.state in _OPEN_STATES
@@ -197,6 +213,7 @@ class LiveWindowPolicy:
         """Soft handoff: ACTIVE, idle long enough, nothing pending, output idle."""
         return (
             self.state is LiveWindowState.ACTIVE
+            and not self.manual
             and not self.owner_speaking
             and not self.output_busy
             and not any(not d.background for d in self.pending_delegations.values())
@@ -257,8 +274,34 @@ class LiveWindowPolicy:
             (RejectAction(owner.user_id, current.user_id if current else None),),
         )
 
+    def answers(self, user_id: int) -> bool:
+        """True while `user_id`'s released press is still to be answered."""
+        return (
+            self.manual
+            and self.released
+            and self.state in _OPEN_STATES
+            and self.owner is not None
+            and self.owner.user_id == user_id
+        )
+
+    def release_manual(self, user_id: int) -> bool:
+        """The reaction of a manual press was removed. False if there is none."""
+        if (
+            not self.manual
+            or self.state not in _OPEN_STATES
+            or self.owner is None
+            or self.owner.user_id != user_id
+        ):
+            return False
+        self.released = True
+        self.owner_speaking = False
+        return True
+
+    def answer_requested(self, now: float) -> None:
+        self.awaiting_since = now
+
     def ptt_released(self, user_id: int, now: float) -> Actions:
-        """PTT reaction removed. A stale removal after an earlier close is a no-op."""
+        """PTT permission is gone. A stale removal after an earlier close is a no-op."""
         pending = self.pending_handoff
         if (
             pending is not None
@@ -400,6 +443,7 @@ class LiveWindowPolicy:
             owner is not None
             and owner.consent_source == "ptt"
             and reason not in ("ptt_released", "consent_revoked", None)
+            and not self.released
         ):
             self.stale_ptt_user_id = owner.user_id
         self.last_close_reason = reason
@@ -477,6 +521,9 @@ class LiveWindowPolicy:
                 if key is not None:
                     self.pending_delegations.pop(key, None)
                 self._touch(now)
+            case ReplyFinishedEvent():
+                self.reply_done = True
+                self._touch(now)
             case UsageUpdatedEvent():
                 self.usage_seconds = event.seconds
             case _:
@@ -491,6 +538,7 @@ class LiveWindowPolicy:
         if (
             owner is None
             or self.state not in _OPEN_STATES
+            or self.released
             or identity.user_id != owner.user_id
             or identity.grant_token != owner.grant_token
             or identity.disclosure_epoch != owner.disclosure_epoch
@@ -509,6 +557,8 @@ class LiveWindowPolicy:
             self.last_voice_activity_at = now
         if self.output_busy:
             self._touch(now)
+            if self.awaiting_since is not None:
+                self.awaiting_since = now
 
     # ---------------------------------------------------------------- tick
     def tick(self, now: float) -> Actions:
@@ -539,6 +589,12 @@ class LiveWindowPolicy:
             now >= expires or (expires - now <= s.expiry_margin_s and quiet)
         ):
             actions.extend(self.request_close("expired", now))
+        elif self.manual:
+            waiting = self.awaiting_since
+            if quiet and self.reply_done:
+                actions.extend(self.request_close("answered", now))
+            elif quiet and waiting is not None and now - waiting >= s.answer_timeout_s:
+                actions.extend(self.request_close("no_answer", now))
         elif quiet and now - self.last_activity_at >= s.idle_timeout_s:
             actions.extend(self.request_close("idle", now))
         return tuple(actions)

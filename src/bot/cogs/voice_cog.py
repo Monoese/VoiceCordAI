@@ -588,6 +588,7 @@ class VoiceCog(commands.Cog):
         )
 
         async def revoke(session: GuildSession) -> None:
+            session.live.abort_push_to_talk(after.id)
             await session.handle_consent_reaction(after.id, False)
             await session.handle_pushtotalk_reaction(after.id, False, after)
 

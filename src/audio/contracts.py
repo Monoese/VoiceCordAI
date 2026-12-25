@@ -68,6 +68,14 @@ class CaptureIdentity:
     seq: int
 
 
+@dataclass(frozen=True, slots=True)
+class UtteranceEnd:
+    """Follows the last audio chunk of a speaker who let go of push-to-talk."""
+
+    identity: CaptureIdentity
+    speech: bool  # Whether the local VAD heard any.
+
+
 @dataclass(frozen=True)
 class OwnerVadChanged:
     """Monotonic VAD transition for the active window/turn owner."""
