@@ -285,7 +285,11 @@ class VoiceCog(commands.Cog):
         guild = ctx.guild
         if guild is None:
             return
-        async with self._session_lock(guild.id):
+        lock = self._session_lock(guild.id)
+        if isinstance(ctx, MenuContext) and lock.locked():
+            await ctx.send("A voice change is in progress. Try again shortly.")
+            return
+        async with lock:
             if guild.id in self._sessions:
                 notice = f"I'm already in a session in this server. Use `{prefix}disconnect` to end it first."
             else:
@@ -300,6 +304,11 @@ class VoiceCog(commands.Cog):
         session = self._get_or_create_session(guild)
         success = False
         try:
+            if isinstance(ctx, MenuContext):
+                # Disconnect or unload can now fence this session during the ack.
+                await ctx.defer(ephemeral=True)
+                if session.is_closed:
+                    return None
             success = await session.initialize_session(ctx)
         except StateTransitionError as e:
             log_unexpected(
@@ -823,8 +832,6 @@ class VoiceCog(commands.Cog):
     @commands.guild_only()
     async def connect_command(self, ctx: commands.Context) -> None:
         """Join your voice channel and post the status card."""
-        if isinstance(ctx, MenuContext):
-            await ctx.defer(ephemeral=True)
         await self._handle_connect_command(ctx)
 
     @commands.hybrid_command(name="set", ignore_extra=False)
@@ -1041,4 +1048,4 @@ class VoiceCog(commands.Cog):
                 "An error occurred during cleanup. The session has been forcefully removed."
             )
         elif isinstance(ctx, MenuContext):
-            await ctx.send("I left the voice channel.")
+            await ctx.send("Session ended.")

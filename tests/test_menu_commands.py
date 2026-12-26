@@ -96,6 +96,7 @@ async def test_slow_connect_finishes_privately_and_posts_a_channel_card_only_on_
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
     bot = await command_bot()
     guild, _, text, member, _ = make_guild_and_channel()
+    text.guild = guild
     session = session_on_fakes(guild, bot, "openai")
     monkeypatch.setattr(voice_cog, "GuildSession", lambda **kwargs: session)
     go = asyncio.Event()
@@ -116,6 +117,10 @@ async def test_slow_connect_finishes_privately_and_posts_a_channel_card_only_on_
             await task
         request.response.defer.assert_awaited_once_with(ephemeral=True)
         request.followup.send.assert_not_awaited()
+        busy = Menu(member)
+        await asyncio.wait_for(busy.invoke(bot, guild, "connect", channel=text), 1)
+        busy.response.defer.assert_not_awaited()
+        assert "voice change is in progress" in busy.answer
         go.set()
         await task
         if works:
@@ -129,6 +134,41 @@ async def test_slow_connect_finishes_privately_and_posts_a_channel_card_only_on_
         go.set()
         await task
         await bot.remove_cog("VoiceCog")
+
+
+@pytest.mark.parametrize("unload", [False, True])
+async def test_stop_while_discord_acknowledges_connect_prevents_join(
+    monkeypatch, unload
+):
+    bot = await command_bot()
+    guild, _, text, member, _ = make_guild_and_channel()
+    text.guild = guild
+    session = session_on_fakes(guild, bot, "openai")
+    session.initialize_session = AsyncMock(return_value=True)
+    monkeypatch.setattr(voice_cog, "GuildSession", lambda **kwargs: session)
+    request = Menu(member)
+    release = asyncio.Event()
+
+    async def defer(**kwargs):
+        await release.wait()
+
+    request.response.defer.side_effect = defer
+    connect = asyncio.create_task(request.invoke(bot, guild, "connect", channel=text))
+    await wait_until(lambda: request.response.defer.called)
+    stop = asyncio.create_task(
+        bot.remove_cog("VoiceCog")
+        if unload
+        else Menu(member).invoke(bot, guild, "disconnect")
+    )
+    try:
+        await wait_until(lambda: session.is_closed or stop.done())
+    finally:
+        release.set()
+        await asyncio.gather(connect, stop)
+        await bot.remove_cog("VoiceCog")
+    session.initialize_session.assert_not_awaited()
+    assert session.is_cleaned_up
+    assert "session changed" in request.answer
 
 
 @pytest.mark.parametrize("name", ["hangup", "disconnect", "clear"])
@@ -159,7 +199,10 @@ async def test_a_stop_takes_effect_before_discord_can_answer(name):
         go.set()
         provider.may_close.set()
         await task
-        assert request.answer
+        if name == "disconnect":
+            assert request.answer == "Session ended."
+        else:
+            assert request.answer
     finally:
         go.set()
         provider.may_close.set()
@@ -200,6 +243,7 @@ async def test_switch_finishes_if_it_raises_or_the_session_ends(name, raises, ca
     options = {"provider_name": "gemini"} if name == "set" else {}
     try:
         await request.invoke(bot, session.guild, name, mode="cloud", **options)
+        request.response.defer.assert_awaited_once_with(ephemeral=False)
         assert observed == [(True, (*options.values(), "cloud"))]
         request.followup.send.assert_awaited_once()
         expected = "couldn't finish" if raises else "session"
