@@ -455,7 +455,7 @@ async def make_harness(
         on_health=on_health,
         is_member_present=is_member_present,
     )
-    h.rt.attach_capture(pump, guild_session_id=7, voice_epoch=1, reader_epoch=1)
+    h.rt.attach_capture(pump, voice_epoch=1, reader_epoch=1)
     return h
 
 
@@ -474,7 +474,9 @@ def owner(user_id: int = ALICE, *, source: str = "wake_word", token: int = 11):
 
 
 def identity_for(o: WindowOwner) -> CaptureIdentity:
-    return CaptureIdentity(7, 1, 1, o.user_id, o.consent_source, o.grant_token, 0.0, 0)
+    return CaptureIdentity(
+        1, o.user_id, o.consent_source, o.grant_token, 0.0, 0, voice_epoch=1
+    )
 
 
 def closed_result(reason="user_hangup", **kw) -> WindowCloseResult:

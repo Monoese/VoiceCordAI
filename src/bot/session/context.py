@@ -31,7 +31,6 @@ class SessionFlags:
     # Temporary: reactions cannot reach us, so nothing may be captured.
     control_link_down: bool = False
     switching_provider: bool = False
-    provider_epoch: int = 0
     voice_epoch: int = 0
     reader_epoch: int = 0
     voice_ok: bool = True

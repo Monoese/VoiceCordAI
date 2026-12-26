@@ -931,7 +931,6 @@ async def test_voice_lost_keeps_memory_but_channel_move_and_disconnect_clear():
         assert h.rt.on_wake_word_detected(ALICE, grant.token) == "no_capture"
         h.rt.attach_capture(
             h.pump,
-            guild_session_id=7,
             voice_epoch=2,
             reader_epoch=2,
         )
@@ -1311,7 +1310,6 @@ async def test_seeded_state_machine_invariants(seed):
                 voice_epoch += 1
                 h.rt.attach_capture(
                     h.pump,
-                    guild_session_id=7,
                     voice_epoch=voice_epoch,
                     reader_epoch=voice_epoch,
                 )

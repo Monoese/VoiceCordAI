@@ -10,9 +10,15 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
-from src.ai_services.events import TranscriptDeltaEvent, WindowHealthEvent
+from src.ai_services.events import (
+    AttemptCancelSignal,
+    ToolBatchRequestedEvent,
+    ToolCall,
+    TranscriptDeltaEvent,
+    WindowHealthEvent,
+)
 from src.ai_services.registry import PROVIDERS
-from src.bot.session import link_recovery, live_controller
+from src.bot.session import link_recovery, live_controller, provider_switcher
 from src.bot.session.call_card import CallCard
 from src.bot.session.live_call import CallStatus, Participant
 from src.bot.session.live_policy import LiveWindowState
@@ -606,7 +612,13 @@ async def test_a_lost_gateway_ends_the_call_and_says_how_to_go_on(room, monkeypa
 
 
 @pytest.mark.parametrize("target", ["gemini-live", "openai"])
-async def test_a_switch_keeps_the_card_and_only_a_shared_call_stays_open(room, target):
+async def test_a_switch_keeps_the_card_and_only_a_shared_call_stays_open(
+    room, target, monkeypatch
+):
+    monkeypatch.setattr(Config, "WAKE_WORD_MODEL_PATH", "jasper_v1.onnx")
+    mic = Config.REACTION_TRIGGER_PTT
+    assert mic not in room.cards[-1].reactions
+
     def turn_based(**_):
         provider = FakeProvider(room.session.consent_registry)
         provider.capabilities = MANUAL_CAPS
@@ -631,6 +643,7 @@ async def test_a_switch_keeps_the_card_and_only_a_shared_call_stays_open(room, t
     assert not previous.open
     if target == "gemini-live":
         assert room.inside == {ALICE, BOB}
+        assert "Everybody stays in the call" in said and "connecting again" in said
         assert room.cues == ["live_end", "live_start"]
         current = room.vendor.sessions[-1]
         assert [m.text for m in current.history] == ["Bob spoke"]
@@ -638,7 +651,9 @@ async def test_a_switch_keeps_the_card_and_only_a_shared_call_stays_open(room, t
         await room.talk(ALICE, BOB)
         assert room.inside == {ALICE} and current.voices == {ALICE}
     else:
-        assert "ended" in said and "Alexa" in said
+        assert room.cues == ["live_end"]
+        assert "ended" in said and "Jasper" in said and "Alexa" not in room.card
+        assert mic in old.reactions
         assert not session.consent_registry.snapshot.calls
         assert old_view.is_finished() and not session.live.runtime.provider.calls
         await open_call(session, session.live.runtime.provider, uid=ALICE)
@@ -647,6 +662,9 @@ async def test_a_switch_keeps_the_card_and_only_a_shared_call_stays_open(room, t
         )
         await room.settle()
         assert "ended" in answer and "Join" in answer
+        assert (
+            mic not in old.reactions and Config.REACTION_GRANT_CONSENT in old.reactions
+        )
         assert not room.inside and not room.vendor.sessions
         assert not session.consent_registry.snapshot.permits
         assert BOB in session.consent_registry.snapshot.grants
@@ -655,6 +673,138 @@ async def test_a_switch_keeps_the_card_and_only_a_shared_call_stays_open(room, t
         assert not room.inside
         await room.say_alexa(BOB)
         assert room.inside == {BOB}
+
+
+async def test_switch_discards_buffered_speech_at_a_different_rate(room):
+    await room.click(ALICE)
+    room.vendor.sessions[-1].hang_up("disconnect")
+    await room.settle()
+    await room.talk(ALICE)
+
+    def slower(**kw):
+        vendor = room.vendor_of(**kw)
+        vendor.processing_audio_format = (16000, 1)
+        return vendor
+
+    room.session.ai_coordinator.provider_specs["gemini-live"] = spec(
+        "gemini-live", slower
+    )
+    await room.session.set_provider(room.ctx, "gemini-live")
+    await room.let(1)
+    current = room.vendor.sessions[-1]
+    assert not current.voices
+    await room.talk(ALICE)
+    assert current.voices == {ALICE} and {c.size for c in current.queue} == {1280}
+
+
+async def test_new_model_waits_for_disposal_of_a_late_opening(room):
+    # The client abandons a create, but it can still succeed at the old vendor.
+    old = room.vendor
+    old.may_open.clear()
+    opening = old.open_window
+    disposing = asyncio.Event()
+    pending = None
+
+    async def abandon(*, cancel_signal, **kwargs):
+        nonlocal pending
+        pending = asyncio.create_task(
+            opening(cancel_signal=AttemptCancelSignal(), **kwargs)
+        )
+        await cancel_signal.wait()
+        raise OSError("abandoned")
+
+    async def dispose():
+        disposing.set()
+        late = await pending
+        await late.close("disconnect")
+
+    old.open_window, old.aclose = abandon, dispose
+    click = await room.click(ALICE)
+    assert old.opening and not click.task.done()
+    switch = asyncio.create_task(room.session.set_provider(room.ctx, "gemini-live"))
+    try:
+        await asyncio.wait_for(disposing.wait(), 1)
+        await room.settle()
+        assert room.vendor is not old and not room.vendor.sessions
+        assert not switch.done() and not click.task.done()
+    finally:
+        old.may_open.set()
+        await switch
+    await room.settle()
+    assert old.sessions and not old.connected
+    assert "I hear you" in click.answer and room.inside == {ALICE}
+
+
+async def test_a_stuck_close_cannot_hold_the_switch_or_allow_two_connections(
+    room, monkeypatch
+):
+    monkeypatch.setattr(provider_switcher, "SWITCH_CLOSE_S", 0.02)
+    await room.click(ALICE)
+    old = room.vendor
+    old.may_close.clear()
+    old.aclose = AsyncMock()
+    try:
+        await asyncio.wait_for(room.session.set_provider(room.ctx, "gemini-live"), 1)
+        old.aclose.assert_awaited_once()
+        assert old.connected and not room.vendor.sessions
+    finally:
+        old.may_close.set()
+    await room.settle()
+    assert not old.connected and room.vendor.connected
+
+
+async def test_switch_cancels_a_pending_post_but_an_individual_departure_does_not(room):
+    await room.click(ALICE)
+    await room.click(BOB)
+    old = room.vendor.sessions[-1]
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def post(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    room.text.send.side_effect = post
+    tool = ToolCall("p", "show_text", '{"title":"Steps","text":"Details"}')
+    old.events(ToolBatchRequestedEvent(old.window_epoch, 1, "batch", "d", "r", (tool,)))
+    await asyncio.wait_for(started.wait(), 1)
+    await room.click(ALICE, "Leave")
+    assert not cancelled.is_set()
+    await asyncio.wait_for(room.session.set_provider(room.ctx, "gemini-live"), 1)
+    await room.settle()
+    assert cancelled.is_set() and not old.outputs
+    assert room.inside == {BOB} and not room.vendor.sessions[-1].history
+
+
+async def test_a_delegation_outlives_a_switch_but_the_old_connection_cannot_start_another(
+    room, local
+):
+    first, job = local
+    await room.talk(
+        ALICE, frames=24
+    )  # Enough for another request if the old socket were live.
+    old = room.vendor
+    old.may_close.clear()
+    switch = asyncio.create_task(room.session.set_provider(room.ctx, "gemini-live"))
+    try:
+        await room.settle()
+        assert not first.open
+        first.request("late", "Start another")
+        await room.settle()
+        assert not job.abort and len(room.session.board.jobs()) == 1
+    finally:
+        old.may_close.set()
+        await switch
+    await room.session.set_provider(room.ctx, "openai-live")
+    await room.settle()
+    job.finish()
+    await room.session.board.wait_settled()
+    await room.let(20)
+    (line,) = room.session.conversation_memory.current.lines
+    assert "Done" in line.text and not first.announcements
+    assert room.vendor.sessions[-1].announcements == [line.text]
 
 
 async def test_switch_while_opening_finishes_the_join_on_the_next_model(room):
@@ -668,7 +818,7 @@ async def test_switch_while_opening_finishes_the_join_on_the_next_model(room):
     assert "I hear you" in click.answer and room.inside == {ALICE}
 
 
-async def test_switch_cancellation_and_regrant_during_dispose_cannot_revive_a_lane(
+async def test_switch_cancellation_and_regrant_during_close_cannot_revive_a_lane(
     room,
 ):
     await room.click(ALICE)
@@ -681,12 +831,12 @@ async def test_switch_cancellation_and_regrant_during_dispose_cannot_revive_a_la
     async def closing():
         entered.set()
         await release.wait()
-        old.may_close.set()
 
     old.aclose = closing
     switch = asyncio.create_task(room.session.set_provider(room.ctx, "gemini-live"))
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await room.settle()
+        assert old.connected and not entered.is_set()
         switch.cancel()
         with pytest.raises(asyncio.CancelledError):
             await switch
@@ -695,10 +845,14 @@ async def test_switch_cancellation_and_regrant_during_dispose_cannot_revive_a_la
         await room.ear(BOB)
         assert room.inside == {ALICE} and not room.vendor.sessions
         assert BOB in room.session.consent_registry.snapshot.grants
+        old.may_close.set()
+        await asyncio.wait_for(entered.wait(), 1)
+        assert not old.connected and not room.vendor.sessions
         assert "in progress" in await room.command(
             ALICE, lambda ctx: room.session.set_provider(ctx, "openai-live")
         )
     finally:
+        old.may_close.set()
         release.set()
     await room.session.wait_quiescent()
     await room.talk(ALICE, BOB)
@@ -727,7 +881,7 @@ async def test_brain_cloud_reconnects_without_ending_the_task_or_the_call(room, 
     await room.session.switcher.set_brain(room.ctx, "cloud")
     await room.settle()
     assert not job.abort and not old.open and room.inside == {ALICE}
-    assert room.session.board.runner is None and "(now off)" in room.card
+    assert room.session.board.runner is None and "**Local tasks** (off)" in room.card
     job.finish()
     await room.session.board.wait_settled()
     assert "Done" in room.session.conversation_memory.current.lines[-1].text
@@ -752,7 +906,9 @@ async def test_the_card_of_a_shared_call_is_plain_and_fits(name, monkeypatch):
     await state.set_state(BotStateEnum.STANDBY)
     members = {n: SimpleNamespace(display_name=f"_{n}_" * 8) for n in range(40)}
     guild = SimpleNamespace(id=1, get_member=members.get)
-    ui = SessionUIManager(guild, state, spec_lookup=lambda: model)
+    ui = SessionUIManager(
+        guild, state, spec_lookup=lambda: model, local_tasks_on=lambda: True
+    )
     for uid in members:
         consent.grant(uid)
     people = tuple(
@@ -764,7 +920,10 @@ async def test_the_card_of_a_shared_call_is_plain_and_fits(name, monkeypatch):
     assert len(card) <= 2000 and card.count("more") == 2 and "Use `" in card
     assert f"microphones of people in the call go to {model.vendor_label}" in card
     assert "the whole channel hears the answers" in card
-    assert "share one conversation" in card and "stops listening" in card
+    assert (
+        "share one conversation" in card
+        and "If you withdraw or leave, I stop listening." in card
+    )
     assert ("Pi can execute commands on the host" in card) is model.local_tasks
 
 

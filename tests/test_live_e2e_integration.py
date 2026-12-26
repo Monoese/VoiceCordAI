@@ -362,7 +362,6 @@ async def test_cross_vendor_live_switch_keeps_consent_and_the_conversation(
             msg1 = session.ui_manager.standby_message
             assert msg1 is not None
 
-            # Somebody has to be heard, or no words can be theirs.
             await Click(member).press(msg1, "Join")
             assert session.live.runtime.state is LiveWindowState.ACTIVE
             for seq, frame in enumerate(VOICE):
@@ -380,8 +379,20 @@ async def test_cross_vendor_live_switch_keeps_consent_and_the_conversation(
             )
             await _wait_until(lambda: bool(session.conversation_memory.current))
             permit = session.consent_registry.snapshot.calls[member.id]
-            # Switch openai-live -> gemini-live!
-            await session.set_provider(ctx, "gemini-live")
+            # The last transcript can follow session.close, before session.closed.
+            openai_server.allow_closed.clear()
+            switching = asyncio.create_task(session.set_provider(ctx, "gemini-live"))
+            try:
+                await asyncio.wait_for(openai_server.close_received.wait(), 2)
+                await openai_server.send(
+                    {
+                        "type": "session.input_transcript.delta",
+                        "delta": " LAST WORDS",
+                    }
+                )
+            finally:
+                openai_server.allow_closed.set()
+                await switching
             assert session.live.mixer is not None
             assert session.live.mixer.target_rate == 16000
             msg1.delete.assert_not_awaited()
@@ -391,7 +402,10 @@ async def test_cross_vendor_live_switch_keeps_consent_and_the_conversation(
 
             assert session.consent_registry.snapshot.calls[member.id] is permit
             await _wait_until(lambda: bool(gemini_server.creates))
-            assert "User: OpenAI private note" in gemini_server.creates[0]["input"]
+            assert (
+                "User: OpenAI private note LAST WORDS"
+                in gemini_server.creates[0]["input"]
+            )
             await session.live.hangup_live_window(ctx)
             await session.wait_quiescent()
 

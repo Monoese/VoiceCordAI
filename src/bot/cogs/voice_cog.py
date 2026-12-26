@@ -1030,7 +1030,8 @@ class VoiceCog(commands.Cog):
             "Switching between shared models keeps everyone in. Otherwise start a new call.\n"
             "One agreement covers all configured models and local tasks for this session. "
             "Earlier words stay after you leave. Ask for details in text; everyone in the status channel can read them.\n"
-            f"Use Join to hear task results. Saying '{wake_word_name()}' gives you {Config.LIVE_WINDOW_IDLE_SECONDS:g} s of silence before you leave. "
+            f"To hear a result, use Join on a model that reads results aloud. With '{wake_word_name()}', "
+            f"{Config.LIVE_WINDOW_IDLE_SECONDS:g} s of silence takes you out of the call. "
             "Pi can run commands on the host. "
             f"Tasks continue after hangup. Use `{p}cancel [number]` or Cancel on a card. Disconnect stops them all."
         )

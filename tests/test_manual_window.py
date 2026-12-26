@@ -521,9 +521,7 @@ async def test_one_frame_60_ms_late_still_asks_the_model():
     h = await make_harness()
     ingress = VoiceIngress(h.consent)
     pump = OwnerStreamPump(ingress)
-    h.rt.attach_capture(
-        pump, guild_session_id=7, voice_epoch=1, reader_epoch=ingress.reader_epoch
-    )
+    h.rt.attach_capture(pump, voice_epoch=1, reader_epoch=ingress.reader_epoch)
     try:
         session = await h.open_active(ALICE, via="ptt")
         for seq, frame in enumerate(VOICE * 2):
@@ -847,7 +845,6 @@ async def test_a_reader_replaced_during_the_close_ends_the_waiting_press():
     assert h.rt.on_ptt_released(ALICE)
     h.rt.attach_capture(
         FakePump(asyncio.get_running_loop()),
-        guild_session_id=7,
         voice_epoch=1,
         reader_epoch=2,
     )

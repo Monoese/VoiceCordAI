@@ -51,8 +51,6 @@ def write(
 
 def identity(sink, grant, seq: int = 0) -> CaptureIdentity:
     return CaptureIdentity(
-        10,
-        20,
         sink.reader_epoch,
         grant.user_id,
         grant.source,

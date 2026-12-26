@@ -130,16 +130,21 @@ class SessionUIManager:
         models = tuple(self._providers()) or ((spec,) if spec else ())
         companies = " and ".join(dict.fromkeys(m.vendor_label for m in models))
         lines = (
-            f"- **Privacy**: I detect “Alexa” locally. {during}.\n"
+            f"- **Privacy**: I detect “{wake_word_name()}” locally. {during}.\n"
             "- **Text**: I can post details here for everyone to read. Clearing my memory leaves those posts.\n"
             f"- **Memory**: {Config.REACTION_GRANT_CONSENT}, {Config.REACTION_TRIGGER_PTT} or **{JOIN}** means you agree for this session "
             f"to share one conversation with {companies or vendor}, including after a switch. "
-            "Withdrawing or leaving stops listening, not sharing. Your words stay in memory "
+            "If you withdraw or leave, I stop listening. What you said before stays "
             f"until `{Config.COMMAND_PREFIX}clear` or I leave.\n"
         )
         if any(m.local_tasks for m in models) and (
             Config.ALLOWED_USER_IDS or Config.ALLOWED_ROLE_IDS
         ):
+            if not self._local_tasks_on():
+                return lines + (
+                    "- **Local tasks** (off): if somebody turns them on, Pi runs commands "
+                    "on the host, and you agree to that too.\n"
+                )
             destination = (
                 f"channel {Config.TASK_CARD_CHANNEL}"
                 if Config.TASK_CARD_CHANNEL
@@ -150,9 +155,8 @@ class SessionUIManager:
                 if Config.TASK_APPROVAL == "owner"
                 else "without approval"
             )
-            mode = "on" if self._local_tasks_on() else "off"
             lines += (
-                f"- **Local tasks** (now {mode}): You also agree that when enabled, "
+                "- **Local tasks** (now on): You also agree that "
                 f"Pi can execute commands on the host {approval}. "
                 "Anyone's words may influence tasks. Pi and its services get requests. "
                 f"Requests and results appear in {destination}; models may read summaries aloud. "

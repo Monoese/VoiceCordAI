@@ -274,8 +274,6 @@ class CallHarness:
         self.mixer = HandDrivenMixer(self.ingress)
         self.call.attach_capture(
             self.mixer,
-            guild_session_id=10,
-            voice_epoch=1,
             reader_epoch=self.ingress.reader_epoch,
         )
 

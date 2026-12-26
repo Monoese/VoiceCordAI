@@ -89,12 +89,15 @@ Fence a stop before awaiting a menu acknowledgement.
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under
   `publication_lock` with the exact grant. Take that lock before the policy lock.
 - Keep the same card and 👂 grants across provider and task-mode changes.
-  Stage off-lock, revalidate epochs and finish promotion even if cancelled.
+  Stage off-lock, recheck the voice epoch and finish promotion even if cancelled.
+  Gate the old connection at once. Give its final transcript a bounded wait
+  before disposal; never open on the new provider before disposal finishes.
   Shared → shared replaces only the connection. Keep people, retry budget
   and history, never PCM at a different rate. Otherwise end the turn or call
   synchronously. No gesture from the old model starts a new one.
-
-- All models can `show_text` in the status channel. Cancel pending posts with the call, acknowledge only after Discord accepts, and keep a scrubbed preview in that conversation.
+- All models can `show_text` in the status channel. A pending post survives an
+  individual departure while others remain, not the connection ending.
+  Acknowledge only after Discord accepts; keep a scrubbed preview in history.
 
 ## Local tasks
 

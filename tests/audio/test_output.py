@@ -227,7 +227,7 @@ def frames_of(data: bytes) -> np.ndarray:
 
 
 def vad(speaking: bool, at: float) -> OwnerVadChanged:
-    ident = CaptureIdentity(1, 1, 1, 7, "wake_word", 1, at, 0)
+    ident = CaptureIdentity(1, 7, "wake_word", 1, at, 0)
     return OwnerVadChanged(identity=ident, speaking=speaking, observed_at=at)
 
 
@@ -996,7 +996,7 @@ def test_nb2_reset_owner_vad_allows_first_barge_in_on_new_window(guild, vc, loop
     """NB2 regression: reset_owner_vad clears latched speaking state across window boundaries."""
     ctrl = OutputController(guild, loop=loop)
     ctrl.start()
-    ident1 = CaptureIdentity(1, 1, 1, 42, "wake_word", 1, loop.time(), 0)
+    ident1 = CaptureIdentity(1, 42, "wake_word", 1, loop.time(), 0)
     ctrl.on_owner_vad(OwnerVadChanged(ident1, True, loop.time()))
     # Window ends without a falling VAD edge from the pump.
     ctrl.reset_owner_vad()
@@ -1008,7 +1008,7 @@ def test_nb2_reset_owner_vad_allows_first_barge_in_on_new_window(guild, vc, loop
     vc.pump(1)
     assert ctrl.snapshot().state == "playing"
 
-    ident2 = CaptureIdentity(1, 1, 1, 42, "wake_word", 1, loop.time(), 1)
+    ident2 = CaptureIdentity(1, 42, "wake_word", 1, loop.time(), 1)
     ctrl.on_owner_vad(OwnerVadChanged(ident2, True, loop.time()))
     loop.advance((Config.LIVE_BARGE_MIN_SPEECH_MS + 40) / 1000.0)
     assert ctrl._ducked is True

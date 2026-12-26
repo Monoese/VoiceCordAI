@@ -10,6 +10,7 @@ from discord.ext import commands
 from src.ai_services.interface import LiveProvider
 from src.bot.session.context import SessionDeps, SessionFlags
 from src.bot.session.live_controller import LiveModeController
+from src.bot.session.notices import wake_word_name
 from src.config.config import Config
 from src.core.tasks import DELEGATION_MODES
 from src.ai_services.registry import NO_LOCAL_TASKS, resolve_preferences
@@ -19,6 +20,8 @@ from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
+
+SWITCH_CLOSE_S = 5.0  # Allow final transcripts through the adapters’ 3 s close.
 
 
 class ProviderSwitcher:
@@ -89,10 +92,7 @@ class ProviderSwitcher:
             )
             if not in_progress:
                 self._switch_ticket = ticket
-            epochs = (
-                self._flags.provider_epoch,
-                self._flags.voice_epoch,
-            )
+            voice_epoch = self._flags.voice_epoch
             voice_connected = self._flags.voice_ok and self._deps.voice.is_connected()
         if in_progress:
             await ctx.send(
@@ -130,22 +130,18 @@ class ProviderSwitcher:
                 return
             dispose = candidate
             cancel_reason: str | None = None
-            promoted = continued = ended = False
+            promoted = continued = in_call = False
             try:
                 async with self._deps.lock:
                     if self._flags.closed or self._flags.control_lost:
                         return
                     if not self._flags.voice_ok or not self._deps.voice.is_connected():
                         cancel_reason = "the voice connection dropped"
-                    elif epochs != (
-                        self._flags.provider_epoch,
-                        self._flags.voice_epoch,
-                    ):
+                    elif voice_epoch != self._flags.voice_epoch:
                         cancel_reason = "the session changed meanwhile"
                     else:
-                        self._flags.provider_epoch += 1
                         rt = self._live.runtime
-                        ended = (
+                        in_call = (
                             rt is not None and rt.state is not LiveWindowState.STANDBY
                         )
                         self._flags.switching_provider = True
@@ -198,13 +194,15 @@ class ProviderSwitcher:
                 if mode or preferences.delegation_mode != mode_before
                 else ""
             )
-            if ended and not continued:
+            if continued and self._deps.consent.snapshot.calls:
+                notice += " Everybody stays in the call, and I'm connecting again."
+            elif in_call and not continued:
                 gesture = (
                     f"press {Config.REACTION_TRIGGER_PTT} again"
                     if spec.manual_turns
                     else "press **Join**"
                 )
-                notice += f" The previous call ended. Say Alexa with 👂 or {gesture} to start another."
+                notice += f" The previous call ended. Say '{wake_word_name()}' with {Config.REACTION_GRANT_CONSENT} or {gesture} to start another."
             await ctx.send(
                 f"AI provider switched to '{provider_name.upper()}'.{notice}"
             )
@@ -219,6 +217,19 @@ class ProviderSwitcher:
         continued: bool,
     ) -> bool | None:
         try:
+            # The old connection is gated, but its last transcript can still arrive.
+            # Time out only this waiter; disposal and the connection slot still
+            # prevent another opening while the old one could be in use.
+            runtime = self._live.runtime
+            if runtime is not None and runtime.state is LiveWindowState.CLOSING:
+                try:
+                    async with asyncio.timeout(SWITCH_CLOSE_S):
+                        await runtime.wait_idle()
+                except TimeoutError:
+                    logger.warning(
+                        "Provider switch: final transcript wait timed out in guild %s",
+                        self._deps.guild.id,
+                    )
             await self._deps.coordinator.dispose_manager(dispose)
             if self._flags.closed:
                 return None

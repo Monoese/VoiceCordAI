@@ -247,8 +247,6 @@ class _Connection:
 @dataclass(slots=True, eq=False)
 class _Capture:
     mixer: CallMixer
-    guild_session_id: int
-    voice_epoch: int
     reader_epoch: int
     task: asyncio.Task[None] | None = None
 
@@ -382,15 +380,13 @@ class LiveCall:
         self,
         mixer: CallMixer,
         *,
-        guild_session_id: int,
-        voice_epoch: int,
         reader_epoch: int,
     ) -> None:
         """Use this reader's mixer. Its owner closes it."""
         self.detach_capture()
         if self._stopping:
             return
-        capture = _Capture(mixer, guild_session_id, voice_epoch, reader_epoch)
+        capture = _Capture(mixer, reader_epoch)
         capture.task = self._loop.create_task(self._consume(capture))
         self._capture = capture
         if self._ticker is None and self._tick_interval_s is not None:
@@ -545,8 +541,6 @@ class LiveCall:
 
     def _identity(self, capture: _Capture, permit: ConsentGrant) -> CaptureIdentity:
         return CaptureIdentity(
-            guild_session_id=capture.guild_session_id,
-            voice_epoch=capture.voice_epoch,
             reader_epoch=capture.reader_epoch,
             user_id=permit.user_id,
             consent_source="call",

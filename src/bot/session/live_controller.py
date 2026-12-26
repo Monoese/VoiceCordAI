@@ -395,14 +395,11 @@ class LiveModeController:
         if self.desk is not None and self.mixer is not None:
             self.desk.call.attach_capture(
                 self.mixer,
-                guild_session_id=self._deps.guild.id,
-                voice_epoch=self._flags.voice_epoch,
                 reader_epoch=self._flags.reader_epoch,
             )
         elif self.turns is not None and self.pump is not None:
             self.turns.attach_capture(
                 self.pump,
-                guild_session_id=self._deps.guild.id,
                 voice_epoch=self._flags.voice_epoch,
                 reader_epoch=self._flags.reader_epoch,
             )
@@ -421,8 +418,10 @@ class LiveModeController:
                 provider, self._shared_tool if launch else None
             )
             return True
-        if self.runtime is not None:
-            self.runtime.hangup("handoff")
+        if self.desk is not None:
+            self.desk.end_for_switch()
+        elif self.turns is not None:
+            self.turns.hangup("handoff")
         # A press ends with this turn. Neither Join nor a new press is implied.
         for uid in tuple(self._deps.consent.snapshot.permits):
             self.abort_push_to_talk(uid)

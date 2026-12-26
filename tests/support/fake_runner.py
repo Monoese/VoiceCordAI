@@ -141,7 +141,6 @@ class TaskHarness:
         self.pump = FakePump(asyncio.get_running_loop())
         self.rt.attach_capture(
             self.pump,
-            guild_session_id=1,
             voice_epoch=0,
             reader_epoch=0,
         )

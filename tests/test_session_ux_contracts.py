@@ -34,7 +34,12 @@ async def test_card_names_only_configured_companies_and_the_task_destination(
     try:
         card = session.ui_manager.get_message_content()
         assert "OpenAI" in card and "Google" not in card
-        assert "channel 123456" in card and "(now off)" in card
+        assert (
+            "**Local tasks** (off)" in card and "Pi runs commands on the host" in card
+        )
+        assert "channel 123456" not in card
+        session.ai_coordinator.active_pi_launch = object()
+        assert "channel 123456" in session.ui_manager.get_message_content()
         specs["gemini-live"] = spec("gemini-live", api_key=lambda: "offline")
         assert "OpenAI and Google Gemini" in session.ui_manager.get_message_content()
     finally:

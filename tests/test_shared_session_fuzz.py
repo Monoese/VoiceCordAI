@@ -155,6 +155,8 @@ class History:
         # Include a replacement while the old socket is still opening or closing.
         before, card = room.session.consent_registry.snapshot, room.cards[-1]
         target = self.rng.choice(["openai-live", "gemini-live"])
+        # Let the old connection answer the close while the command waits.
+        asyncio.get_running_loop().call_soon(room.vendor.may_close.set)
         await room.command(uid, lambda c: room.session.set_provider(c, target))
         assert room.cards == [card]
         snap = room.session.consent_registry.snapshot

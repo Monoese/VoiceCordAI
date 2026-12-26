@@ -151,7 +151,6 @@ type HealthCallback = Callable[[LiveHealthNotice], Coroutine[Any, Any, None]]
 @dataclass(slots=True)
 class _CaptureBinding:
     pump: OwnerPumpPort
-    guild_session_id: int
     voice_epoch: int
     reader_epoch: int
     tasks: list[asyncio.Task[None]] = field(default_factory=list)
@@ -337,7 +336,6 @@ class LiveWindowRuntime:
         self,
         pump: OwnerPumpPort,
         *,
-        guild_session_id: int,
         voice_epoch: int,
         reader_epoch: int,
     ) -> None:
@@ -349,7 +347,7 @@ class LiveWindowRuntime:
         self.detach_capture()
         if self._closed:
             return
-        binding = _CaptureBinding(pump, guild_session_id, voice_epoch, reader_epoch)
+        binding = _CaptureBinding(pump, voice_epoch, reader_epoch)
         binding.tasks = [
             self._loop.create_task(
                 self._consume_chunks(binding), name=f"live-chunks-{self.guild_id}"
@@ -818,7 +816,6 @@ class LiveWindowRuntime:
         self, capture: _CaptureBinding, owner: WindowOwner
     ) -> CaptureIdentity:
         return CaptureIdentity(
-            guild_session_id=capture.guild_session_id,
             voice_epoch=capture.voice_epoch,
             reader_epoch=capture.reader_epoch,
             user_id=owner.user_id,

@@ -377,7 +377,12 @@ async def test_status_message_bounded_and_escaped():
 async def test_the_card_explains_every_model_in_plain_words(name, monkeypatch):
     monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {7})
     model = PROVIDERS[name]
-    ui = SessionUIManager(SimpleNamespace(id=1), BotState(), spec_lookup=lambda: model)
+    ui = SessionUIManager(
+        SimpleNamespace(id=1),
+        BotState(),
+        spec_lookup=lambda: model,
+        local_tasks_on=lambda: True,
+    )
     card = ui.get_message_content()
     assert "**Memory**" in card and len(card) <= 2000
     assert f"audio goes to {model.vendor_label} only during a call" in card
