@@ -38,6 +38,7 @@ from src.ai_services.events import (
 )
 from src.ai_services.interface import (
     LiveProvider,
+    PendingCreates,
     SharedCallSession,
     TaskWindowSession,
 )
@@ -570,6 +571,12 @@ class LiveCall:
         self._emit_status()
 
     async def _open(self, conn: _Connection) -> None:
+        # This is still the last attempt's cleanup, not part of the next timeout.
+        if isinstance(self.provider, PendingCreates):
+            await self.provider.wait_for_pending_creates(conn.signal)
+            if conn.closing:
+                self._gone(conn)
+                return
         opening = self._loop.create_task(self._open_session(conn))
         try:
             await self._wait_for(opening, conn, self.settings.open_timeout_s)

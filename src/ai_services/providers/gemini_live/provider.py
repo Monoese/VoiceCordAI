@@ -109,6 +109,20 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
             cancel_signal,
         )
 
+    async def wait_for_pending_creates(self, signal: AttemptCancelSignal) -> None:
+        if not self._reapers:
+            return
+        # Leaving cancels the wait, never the cleanup of the previous interaction.
+        stop = asyncio.create_task(signal.wait())
+        try:
+            for reaper in tuple(self._reapers):
+                await asyncio.wait((reaper, stop), return_when=asyncio.FIRST_COMPLETED)
+                if signal.cancelled:
+                    break
+        finally:
+            stop.cancel()
+            await asyncio.gather(stop, return_exceptions=True)
+
     async def _cancel_opened(
         self, session: GeminiLiveWindowSession, signal: AttemptCancelSignal
     ) -> WindowCloseResult:

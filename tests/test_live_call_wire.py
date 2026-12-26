@@ -20,15 +20,24 @@ BOTH = pytest.mark.parametrize("model", [OpenAILive, GeminiLive])
 
 
 @asynccontextmanager
-async def wire(model, *, provider_close_s=2.0, **settings):
+async def wire(model, *, provider_close_s=2.0, start_s=5.0, **settings):
     async with model.Server() as server:
-        config = replace(model(server).settings(), close_timeout_s=provider_close_s)
+        config = replace(
+            model(server).settings(),
+            close_timeout_s=provider_close_s,
+            start_timeout_s=start_s,
+        )
         provider = PROVIDERS[model.name].factory(service_config=config)
         h = CallHarness(provider=provider, **settings)
         try:
             yield h, server
         finally:
-            for name in ("allow_closed", "allow_completed", "allow_started"):
+            for name in (
+                "allow_closed",
+                "allow_completed",
+                "allow_started",
+                "allow_create",
+            ):
                 if (barrier := getattr(server, name, None)) is not None:
                     barrier.set()
             await h.close()
@@ -108,6 +117,28 @@ async def test_openai_never_has_two_connections_even_if_one_does_not_close():
         await h.call.wait_idle()  # The adapter gave up and dropped the socket.
         assert await h.join(BOB) == "joined"
         assert [c.state.name for c in server.connections] == ["CLOSED", "OPEN"]
+
+
+@pytest.mark.parametrize("leave", [False, True])
+async def test_a_late_create_is_retired_before_another_one_starts(leave):
+    async with wire(GeminiLive, start_s=0.3, open_timeout_s=0.5) as (h, server):
+        server.allow_create.clear()
+        assert await h.join(ALICE) == "failed"
+        assert len(server.creates) == 1
+        joining = h.join(BOB)
+        await asyncio.sleep(0.55)  # Longer than both opening deadlines.
+        assert not joining.done() and len(server.creates) == 1
+        if leave:
+            h.call.leave(BOB)
+            await asyncio.wait_for(h.call.wait_idle(), 0.3)
+            assert await joining == "left"
+        server.allow_create.set()
+        assert await server.wait_for_cancel(1) == "int_1"
+        if leave:
+            assert len(server.creates) == 1
+        else:
+            assert await joining == "joined"
+            assert len(server.creates) == 2
 
 
 async def test_gemini_that_wants_a_new_connection_takes_nobody_in_on_the_old_one():
