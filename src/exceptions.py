@@ -21,10 +21,15 @@ class AudioProcessingError(VoiceCordAIError):
 class AIConnectionError(VoiceCordAIError):
     """An AI service could not be reached or refused the connection.
 
-    `status_code` keeps the HTTP status of a vendor error whose text we drop.
+    `status_code` keeps the HTTP status of a vendor error whose text we drop, and
+    `code` the vendor's own code for it.
     """
 
     status_code: int | None = None
+
+    def __init__(self, message: str, *, code: str | None = None):
+        super().__init__(message)
+        self.code = code
 
 
 class StateTransitionError(VoiceCordAIError):

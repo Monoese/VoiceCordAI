@@ -214,7 +214,8 @@ class GeminiLiveWindowSession:
                 "interaction.cancelled",
                 "interaction.canceled",
             ):
-                raise AIConnectionError("Gemini Live connection rejected")
+                code = safe_code(_field(getattr(event, "error", None), "code"), "error")
+                raise AIConnectionError("Gemini Live connection rejected", code=code)
             if event.event_type in (
                 "interaction.completed",
                 "interaction.requires_reconnection",

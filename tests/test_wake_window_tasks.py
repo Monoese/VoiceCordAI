@@ -12,7 +12,7 @@ from src.bot.session import task_gateway
 from src.bot.session.live_policy import LiveWindowState as S
 from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
 from tests.support.fake_runner import TaskHarness
-from tests.support.providers import gemini_live_settings
+from tests.support.providers import gemini_live_settings, gemini_settings
 from tests.support.sessions import wait_until
 
 pytestmark = pytest.mark.asyncio
@@ -21,11 +21,12 @@ pytestmark = pytest.mark.asyncio
 class Call:
     """A real adapter on a loopback server, inside an open call."""
 
+    def __init__(self, settings=gemini_settings):
+        self.settings = settings
+
     async def __aenter__(self):
         self.server = await FakeGeminiLiveServer().__aenter__()
-        settings = gemini_live_settings(
-            base_url=self.server.base_url, tools=(RUN_LOCAL_TASK,)
-        )
+        settings = self.settings(base_url=self.server.base_url, tools=(RUN_LOCAL_TASK,))
         self.h = TaskHarness(provider=GeminiLiveProvider(settings))
         await self.h.open(wake=True)
         await wait_until(lambda: self.h.rt.state is S.ACTIVE)
@@ -89,9 +90,9 @@ async def test_a_quick_result_is_spoken_in_the_call():
         assert call.h.rt.state is S.ACTIVE  # The conversation goes on.
 
 
-async def test_a_slow_task_reports_on_its_card_only(monkeypatch):
+async def test_a_model_that_cannot_wait_leaves_the_result_to_the_card(monkeypatch):
     monkeypatch.setattr(duplex_session, "TOOL_WAIT_S", 0.05)
-    async with Call() as call:
+    async with Call(gemini_live_settings) as call:
         job = await call.ask()
         await wait_until(lambda: call.outputs == [NO_RESULT])
         assert not job.abort

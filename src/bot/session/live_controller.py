@@ -271,6 +271,9 @@ class LiveModeController:
         if self._flags.switching_provider:
             self._deps.notices.ignored(user_id, "word", "switching")
             return
+        if self._flags.deafened:  # They said it before a moderator deafened me.
+            self._deps.notices.ignored(user_id, "word", "deaf")
+            return
         if self.desk is not None:
             self.desk.said_wake_word(user_id, grant_token, serial)
         elif self.turns is not None:

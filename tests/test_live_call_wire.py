@@ -124,6 +124,30 @@ async def test_gemini_that_wants_a_new_connection_takes_nobody_in_on_the_old_one
         assert await joining == "joined" and len(server.connections) == 2
 
 
+async def test_openai_says_why_it_refuses_to_start():
+    async with wire(OpenAILive) as (h, server):
+        server.allow_started.clear()
+        joining = h.join(ALICE)
+        await server.wait_frames(1)
+        error = {"type": "x", "code": "insufficient_quota", "message": "secret"}
+        await server.send({"type": "error", "event_id": "e", "error": error})
+        assert await joining == "failed"
+        await h.settle()
+        assert h.notices == [CallFailed("connection", False, "insufficient_quota")]
+
+
+async def test_a_copy_that_openai_refuses_is_no_trouble_of_the_new_connection():
+    async with wire(OpenAILive, stored=True) as (h, server):
+        assert await h.join(ALICE) == "joined"
+        h.call.leave(ALICE)
+        await h.call.wait_idle()
+        h.notices.clear()
+        server.fork_failure = "error"
+        assert await h.join(ALICE) == "joined"
+        await h.let(5)
+        assert not h.notices and len(server.connections) == 3
+
+
 async def test_openai_that_wants_to_store_is_refused_and_the_reason_is_told():
     async with wire(OpenAILive) as (h, server):
         server.echo_store = True

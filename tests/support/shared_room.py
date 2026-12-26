@@ -88,10 +88,12 @@ class Room:
         output.overlay_cue = overlay_cue
         room.text = MagicMock(id=8, parent_id=None)
         room.cards = []
-        room.text.send = AsyncMock(side_effect=room._post)
+        room.text.send = AsyncMock(side_effect=room.post)
         room.ctx = SimpleNamespace(send=AsyncMock(), channel=room.text, author=None)
         coord.active_ai_service_manager = room.vendor_of()
         room.seq = 0
+        room.discord = asyncio.Event()  # Cleared: it takes our answers late.
+        room.discord.set()
         await session.switcher.initialize_capture(room.ctx)  # type: ignore[arg-type]
         assert await session.ui_manager.create(room.text)
         session.ui_manager.start()
@@ -102,7 +104,7 @@ class Room:
         self.vendors.append(vendor)
         return vendor
 
-    async def _post(self, content, *, view=None):
+    async def post(self, content, *, view=None):
         card = MagicMock(id=100 + len(self.cards), content=content, view=view)
         card.channel = self.text
 
@@ -148,8 +150,35 @@ class Room:
         for _ in range(20):
             await asyncio.sleep(0)
 
-    async def click(self, uid, label="Join", card=None) -> Click:
+    def _check(self, uid, text) -> None:
+        """What a person reads must be true when it is sent."""
+        call = self.session.live.desk.call if self.session.live.desk else None
+        people = call.status.people if call is not None else ()
+        heard = any(p.user_id == uid and p.connected for p in people)
+        inside = any(p.user_id == uid for p in people)
+        if "I hear you" in text:
+            assert heard and not self.session.flags.deafened, text
+        elif "You're in the call" in text:
+            assert inside, text
+        elif "earlier click" not in text and "out of date" not in text:
+            assert not inside, text
+
+    def new_click(self, uid) -> Click:
         click = Click(self.people[uid])
+
+        async def late(*_, **__):
+            await self.discord.wait()
+
+        async def read(text, **_):
+            self._check(uid, text)
+
+        click.response.defer.side_effect = late
+        click.response.send_message.side_effect = read
+        click.followup.send.side_effect = read
+        return click
+
+    async def click(self, uid, label="Join", card=None) -> Click:
+        click = self.new_click(uid)
         task = asyncio.create_task(click.press(card or self.cards[-1], label))
         click.task = task
         await self.settle()

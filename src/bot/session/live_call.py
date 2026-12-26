@@ -55,7 +55,7 @@ from src.bot.session.live_policy import LiveWindowSettings, LiveWindowState
 from src.bot.session.open_errors import classify_open_error
 from src.config.config import Config
 from src.core.consent import ConsentGrant, ConsentRegistry, is_stored_disclosure
-from src.exceptions import ConfigurationError
+from src.exceptions import AIConnectionError, ConfigurationError
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected, safe_code
 
@@ -103,6 +103,7 @@ class CallFailed(NamedTuple):
 
     category: str
     opened: bool
+    code: str | None = None  # The vendor's own, if it refused to open.
 
 
 class CallQuiet(NamedTuple):
@@ -148,7 +149,8 @@ class _Connection:
     ended: bool = False  # The vendor hung up before we had the session.
     failure: str | None = None  # Why it did not open, if the provider knows.
     error: tuple[str, float] | None = None  # The vendor's last code, and when.
-    troubles: set[str] = field(default_factory=set)  # Codes that were told.
+    # Since when each code came up, None once it was told.
+    troubles: dict[str, float | None] = field(default_factory=dict)
     overdue: bool = False  # It should be gone by now, and is not.
     heard: set[int] = field(default_factory=set)  # Whose voice was sent.
     # Searches and tasks: since when, and for which response.
@@ -593,7 +595,8 @@ class LiveCall:
                 type(exc).__name__,
                 category,
             )
-            self._fail(category, opened=False)
+            code = exc.code if isinstance(exc, AIConnectionError) else None
+            self._fail(category, opened=False, code=code)
 
     async def _wait_for(
         self, task: asyncio.Task[Any], conn: _Connection, limit: float
@@ -691,10 +694,12 @@ class LiveCall:
             self._ensure_connection()
         self._emit_status()
 
-    def _fail(self, category: str, *, opened: bool = True) -> None:
+    def _fail(
+        self, category: str, *, opened: bool = True, code: str | None = None
+    ) -> None:
         """We cannot go on. Everybody is out, and they are told why."""
         self._everybody_leaves("error")
-        self._notify(CallFailed(category, opened))
+        self._notify(CallFailed(category, opened, code))
 
     # =============================================================== events
     def _on_event(self, conn: _Connection, event: ControlEvent) -> None:
@@ -727,7 +732,10 @@ class LiveCall:
                 if event.kind == "open_failed":
                     conn.failure = detail
                 elif event.kind == "error":
-                    conn.error = detail or "error", self._clock()
+                    now, code = self._clock(), detail or "error"
+                    conn.error = code, now
+                    if len(conn.troubles) < 5:  # Enough to tell in one call.
+                        conn.troubles.setdefault(code, now)
                 known = event.kind != "unknown_event"
                 logger.log(
                     logging.WARNING if known else logging.DEBUG,
@@ -862,12 +870,12 @@ class LiveCall:
 
     def _note_trouble(self, conn: _Connection, now: float) -> None:
         """An error that did not end the call may still have cost an answer."""
-        if conn.error is None or conn.state is not LiveWindowState.ACTIVE:
+        if conn.state is not LiveWindowState.ACTIVE:
             return
-        code, at = conn.error
-        if code not in conn.troubles and now - at >= TROUBLE_AFTER_S:
-            conn.troubles.add(code)
-            self._notify(CallTrouble(code))
+        for code, since in tuple(conn.troubles.items()):
+            if since is not None and now - since >= TROUBLE_AFTER_S:
+                conn.troubles[code] = None
+                self._notify(CallTrouble(code))
 
     def _note_quiet(self) -> None:
         """Once per silence that everybody shares."""
