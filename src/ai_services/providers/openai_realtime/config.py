@@ -6,7 +6,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Self, cast
 
 from src.ai_services.events import ContinuityMessage, ProviderCapabilities
-from src.ai_services.local_tools import RUN_LOCAL_TASK
+from src.ai_services.group_prompt import with_voice_rules
+from src.ai_services.local_tools import RUN_LOCAL_TASK, SHOW_TEXT
 from src.config.config import Config
 from src.core.preferences import SessionPreferences
 from src.core.tasks import DelegationMode
@@ -47,7 +48,7 @@ class OpenAIRealtimeSettings:
             api_key=Config.OPENAI_API_KEY,
             model=Config.OPENAI_REALTIME_MODEL_NAME,
             voice=Config.LIVE_VOICE,
-            instructions=Config.SYSTEM_INSTRUCTION,
+            instructions=with_voice_rules(Config.SYSTEM_INSTRUCTION),
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
             request_timeout_s=Config.OPENAI_REQUEST_TIMEOUT,
@@ -81,8 +82,9 @@ class OpenAIRealtimeSettings:
                 "output": {"format": pcm, "voice": self.voice},
             },
         }
+        params["tools"] = [cast("RealtimeFunctionToolParam", SHOW_TEXT)]
         if self.delegation_mode == "local":
-            params["tools"] = [cast("RealtimeFunctionToolParam", RUN_LOCAL_TASK)]
+            params["tools"].append(cast("RealtimeFunctionToolParam", RUN_LOCAL_TASK))
         return params
 
 

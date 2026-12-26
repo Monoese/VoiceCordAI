@@ -5,8 +5,12 @@ from dataclasses import dataclass
 from typing import Any, Literal, Self
 
 from src.ai_services.events import History, ProviderCapabilities
-from src.ai_services.group_prompt import GEMINI_QUIET, with_group_rules
-from src.ai_services.local_tools import RUN_LOCAL_TASK
+from src.ai_services.group_prompt import (
+    GEMINI_QUIET,
+    with_group_rules,
+    with_voice_rules,
+)
+from src.ai_services.local_tools import RUN_LOCAL_TASK, SHOW_TEXT
 from src.config.config import Config
 from src.core.preferences import SessionPreferences
 from src.core.tasks import DelegationMode
@@ -85,7 +89,7 @@ class GeminiLiveSettings:
             enable_google_search=Config.GEMINI_ENABLE_GOOGLE_SEARCH,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
-            instructions=Config.SYSTEM_INSTRUCTION,
+            instructions=with_voice_rules(Config.SYSTEM_INSTRUCTION),
             log_provider_content=Config.LOG_PROVIDER_CONTENT,
             capabilities=GEMINI_LIVE_1_CAPABILITIES,
             model_env="GEMINI_REALTIME_MODEL_NAME",
@@ -102,7 +106,7 @@ class GeminiLiveSettings:
 
 def build_gemini_live_tools(settings: GeminiLiveSettings) -> list[dict[str, Any]]:
     tools = [{"type": "google_search"}] if settings.enable_google_search else []
-    return [*tools, *(dict(tool) for tool in settings.tools)]
+    return [*tools, dict(SHOW_TEXT), *(dict(tool) for tool in settings.tools)]
 
 
 def format_silent_history(messages: History) -> str:
@@ -141,8 +145,7 @@ def build_create_params(
     }
     if instructions := settings.instructions:
         params["system_instruction"] = instructions
-    if tools := build_gemini_live_tools(settings):
-        params["tools"] = tools
+    params["tools"] = build_gemini_live_tools(settings)
     if history:
         # Anything but silent input would make the model answer it.
         params["input_mode"] = "silent"

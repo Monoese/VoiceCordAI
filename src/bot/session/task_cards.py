@@ -50,6 +50,21 @@ def _escaped(text: str) -> str:
     return text
 
 
+def message_parts(
+    header: str, body: str, full_text: str, filename: str
+) -> tuple[str, discord.File | None]:
+    """Keep the preview inside Discord's 2,000 UTF-16 units, including the notice."""
+    room = 4000 - len(header.encode("utf-16-le"))
+    encoded = body.encode("utf-16-le")
+    if len(encoded) <= room:
+        return header + body, None
+    preview = encoded[: room - 64].decode("utf-16-le", errors="ignore")
+    file = discord.File(
+        io.BytesIO(full_text.encode("utf-8", errors="replace")), filename=filename
+    )
+    return header + preview, file
+
+
 def task_channel(deps: SessionDeps):
     status = deps.ui.standby_message
     if not status:
@@ -119,25 +134,20 @@ class BoardCard(discord.ui.View):
         if not self.message:
             return False
         header = f"Task {self.number} · {_RESULT_NOTICE}\n```\n{first_line}\n```\n"
-        body = (await asyncio.to_thread(_escaped, result)).encode("utf-16-le")
-        room = 4000 - len(header.encode("utf-16-le"))
-        long = len(body) > room
-        if long:
-            body = body[: room - 64]
-        preview = header + body.decode("utf-16-le", errors="ignore")
+        preview, file = message_parts(
+            header,
+            await asyncio.to_thread(_escaped, result),
+            result,
+            f"task-{self.number}.txt",
+        )
         # If attachments aren't allowed, the second edit still shows a preview.
         for attempt in range(2):
             content = preview
             files = []
-            if long and not attempt:
+            if file and not attempt:
                 content += "… (full result attached)"
-                files.append(
-                    discord.File(
-                        io.BytesIO(result.encode("utf-8", errors="replace")),
-                        filename=f"task-{self.number}.txt",
-                    )
-                )
-            elif long:
+                files.append(file)
+            elif file:
                 content += "… (cut)"
             try:
                 async with asyncio.timeout(3):

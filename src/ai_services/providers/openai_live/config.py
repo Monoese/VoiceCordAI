@@ -8,8 +8,8 @@ from types import MappingProxyType
 from typing import Any, Self
 
 from src.ai_services.events import ProviderCapabilities
-from src.ai_services.group_prompt import with_group_rules
-from src.ai_services.local_tools import RUN_LOCAL_TASK
+from src.ai_services.group_prompt import VOICE, with_group_rules
+from src.ai_services.local_tools import RUN_LOCAL_TASK, SHOW_TEXT
 from src.config.config import Config
 from src.core.tasks import DelegationMode
 from src.core.preferences import SessionPreferences
@@ -68,23 +68,15 @@ class OpenAILiveSettings:
             enable_web_search=Config.LIVE_ENABLE_WEB_SEARCH,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
-            instructions=with_group_rules(Config.SYSTEM_INSTRUCTION),
+            instructions=with_group_rules(
+                Config.SYSTEM_INSTRUCTION, "Delegate show_text to the backend."
+            ),
             log_provider_content=Config.LOG_PROVIDER_CONTENT,
         )
 
-    @property
-    def uses_responses(self) -> bool:
-        return (
-            self.delegation_mode == "local"
-            or self.enable_web_search
-            or bool(self.tools)
-        )
-
     def validate(self) -> None:
-        if self.uses_responses and not self.backend_model.strip():
-            raise ConfigurationError(
-                "LIVE_BACKEND_MODEL is required for web search or local tasks."
-            )
+        if not self.backend_model.strip():
+            raise ConfigurationError("LIVE_BACKEND_MODEL is required for openai-live.")
 
 
 LOCAL_MODE_INSTRUCTIONS = (
@@ -114,19 +106,18 @@ def effective_instructions(settings: OpenAILiveSettings) -> str:
     return settings.instructions
 
 
-def build_delegation_param(settings: OpenAILiveSettings) -> dict[str, Any] | None:
-    if not settings.uses_responses:
-        return None
-    tools = [dict(tool) for tool in settings.tools]
+def build_delegation_param(settings: OpenAILiveSettings) -> dict[str, Any]:
+    tools = [dict(SHOW_TEXT), *(dict(tool) for tool in settings.tools)]
     responses: dict[str, Any] = {
         "model": settings.backend_model,
+        "instructions": VOICE,
         "tools": tools,
         "parallel_tool_calls": True,
         "reasoning": {"effort": settings.backend_reasoning_effort},
     }
     if settings.delegation_mode == "local":
         tools.append(dict(RUN_LOCAL_TASK))
-        responses["instructions"] = TASK_INSTRUCTIONS
+        responses["instructions"] += "\n" + TASK_INSTRUCTIONS
     if settings.enable_web_search:
         tools.append({"type": "web_search"})
     return {

@@ -41,7 +41,7 @@ from src.ai_services.events import (
     CloseReason,
     History,
     ControlEvent,
-    ToolOutput,
+    ToolCall,
     ToolBatchRequestedEvent,
     TranscriptDeltaEvent,
     WindowClosedEvent,
@@ -56,6 +56,7 @@ from src.ai_services.interface import (
     TaskWindowSession,
 )
 from src.ai_services.local_tools import NOT_AVAILABLE
+from src.bot.session.show_text import PendingPosts, TextChannel, outputs
 from src.bot.session.task_board import TaskBoard
 from src.audio.contracts import (
     CaptureIdentity,
@@ -195,6 +196,7 @@ class _WindowContext:
     session_gate_level: bool | None = None
     early: list[ControlEvent] = field(default_factory=list)
     early_size: int = 0
+    posts: PendingPosts = field(default_factory=PendingPosts)
 
     @property
     def owner(self) -> WindowOwner:
@@ -237,6 +239,7 @@ class LiveWindowRuntime:
         on_busy: BusyCallback | None = None,
         on_health: HealthCallback | None = None,
         board: TaskBoard | None = None,
+        text_channel: TextChannel | None = None,
         is_member_present: Callable[[int], bool] | None = None,
         on_capture_lost: Callable[[int], None] | None = None,
     ) -> None:
@@ -254,6 +257,7 @@ class LiveWindowRuntime:
         self._on_busy = on_busy
         self._on_health = on_health
         self._board = board
+        self._text_channel = text_channel
         self._is_member_present = is_member_present
         self._on_capture_lost = on_capture_lost  # Gets the reader's epoch.
 
@@ -1041,6 +1045,10 @@ class LiveWindowRuntime:
         gate to quarantine, or gates a session that arrived after cancellation.
         """
         ctx.closing = True
+        if self._on_loop_thread():
+            ctx.posts.cancel()
+        else:
+            self._loop.call_soon_threadsafe(ctx.posts.cancel)
         if ctx.gated_at is None:
             ctx.gated_at = self._clock()
         if quarantine:
@@ -1115,6 +1123,7 @@ class LiveWindowRuntime:
     def _teardown_publication_fenced(self, ctx: _WindowContext) -> None:
         """Caller holds `ConsentRegistry.publication_lock` (not `_action_lock`)."""
         ctx.closing = True
+        ctx.posts.cancel()
         ctx.early.clear()
         if self._ctx is ctx:
             self._ctx = None
@@ -1182,27 +1191,37 @@ class LiveWindowRuntime:
 
         if not current():
             return
-        available = self._is_member_present is None or self._is_member_present(
-            ctx.owner.user_id
-        )
-        outputs = []
-        # Gemini may deliver several calls for one utterance separately.
-        for call in batch.calls:
-            reply = NOT_AVAILABLE
-            if self._board and available:
+
+        def present() -> bool:
+            return self._is_member_present is None or self._is_member_present(
+                ctx.owner.user_id
+            )
+
+        def submit(call: ToolCall) -> str:
+            if self._board and present():
                 _, reply = self._board.submit_tool(
                     call,
                     fresh_speech=speech,
                     on_result=ctx.conversation.task_result_sink(),
                 )
-            outputs.append(ToolOutput(call.call_id, reply))
+                return reply
+            return NOT_AVAILABLE
+
+        replies = ctx.posts.prepare(
+            batch.calls,
+            self._text_channel,
+            ctx.conversation,
+            lambda: current() and present(),
+            submit,
+        )
 
         async def respond() -> None:
             delivered = False
             try:
+                answers = await outputs(replies)
                 async with asyncio.timeout(3):
                     delivered = await session.submit_tool_outputs(
-                        batch.batch_id, tuple(outputs), can_publish=current
+                        batch.batch_id, answers, can_publish=current
                     )
             finally:
                 if not delivered:
