@@ -50,10 +50,8 @@ type Press = Callable[[discord.Interaction, Literal["join", "leave"]], Awaitable
 
 _ENDED = {
     "disconnect": "the connection broke",
-    "expired": "the provider's time limit was reached",
-    "window_cap": "the provider's time limit was reached",
+    "expired": "the provider ended the connection",
     "content": "the provider ended it",
-    "requires_reconnection": "the provider ended it",
     "stalled": "the connection was too slow for your voices",
 }
 

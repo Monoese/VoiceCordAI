@@ -172,7 +172,7 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
                 if self._config.delegation_mode == "local"
                 else "responses"
                 if params.get("delegation")
-                else "disabled",
+                else "refuse",
             )
             timeout = self._config.start_timeout_s
             if fork_id:
