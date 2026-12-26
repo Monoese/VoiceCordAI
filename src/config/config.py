@@ -225,6 +225,7 @@ class Config:
     AI_SERVICE_PROVIDER: str = os.getenv("AI_SERVICE_PROVIDER", "openai-live").lower()
 
     DELEGATION_MODE = os.getenv("DELEGATION_MODE", "cloud").strip().lower()
+    TASK_APPROVAL = os.getenv("TASK_APPROVAL", "off").strip().lower()
     PI_COMMAND = os.getenv("PI_COMMAND", "pi")
     PI_MODEL = os.getenv("PI_MODEL", "")
     PI_WORKDIR = _local_setting(_workdir, Path())
@@ -528,6 +529,8 @@ class Config:
         """
         if cls.DELEGATION_MODE not in DELEGATION_MODES:
             raise ConfigurationError("DELEGATION_MODE must be cloud or local.")
+        if cls.TASK_APPROVAL not in ("off", "owner"):
+            raise ConfigurationError("TASK_APPROVAL must be off or owner.")
         if not cls.DISCORD_TOKEN:
             raise ConfigurationError(
                 "DISCORD_TOKEN environment variable not set or empty."

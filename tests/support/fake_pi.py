@@ -68,10 +68,13 @@ for line in sys.stdin.buffer:
         emit("response", command=kind, id=cmd["id"], success=False, error="MARKER")
         break
     if kind == "prompt":
-        assert "request" in cmd["message"] and "context" in cmd["message"]
-        assert (
-            Path.cwd().name == "testjob" and Path.cwd().stat().st_mode & 0o777 == 0o700
-        )
+        if scenario.startswith("board_"):
+            assert cmd["message"] == "Count the files\n*literally*"
+            scenario = scenario.removeprefix("board_")
+        else:
+            assert "request" in cmd["message"] and "context" in cmd["message"]
+            assert Path.cwd().name == "testjob"
+        assert Path.cwd().stat().st_mode & 0o777 == 0o700
         assert not any(
             k in os.environ
             for k in ("DISCORD_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY", "COPY")
