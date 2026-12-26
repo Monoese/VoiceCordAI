@@ -48,26 +48,21 @@ def _assert_type_only(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", ["send", "edit", "delete", "result"])
+@pytest.mark.parametrize("fault", ["send", "edit", "result"])
 async def test_task_privacy_matrix(fault, caplog):
     h = TaskHarness()
     try:
         if fault == "send":
             h.channel.send.side_effect = RuntimeError(MARKER)
-        window = await h.open()
-        window.request(FunctionCall("task", "run_task", {"text": MARKER}))
+        window = await h.ask()
+        window.request(FunctionCall("task", "run_task", {"text": "Compare files"}))
         if fault != "send":
             job = await h.runner.started()
-            card = h.cards[0]
-            if fault == "delete":
-                card.delete.side_effect = RuntimeError(MARKER)
-                h.gateway.cancel_task(42)
-            else:
-                if fault == "edit":
-                    card.edit.side_effect = RuntimeError(MARKER)
-                job.result = TaskResult(job.job_id, "completed", MARKER, MARKER)
-                job.finish()
-        await h.gateway.wait_settled()
+            if fault == "edit":
+                h.cards[0].edit.side_effect = RuntimeError(MARKER)
+            job.result = TaskResult(job.job_id, MARKER)
+            job.finish()
+        await h.board.wait_settled()
         if fault != "result":
             _assert_type_only(caplog)
         assert MARKER not in caplog.text + repr(window.responses) + repr(

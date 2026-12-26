@@ -13,7 +13,7 @@ from typing import Protocol
 class Action(StrEnum):
     """What a member is trying to do."""
 
-    CONTROL = "control"  # every command except /cancel
+    CONTROL = "control"  # every command
     INTERACT = "interact"  # consent and PTT reactions, wake word and voice capture
 
 

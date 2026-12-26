@@ -32,6 +32,7 @@ _REMOVED = (
     "AUDIO_OUTPUT_BACKEND",
     "GEMINI_REQUEST_TIMEOUT",
     "GEMINI_SESSION_SETUP_TIMEOUT",
+    "LIVE_CONTEXT_TTL_S",
     "LIVE_FORK_TIMEOUT_MS",
     "LIVE_HANDOFF_IDLE_S",
     "LIVE_STORE_SESSIONS",
@@ -239,11 +240,11 @@ class Config:
         for key in os.getenv("PI_ENV_ALLOWLIST", _DEFAULT_ALLOWLIST).split(",")
     )
     PI_MAX_JOBS_PER_GUILD = _local_setting(
-        lambda: parse_int_range_env("PI_MAX_JOBS_PER_GUILD", 1, lo=1, hi=4), 1
+        lambda: parse_int_range_env("PI_MAX_JOBS_PER_GUILD", 3, lo=1, hi=4), 3
     )
     PI_JOB_TIMEOUT_S = _local_setting(
-        lambda: parse_positive_float_env("PI_JOB_TIMEOUT_S", "300", max_value=1800),
-        300.0,
+        lambda: parse_positive_float_env("PI_JOB_TIMEOUT_S", "1800", max_value=1800),
+        1800.0,
     )
     TASK_CARD_CHANNEL = _card_channel()
 
@@ -328,9 +329,6 @@ class Config:
     LIVE_PREROLL_MAX_MS: int = parse_positive_int_env(
         "LIVE_PREROLL_MAX_MS", "10000", max_value=10000
     )
-    LIVE_CONTEXT_TTL_S: float = parse_positive_float_env(
-        "LIVE_CONTEXT_TTL_S", "1800", max_value=86400.0
-    )
     # Interruption: duck playback, then drop it if the owner keeps talking.
     LIVE_BARGE_MIN_SPEECH_MS: int = 120
     LIVE_BARGE_FLUSH_MS: int = 200
@@ -379,8 +377,10 @@ class Config:
 
     @classmethod
     def validate_local_tasks(cls) -> None:
-        if not cls.ALLOWED_USER_IDS:
-            raise ConfigurationError("Local tasks require explicit ALLOWED_USER_IDS.")
+        if not (cls.ALLOWED_USER_IDS or cls.ALLOWED_ROLE_IDS):
+            raise ConfigurationError(
+                "Local tasks require ALLOWED_USER_IDS or ALLOWED_ROLE_IDS."
+            )
         cls._validate_pi()
 
     @classmethod

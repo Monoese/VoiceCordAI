@@ -17,10 +17,8 @@ from src.ai_services.harness import PiLaunch
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.config import config
 from src.config.config import Config, parse_int_range_env
-from src.core.tasks import DELEGATION_MODES, Principal
+from src.core.tasks import DELEGATION_MODES
 from src.core.preferences import SessionPreferences
-from src.core.access import AccessPolicy
-from src.core.tool_policy import ToolPolicy, authorize
 from src.exceptions import ConfigurationError
 
 
@@ -31,9 +29,9 @@ def test_capabilities_and_modes(monkeypatch):
     # The mode follows the user to another provider, but not into a shared call.
     for model in (GEMINI, OPENAI_LIVE, GEMINI_LIVE):
         mode = "local" if model.manual_turns else "cloud"
-        assert resolve_preferences(model, prefs, None) == SessionPreferences(
-            model.name, mode
-        )
+        switched = resolve_preferences(model, prefs, None)
+        assert switched.delegation_mode == mode
+        assert resolve_preferences(OPENAI, switched, None) == prefs
         if mode == "cloud":
             with pytest.raises(ConfigurationError, match="everybody shares"):
                 resolve_preferences(model, prefs, "local")
@@ -71,15 +69,9 @@ def test_only_consent_owns_versions():
             )
 
 
-def test_authorization():
-    principal = Principal(1, 2, 3, "ptt", 4, 5, "live.v1", frozenset({7}))
-    for access in (AccessPolicy(), AccessPolicy(frozenset({7}), frozenset({99}))):
-        for cap in ("run_task", "steer", "follow_up", "publish_result"):
-            assert authorize(principal, cap, ToolPolicy(access)) == "deny"
-        assert authorize(principal, "post_card", ToolPolicy(access)) == "allow"
-    policy = ToolPolicy(AccessPolicy(allowed_user_ids=frozenset({2})))
-    assert authorize(principal, "run_task", policy) == "allow"
-    assert authorize(principal, "unknown", policy) == "deny"
+def test_task_defaults():
+    assert Config.PI_JOB_TIMEOUT_S == 1800
+    assert Config.PI_MAX_JOBS_PER_GUILD == 3
 
 
 @pytest.mark.parametrize(
@@ -145,9 +137,8 @@ def test_launch_isolation(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("roles", [frozenset(), frozenset({7})])
-async def test_local_requires_explicit_users(monkeypatch, roles):
-    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", roles)
+async def test_local_requires_an_access_list(monkeypatch):
+    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", frozenset())
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset())
     monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
     prefs = SessionPreferences(OPENAI.name, "local")

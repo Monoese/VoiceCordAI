@@ -136,9 +136,7 @@ class SessionUIManager:
             "- **Memory**: Everyone here shares one conversation. It is never saved, and "
             f"each call starts with its text. With {Config.REACTION_GRANT_CONSENT} or {agree} "
             f"you let {vendor} have what you said here earlier too, in anybody's call. It "
-            "stays when you stop, until "
-            f"`{Config.COMMAND_PREFIX}clear`, {int(Config.LIVE_CONTEXT_TTL_S // 60)} min "
-            "without a call, or I leave.\n"
+            f"stays when you stop, until `{Config.COMMAND_PREFIX}clear` or until I leave.\n"
         )
 
         if is_local_disclosure(self.disclosure_version):
@@ -147,11 +145,17 @@ class SessionUIManager:
                 if Config.TASK_CARD_CHANNEL
                 else "this channel"
             )
+            approval = (
+                "after the bot owner's approval"
+                if Config.TASK_APPROVAL == "owner"
+                else "without approval"
+            )
             lines += (
-                "- **Local tasks**: Pi can execute commands on the host. Requests plus up to 6 recent "
-                "user/assistant lines from this call (1,500 characters) go to Pi and its configured services. "
-                f"Results appear in {destination}. Ending a call does not cancel a task. "
-                f"Use `{Config.COMMAND_PREFIX}cancel` or Cancel on your card, revoke {Config.REACTION_GRANT_CONSENT} or leave voice to stop.\n"
+                f"- **Local tasks**: Pi can execute commands on the host {approval}. "
+                "Anyone's words can influence a task. "
+                f"Requests and results appear in {destination}. Pi and its services get the request. "
+                "Later models may see the summary. "
+                f"Tasks continue after you leave. Use Cancel or `{Config.COMMAND_PREFIX}cancel` to stop them.\n"
             )
         return lines
 
@@ -210,19 +214,11 @@ class SessionUIManager:
                 end_hint = f"{trigger} again asks something new"
             else:
                 end_hint = f"remove {trigger} to get the answer"
-            extra = ""
-            if ls is not None:
-                parts = []
-                if ls.usage_seconds is not None:
-                    parts.append(f"{int(ls.usage_seconds)}s")
-                if ls.pending_delegations:
-                    parts.append(
-                        "task running"
-                        if is_local_disclosure(self.disclosure_version)
-                        else "searching..."
-                    )
-                if parts:
-                    extra = f" ({', '.join(parts)})"
+            extra = (
+                f" ({int(ls.usage_seconds)}s)"
+                if ls and ls.usage_seconds is not None
+                else ""
+            )
             answering = ls is not None and ls.answering
             phase = "⏳ Answering" if answering else f"🟢 In a call ({trigger}) with"
             ai_info = f"{phase} {name}{extra} · {end_hint}"[:100]

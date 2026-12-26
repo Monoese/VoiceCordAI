@@ -52,7 +52,6 @@ SETTINGS = LiveWindowSettings(
     expiry_margin_s=15.0,
     open_timeout_s=30.0,
     close_timeout_s=5.0,
-    context_ttl_s=1800.0,
 )
 
 S = LiveWindowState
@@ -457,9 +456,7 @@ async def make_harness(
         on_health=on_health,
         is_member_present=is_member_present,
     )
-    h.rt.attach_capture(
-        pump, guild_session_id=7, voice_epoch=1, reader_epoch=1, channel_id=CHANNEL
-    )
+    h.rt.attach_capture(pump, guild_session_id=7, voice_epoch=1, reader_epoch=1)
     return h
 
 

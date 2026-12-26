@@ -619,9 +619,7 @@ class LiveCall:
             return
         if self._retry_at is not None and self._clock() < self._retry_at:
             return
-        now, snap = self._clock(), self._consent.snapshot
-        if self._memory.current.expired(now, self.settings.context_ttl_s):
-            self._memory.forget()
+        snap = self._consent.snapshot
         conversation = self._memory.current
         self._epoch += 1
         self._conn = conn = _Connection(
@@ -780,7 +778,7 @@ class LiveCall:
     def _settle(self, conn: _Connection, result: WindowCloseResult) -> None:
         if self._conn is not conn:
             return
-        conn.conversation.settle(result, now=self._clock())
+        conn.conversation.settle(result)
         logger.info(
             "Shared call %s settled reason=%s finalized=%s usage=%s.",
             conn.epoch,
@@ -955,8 +953,6 @@ class LiveCall:
         now, conn = self._clock(), self._conn
         if conn is None:
             self._ensure_connection()
-            if self._memory.current.expired(now, self.settings.context_ttl_s):
-                self._memory.forget()
         else:
             for key, (since, _) in tuple(conn.waits.items()):
                 if now - since >= self.settings.delegation_max_wait_s:

@@ -5,8 +5,7 @@ in memory only, as plain text in our own format. A provider turns it into what i
 API takes when a connection opens.
 
 * Leaving a call or withdrawing 👂 only stops the listening. What was said with
-  consent stays, until `/clear`, a channel move, the end of the session or a long
-  pause.
+  consent stays, until `/clear`, a channel move, or the end of the session.
 * Every line knows whose words it depends on. It goes to a vendor only if all of
   them agreed to the current terms, so it can outlive a change of the vendor.
 * A forgotten conversation stays forgotten: whoever still holds it, such as a
@@ -23,7 +22,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterable, Set
+from collections.abc import Callable, Iterable, Set
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -124,7 +123,6 @@ class Conversation:
         self._lines: list[Line] = []
         self._open: _OpenLine | None = None
         self._known: set[int] = set()  # Whose words the connected model has.
-        self._updated_at = 0.0
         self._forgotten = False
 
     def __bool__(self) -> bool:
@@ -141,10 +139,6 @@ class Conversation:
             line = self._open.sealed() if self._open is not None else None
             return (*self._lines, *((line,) if line else ()))
 
-    def expired(self, now: float, ttl_s: float) -> bool:
-        with self._lock:
-            return bool(self) and now - self._updated_at > ttl_s
-
     # ----------------------------------------------------------------- write
     def heard(self, people: Iterable[int]) -> None:
         """The connected model hears them, so its answers may depend on them."""
@@ -152,10 +146,21 @@ class Conversation:
             if not self._forgotten:
                 self._known.update(people)
 
-    def knows_others(self, user_id: int) -> bool:
-        """True if the connected model may repeat or follow words of somebody else."""
+    def task_result_sink(self) -> Callable[[str], None]:
+        """Bind a board callback to this conversation and what the model knows now."""
         with self._lock:
-            return bool(self._known - {user_id})
+            people = frozenset(self._known)
+
+        def finish(line: str) -> None:
+            with self._lock:
+                if self._forgotten:
+                    return
+                # Put it before any unfinished sentence. The connected model
+                # hasn't heard this result, so its dependencies don't change.
+                result = Line("assistant", line, people)
+                self._lines = bound_lines([*self._lines, result])
+
+        return finish
 
     def record(
         self,
@@ -193,7 +198,7 @@ class Conversation:
             line.people.update(people if role == "user" else self._known)
             line.parts.append(delta)
             line.size += len(delta.encode("utf-8"))
-            line.last_delta_at = self._updated_at = at
+            line.last_delta_at = at
             if line.size > _MAX_SEGMENT_BYTES:
                 text = _keep_tail_within("".join(line.parts), MAX_CONTINUITY_TOKENS)
                 line.parts, line.size = [text], len(text.encode("utf-8"))
@@ -203,7 +208,7 @@ class Conversation:
         if line is not None and (sealed := line.sealed()) is not None:
             self._lines = bound_lines([*self._lines, sealed])
 
-    def settle(self, result: WindowCloseResult, *, now: float) -> None:
+    def settle(self, result: WindowCloseResult) -> None:
         """Seal the last line. Do not replay content the vendor refused."""
         with self._lock:
             if result.local_reason == "content" or result.server_reason == "content":
@@ -212,7 +217,6 @@ class Conversation:
                 return
             self._seal()
             self._known.clear()
-            self._updated_at = now
 
     def forget(self) -> None:
         """For good: nothing is written into it any more."""

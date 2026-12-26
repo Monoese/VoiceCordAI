@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
 SESSION_DIR = ROOT / "src/bot/session"
 
-TESTS_PRIVATE_MAX = 121
-SESSION_GETATTR_MAX = 26
+TESTS_PRIVATE_MAX = 119
+SESSION_GETATTR_MAX = 25
 
 TEST_MODULE_IMPORT = re.compile(r"^tests(\.\w+)*\.test_\w+$")
 PHASE_NAMED = re.compile(r"^test_(wave|phase)\d*")
@@ -528,7 +528,7 @@ def _task_imports(source: str) -> list[int]:
 
 
 def test_neutral_task_boundary():
-    for name in ("task_gateway.py", "task_cards.py", "task_board.py"):
+    for name in ("task_cards.py", "task_board.py"):
         assert not _task_imports((SESSION_DIR / name).read_text())
     for bad in (
         "import src.ai_services.providers.openai_live as live",

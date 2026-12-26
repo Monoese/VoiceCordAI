@@ -18,7 +18,6 @@ from src.bot.session.conversation_memory import (
 )
 
 ALICE, BOB, CAROL = 1, 2, 3
-TTL = 1800.0
 CLOSED = WindowCloseResult(
     session_id="sess_1",
     local_reason="idle",
@@ -29,8 +28,8 @@ CLOSED = WindowCloseResult(
 )
 
 
-def settle(talk, now=100.0, **changes):
-    talk.settle(replace(CLOSED, **changes), now=now)
+def settle(talk, **changes):
+    talk.settle(replace(CLOSED, **changes))
 
 
 def texts(talk):
@@ -132,15 +131,34 @@ def test_an_answer_depends_on_everybody_the_model_heard():
     ]
 
 
+def test_a_result_is_separate_from_speech_and_keeps_the_original_dependencies():
+    talk = Conversation()
+    talk.record("user", "ideas", speakers=[ALICE], now=0)
+    talk.heard([BOB])  # No transcript yet.
+    finish = talk.task_result_sink()
+    settle(talk)
+    talk.begin({CAROL})
+    talk.heard([CAROL])
+    talk.record("assistant", "It is sunny", now=101)
+    summary = 'Result of task 3 ("Count files"): Four files.'
+    finish(summary)
+    talk.record("assistant", " and warm.", now=101.1)
+    assert talk.lines[-2] == Line("assistant", summary, frozenset({ALICE, BOB}))
+    assert sent(talk, {CAROL}) == ["It is sunny and warm."]
+    assert sent(talk, {ALICE}) == ["ideas"]
+    assert sent(talk, {BOB}) == []
+    assert sent(talk, {ALICE, BOB}) == ["ideas", summary]
+
+
 def test_a_line_goes_to_a_vendor_only_with_the_consent_of_all_it_depends_on():
     talk = Conversation()
     talk.record("user", "from alice", speakers=[ALICE], now=0)
     talk.record("assistant", "to alice", now=1)
-    settle(talk, now=2)
+    settle(talk)
     talk.begin({ALICE, BOB, CAROL})
     talk.record("user", "from bob", speakers=[BOB], now=3)
     talk.record("assistant", "to both", now=4)
-    settle(talk, now=5)
+    settle(talk)
     # Another vendor: everybody has to agree again.
     assert not talk.begin(set())
     assert sent(talk, {BOB}) == ["from bob"]
@@ -153,12 +171,12 @@ def test_a_line_goes_to_a_vendor_only_with_the_consent_of_all_it_depends_on():
 def test_an_answer_that_knows_the_earlier_lines_depends_on_their_people():
     talk = Conversation()
     talk.record("user", "secret", speakers=[ALICE], now=0)
-    settle(talk, now=1)
+    settle(talk)
     talk.begin({ALICE, BOB})
     talk.record("user", "what did she say?", speakers=[BOB], now=2)
     talk.record("assistant", "secret", now=3)
     assert talk.lines[-1].people == {ALICE, BOB}
-    settle(talk, now=4)
+    settle(talk)
     # A connection that never got her words does not depend on her.
     talk.begin({BOB})
     talk.record("assistant", "hello", now=5)
@@ -216,7 +234,7 @@ def test_no_vendor_ever_gets_words_without_consent(seed):
         if rng.random() < 0.8:
             whose[f"a{call}"] = set(knows)
             talk.record("assistant", f"a{call}", now=now + 1)
-        settle(talk, now=now + 2)
+        settle(talk)
 
 
 # --------------------------------------------------------------- forgetting
@@ -238,12 +256,3 @@ def test_what_the_vendor_refused_for_its_content_is_not_sent_again(field):
     talk.record("user", "hello", speakers=[ALICE], now=0)
     settle(talk, **{field: "content"})
     assert not memory.current
-
-
-def test_a_long_pause_ends_a_conversation():
-    talk = Conversation()
-    assert not talk.expired(10**9, TTL)  # There is nothing to expire.
-    talk.record("user", "hello", speakers=[ALICE], now=50)
-    settle(talk, now=100)
-    assert not talk.expired(100 + TTL, TTL)
-    assert talk.expired(100 + TTL + 0.01, TTL)

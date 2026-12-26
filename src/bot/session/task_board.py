@@ -11,10 +11,12 @@ from unicodedata import category
 import discord
 
 from src.ai_services.harness.pi_rpc import PiJob, PiProcess, PiSupervisor
+from src.ai_services.events import ToolCall
+from src.ai_services.local_tools import NOT_AVAILABLE, parse_task
 from src.bot.session.context import SessionDeps, current_access_policy, may_interact
 from src.bot.session.task_cards import APPROVAL_MINUTES, BoardCard, scrub, task_channel
 from src.config.config import Config
-from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN, CancelCause
+from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -29,7 +31,7 @@ _KEY = re.compile(
     |[\w-]{22,}\.[\w-]{6}\.[\w-]{25,}
     )"""
 )
-type ResultCallback = Callable[[int, str], None]
+type ResultCallback = Callable[[str], None]
 
 
 def _refusal(text: str) -> str | None:
@@ -64,8 +66,20 @@ class _Job:
 
     @property
     def first_line(self) -> str:
-        line = self.request.text.lstrip().partition("\n")[0]
+        line = scrub(self.request.text.lstrip().splitlines()[0])
         return line if len(line) <= 80 else line[:79] + "…"
+
+    def result_line(self) -> str:
+        """One plain line for history or voice. The card has the full result."""
+        paragraph = []
+        for line in self.result.strip().splitlines():
+            if not line.strip():
+                break
+            paragraph.extend(line.split())
+        summary = " ".join(paragraph)
+        if len(summary) > 400:
+            summary = summary[:399].rstrip() + "…"
+        return f'Result of task {self.number} ("{self.first_line}"): {summary}'
 
     @property
     def state(self) -> str:
@@ -75,15 +89,13 @@ class _Job:
             return "waiting for approval"
         return "working" if self.working else "accepted"
 
-    def cancel(self, cause: CancelCause) -> None:
+    def cancel(self, message: str) -> None:
         if self.result:
             return
-        self.result = (
-            "Stopped: the session ended." if cause == "session_ended" else "Cancelled."
-        )
+        self.result = message
         self.decision.set()
         if self.handle:
-            self.handle.abort_sync(cause)
+            self.handle.abort_sync()
 
     async def _show_working(self, handle: PiProcess, card: BoardCard) -> None:
         if await handle.wait_streaming() and not self.result:
@@ -91,12 +103,7 @@ class _Job:
             await card.working()
 
     async def execute(self, runner: PiSupervisor, card: BoardCard) -> None:
-        self.handle = runner.reserve(
-            self.request,
-            on_update=lambda _: None,
-            can_send=lambda: not self.result,
-            can_prompt=lambda: not self.result,
-        )
+        self.handle = runner.reserve(self.request, can_send=lambda: not self.result)
         # An unexpected runner failure need not mean the prompt was lost.
         self.prompted = True
         async with asyncio.TaskGroup() as tasks:
@@ -126,8 +133,13 @@ class TaskBoard:
         self._recent: dict[str, float] = {}
         self._work: set[asyncio.Task[None]] = set()
         self._closed = False
+        self.idle_since = 0.0
         self._idle = asyncio.Event()
         self._idle.set()
+
+    @property
+    def owner_known(self) -> bool:
+        return self._owner_id is not None
 
     def jobs(self) -> tuple[tuple[int, str, str], ...]:
         """Number, short request and current state for the cancel menu."""
@@ -141,6 +153,23 @@ class TaskBoard:
         """Pending approvals alone do not keep an empty room open."""
         await self._idle.wait()
 
+    def submit_tool(
+        self,
+        call: ToolCall,
+        *,
+        fresh_speech: bool,
+        on_result: ResultCallback | None = None,
+    ) -> tuple[bool, str]:
+        if call.name != "run_task":
+            return False, NOT_AVAILABLE
+        try:
+            text = parse_task(call.arguments_json)
+        except ValueError:
+            return False, "Use just text, at most 1,900 characters."
+        return self.submit(
+            call.call_id, text, fresh_speech=fresh_speech, on_result=on_result
+        )
+
     def submit(
         self,
         call_id: str,
@@ -152,7 +181,6 @@ class TaskBoard:
         """Return (accepted, reply). Snapshot fresh_speech once per utterance.
 
         All calls answering it share that snapshot, even across tool batches.
-        Only an accepted request consumes the speech for the next utterance.
         """
         waiting = Config.TASK_APPROVAL != "off"
         if (
@@ -181,8 +209,9 @@ class TaskBoard:
         if not fresh_speech:
             return False, "Wait for new speech before requesting another task."
         # Reserve even before posting. Approval can never overbook a slot.
-        if len(self._jobs) >= Config.PI_MAX_JOBS_PER_GUILD:
-            return False, "Too many tasks."
+        limit = Config.PI_MAX_JOBS_PER_GUILD
+        if len(self._jobs) >= limit:
+            return False, f"Task limit reached ({limit}). Cancel one or wait."
         channel = task_channel(self._deps)
         if not channel:
             return False, _UNAVAILABLE
@@ -208,7 +237,7 @@ class TaskBoard:
             or not may_interact(self._deps.guild, member.id, member)
         ):
             return False
-        job.cancel("user_cancel")
+        job.cancel("Cancelled.")
         return True
 
     def _act(
@@ -272,11 +301,12 @@ class TaskBoard:
             del self._jobs[job.number]
             if job.prompted:
                 self._recent[job.key] = monotonic() + 60
-            if not self.running_count:
+            if job.approved and not self.running_count:
+                self.idle_since = monotonic()
                 self._idle.set()
         if job.notify:
             try:
-                job.notify(job.number, job.result)
+                job.notify(job.result_line())
             except Exception as exc:
                 log_unexpected(logger, "Task result delivery failed", exc=exc)
         if not await card.finish(job.first_line, job.result):
@@ -290,7 +320,7 @@ class TaskBoard:
     def close_sync(self) -> None:
         self._closed = True
         for job in self._jobs.values():
-            job.cancel("session_ended")
+            job.cancel("Stopped: the session ended.")
 
     async def wait_settled(self) -> None:
         while tasks := [t for t in self._work if not t.done()]:

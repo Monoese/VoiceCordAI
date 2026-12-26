@@ -22,7 +22,6 @@ GEMINI_LIVE_CAPABILITIES = ProviderCapabilities(
     output_format=(24000, 1),
     turn_boundaries=False,
     interruption_signal="model",
-    tool_wait_s=TOOL_WAIT_S,
 )
 GEMINI_LIVE_1_CAPABILITIES = ProviderCapabilities(
     input_format=(16000, 1),

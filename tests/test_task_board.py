@@ -40,7 +40,9 @@ class Room:
     def __init__(self, deps):
         self.deps = deps
         self.channel = SimpleNamespace(id=7, send=AsyncMock(side_effect=self.post))
-        deps.ui.standby_message = SimpleNamespace(channel=self.channel)
+        deps.ui.standby_message = SimpleNamespace(
+            channel=self.channel, delete=AsyncMock()
+        )
         self.cards = []
         self.runner = FakeRunner()
         self.results = []
@@ -48,7 +50,9 @@ class Room:
 
     async def post(self, content, *, view, allowed_mentions, suppress_embeds):
         assert not allowed_mentions.everyone
-        if "Waiting for owner approval" in content:
+        assert "Later models may see the summary." in content
+        assert len(content.encode("utf-16-le")) <= 4000
+        if "Approve?" in content:
             assert [user.id for user in allowed_mentions.users] == [OWNER.id]
             assert f"<@{OWNER.id}>" in content
         else:
@@ -71,7 +75,7 @@ class Room:
             call_id,
             text,
             fresh_speech=fresh,
-            on_result=lambda number, result: self.results.append((number, result)),
+            on_result=self.results.append,
         )[1]
 
     async def card(self, index=0):
@@ -90,6 +94,39 @@ async def room(monkeypatch):
         for job in r.runner.jobs:
             job.close_allowed.set()
         await r.board.aclose()
+
+
+async def test_start_live_mode_connects_pi_then_cloud_stops_new_admissions(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({42}))
+    session = await make_session()
+    room = Room(session.deps)
+    coord = session.ai_coordinator
+    trace = tmp_path / "trace"
+    coord.active_pi_launch = PiLaunch(
+        (sys.executable, str(FAKE_PI), "board_normal", str(trace)),
+        tmp_path,
+        {},
+        "vendor/model",
+    )
+    try:
+        assert await session.live.start_live_mode(coord.active_ai_service_manager)
+        assert session.board.submit(
+            "a", "Count the files\n*literally*", fresh_speech=True
+        )[0]
+        await session.board.wait_settled()
+        assert "好了" in room.cards[0].content
+        await session.live.teardown_live_mode()
+        coord.active_pi_launch = None
+        assert await session.live.start_live_mode(coord.active_ai_service_manager)
+        assert (
+            "unavailable"
+            in session.board.submit("b", "Another task", fresh_speech=True)[1]
+        )
+        assert len(room.cards) == 1
+    finally:
+        await session.cleanup()
 
 
 async def test_open_role_only_posts_before_running_and_reports_once(room):
@@ -112,12 +149,14 @@ async def test_open_role_only_posts_before_running_and_reports_once(room):
     assert "Task 1" in msg.content and "Task 1" in reply
     assert "Working" in msg.content and job.job_id not in msg.content + reply
     assert [b.label for b in msg.view.children] == ["Cancel"]
-    job.result = TaskResult(job.job_id, "completed", None, "Count: 2. token=private")
+    job.result = TaskResult(job.job_id, "Count: 2. token=private")
     job.finish()
     await room.board.wait_settled()
     assert job.closed and msg.view is None
     assert "Count: 2" in msg.content and "private" not in msg.content
-    assert room.results == [(1, "Count: 2. [redacted]")]
+    assert room.results == [
+        'Result of task 1 ("Count *these* files"): Count: 2. [redacted]'
+    ]
     assert "Count *these* files" in msg.content and "@everyone" not in msg.content
 
 
@@ -171,7 +210,7 @@ async def test_post_failure_is_final(room, failure, caplog):
     room.submit()
     await room.board.wait_settled()
     assert not room.runner.jobs
-    assert "not start" in room.results[0][1]
+    assert "not start" in room.results[0]
     assert "private error" not in caplog.text
     if failure != "altered":
         await wait_until(lambda: room.deps.notices.send_notice.called)
@@ -220,6 +259,14 @@ async def test_one_decision_before_discord_answers(room, approval, first, second
     assert len(room.runner.jobs) == int(first == "Run")
     assert initial.is_finished() and msg.view is None
     assert ("Rejected" if first == "Reject" else "Done") in msg.content
+
+
+async def test_longest_request_fits_with_the_owner_and_history_notice(room, approval):
+    text = "🎯" * 950
+    assert "approval" in room.submit(text)
+    msg = await room.card()
+    assert text in msg.content
+    await Click(OWNER).press(msg, "Reject")
 
 
 async def test_only_owner_can_decide(room, approval):
@@ -276,14 +323,27 @@ async def test_last_slot_is_taken_before_posting(room, monkeypatch, mode):
     monkeypatch.setattr(Config, "TASK_APPROVAL", mode)
     monkeypatch.setattr(Config, "PI_MAX_JOBS_PER_GUILD", 1)
     room.submit()
-    assert "Too many" in room.submit("other", "b")
+    assert "limit reached (1). Cancel one or wait." in room.submit("other", "b")
     msg = await room.card()
     if mode == "owner":
         await Click(OWNER).press(msg, "Run")
     job = await room.runner.started()
-    assert "Too many" in room.submit("third", "c")
+    assert "Cancel one or wait" in room.submit("third", "c")
     assert len(room.runner.jobs) == len(room.cards) == 1
     job.finish()
+
+
+async def test_discord_result_cannot_ping_or_change_the_formatting(room):
+    room.submit()
+    job = await room.runner.started()
+    job.result = TaskResult(
+        job.job_id, "**report** @everyone <@123> ```x```\u202ehidden\nnext"
+    )
+    job.finish()
+    await room.board.wait_settled()
+    content = room.cards[0].content.split("```")[-1]
+    assert r"\*\*report\*\*" in content and "hidden\nnext" in content
+    assert all(s not in content for s in ("@everyone", "<@123>", "`", "\u202e"))
 
 
 async def test_result_survives_a_failed_card_edit(room):
@@ -294,7 +354,7 @@ async def test_result_survives_a_failed_card_edit(room):
     job.finish()
     await room.board.wait_settled()
     assert msg.edit.await_count == 3
-    assert room.results == [(1, "Done")]
+    assert room.results == ['Result of task 1 ("Count the files"): Done']
     await wait_until(lambda: room.deps.notices.send_notice.called)
     assert "Task 1" in room.deps.notices.send_notice.call_args.args[0]
 
@@ -407,9 +467,7 @@ async def test_uncertain_work_takes_fresh_speech_after_a_minute(
     room.submit()
     if case != "error":
         job = await room.runner.started()
-        job.result = TaskResult(
-            job.job_id, "timed_out", None, "May have run", OUTCOME_UNKNOWN
-        )
+        job.result = TaskResult(job.job_id, "May have run", OUTCOME_UNKNOWN)
         if case == "cancel":
             assert room.board.cancel(1, FRIEND)
         else:
@@ -441,7 +499,7 @@ async def test_unapproved_text_can_be_requested_again(room, approval, action):
 async def test_pi_never_received_the_prompt(room):
     room.submit()
     job = await room.runner.started()
-    job.result = TaskResult(job.job_id, "failed", None, "Please retry", NOT_STARTED)
+    job.result = TaskResult(job.job_id, "Please retry", NOT_STARTED)
     job.finish()
     await room.board.wait_settled()
     assert "Accepted" in room.submit(call_id="b")
@@ -500,7 +558,7 @@ async def test_long_result_attaches_scrubbed_text_or_marks_the_cut(room, fail):
 
     msg.edit.side_effect = upload
     result = "Report: token=private\n" + "😀" * 3000 + " end"
-    job.result = TaskResult(job.job_id, "completed", None, result)
+    job.result = TaskResult(job.job_id, result)
     job.finish()
     await room.board.wait_settled()
     assert files == [result.replace("token=private", "[redacted]")]
@@ -522,24 +580,27 @@ async def test_prompt_normalizes_only_layout(room):
     job.finish()
 
 
-async def test_prompt_gate_closes_before_cleanup(room, monkeypatch):
-    reserve = room.runner.reserve
-    checks = []
-
-    def capture(*args, **kwargs):
-        checks.append(kwargs["can_prompt"])
-        return reserve(*args, **kwargs)
-
-    monkeypatch.setattr(room.runner, "reserve", capture)
-    room.submit()
-    await room.runner.started()
-    assert checks[0]()
-    assert room.board.cancel(1, FRIEND)
-    assert not checks[0]()
+async def test_board_passes_one_short_scrubbed_line_for_each_request(room):
+    room.submit("Check password=short\nnot in the label")
+    first = await room.runner.started()
+    first.result = TaskResult(
+        first.job_id, "  Ready.\r\nTwo changes. token=secret\r\n \r\nCard only."
+    )
+    first.finish()
+    await room.board.wait_settled()
+    room.submit("x" * 300, "b")
+    second = await room.runner.started()
+    second.result = TaskResult(second.job_id, "好" * 12000)
+    second.finish()
+    await room.board.wait_settled()
+    assert room.results == [
+        'Result of task 1 ("Check [redacted]"): Ready. Two changes. [redacted]',
+        'Result of task 2 ("' + "x" * 79 + '…"): ' + "好" * 399 + "…",
+    ]
 
 
 async def test_result_reaches_card_after_callback_and_cleanup_errors(room, caplog):
-    def notify(number, result):
+    def notify(line):
         raise RuntimeError("private callback")
 
     room.board.submit("a", "Compare", fresh_speech=True, on_result=notify)
