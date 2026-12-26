@@ -27,7 +27,7 @@ from tests.support.providers import (
     openai_realtime_settings,
     spec,
 )
-from tests.support.sessions import make_guild_and_channel, wait_until
+from tests.support.sessions import Click, make_guild_and_channel, wait_until
 
 USER = 42
 
@@ -48,6 +48,16 @@ def reply(seconds: float) -> str:
     """An answer as both vendors send it: 24 kHz mono PCM in base64."""
     pcm = np.full(int(24000 * seconds), 6000, dtype="<i2").tobytes()
     return base64.b64encode(pcm).decode()
+
+
+def receive(session, member, seq, data):
+    """One 20 ms packet of this member arrives from Discord."""
+    ingress = session.live.ingress
+    if ingress is None:
+        return
+    packet = rtp(seq, ssrc=member.id)
+    ingress.arrivals.record(packet, member.id, asyncio.get_running_loop().time())
+    ingress.write(member, SimpleNamespace(packet=packet, pcm=data))
 
 
 class HearsTheVoice:
@@ -81,13 +91,19 @@ class OpenAILive:
         return len(self.server.connections)
 
     @property
+    def audio(self):
+        """The audio the vendor has received, in base64."""
+        kind = "session.input_audio.append"
+        return [f["audio"] for f in self.server.frames if f["type"] == kind]
+
+    @property
     def heard(self):
-        """Bytes of audio the vendor has received."""
-        return sum(
-            len(f["audio"])
-            for f in self.server.frames
-            if f["type"] == "session.input_audio.append"
-        )
+        return sum(map(len, self.audio))
+
+    @property
+    def sounds(self):
+        """How much of that is more than silence, which is all "A" in base64."""
+        return sum(bool(data.strip("A=")) for data in self.audio)
 
     @property
     def ended(self):
@@ -147,9 +163,9 @@ class OpenAIRealtime(OpenAILive):
         return self.server.ended
 
     @property
-    def heard(self):
+    def audio(self):
         kind = "input_audio_buffer.append"
-        return sum(len(f["audio"]) for f in self.server.frames if f["type"] == kind)
+        return [f["audio"] for f in self.server.frames if f["type"] == kind]
 
     @property
     def told(self):
@@ -202,8 +218,8 @@ class GeminiLive(OpenAILive):
         return len(self.server.connections)
 
     @property
-    def heard(self):
-        return sum(len(f["data"]) for f in self.server.of_type("input.audio.append"))
+    def audio(self):
+        return [f["data"] for f in self.server.of_type("input.audio.append")]
 
     @property
     def ended(self):
@@ -283,6 +299,7 @@ class Stack:
     def __init__(self, model, trigger):
         self.model, self.trigger = model, trigger
         self.manual = model.manual and trigger == "press"
+        self.shared = not model.manual  # One call for everybody, with buttons.
         self.guild, self.voice, self.text, self.member, self.vc = (
             make_guild_and_channel(user_id=USER)
         )
@@ -315,7 +332,14 @@ class Stack:
 
     @property
     def active(self):
+        if self.shared and not any(p.connected for p in self.runtime.status.people):
+            return False
         return self.runtime.state is LiveWindowState.ACTIVE
+
+    async def click(self, label):
+        click = Click(self.member)
+        await click.press(self.session.ui_manager.standby_message, label)
+        return click
 
     @property
     def standby(self):
@@ -332,18 +356,14 @@ class Stack:
     async def frames(self, *frames):
         for data in frames:
             self.seq += 1
-            packet = rtp(self.seq)
-            ingress = self.session.live.ingress
-            if ingress is not None:
-                ingress.arrivals.record(packet, USER, asyncio.get_running_loop().time())
-                ingress.write(self.member, SimpleNamespace(packet=packet, pcm=data))
+            receive(self.session, self.member, self.seq, data)
             await asyncio.sleep(self.pace)
 
     async def speak(self):
         """Say something, and wait until the vendor has some of it."""
-        before = self.model.heard
+        before = self.model.sounds
         await self.frames(*VOICE)
-        await wait_until(lambda: self.model.heard > before)
+        await wait_until(lambda: self.model.sounds > before)
 
     @asynccontextmanager
     async def talking(self):
@@ -364,17 +384,19 @@ class Stack:
             await wait_until(lambda: pool.has_user(USER))
 
     async def open(self):
-        """Press push-to-talk or say the wake word until the call is up."""
+        """Press push-to-talk or Join, or say the wake word, until the call is up."""
         calls = self.model.calls
-        if self.trigger == "press":
+        if self.trigger == "press" and self.shared:
+            assert "You're in" in (await self.click("Join")).answer
+        elif self.trigger == "press":
             await self.session.handle_pushtotalk_reaction(USER, True, self.member)
         else:
             await self.frames(*VOICE)
         await wait_until(lambda: self.active and self.model.calls > calls)
 
     async def release(self):
-        """Take the reaction off again. A wake-word call has none."""
-        if self.trigger == "press":
+        """Take the reaction off again. A call by wake word or button has none."""
+        if self.trigger == "press" and not self.shared:
             await self.session.handle_pushtotalk_reaction(USER, False, self.member)
 
     async def ask(self, question="a question", text="an answer", **kwargs):
@@ -387,8 +409,10 @@ class Stack:
         await wait_until(lambda: self.played > before)
 
     async def withdraw(self):
-        """Take 👂 off. Push-to-talk has only the clearing of all reactions."""
-        if self.trigger == "press":
+        """Take 👂 off, or press Leave. 🎙️ has only the clearing of all reactions."""
+        if self.trigger == "press" and self.shared:
+            await self.click("Leave")
+        elif self.trigger == "press":
             await self.session.handle_reactions_cleared(None)
         else:
             await self.session.handle_consent_reaction(USER, False, self.member)

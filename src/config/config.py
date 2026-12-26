@@ -354,8 +354,10 @@ class Config:
     GEMINI_REALTIME_MODEL_NAME: str = os.getenv(
         "GEMINI_REALTIME_MODEL_NAME", "gemini-live-1"
     )
+    # Off: Google's terms want its search suggestions shown to whoever asked, and
+    # nothing here shows them.
     GEMINI_ENABLE_GOOGLE_SEARCH: bool = parse_bool_env(
-        "GEMINI_ENABLE_GOOGLE_SEARCH", True
+        "GEMINI_ENABLE_GOOGLE_SEARCH", False
     )
     # --- Gemini Live Duplex Window Settings ---
     GEMINI_LIVE_MODEL: str = os.getenv(
@@ -363,7 +365,7 @@ class Config:
     ).strip()
     GEMINI_LIVE_VOICE: str = os.getenv("GEMINI_LIVE_VOICE", "Kore").strip()
     GEMINI_LIVE_ENABLE_GOOGLE_SEARCH: bool = parse_bool_env(
-        "GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", True
+        "GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", False
     )
 
     # Each user listened to costs about 5 MB and 1-2 % of one core.

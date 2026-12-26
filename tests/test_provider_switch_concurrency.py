@@ -16,7 +16,7 @@ from src.bot.session.live_policy import LiveWindowState
 from src.bot.session.live_window import LiveHealthNotice, LiveWindowStatus
 from src.config.config import Config
 from src.exceptions import ConfigurationError
-from tests.support.live_harness import LIVE_CAPS
+from tests.support.live_harness import MANUAL_CAPS
 from tests.support.live_sessions import live_session, open_call
 from tests.support.providers import spec
 from tests.support.sessions import (
@@ -30,7 +30,7 @@ IN_PROGRESS = "A provider switch is already in progress"
 
 
 class FakeLive(LiveProvider):
-    capabilities = LIVE_CAPS
+    capabilities = MANUAL_CAPS
     processing_audio_format = (24000, 1)
     response_audio_format = (24000, 1)
 
@@ -605,7 +605,7 @@ async def test_click_on_the_new_card_counts_before_the_switch_command_ends(outco
     session.ai_coordinator.provider_specs.update(
         {
             "openai": spec("openai"),
-            "gemini-live": spec("gemini-live", factory=lambda **_: FakeLive()),
+            "gemini": spec("gemini", factory=lambda **_: FakeLive()),
         }
     )
     seeding, release = asyncio.Event(), asyncio.Event()
@@ -623,7 +623,7 @@ async def test_click_on_the_new_card_counts_before_the_switch_command_ends(outco
     channel.send = AsyncMock(return_value=card)
     session.ui_manager.standby_message = old
 
-    switch = asyncio.create_task(session.set_provider(_ctx(), "gemini-live"))
+    switch = asyncio.create_task(session.set_provider(_ctx(), "gemini"))
     await asyncio.wait_for(seeding.wait(), 1)
     await session.handle_consent_reaction(1, True)
     assert session.bot_state.get_consented_user_ids() == {1}
@@ -800,7 +800,9 @@ async def test_a_press_that_ends_during_the_handoff_leaves_no_permit(how):
     session.ai_coordinator.provider_specs.update(
         {
             "openai": spec("openai"),
-            "openai-live": spec("openai-live", factory=lambda **_: FakeLive()),
+            "openai-live": spec(
+                "openai-live", factory=lambda **_: FakeLive(), manual_turns=True
+            ),
         }
     )
     await open_call(session, provider)

@@ -9,15 +9,12 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 
-from src.ai_services.providers.openai_live.config import OpenAILiveSettings
-from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
 from src.audio.output import OutputController
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_policy import LiveWindowState
 from src.bot.session.live_window import BusyNotice, LiveHealthNotice, LiveWindowStatus
 from src.bot.state import BotStateEnum
 from src.config.config import Config
-from tests.ai_services.fake_live_server import FakeLiveWSServer
 from tests.support.live_sessions import live_session, open_call, session_on_fakes
 from tests.support.sessions import make_guild_and_channel, make_session, wait_until
 from tests.support.providers import spec
@@ -37,8 +34,8 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
 
     orig_send = text_channel.send.side_effect
 
-    async def _send_with_jump(content: str):
-        msg = await orig_send(content)
+    async def _send_with_jump(content: str, **kwargs):
+        msg = await orig_send(content, **kwargs)
         msg.jump_url = (
             f"https://discord.com/channels/{guild.id}/{text_channel.id}/{msg.id}"
         )
@@ -183,13 +180,13 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
         disclosure_version="live.v1",
         stale_ptt_hint=False,
     )
-    session.live.runtime = fake_rt
+    session.live.turns = fake_rt
     await session.handle_pushtotalk_reaction(
         1, True, SimpleNamespace(id=1, display_name="Alice")
     )
     await session.wait_quiescent()
     assert "hangup" in session.notices.send_notice.call_args[0][0].lower()
-    session.live.runtime = None
+    session.live.turns = None
     await session.cleanup()
 
 
@@ -236,133 +233,106 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
     monkeypatch,
 ):
     """#30, #31, #32: capture starts before card create; ready cue plays once on ACTIVE if idle; card shows trigger & truthful close reason."""
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
     monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
     monkeypatch.setattr(Config, "LIVE_READY_CUE", True)
 
     guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
     bot = MagicMock(user=SimpleNamespace(id=9999))
+    session = session_on_fakes(guild, bot, "openai")
+    session.voice_connection._owned_client = vc
+    session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
+    session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
+    session.voice_connection.disconnect = AsyncMock()
 
-    async with FakeLiveWSServer() as server:
-        live_cfg = OpenAILiveSettings(
-            api_key="local-only",
-            model="gpt-live-1.2",
-            voice="marin",
-            backend_model="gpt-6-luna",
-            backend_reasoning_effort="low",
-            enable_web_search=False,
-            websocket_base_url=server.base_url,
-            websocket_connection_options={"proxy": None, "close_timeout": 1},
+    create_observed: dict[str, object] = {}
+    orig_create = session.ui_manager.create
+
+    async def _wrapped_create(ch):
+        create_observed["wake_pool"] = session.live.wake_pool
+        create_observed["state"] = session.bot_state.current_state
+        return await orig_create(ch)
+
+    session.ui_manager.create = _wrapped_create  # type: ignore[method-assign]
+    assert isinstance(session.audio_playback_manager, OutputController)
+    session.audio_playback_manager._cue_cache["live_start"] = (
+        np.ones(48000 * 2 * 40 // 1000, dtype=np.int16) * 1000
+    ).tobytes()
+
+    ctx = MagicMock(guild=guild, channel=text_channel, author=member, send=AsyncMock())
+    try:
+        assert await session.initialize_session(ctx) is True
+        assert create_observed["wake_pool"] is not None
+        assert create_observed["state"] is BotStateEnum.STANDBY
+
+        # Early consent loads detector cleanly.
+        await session.handle_consent_reaction(member.id, True)
+        assert member.id in session.budget.resident
+        assert session.live.wake_pool.has_user(member.id)
+
+        # PTT open plays cached ready cue once and renders PTT Live trigger copy.
+        provider = session.ai_coordinator.active_ai_service_manager
+        await open_call(session, provider, member.id)
+        await wait_until(
+            lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
         )
-        session = GuildSession(
-            guild=guild,
-            bot=bot,
-            provider_specs={
-                "openai-live": spec("openai-live", OpenAILiveProvider, live_cfg)
-            },
+        assert session.live.cued_epoch == 1
+        assert session.audio_playback_manager.is_playing_cue() is True
+        active_card = session.ui_manager.get_message_content()
+        assert f"**AI**: `🟢 In a call ({Config.REACTION_TRIGGER_PTT})" in active_card
+        assert f"remove {Config.REACTION_TRIGGER_PTT}" in active_card
+
+        # Verify wake-opened card copy and STANDBY truthful stale tip.
+        session.ui_manager.live_status = LiveWindowStatus(
+            state=LiveWindowState.ACTIVE,
+            owner_user_id=member.id,
+            owner_user_name="Alice",
+            consent_source="wake_word",
+            session_id="s1",
+            usage_seconds=5.0,
+            pending_delegations=0,
+            stored=False,
+            disclosure_version="live.v1",
+            stale_ptt_hint=True,
+            stale_ptt_user_id=member.id,
+            last_close_reason="idle",
+            last_close_opened=True,
         )
-        session.voice_connection._owned_client = vc
-        session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
-        session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
-        session.voice_connection.disconnect = AsyncMock()
+        wake_card = session.ui_manager.get_message_content()
+        assert "In a call (Alexa)" in wake_card
+        assert "/hangup to end" in wake_card
+        assert "Tip" not in wake_card  # Never shown while ACTIVE!
 
-        create_observed: dict[str, object] = {}
-        orig_create = session.ui_manager.create
-
-        async def _wrapped_create(ch):
-            create_observed["wake_pool"] = session.live.wake_pool
-            create_observed["state"] = session.bot_state.current_state
-            return await orig_create(ch)
-
-        session.ui_manager.create = _wrapped_create  # type: ignore[method-assign]
-        assert isinstance(session.audio_playback_manager, OutputController)
-        session.audio_playback_manager._cue_cache["live_start"] = (
-            np.ones(48000 * 2 * 40 // 1000, dtype=np.int16) * 1000
-        ).tobytes()
-
-        ctx = MagicMock(
-            guild=guild, channel=text_channel, author=member, send=AsyncMock()
+        # In STANDBY, truthful idle stale tip appears.
+        await session.live.hangup_live_window(ctx)
+        session.ui_manager.live_status = LiveWindowStatus(
+            state=LiveWindowState.STANDBY,
+            owner_user_id=None,
+            owner_user_name=None,
+            consent_source=None,
+            session_id=None,
+            usage_seconds=None,
+            pending_delegations=0,
+            stored=False,
+            disclosure_version="live.v1",
+            stale_ptt_hint=True,
+            stale_ptt_user_id=member.id,
+            last_close_reason="idle",
+            last_close_opened=True,
         )
-        try:
-            assert await session.initialize_session(ctx) is True
-            assert create_observed["wake_pool"] is not None
-            assert create_observed["state"] is BotStateEnum.STANDBY
+        standby_card = session.ui_manager.get_message_content()
+        # Being in the channel is not being connected to the provider.
+        assert "**Voice**: `🟢 In channel, waiting" in standby_card
+        assert "**AI**: `⚪ Not connected" in standby_card
+        assert "ended after" in standby_card and "of silence" in standby_card
 
-            # Early consent loads detector cleanly.
-            await session.handle_consent_reaction(member.id, True)
-            assert member.id in session.budget.resident
-            assert session.live.wake_pool.has_user(member.id)
-
-            # PTT open plays cached ready cue once and renders PTT Live trigger copy.
-            await session.handle_pushtotalk_reaction(member.id, True, member)
-            await wait_until(
-                lambda: (
-                    session.live.runtime is not None
-                    and session.live.runtime.state is LiveWindowState.ACTIVE
-                )
-            )
-            await wait_until(
-                lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
-            )
-            assert session.live.cued_epoch == 1
-            assert session.audio_playback_manager.is_playing_cue() is True
-            active_card = session.ui_manager.get_message_content()
-            assert (
-                f"**AI**: `🟢 In a call ({Config.REACTION_TRIGGER_PTT})" in active_card
-            )
-            assert f"remove {Config.REACTION_TRIGGER_PTT}" in active_card
-
-            # Verify wake-opened card copy and STANDBY truthful stale tip.
-            session.ui_manager.live_status = LiveWindowStatus(
-                state=LiveWindowState.ACTIVE,
-                owner_user_id=member.id,
-                owner_user_name="Alice",
-                consent_source="wake_word",
-                session_id="s1",
-                usage_seconds=5.0,
-                pending_delegations=0,
-                stored=False,
-                disclosure_version="live.v1",
-                stale_ptt_hint=True,
-                stale_ptt_user_id=member.id,
-                last_close_reason="idle",
-                last_close_opened=True,
-            )
-            wake_card = session.ui_manager.get_message_content()
-            assert "In a call (Alexa)" in wake_card
-            assert "/hangup to end" in wake_card
-            assert "Tip" not in wake_card  # Never shown while ACTIVE!
-
-            # In STANDBY, truthful idle stale tip appears.
-            await session.live.hangup_live_window(ctx)
-            session.ui_manager.live_status = LiveWindowStatus(
-                state=LiveWindowState.STANDBY,
-                owner_user_id=None,
-                owner_user_name=None,
-                consent_source=None,
-                session_id=None,
-                usage_seconds=None,
-                pending_delegations=0,
-                stored=False,
-                disclosure_version="live.v1",
-                stale_ptt_hint=True,
-                stale_ptt_user_id=member.id,
-                last_close_reason="idle",
-                last_close_opened=True,
-            )
-            standby_card = session.ui_manager.get_message_content()
-            # Being in the channel is not being connected to the provider.
-            assert "**Voice**: `🟢 In channel, waiting" in standby_card
-            assert "**AI**: `⚪ Not connected" in standby_card
-            assert "ended after" in standby_card and "of silence" in standby_card
-
-            # Verify CONNECTION_ERROR card mentions auto-reconnect + provider line.
-            await session.bot_state.set_state(BotStateEnum.CONNECTION_ERROR)
-            err_card = session.ui_manager.get_message_content()
-            assert "Reconnecting automatically" in err_card
-            assert "OPENAI-LIVE" in err_card
-        finally:
-            await session.cleanup()
+        # Verify CONNECTION_ERROR card mentions auto-reconnect + provider line.
+        await session.bot_state.set_state(BotStateEnum.CONNECTION_ERROR)
+        err_card = session.ui_manager.get_message_content()
+        assert "Reconnecting automatically" in err_card
+        assert "`OPENAI`" in err_card
+    finally:
+        await session.cleanup()
 
 
 @pytest.mark.asyncio
@@ -394,6 +364,7 @@ async def test_anybody_may_clear_the_shared_conversation():
     session.voice_connection.current_channel().voice_states[2] = None
     await open_call(session, provider)
     session.conversation_memory.current.record("user", "private", speakers=[1])
+    session.live.runtime.hangup()
     await session.handle_pushtotalk_reaction(1, False)
     await session.live.runtime.wait_idle()
     ctx = SimpleNamespace(author=SimpleNamespace(id=2), send=AsyncMock())

@@ -33,9 +33,9 @@ def session_mock():
     return mock
 
 
-def _in_session(mode):
+def _in_session(mode, provider="openai"):
     session = session_mock()
-    session.ai_coordinator = MagicMock(active_spec=PROVIDERS["openai-live"])
+    session.ai_coordinator = MagicMock(active_spec=PROVIDERS[provider])
     session.ai_coordinator.preferences.delegation_mode = mode
     session.consent_registry.disclosure_version = "live.v1"
     session.live = MagicMock()
@@ -79,6 +79,15 @@ async def test_settings_show_how_long_this_model_waits_for_a_task(cap, shown):
     manager.capabilities.tool_wait_s = cap
     await cog.settings_command.callback(cog, ctx)
     assert f"Waits up to {shown} to speak" in ctx.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_settings_show_both_silence_limits_of_a_shared_call():
+    cog, _session, ctx = _in_session("cloud", "openai-live")
+    await cog.settings_command.callback(cog, ctx)
+    text = ctx.send.await_args.args[0]
+    assert "30s after the wake word, 900s after Join" in text
+    assert "Handoff" not in text
 
 
 @pytest.mark.asyncio

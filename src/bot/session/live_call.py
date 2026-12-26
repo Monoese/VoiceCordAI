@@ -62,6 +62,7 @@ from src.utils.safe_log import log_unexpected
 logger = get_logger(__name__)
 
 CHUNK_MS = 40
+QUIET_HINT_S = 120.0
 
 # How joining went. Everything but "joined" and "again" means: not in the call.
 type Outcome = Literal[
@@ -101,7 +102,13 @@ class CallFailed(NamedTuple):
     opened: bool
 
 
-type CallNotice = PersonLeft | CallFailed
+class CallQuiet(NamedTuple):
+    """Nobody has said anything for a while, and the connection still costs money."""
+
+    seconds: float
+
+
+type CallNotice = PersonLeft | CallFailed | CallQuiet
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +138,7 @@ class _Connection:
     quarantine: bool = False
     ended: bool = False  # The vendor hung up before we had the session.
     failure: str | None = None  # Why it did not open, if the provider knows.
+    error: str | None = None  # The last code the vendor sent while it was open.
     overdue: bool = False  # It should be gone by now, and is not.
     heard: set[int] = field(default_factory=set)  # Whose voice was sent.
     # Searches and tasks: since when, and for which response.
@@ -217,6 +225,7 @@ class LiveCall:
         self._conn: _Connection | None = None
         self._epoch = 0
         self._anybody_speaks = False
+        self._quiet_told = False
         self._tasks: set[asyncio.Task[Any]] = set()
         self._notices: deque[CallNotice] = deque()
         self._publishing = False
@@ -702,6 +711,8 @@ class LiveCall:
             case WindowHealthEvent():
                 if event.kind == "open_failed":
                     conn.failure = event.detail
+                elif event.kind == "error":
+                    conn.error = event.detail
                 known = event.kind != "unknown_event"
                 logger.log(
                     logging.WARNING if known else logging.DEBUG,
@@ -756,7 +767,8 @@ class LiveCall:
         conn.close_reason = reason
         conn.waits.clear()
         self._everybody_leaves(reason)
-        self._notify(CallFailed(reason, True))
+        category = conn.error if reason == "error" and conn.error else reason
+        self._notify(CallFailed(category, True))
 
     # ================================================================ whole
     def forget(self) -> tuple[bool, bool]:
@@ -826,6 +838,14 @@ class LiveCall:
         )
         for person in self._roster.tick(now, paused=paused):
             self.leave(person.user_id, "idle")
+        self._note_quiet()
+
+    def _note_quiet(self) -> None:
+        """Once per silence that everybody shares."""
+        quiet = self._roster.quiet_s >= QUIET_HINT_S
+        if quiet and not self._quiet_told:
+            self._notify(CallQuiet(QUIET_HINT_S))
+        self._quiet_told = quiet
 
     # ============================================================= plumbing
     def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> None:
@@ -868,9 +888,10 @@ class LiveCall:
             log_unexpected(logger, "Shared call: a listener failed", exc=exc)
 
     async def wait_idle(self) -> None:
-        """Wait until no connection opens or closes any more."""
-        while self._tasks:
-            await asyncio.wait(tuple(self._tasks))
+        """Wait until no connection opens or closes any more, and that is told."""
+        while self._tasks or self._publishing:
+            if self._tasks:
+                await asyncio.wait(tuple(self._tasks))
             await asyncio.sleep(0)
 
     async def shutdown(self) -> None:

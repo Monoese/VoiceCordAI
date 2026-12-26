@@ -10,7 +10,7 @@ from dataclasses import replace
 
 import pytest
 
-from src.bot.session.live_call import CallFailed, PersonLeft, WakeWord
+from src.bot.session.live_call import CallFailed, CallQuiet, PersonLeft, WakeWord
 from src.bot.session.live_policy import LiveWindowState as S
 from src.ai_services.events import (
     DelegationStartedEvent,
@@ -612,3 +612,21 @@ async def test_whatever_happens_the_call_stays_consistent(seed):
         assert bool(h.vendor.connected) == bool(h.people)
         assert h.call.state is (S.ACTIVE if h.people else S.STANDBY)
         assert h.vendor.sessions
+
+
+async def test_a_silence_that_everybody_shares_is_told_once_until_somebody_speaks():
+    async with call() as h:
+
+        def told():
+            return sum(isinstance(notice, CallQuiet) for notice in h.notices)
+
+        await h.joined(ALICE, BOB)
+        await h.let(100)
+        await h.talk(BOB)
+        await h.let(100)
+        assert not told()  # Alice was silent all the time, but Bob was not.
+        await h.let(200)
+        assert told() == 1
+        await h.talk(ALICE)
+        await h.let(130)
+        assert told() == 2

@@ -18,10 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from tests.support.live_sessions import session_on_fakes
-from tests.support.fake_runner import FakeRunner
-from src.bot.session import live_controller
-import sys
+from tests.support.live_sessions import live_session, open_call, session_on_fakes
 
 from src.ai_services.providers.gemini_live.config import GeminiLiveSettings
 from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
@@ -35,15 +32,12 @@ from src.config.config import Config
 from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
 from tests.ai_services.fake_live_server import FakeLiveWSServer
 from tests.support.sessions import (
+    Click,
     make_guild_and_channel as _make_guild_and_channel,
     wait_until as _wait_until,
 )
 from tests.support.providers import spec
-
-
-def _make_discord_pcm_frame(sample_value: int = 3000) -> bytes:
-    """One 20 ms 48 kHz stereo s16le Discord frame (3840 bytes)."""
-    return struct.pack("<h", sample_value) * 1920
+from tests.support.stack import VOICE, receive
 
 
 def _make_live_24k_pcm(samples: int = 960, value: int = 4000) -> bytes:
@@ -51,22 +45,11 @@ def _make_live_24k_pcm(samples: int = 960, value: int = 4000) -> bytes:
     return struct.pack("<h", value) * samples
 
 
-def _make_fake_packet(seq: int, rtp_ts: int, ssrc: int = 777) -> SimpleNamespace:
-    return SimpleNamespace(
-        pcm=_make_discord_pcm_frame(),
-        packet=SimpleNamespace(ssrc=ssrc, timestamp=rtp_ts, sequence=seq),
-    )
-
-
 @pytest.mark.asyncio
-async def test_local_task_connect_and_detach_during_settle(tmp_path, monkeypatch):
+async def test_a_shared_call_offers_no_local_tasks_whatever_is_configured(monkeypatch):
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
     monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({42}))
-    monkeypatch.setattr(Config, "PI_COMMAND", sys.executable)
-    monkeypatch.setattr(Config, "PI_WORKDIR", tmp_path)
-    runner = FakeRunner()
-    monkeypatch.setattr(live_controller, "PiSupervisor", lambda launch: runner)
     guild, voice, channel, member, _ = _make_guild_and_channel()
     member.roles = []
     async with FakeLiveWSServer() as server:
@@ -94,33 +77,17 @@ async def test_local_task_connect_and_detach_during_settle(tmp_path, monkeypatch
         )
         try:
             assert await session.initialize_session(ctx)
-            assert "Pi" in session.ui_manager.get_message_content()
-            card = SimpleNamespace(id=201, edit=AsyncMock(), delete=AsyncMock())
-            channel.send = AsyncMock(return_value=card)
-            await session.handle_pushtotalk_reaction(member.id, True, member)
-            await _wait_until(
-                lambda: session.live.runtime.state is LiveWindowState.ACTIVE
-            )
-            assert server.frames[0]["session"]["delegation"]["type"] == "client"
+            assert "Pi can" not in session.ui_manager.get_message_content()
+            await Click(member).press(session.ui_manager.standby_message, "Join")
+            assert session.live.runtime.state is LiveWindowState.ACTIVE
+            started = server.frames[0]["session"]
+            assert (started.get("delegation") or {}).get("type") != "client"
+            assert "Delegate" not in started["instructions"]
             await server.delegate("d1", "查天气", 100, late=True)
-            await server.send(
-                {"type": "session.usage.updated", "usage": {"seconds": 2}}
-            )
-            await _wait_until(lambda: session.live.runtime.status.usage_seconds == 2)
-            assert not runner.jobs and session.live.has_pending_tasks
-            await session.handle_pushtotalk_reaction(member.id, False, member)
-            job = await runner.started()
-            assert job.request.text == "查天气" and not job.abort
-            job.finish()
-            await session.live.gateway.wait_settled()
             await session.wait_quiescent()
-            card.edit.assert_awaited_once()
-            assert not any(
-                f["type"] == "session.commentary.append" for f in server.frames
-            )
+            assert session.live.gateway is None and not session.live.has_pending_tasks
         finally:
             await session.cleanup()
-            assert runner.closed
 
 
 @pytest.mark.asyncio
@@ -240,86 +207,28 @@ async def test_b3_consent_reaction_during_disclosure_switch_gap_rejected(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_b4_and_nb1_handoff_state_sync_and_duplicate_ptt_add(monkeypatch):
-    """B4 + NB1 regressions: LIVE_CLOSING -> LIVE_OPENING -> LIVE_ACTIVE succeeds and duplicate PTT add does not close own window."""
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
+async def test_a_repeated_press_keeps_the_question_and_the_state_follows_the_owner():
+    """B4 + NB1: a duplicate add changes nothing, and LIVE_CLOSING may lead straight into the next question."""
+    session, provider = await live_session()
+    state = session.bot_state
+    try:
+        await open_call(session, provider)
+        await session.handle_pushtotalk_reaction(1, True)
+        await session.wait_quiescent()
+        assert session.live.runtime.state is LiveWindowState.ACTIVE
+        assert state.current_state is BotStateEnum.LIVE_ACTIVE
 
-    guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
-    bot = MagicMock()
-    bot.user = SimpleNamespace(id=9999)
-
-    async with FakeLiveWSServer() as server:
-        live_config = OpenAILiveSettings(
-            api_key="local-only",
-            model="gpt-live-1.1",
-            voice="marin",
-            backend_model="gpt-6-luna",
-            backend_reasoning_effort="low",
-            enable_web_search=False,
-            websocket_base_url=server.base_url,
-            websocket_connection_options={"proxy": None, "close_timeout": 1},
-        )
-        session = GuildSession(
-            guild=guild,
-            bot=bot,
-            provider_specs={
-                "openai-live": spec("openai-live", OpenAILiveProvider, live_config)
-            },
-        )
-        session.voice_connection._owned_client = vc
-        session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
-        session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
-        session.voice_connection.disconnect = AsyncMock()
-
-        ctx = MagicMock()
-        ctx.guild = guild
-        ctx.channel = text_channel
-        ctx.author = member
-        ctx.send = AsyncMock()
-
-        try:
-            assert await session.initialize_session(ctx) is True
-            # Open via PTT, then replay duplicate PTT add: must stay ACTIVE!
-            await session.handle_pushtotalk_reaction(member.id, True, member)
-            await _wait_until(
-                lambda: (
-                    session.live.runtime is not None
-                    and session.live.runtime.state is LiveWindowState.ACTIVE
-                )
-            )
-            await _wait_until(
-                lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
-            )
-            await session.handle_pushtotalk_reaction(member.id, True, member)
-            await asyncio.sleep(0.05)
-            assert session.live.runtime.state is LiveWindowState.ACTIVE
-            assert session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
-
-            # Verify LIVE_CLOSING -> LIVE_OPENING -> LIVE_ACTIVE (soft handoff) updates BotState cleanly!
-            await session.bot_state.set_live_state(
-                BotStateEnum.LIVE_CLOSING, user_id=member.id, user_name="Alice"
-            )
-            await session.bot_state.set_live_state(
-                BotStateEnum.LIVE_OPENING, user_id=99, user_name="Bob"
-            )
-            assert session.bot_state.current_state is BotStateEnum.LIVE_OPENING
-            assert session.bot_state.authority_user_id == 99
-            await session.bot_state.set_live_state(
-                BotStateEnum.LIVE_ACTIVE, user_id=99, user_name="Bob"
-            )
-            assert session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
-            assert session.bot_state.get_authority_user_name() == "Bob"
-
-            # Same-state owner replacement updates authority_user_id cleanly (c39bda2 polish).
-            updated = await session.bot_state.set_live_state(
-                BotStateEnum.LIVE_ACTIVE, user_id=101, user_name="Carol"
-            )
-            assert updated is True
-            assert session.bot_state.authority_user_id == 101
-            assert session.bot_state.get_authority_user_name() == "Carol"
-        finally:
-            await session.cleanup()
+        for step, uid, name in (
+            (BotStateEnum.LIVE_CLOSING, 1, "Alice"),
+            (BotStateEnum.LIVE_OPENING, 99, "Bob"),
+            (BotStateEnum.LIVE_ACTIVE, 99, "Bob"),
+            (BotStateEnum.LIVE_ACTIVE, 101, "Carol"),  # Only the owner changes.
+        ):
+            assert await state.set_live_state(step, user_id=uid, user_name=name)
+            assert state.current_state is step and state.authority_user_id == uid
+            assert state.get_authority_user_name() == name
+    finally:
+        await session.cleanup()
 
 
 @pytest.mark.asyncio
@@ -504,19 +413,21 @@ async def test_cross_vendor_live_switch_resets_consent_and_keeps_the_conversatio
 
         try:
             assert await session.initialize_session(ctx) is True
-            assert session.live.pump is not None
-            assert session.live.pump.target_rate == 24000
+            assert session.live.mixer is not None
+            assert session.live.mixer.target_rate == 24000
             assert "OpenAI" in session.ui_manager.get_message_content()
             msg1 = session.ui_manager.standby_message
             assert msg1 is not None
             epoch1 = session.consent_registry.disclosure_epoch
 
-            # Seed local memory via PTT on openai-live, then hangup and release PTT (zero active grants/permits!).
-            await session.handle_pushtotalk_reaction(member.id, True, member)
+            # Somebody has to be heard, or no words can be theirs.
+            await Click(member).press(msg1, "Join")
+            assert session.live.runtime.state is LiveWindowState.ACTIVE
+            for seq, frame in enumerate(VOICE):
+                receive(session, member, seq, frame)
             await _wait_until(
-                lambda: (
-                    session.live.runtime is not None
-                    and session.live.runtime.state is LiveWindowState.ACTIVE
+                lambda: any(
+                    f.get("audio", "").strip("A=") for f in openai_server.frames
                 )
             )
             await openai_server.send(
@@ -527,16 +438,16 @@ async def test_cross_vendor_live_switch_resets_consent_and_keeps_the_conversatio
             )
             await _wait_until(lambda: bool(session.conversation_memory.current))
             await session.live.hangup_live_window(ctx)
-            await session.handle_pushtotalk_reaction(member.id, False, member)
             assert session.consent_registry.snapshot.grants == {}
-            assert session.consent_registry.snapshot.permits == {}
+            assert session.consent_registry.snapshot.calls == {}
+            await session.wait_quiescent()
 
             # Switch openai-live -> gemini-live!
             await session.set_provider(ctx, "gemini-live")
             assert session.consent_registry.disclosure_epoch == epoch1 + 1
             assert session.conversation_memory.current.lines[0].people == {member.id}
-            assert session.live.pump is not None
-            assert session.live.pump.target_rate == 16000
+            assert session.live.mixer is not None
+            assert session.live.mixer.target_rate == 16000
             msg1.delete.assert_awaited_once()
             msg2 = session.ui_manager.standby_message
             assert msg2 is not None and msg2.id != msg1.id
@@ -544,16 +455,10 @@ async def test_cross_vendor_live_switch_resets_consent_and_keeps_the_conversatio
 
             # The new vendor gets the words only now that their speaker presses there.
             assert not gemini_server.creates
-            await session.handle_pushtotalk_reaction(member.id, True, member)
-            await _wait_until(
-                lambda: (
-                    session.live.runtime is not None
-                    and session.live.runtime.state is LiveWindowState.ACTIVE
-                )
-            )
+            await Click(member).press(msg2, "Join")
             assert "User: OpenAI private note" in gemini_server.creates[0]["input"]
             await session.live.hangup_live_window(ctx)
-            await session.handle_pushtotalk_reaction(member.id, False, member)
+            await session.wait_quiescent()
 
             # Grant wake consent under gemini-live, then switch back to openai-live -> consent revoked & pump back to 24 kHz.
             await session.handle_consent_reaction(member.id, True)
@@ -561,8 +466,8 @@ async def test_cross_vendor_live_switch_resets_consent_and_keeps_the_conversatio
             await session.set_provider(ctx, "openai-live")
             assert session.consent_registry.snapshot.grants == {}
             assert session.bot_state.get_consented_user_ids() == set()
-            assert session.live.pump is not None
-            assert session.live.pump.target_rate == 24000
+            assert session.live.mixer is not None
+            assert session.live.mixer.target_rate == 24000
             assert "OpenAI" in session.ui_manager.get_message_content()
         finally:
             await session.cleanup()

@@ -569,7 +569,7 @@ class VoiceCog(commands.Cog):
     async def on_member_update(
         self, before: discord.Member, after: discord.Member
     ) -> None:
-        """Revoke wake consent and PTT when a role change removes voice access.
+        """End wake consent, PTT and a call when a role change removes voice access.
 
         Discord sends member updates only with the privileged Server Members
         intent. Without it, a removed role still blocks new grants at the next
@@ -584,13 +584,13 @@ class VoiceCog(commands.Cog):
         ):
             return
         logger.info(
-            "User %s lost voice access in guild %s; revoking consent and PTT.",
+            "User %s lost voice access in guild %s; revoking everything they started.",
             after.id,
             after.guild.id,
         )
 
         async def revoke(session: GuildSession) -> None:
-            session.live.abort_push_to_talk(after.id)
+            session.live.revoke_access(after.id)
             await session.handle_consent_reaction(after.id, False)
             await session.handle_pushtotalk_reaction(after.id, False, after)
 
@@ -886,10 +886,21 @@ class VoiceCog(commands.Cog):
                 f" · Pi profile: {'custom' if Config.PI_AGENT_DIR else 'default'}"
                 f" · Clean context: {'on' if Config.PI_CLEAN_CONTEXT else 'off'} · "
             )
+        idle = f"Idle {Config.LIVE_WINDOW_IDLE_SECONDS:g}s"
+        if spec.manual_turns:
+            timers = (
+                f"{idle} · Handoff {Config.LIVE_HANDOFF_IDLE_S:g}s · "
+                f"Waits up to {wait_s:g}s to speak a task result"
+            )
+        else:
+            timers = (
+                f"{idle} after the wake word, "
+                f"{Config.LIVE_BUTTON_IDLE_SECONDS:g}s after Join"
+            )
         await ctx.send(
             f"**{spec.name}** · {spec.vendor_label}\n"
             f"Background tasks: {coord.preferences.delegation_mode}\n"
-            f"Live storage: {'on' if stored else 'off'} · Idle {Config.LIVE_WINDOW_IDLE_SECONDS:g}s · Handoff {Config.LIVE_HANDOFF_IDLE_S:g}s · Waits up to {wait_s:g}s to speak a task result\n"
+            f"Live storage: {'on' if stored else 'off'} · {timers}\n"
             f"Cards: {'configured channel' if Config.TASK_CARD_CHANNEL else 'status channel'} · {pi}Your task: {'active' if active else 'none'}"
         )
 
@@ -899,21 +910,25 @@ class VoiceCog(commands.Cog):
         p, ptt = Config.COMMAND_PREFIX, Config.REACTION_TRIGGER_PTT
         providers = "\n".join(
             f"• `{s.name}` · {s.vendor_label} · "
-            + (f"release {ptt} to ask" if s.manual_turns else "talk freely")
+            + (
+                f"release {ptt} to ask"
+                if s.manual_turns
+                else "one call for everybody, press Join on the card"
+            )
             for s in self.provider_specs.values()
         )
         await ctx.send(
-            f"**Voice / 语音**  `{p}connect` join · `{p}disconnect` leave · `{p}hangup` end call only · `{p}clear` end the call and forget the shared conversation\n"
+            f"**Voice / 语音**  `{p}connect` join · `{p}disconnect` leave · `{p}hangup` leave the call or end yours · `{p}clear` forget the shared conversation\n"
             f"`{p}set <provider> [cloud|local]` · `{p}brain [cloud|local]` · `{p}settings` · `{p}help`\n"
             f"{providers}\n"
-            f"Local tasks continue on cards after hangup. `{p}cancel` or Cancel stops yours. 挂断后任务继续，取消仅限本人。\n"
+            f"Local tasks (not in a shared call) continue on cards after hangup. `{p}cancel` or Cancel stops yours. 挂断后任务继续，取消仅限本人。\n"
             "Same call: ‘Actually… / 改成…’ corrects a task; ‘Also… / 另外…’ adds work."
         )
 
     @commands.command(name="hangup", ignore_extra=False)
     @commands.guild_only()
     async def hangup_command(self, ctx: commands.Context) -> None:
-        """Ends the current Live conversation window while staying in voice standby."""
+        """End one's own call, or leave the shared one. The bot stays in the channel."""
         guild = ctx.guild
         if guild is None:
             return

@@ -11,6 +11,13 @@ from collections.abc import Callable, Iterable
 import discord
 
 from src.ai_services.registry import ProviderSpec
+from src.bot.session.call_card import (
+    JOIN,
+    CallCard,
+    how_to_lines,
+    join_names,
+    status_lines,
+)
 from src.bot.session.context import ConnectionIssue
 from src.bot.session.live_policy import LiveWindowState
 from src.bot.session.live_window import LiveWindowStatus
@@ -39,6 +46,7 @@ class SessionUIManager:
     disclosure_version: str = live_disclosure(stored=False, local=False)
     message_epoch: int = 0
     live_status: LiveWindowStatus | None = None
+    call_card: CallCard | None = None
     # What put the card in CONNECTION_ERROR; None means unknown.
     connection_issue: ConnectionIssue | None = None
 
@@ -59,7 +67,10 @@ class SessionUIManager:
         self.disclosure_version: str = live_disclosure(stored=False, local=False)
         self.message_epoch: int = 0
         self.live_status: LiveWindowStatus | None = None
+        self.call_card: CallCard | None = None  # Of a call that everybody shares.
         self.connection_issue: ConnectionIssue | None = None
+        self.make_buttons: Callable[[], discord.ui.View] | None = None
+        self._buttons: discord.ui.View | None = None
         self._dirty = asyncio.Event()
         self.on_control_lost: Callable[[], None] | None = None
         self.channel_id: int | None = None
@@ -72,25 +83,29 @@ class SessionUIManager:
         """Callback for when bot state changes, which schedules a UI update."""
         self.schedule_update()
 
+    @property
+    def _shared(self) -> bool:
+        """This model holds one call for everybody, with buttons instead of 🎙️."""
+        spec = self._spec_lookup()
+        return spec is not None and not spec.manual_turns
+
+    def _reactions(self) -> tuple[str, ...]:
+        ear = Config.REACTION_GRANT_CONSENT
+        return (ear,) if self._shared else (ear, Config.REACTION_TRIGGER_PTT)
+
     def _get_consented_user_list(self, budget: int) -> str:
         users = sorted(self.bot_state.get_consented_user_ids())
         if not users:
             return "no one yet"
         names = []
-        for index, user_id in enumerate(users):
+        for user_id in users:
             member = self.guild.get_member(user_id)
-            name = (
+            names.append(
                 escape_inline(member.display_name)
                 if member
                 else f"Unknown User (ID: {user_id})"
             )
-            remaining = len(users) - index - 1
-            suffix = f", +{remaining} more" if remaining else ""
-            if len(", ".join([*names, name]) + suffix) > budget:
-                names.append(f"+{remaining + 1} more")
-                break
-            names.append(name)
-        return ", ".join(names)
+        return join_names(names, budget)
 
     @staticmethod
     def _close_phrase(reason: str | None, opened: bool) -> str:
@@ -128,11 +143,18 @@ class SessionUIManager:
             storage = (spec.stored_retention_notice if spec is not None else None) or (
                 f"**{vendor} may retain session audio & transcripts**"
             )
+        during = (
+            f"Only the microphones of people in the call go to {vendor}, mixed into one "
+            f"stream, and the whole channel hears the answers; {storage}"
+            if self._shared
+            else f"Your audio goes to {vendor} only during a call; {storage}"
+        )
+        agree = f"**{JOIN}**" if self._shared else Config.REACTION_TRIGGER_PTT
         lines = (
             f"- **Privacy**: The wake word is detected on the bot's own machine. "
-            f"Your audio goes to {vendor} only during a call; {storage}.\n"
+            f"{during}.\n"
             "- **Memory**: Everyone here shares one conversation, and each call starts with "
-            f"its text. With {Config.REACTION_GRANT_CONSENT} or {Config.REACTION_TRIGGER_PTT} "
+            f"its text. With {Config.REACTION_GRANT_CONSENT} or {agree} "
             f"you let {vendor} have what you said here earlier too, in anybody's call. It "
             "stays when you stop, until "
             f"`{Config.COMMAND_PREFIX}clear`, {int(Config.LIVE_CONTEXT_TTL_S // 60)} min "
@@ -153,8 +175,21 @@ class SessionUIManager:
             )
         return lines
 
+    def _get_call_content(self) -> str:
+        """The card of a call that everybody shares."""
+        waiting = self.bot_state.current_state is not BotStateEnum.IDLE
+        return (
+            "**🎙️ Voice Chat Session**\n"
+            "---\n"
+            f"{how_to_lines()}"
+            f"{self._privacy_lines()}"
+            "---\n"
+            f"{status_lines(self.call_card or CallCard(), waiting=waiting)}"
+            f"- **Opted in {Config.REACTION_GRANT_CONSENT}**: "
+        )
+
     def _get_status_content(self) -> str:
-        """Generates the UI content for the current session status."""
+        """The card of a model that answers one person at a time."""
         state = self.bot_state.current_state
         wake_word = wake_word_name()
         ls = self.live_status
@@ -308,7 +343,9 @@ class SessionUIManager:
                 f"### 🤖 AI Provider: `{current.upper()}`"
             )
 
-        status_content = self._get_status_content()
+        status_content = (
+            self._get_call_content() if self._shared else self._get_status_content()
+        )
 
         names = ", ".join(self._provider_names())
         examples = f" (e.g., {names})" if names else ""
@@ -396,7 +433,7 @@ class SessionUIManager:
         on_posted: Callable[[], None] | None = None,
         wanted: Callable[[], bool] = lambda: True,
     ) -> bool:
-        """Post the status message, then its two reactions, within one deadline.
+        """Post the status message, then its reactions, within one deadline.
 
         `on_posted` runs as soon as the message is current. A reaction may arrive
         from then on, before the second one has been added. A message that `/set`
@@ -409,19 +446,16 @@ class SessionUIManager:
         posted = False
         try:
             async with asyncio.timeout(CREATE_TIMEOUT_S):
-                message = await channel.send(self.get_message_content())
+                message = await self._post(channel)
                 while epoch != self.message_epoch:
                     epoch = self.message_epoch
                     await self._delete_card(message)
-                    message = await channel.send(self.get_message_content())
+                    message = await self._post(channel)
                 self.standby_message = message
                 posted = True
                 if on_posted is not None:
                     on_posted()
-                for emoji in (
-                    Config.REACTION_GRANT_CONSENT,
-                    Config.REACTION_TRIGGER_PTT,
-                ):
+                for emoji in self._reactions():
                     if wanted():
                         await message.add_reaction(emoji)
             return True
@@ -437,9 +471,23 @@ class SessionUIManager:
             )
             return False
 
+    async def _post(self, channel: discord.abc.MessageableChannel) -> discord.Message:
+        self._stop_buttons()
+        if self.make_buttons is None:
+            return await channel.send(self.get_message_content())
+        self._buttons = buttons = self.make_buttons()
+        return await channel.send(self.get_message_content(), view=buttons)
+
+    def _stop_buttons(self) -> None:
+        """A card that is no longer the current one must not do anything."""
+        if self._buttons is not None:
+            self._buttons.stop()
+            self._buttons = None
+
     async def cleanup(self) -> None:
         """Cleans up UI resources, like deleting the standby message."""
         await self.stop()
+        self._stop_buttons()
         message, self.standby_message = self.standby_message, None
         await self._delete_card(message)
 
@@ -482,6 +530,7 @@ class SessionUIManager:
 
     def forget_message(self) -> None:
         """Drops the reference to a status message that was deleted externally."""
+        self._stop_buttons()
         self.standby_message = None
 
     def detach_for_disclosure(
@@ -493,6 +542,7 @@ class SessionUIManager:
         self.message_epoch += 1
         self.disclosure_version = new_version
         self.standby_message = None
+        self._stop_buttons()
         return old_message, channel
 
     async def finish_disclosure_rebuild(
@@ -531,7 +581,7 @@ class SessionUIManager:
         message = self.standby_message
         if message is None:
             return
-        for emoji in (Config.REACTION_GRANT_CONSENT, Config.REACTION_TRIGGER_PTT):
+        for emoji in self._reactions():
             try:
                 await message.add_reaction(emoji)
             except discord.DiscordException as e:

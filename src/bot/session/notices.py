@@ -19,9 +19,17 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-type Trigger = Literal["ear", "ptt", "word"]
+type Trigger = Literal["ear", "ptt", "word", "join"]
 type IgnoredReason = Literal[
-    "access", "switching", "control", "voice", "reader", "absent", "missed"
+    "access",
+    "switching",
+    "control",
+    "voice",
+    "reader",
+    "absent",
+    "missed",
+    "ended",
+    "shared",
 ]
 
 SAFE_CODE = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
@@ -61,6 +69,8 @@ def wake_word_name() -> str:
 def _label(trigger: Trigger) -> str:
     if trigger == "word":
         return f"'{wake_word_name()}'"
+    if trigger == "join":
+        return "**Join**"
     ear = trigger == "ear"
     return Config.REACTION_GRANT_CONSENT if ear else Config.REACTION_TRIGGER_PTT
 
@@ -68,11 +78,11 @@ def _label(trigger: Trigger) -> str:
 def retry(trigger: Trigger) -> str:
     # A reaction stays lit although it did nothing.
     label = _label(trigger)
-    return (
-        f"say {label} again"
-        if trigger == "word"
-        else f"remove {label} and add it again"
-    )
+    if trigger == "word":
+        return f"say {label} again"
+    if trigger == "join":
+        return f"press {label} again"
+    return f"remove {label} and add it again"
 
 
 def code_span_safe(text: str, limit: int | None = None) -> str:
@@ -144,13 +154,19 @@ class SessionNotices:
     ) -> None:
         """Say why a click or the wake word did nothing, and what to do."""
         name = escape_inline(member_display_name(self.guild, user_id, member))
+        access = reason == "access"
+        self.throttled_notice(
+            ("ignored", user_id, reason)
+            if access
+            else ("ignored", user_id, trigger, reason),
+            f"{name}: {self.why(trigger, reason)}",
+            600.0 if access else 20.0,
+        )
+
+    @staticmethod
+    def why(trigger: Trigger, reason: IgnoredReason) -> str:
         if reason == "access":
-            self.throttled_notice(
-                ("ignored", user_id, reason),
-                f"{name}: you are not on the list of people who can talk to me here.",
-                600.0,
-            )
-            return
+            return "you are not on the list of people who can talk to me here."
         prefix, again = Config.COMMAND_PREFIX, retry(trigger)
         why = {
             "switching": f"I'm switching to another model. When that is done, {again}.",
@@ -159,12 +175,10 @@ class SessionNotices:
             "reader": f"I stopped receiving audio. Use `{prefix}disconnect` and `{prefix}connect`.",
             "absent": f"You are not in my voice channel. Join it, then {again}.",
             "missed": f"I was reconnecting to Discord. Please {again}.",
+            "ended": f"This session is over. Use `{prefix}connect` to start a new one.",
+            "shared": "With this model, press **Join** on the card instead.",
         }[reason]
-        self.throttled_notice(
-            ("ignored", user_id, trigger, reason),
-            f"{name}: {_label(trigger)} did nothing. {why}",
-            20.0,
-        )
+        return f"{_label(trigger)} did nothing. {why}"
 
     async def safe_ctx_send(self, ctx: commands.Context, text: str) -> None:
         try:
@@ -172,12 +186,13 @@ class SessionNotices:
         except Exception:
             logger.warning("Failed to send reply in guild %s", self.guild.id)
 
-    def no_detector(self, user_id: int) -> None:
+    def no_detector(self, user_id: int, *, shared: bool = False) -> None:
         """The card lists this person as opted in, yet nobody listens for them."""
+        other = _label("join" if shared else "ptt")
         self.throttled_notice(
             ("no_detector", user_id),
             f"{self.member_name(user_id)}: I can't listen for the wake word for you "
-            f"right now. {Config.REACTION_TRIGGER_PTT} still works.",
+            f"right now. {other} still works.",
             600.0,
         )
 
@@ -234,13 +249,15 @@ class SessionNotices:
             return False
         return True
 
-    async def gateway_reset(self, revoked: bool) -> None:
+    async def gateway_reset(self, revoked: bool, *, shared: bool = False) -> None:
         parts = ["Connection to Discord was briefly interrupted."]
         if revoked:
             parts.append(
                 f"Re-add {Config.REACTION_GRANT_CONSENT} if you want wake-word listening."
             )
         parts.append(
-            f"If {Config.REACTION_TRIGGER_PTT} is still highlighted, remove and re-add it."
+            "The call has ended. Press **Join** to start again."
+            if shared
+            else f"If {Config.REACTION_TRIGGER_PTT} is still highlighted, remove and re-add it."
         )
         await self.send_notice(" ".join(parts))

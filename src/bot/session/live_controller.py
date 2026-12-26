@@ -1,5 +1,7 @@
 """Live capture, window lifecycle and Discord status callbacks."""
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import secrets
@@ -13,9 +15,12 @@ from src.ai_services.interface import (
     LocalTaskRunner,
     LiveProvider,
 )
+from src.audio.call_mixer import CallMixer
 from src.audio.ingress import VoiceIngress
 from src.audio.owner_pump import OwnerStreamPump
 from src.audio.wakeword import WakeWordPool
+from src.bot.session.call_desk import CallDesk
+from src.bot.session.call_errors import call_error, open_error
 from src.bot.session.context import (
     DetectorBudget,
     SessionDeps,
@@ -31,13 +36,13 @@ from src.bot.session.live_window import (
     LiveWindowStatus,
 )
 from src.bot.session.notices import (
-    SAFE_CODE,
     IgnoredReason,
     escape_inline,
     member_display_name,
     retry,
     wake_word_name,
 )
+from src.bot.session.runtime import CallRuntime
 from src.bot.session.task_gateway import TaskGateway
 from src.bot.state import BotStateEnum
 from src.config.config import Config
@@ -49,27 +54,12 @@ from src.utils.safe_log import log_unexpected
 logger = get_logger(__name__)
 
 
-_BAD_COMMAND = "{vendor} rejected a command from the bot"
-_TOOL_RESULT = "a background tool result was missing"
-# Codes documented for Live sessions; no vendor publishes a full list.
-_CALL_ERRORS = {
-    "rate_limit_exceeded": "{vendor} is rate-limiting requests",
-    "slow_down": "{vendor} is rate-limiting requests",
-    "insufficient_quota": "the {vendor} account is out of quota",
-    "credit_balance_exhausted": "the {vendor} account is out of credit",
-    "server_error": "{vendor} had a server problem",
-    "server_is_overloaded": "{vendor} is overloaded",
-    "tool_outputs_required": _TOOL_RESULT,
-    "function_call_outputs_required": _TOOL_RESULT,
-    "responses_validation_failed": "{vendor} rejected the background model's settings",
-    "invalid_request_error": _BAD_COMMAND,
-    "unknown_parameter": _BAD_COMMAND,
-    "immutable_field_update": _BAD_COMMAND,
-}
-
-
 class LiveModeController:
-    """Own Live capture and mirror the window runtime into session state."""
+    """Own the capture and whatever answers it.
+
+    A model with manual turns answers one person at a time (`turns`). Any other holds
+    one call that everybody shares (`desk`), which has no local tasks (`gateway`).
+    """
 
     def __init__(
         self,
@@ -82,12 +72,18 @@ class LiveModeController:
         self.budget = budget
         self.ingress: VoiceIngress | None = None
         self.pump: OwnerStreamPump | None = None
+        self.mixer: CallMixer | None = None
         self.wake_pool: WakeWordPool | None = None
-        self.runtime: LiveWindowRuntime | None = None
+        self.turns: LiveWindowRuntime | None = None
+        self.desk: CallDesk | None = None
         self.gateway: TaskGateway | None = None
         self._health_noticed_epochs: deque[int] = deque(maxlen=32)
         self.cued_epoch: int = 0
         self._open_cue_epoch: int = 0  # The call whose end cue is still due.
+
+    @property
+    def runtime(self) -> CallRuntime | None:
+        return self.desk.call if self.desk is not None else self.turns
 
     async def on_status_change(self, status: LiveWindowStatus) -> None:
         """Mirror LiveWindowRuntime state onto BotState and UI."""
@@ -196,10 +192,6 @@ class LiveModeController:
             return
 
         spec = self._deps.coordinator.active_spec
-        vendor = spec.vendor_label if spec else "the AI provider"
-        key_env = f"`{spec.key_env}`" if spec else "the provider API key"
-        model_env = f"`{spec.model_env}`" if spec else "the model setting"
-
         text: str | None = None
         if notice.kind == "open_failed":
             ref = secrets.token_hex(4)
@@ -210,36 +202,18 @@ class LiveModeController:
                 notice.detail,
                 ref,
             )
-            reasons = {
-                "auth": f"{vendor} rejected the API key; check {key_env}",
-                "not_found": f"the model wasn't found; check {model_env}",
-                "rate_limited": f"{vendor} is rate-limiting or the account is out of quota",
-                "timeout": f"connecting to {vendor} timed out",
-                "config": "the model's settings are incomplete; check the bot log",
-                "storage": f"{vendor} reported storage ON despite our request for OFF; no audio was sent",
-                "connection": f"couldn't reach {vendor}",
-            }
-            reason = reasons.get(notice.detail, f"couldn't reach {vendor}")
+            reason = open_error(notice.detail, spec)
             who = self._deps.notices.member_name(notice.user_id)
             text = f"Couldn't start the call for {who}: {reason}. (ref `{ref}`)"
         elif notice.kind == "error":
             if notice.detail == "requires_reconnection":
                 return
-            detail = notice.detail
-            if not isinstance(detail, str) or not SAFE_CODE.fullmatch(detail):
-                detail = "error"
-            if detail == "error":
-                cause = f": {vendor} gave no error code"
-            elif reason := _CALL_ERRORS.get(detail):
-                cause = f": {reason.format(vendor=vendor)} (`{detail}`)"
-            else:
-                cause = f" (`{detail}`)"
             advice = (
                 "If you asked for a task, check its card before asking again."
                 if is_local_disclosure(self._deps.consent.disclosure_version)
                 else "If you didn't get an answer, please ask again."
             )
-            text = f"The call hit an error{cause}. {advice}"
+            text = f"The call hit an error{call_error(notice.detail, spec)}. {advice}"
         elif notice.kind == "eof_without_closed":
             text = "The call's connection dropped unexpectedly."
         elif notice.kind == "no_speech":
@@ -296,11 +270,19 @@ class LiveModeController:
         if self._flags.switching_provider:
             self._deps.notices.ignored(user_id, "word", "switching")
             return
+        if self.desk is not None:
+            self.desk.said_wake_word(user_id, grant_token, serial)
+        elif self.turns is not None:
+            self._start_turn_by_word(self.turns, user_id, grant_token, serial)
+
+    def _start_turn_by_word(
+        self, turns: LiveWindowRuntime, user_id: int, grant_token: int, serial: int
+    ) -> None:
         name = member_display_name(self._deps.guild, user_id)
-        admission = self.runtime.on_wake_word_detected(
+        admission = turns.on_wake_word_detected(
             user_id, grant_token, user_name=name, after_seq=serial
         )
-        if admission == "already_owner" and self.runtime.answers(user_id):
+        if admission == "already_owner" and turns.answers(user_id):
             self._deps.notices.throttled_notice(
                 ("wake_answer", user_id),
                 f"{escape_inline(name)}: I'm still on your last question. "
@@ -317,16 +299,16 @@ class LiveModeController:
             self.ingress.resume_wake()
 
     def _stop_live_capture_sync(self) -> None:
-        pump, self.pump = self.pump, None
+        clock, self.pump, self.mixer = self.pump or self.mixer, None, None
         pool, self.wake_pool = self.wake_pool, None
         ingress, self.ingress = self.ingress, None
-        if pump is not None:
+        if clock is not None:
             try:
-                pump.close()
+                clock.close()
             except Exception as exc:
                 log_unexpected(
                     logger,
-                    "Error closing OwnerStreamPump in guild %s",
+                    "Error closing the capture clock in guild %s",
                     self._deps.guild.id,
                     exc=exc,
                     level=logging.ERROR,
@@ -356,7 +338,7 @@ class LiveModeController:
         self.budget.release_all(self._deps.guild.id)
 
     def _start_live_capture(self) -> bool:
-        """Attach VoiceIngress + WakeWordPool + OwnerStreamPump; sync (no `await`), so
+        """Attach VoiceIngress, WakeWordPool and a pump or mixer; sync (no `await`), so
         atomic on the loop and safe with or without `_action_lock`."""
         rt = self.runtime
         if rt is None:
@@ -380,7 +362,7 @@ class LiveModeController:
             ):
                 return
             self.budget.release(self._deps.guild.id, user_id)
-            self._deps.notices.no_detector(user_id)
+            self._deps.notices.no_detector(user_id, shared=self.desk is not None)
 
         if self._flags.control_link_down:
             ingress.suspend_wake()  # A replacement reader inherits the suspension.
@@ -388,8 +370,12 @@ class LiveModeController:
             ingress, on_detected=self.on_wake_detected, on_detector_failed=on_failed
         )
         target_rate = rt.provider.processing_audio_format[0]
-        pump = OwnerStreamPump(ingress, target_rate=target_rate)
-        pump.start()
+        pump = mixer = None
+        if self.desk is not None:
+            clock = mixer = CallMixer(ingress, target_rate=target_rate)
+        else:
+            clock = pump = OwnerStreamPump(ingress, target_rate=target_rate)
+        clock.start()
         try:
             started = bool(
                 self._deps.voice.start_listening(ingress, self._deps.on_reader_stopped)
@@ -404,24 +390,35 @@ class LiveModeController:
             )
             started = False
         if not started:
-            pump.close()
+            clock.close()
             wake_pool.close()
             ingress.cleanup()
             self._flags.reader_ok = False
             return False
         self.ingress = ingress
         self.wake_pool = wake_pool
-        self.pump = pump
+        self.pump, self.mixer = pump, mixer
         self._flags.reader_ok = True
-        channel = self._deps.voice.current_channel()
-        rt.attach_capture(
-            pump,
-            guild_session_id=self._deps.guild.id,
-            voice_epoch=self._flags.voice_epoch,
-            reader_epoch=self._flags.reader_epoch,
-            channel_id=getattr(channel, "id", None),
-        )
+        self._attach_capture()
         return True
+
+    def _attach_capture(self) -> None:
+        if self.desk is not None and self.mixer is not None:
+            self.desk.call.attach_capture(
+                self.mixer,
+                guild_session_id=self._deps.guild.id,
+                voice_epoch=self._flags.voice_epoch,
+                reader_epoch=self._flags.reader_epoch,
+            )
+        elif self.turns is not None and self.pump is not None:
+            channel = self._deps.voice.current_channel()
+            self.turns.attach_capture(
+                self.pump,
+                guild_session_id=self._deps.guild.id,
+                voice_epoch=self._flags.voice_epoch,
+                reader_epoch=self._flags.reader_epoch,
+                channel_id=getattr(channel, "id", None),
+            )
 
     @property
     def has_pending_tasks(self) -> bool:
@@ -446,11 +443,25 @@ class LiveModeController:
         self._deps.voice.audio_playback_manager.start()
         for cue in ("live_start", "live_end"):
             self._deps.voice.audio_playback_manager.prewarm_cue(cue)
+        if provider.capabilities.manual_turns:
+            self._start_turns(provider, runner)
+        else:
+            self.desk = CallDesk(self._deps, self._flags, provider)
+        self._deps.ui.make_buttons = self.desk.buttons if self.desk else None
+        if not self._start_live_capture():
+            self._deps.memory.forget()  # Without a runtime it would never expire.
+            await self.teardown_live_mode()
+            return False
+        return True
+
+    def _start_turns(
+        self, provider: LiveProvider, runner: LocalTaskRunner | None
+    ) -> None:
         launch = self._deps.coordinator.active_pi_launch
         if launch is not None and runner is None:
             runner = PiSupervisor(launch)
         self.gateway = TaskGateway(self._deps, self._flags, runner)
-        rt = LiveWindowRuntime(
+        self.turns = LiveWindowRuntime(
             on_task_start=self.gateway.on_task_start,
             on_task_event=self.gateway.on_task_event,
             on_task_end=self.gateway.on_task_end,
@@ -470,26 +481,24 @@ class LiveModeController:
         self._open_cue_epoch = 0
         self._health_noticed_epochs.clear()
         self._deps.notices.notice_at.pop(("live_health",), None)
-        self.runtime = rt
-        if not self._start_live_capture():
-            self._deps.memory.forget()  # Without a runtime it would never expire.
-            await self.teardown_live_mode()
-            return False
-        return True
 
     async def teardown_live_mode(self) -> None:
-        rt, self.runtime = self.runtime, None
+        rt, self.turns, self.desk = self.runtime, None, None
         self._stop_live_capture_sync()
-        self._deps.ui.live_status = None
+        self._deps.ui.live_status = self._deps.ui.call_card = None
         gateway, self.gateway = self.gateway, None
         if gateway:
             await gateway.aclose()
         if rt is not None:
             await rt.shutdown()
+            self._deps.ui.call_card = None  # Its last word is not about the next one.
 
     async def hangup_live_window(self, ctx: commands.Context) -> None:
-        """End an active/opening Live conversation window while remaining in STANDBY."""
-        rt = self.runtime
+        """End one's own part. The bot stays in the channel and in STANDBY."""
+        if self.desk is not None:
+            await self.desk.hangup(ctx)
+            return
+        rt = self.turns
         if rt is None or rt.state is LiveWindowState.STANDBY:
             await ctx.send("There is no call to end.")
             return
@@ -509,7 +518,10 @@ class LiveModeController:
             await ctx.send("Ending the call...")
 
     async def clear_history(self, ctx: commands.Context) -> None:
-        """Start over, for everybody. A running call ends, because it knows it all."""
+        """Start over, for everybody. A connection that knows it all ends.
+
+        People in a shared call stay in it and get a new connection.
+        """
         runtime, memory = self.runtime, self._deps.memory
         if self.ingress is not None:
             self.ingress.forget_wake()  # A word said before must not call again.
@@ -519,7 +531,11 @@ class LiveModeController:
             return
         text = "Done. The next call starts without the earlier conversation."
         if ended:
-            text = "Done. I ended the call and forgot the conversation."
+            text = (
+                "Done. I forgot the conversation. The call goes on and starts from zero."
+                if self.desk is not None
+                else "Done. I ended the call and forgot the conversation."
+            )
         text += " Posted cards stay, and so does any copy a provider stored."
         if self.has_pending_tasks:
             text += " A running task goes on."
@@ -556,7 +572,7 @@ class LiveModeController:
                 self._deps.guild.id,
                 user_id,
             )
-            self._deps.notices.no_detector(user_id)
+            self._deps.notices.no_detector(user_id, shared=self.desk is not None)
             return
         if not pool.add_user(user_id, grant.token):
             self.budget.release(self._deps.guild.id, user_id)
@@ -574,7 +590,11 @@ class LiveModeController:
         added: bool,
         member: discord.Member | discord.User | None = None,
     ) -> None:
-        rt = self.runtime
+        if self.desk is not None:
+            if added:
+                self._deps.notices.ignored(user_id, "ptt", "shared", member)
+            return
+        rt = self.turns
         if not added:
             # Counts during a handoff too, when there is no runtime to tell.
             if rt is None or not rt.on_ptt_released(user_id):
@@ -606,34 +626,33 @@ class LiveModeController:
         """Why push-to-talk cannot start a call for this person now."""
         if issue := connection_issue(self._flags, self._deps.voice):
             return issue
-        if self.runtime is None or not self.runtime.has_capture:
+        if self.turns is None or not self.turns.has_capture:
             return "voice"  # It is back, but not attached yet.
         return None if in_voice_channel(self._deps.voice, user_id) else "absent"
 
     def answers(self, user_id: int) -> bool:
-        return self.runtime is not None and self.runtime.answers(user_id)
+        return self.turns is not None and self.turns.answers(user_id)
 
     def abort_push_to_talk(self, user_id: int) -> None:
         """Take the permission away: unlike a release, nothing may be answered."""
-        if self.runtime is not None:
-            self.runtime.on_ptt_removed(user_id)
+        if self.turns is not None:
+            self.turns.on_ptt_removed(user_id)
         self._deps.consent.revoke_ptt_permit_sync(user_id)
 
+    def revoke_access(self, user_id: int) -> None:
+        """This person may not use the bot any more. Their 👂 is not handled here."""
+        self.abort_push_to_talk(user_id)
+        if self.desk is not None:
+            self.desk.call.leave(user_id, "consent_revoked")
+
     def restore_capture_locked(self) -> bool:
-        """Reattach a surviving pump or restart the reader after reconnect."""
+        """Reattach a surviving clock or restart the reader after reconnect."""
         assert self._deps.lock.locked(), "restore_capture_locked requires _action_lock"
         rt = self.runtime
         if rt is None:
             return False
-        if not self._flags.reader_ok or self.pump is None:
+        if not self._flags.reader_ok or (self.pump or self.mixer) is None:
             return self._start_live_capture()
         if not rt.has_capture:
-            channel = self._deps.voice.current_channel()
-            rt.attach_capture(
-                self.pump,
-                guild_session_id=self._deps.guild.id,
-                voice_epoch=self._flags.voice_epoch,
-                reader_epoch=self._flags.reader_epoch,
-                channel_id=getattr(channel, "id", None),
-            )
+            self._attach_capture()
         return False

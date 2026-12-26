@@ -10,10 +10,12 @@ Switch modes anytime while idle with `/set <provider>`, or set the startup defau
 
 | Mode (`AI_SERVICE_PROVIDER`) | Style | Default Model | Web Search | Notes |
 | --- | --- | --- | --- | --- |
-| **`openai-live`** *(default)* | Full-duplex Live | `gpt-live-1.2` + `gpt-6-luna` | Yes (`web_search`) | Natural barge-in, background reasoning delegation, `$0` idle standby |
-| **`gemini-live`** | Full-duplex Live | `gemini-live-duplex-1` | Yes (`google_search`) | Natural barge-in, Google Search grounding, `$0` idle standby *(experimental SDK API)* |
-| **`gemini`** | Press, ask, listen | `gemini-live-1` | Yes (`google_search`) | Release push-to-talk to get the answer |
+| **`openai-live`** *(default)* | One call for everybody | `gpt-live-1.2` + `gpt-6-luna` | Yes (`web_search`) | Press **Join** and talk with the AI and each other, `$0` idle standby |
+| **`gemini-live`** | One call for everybody | `gemini-live-duplex-1` | Off by default | The same *(experimental SDK API; Google says it is optimized for English)* |
+| **`gemini`** | Press, ask, listen | `gemini-live-1` | Off by default | Release push-to-talk to get the answer |
 | **`openai`** | Press, ask, listen | `gpt-realtime-2.1-mini` | No | Release push-to-talk to get the answer |
+
+Google Search is off because Google wants its search suggestions shown to whoever asked, which the bot does not do yet. Google's Gemini API terms are written for professional use by adults; check that they fit yours.
 
 ---
 
@@ -105,8 +107,8 @@ Update, as the account that owns the folder: `git pull && uv sync --locked --no-
 | `/connect` | Joins your voice channel and posts the status card in standby (`$0` while idle). |
 | `/disconnect` | Leaves the voice channel and ends the session. |
 | `/set <provider> [cloud\|local]` | Switches between `openai-live`, `gemini-live`, `gemini`, `openai` while idle. Calling `/set <current>` reconnects an unhealthy provider. |
-| `/hangup` | Ends the current call early while staying in voice standby. |
-| `/clear` | Forgets the shared conversation, so the next call starts fresh. A running call ends, because it knows the conversation, and a question that waits for its turn is dropped. Consent, running tasks, posted cards and copies a provider stored stay. |
+| `/hangup` | `openai-live`, `gemini-live`: takes only you out of the shared call. `openai`, `gemini`: ends the current call. The bot stays in the channel. |
+| `/clear` | Forgets the shared conversation. In a shared call everybody stays and the bot connects again, because the old connection knows the conversation. In `openai` and `gemini` a running call ends, and a question that waits for its turn is dropped. Consent, running tasks, posted cards and copies a provider stored stay. |
 | `/brain [cloud\|local]` | Inspect or switch background tasks for this session. |
 | `/cancel` | Stop your own task, including after hangup (also available on its card). |
 | `/settings` | Show effective session settings without secrets, paths or allowlists. |
@@ -115,39 +117,39 @@ Update, as the account that owns the folder: `git pull && uv sync --locked --no-
 ### Background tasks
 
 - **Cloud** (default): `openai-live` can use Responses tools, including `post_card` when a backend model is set. Ask for a reference card in Discord. A blank backend with search disabled turns off delegation. The other models use their own web search, if it is enabled, and have no further tools.
-- **Local** (every model): the model can hand a task to Pi on the bot's own computer. On a dedicated POSIX machine install and authenticate a current version of Pi. Use `/brain local` while idle, or start with `DELEGATION_MODE=local`. A mode change replaces the status card and asks everybody for consent again. A plain `/set` to another model keeps the mode. Changes are session-local and not persisted. Finish or cancel outstanding tasks before switching.
+- **Local** (`openai` and `gemini` only): the model can hand a task to Pi on the bot's own computer. In a call that everybody shares nobody can tell whose voice asked, so there it does not exist. On a dedicated POSIX machine install and authenticate a current version of Pi. Use `/brain local` while idle, or start with `DELEGATION_MODE=local`. A mode change replaces the status card and asks everybody for consent again. A plain `/set` to `openai` or `gemini` keeps the mode, one to a shared call sets it to `cloud`. Changes are session-local and not persisted. Finish or cancel outstanding tasks before switching.
 - **Trust boundary:** local mode **requires a nonempty `ALLOWED_USER_IDS`** at startup and on switches. Only explicitly listed users can start or amend local work. Roles can still grant ordinary bot and voice access, never Pi access by themselves. A spoken request can execute commands with the host account's privileges, without interactive approvals. This is **not a sandbox**. Pi inherits its profile, credentials, extensions and tools; models may be remote and have their own retention policies. Clean environment and working directory do not prevent filesystem access, network access or detached subprocesses. Cancellation cannot undo actions already taken.
-- The voice provider still processes voice. Pi receives text; from `openai-live` also up to six recent same-call user/assistant lines (1,500 characters of context), while the other models write everything it needs into the task. Results go to **everyone who can see the card channel**. Progress edits the card; only the original call can hear the result. Say “Actually…” / “改成…” to correct or “Also…” / “另外…” to add work during that call. Pending work delays idle close for up to `LIVE_DELEGATION_MAX_WAIT_S` but does not prevent quiet handoff. At that deadline the job becomes card-only, even during an ongoing conversation. `gemini-live` gets 15 s: waiting longer can make that model invent a result.
+- The voice provider still processes voice. Pi receives the text of the task, into which the model writes everything Pi needs. Results go to **everyone who can see the card channel**. Progress edits the card; only the original call can hear the result. Say “Actually…” / “改成…” to correct or “Also…” / “另外…” to add work during that call. Pending work delays idle close for up to `LIVE_DELEGATION_MAX_WAIT_S` but does not prevent quiet handoff. At that deadline the job becomes card-only, even during an ongoing conversation.
 - With `openai` and `gemini`, a push-to-talk question that starts a task keeps its window open and speaks the result when it comes. Press again to ask something else: the task continues on its card. Someone else can take over after ~8 s of quiet.
-- Ending a call (`/hangup`, silence, handoff, or taking 🎙️ off in a Live model) **does not cancel a task**. To stop work use `/cancel` or the card Cancel button (owner only), remove 👂 or leave voice. The bot attempts to delete the active card. `/disconnect` stops the session for everyone.
+- Ending a call (`/hangup`, silence or handoff) **does not cancel a task**. To stop work use `/cancel` or the card Cancel button (owner only), remove 👂 or leave voice. The bot attempts to delete the active card. `/disconnect` stops the session for everyone.
 - Operator settings in `.env.example`: `PI_COMMAND` is a bare executable or absolute path (no flags), `PI_MODEL` optionally selects `provider/model`. Unset any inherited unqualified `PI_MODEL` before using local mode. Cloud startup ignores Pi settings. `PI_ENV_ALLOWLIST` copies only variables inherited **before** dotenv, never bot credentials; include HOME and a PATH with Node. `PI_WORKDIR` defaults to `~/.voicecordai/pi-work` (created private); pre-create custom absolute directories outside the repo, owned by the service user, not group/world writable, without a .env file. Per-job subdirectories are deleted after exit. `PI_MAX_JOBS_PER_GUILD` defaults to 1 (1–4), `PI_JOB_TIMEOUT_S` to 300 (up to 1,800). `TASK_CARD_CHANNEL` defaults to the status channel/thread; an explicit ID is global and must be accessible in the same server, so it blocks tasks in other servers. There is no fallback. Pi starts only after the initial card is posted. If Discord accepts a send but times out before returning its ID, an inert working card may need manual removal. `VAD_AGGRESSIVENESS` accepts 0–3 (default 1).
 
 - `PI_AGENT_DIR` defaults to blank (use Pi’s normal profile). For a dedicated profile, pass an absolute path to an existing private directory outside the repo, owned by the service account (mode 0700, no .env or symlink). Pi receives it via `--agent-dir`; authenticate that profile separately.
 - `PI_CLEAN_CONTEXT=1` adds `--no-extensions --no-skills --no-prompt-templates --no-context-files --no-mcp`. Default `0` preserves discovery. This does **not** disable shell tools or hide host files. `/settings` reports only default/custom and on/off, not the path or credentials.
 
-### Voice Controls (Reactions on the Status Card)
+### Voice Controls (on the Status Card)
 
 | Action | `openai-live`, `gemini-live` | `openai`, `gemini` |
 | --- | --- | --- |
-| **🎙️ Push-to-Talk** | Add 🎙️ to open a call and **keep it on** while conversing (interrupt anytime). Remove 🎙️ or send `/hangup` to end. | Add 🎙️ and speak: your words are sent as you talk. **Remove 🎙️** to get the answer. Add it again to interrupt the answer and ask something else. |
-| **👂 + say `"Alexa"`** | Add 👂 once to opt in, then say `"Alexa"`. Auto-hangs up after 30 s of silence (`$0` while idle). | The same: a call you can talk in freely until it goes quiet. |
+| **Join / Leave** or **🎙️** | Press **Join**: you are in the call, and only you can read the answer to your click. Press **Leave** to stop. After 15 min without a word from you, you are out. | Add 🎙️ and speak: your words are sent as you talk. **Remove 🎙️** to get the answer. Add it again to interrupt the answer and ask something else. |
+| **👂 + say `"Alexa"`** | Add 👂 once to opt in, then say `"Alexa"`. A sound means that the bot hears you now. After 30 s without a word from you, you are out. | Add 👂 once, then say `"Alexa"`: a call you can talk in freely until it has been quiet for 30 s. |
 
 **Good to know:**
-- **One speaker at a time (soft handoff):** a call serves one speaker at a time so background voices don't hijack it. If another user says `"Alexa"` or clicks 🎙️, the bot tells them so. There is no queue: they try again once the answer is over and it has been quiet for ~8 s, or right after `/hangup`. A 🎙️ question in `openai` and `gemini` ends with its answer, without the wait.
-- **If 🎙️, 👂 or `"Alexa"` could not be used**, the bot says why in the channel, but not again for every repeat. Stage channels are refused.
-- **Standby costs `$0`:** calls open on demand and last at most `LIVE_WINDOW_MAX_SECONDS` (default 15 min). Except for push-to-talk in `openai` and `gemini`, they also close after `LIVE_WINDOW_IDLE_SECONDS` of quiet (default 30 s).
-- **Lit 🎙️ after auto-hangup:** Discord does not let the bot remove your reaction without `Manage Messages`. If a Live call auto-closed or ended via `/hangup`, **remove and re-add 🎙️** to start the next call. In `openai` and `gemini` you have already removed it.
+- **The shared call** (`openai-live`, `gemini-live`): only the microphones of the people the card lists are sent, mixed into one stream. Everybody in the voice channel hears the answers. The first person opens the connection and the last one closes it. The provider charges for every connected minute, also for silence; after 2 minutes without a word the bot reminds you. If the connection breaks, the call ends for everybody and the bot says why.
+- **One speaker at a time** (`openai`, `gemini`): a call serves one speaker at a time so background voices don't hijack it. If another user says `"Alexa"` or clicks 🎙️, the bot tells them so. There is no queue: they try again once the answer is over and it has been quiet for ~8 s, or right after `/hangup`. A 🎙️ question ends with its answer, without the wait.
+- **If Join, 🎙️, 👂 or `"Alexa"` could not be used**, the bot says why in the channel, but not again for every repeat. Stage channels are refused.
+- **Standby costs `$0`:** connections open on demand. In `openai` and `gemini` a call lasts at most `LIVE_WINDOW_MAX_SECONDS` (default 15 min).
 
 ---
 
 ## Privacy, Access Control & Safety
 
-- **Opt-in consent (👂):** wake-word listening is off per user until they add 👂. Removing 👂 immediately stops the listening and ends a call that person started with the wake word. A call or question started with 🎙️ goes on.
+- **Opt-in consent (👂):** wake-word listening is off per user until they add 👂. Removing 👂 immediately stops the listening and ends a call that person started or joined with the wake word. Whoever pressed Join or 🎙️ goes on.
 - **One shared conversation:** everyone in the voice channel shares it, whichever model answers, and each call starts with its text. What somebody said with consent stays in it after they stop, until `/clear`, 30 minutes without a call (`LIVE_CONTEXT_TTL_S`), or the end of the session. It is kept in RAM only.
-- **Changing the vendor:** a switch between OpenAI and Gemini, or one that changes what is stored or run locally, revokes consent and posts a fresh status card (re-add 👂 on the new card). The earlier conversation comes along line by line: a line is sent only after everybody it depends on has added 👂 or 🎙️ on the new card. From then on it may be part of anybody's call.
+- **Changing the vendor:** a switch between OpenAI and Gemini, between a shared call and a model for one person, or one that changes what is stored or run locally, revokes consent and posts a fresh status card (re-add 👂 on the new card). The earlier conversation comes along line by line: a line is sent only after everybody it depends on has added 👂 or 🎙️, or pressed Join, on the new card. From then on it may be part of anybody's call.
 - **No server audio storage by default:** with `LIVE_STORE_SESSIONS=1`, OpenAI keeps the audio and transcripts of `openai-live` calls. `/clear` cannot delete such a copy.
 - **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — commands from anyone else get no reply, because other bots may share the prefix, and their reactions get one short notice (removing an existing reaction and cancelling your own task always work).
-- **Fail-closed boundaries:** clearing status reactions revokes consent/PTT; deleting the status message or moving the bot to another voice channel ends the session immediately.
+- **Fail-closed boundaries:** clearing status reactions revokes consent/PTT (Join is no reaction, use Leave); deleting the status message or moving the bot to another voice channel ends the session immediately.
 
 ---
 
@@ -168,7 +170,7 @@ Common settings in `.env` (boolean flags accept `1/0`, `true/false`, `yes/no`, `
 <summary><strong>Advanced Configuration (budgets, wake word, privacy, catalog checks)</strong></summary>
 
 See [`.env.example`](.env.example) for the complete annotated list, including:
-- **Live budgets & cues:** `LIVE_WINDOW_IDLE_SECONDS=30`, `LIVE_WINDOW_MAX_SECONDS=900`, `LIVE_READY_CUE=1`, `LIVE_START_TIMEOUT_S=5`, `LIVE_PREROLL_MAX_MS=5000`, `LIVE_STORE_SESSIONS=0`
+- **Live budgets & cues:** `LIVE_WINDOW_IDLE_SECONDS=30`, `LIVE_BUTTON_IDLE_SECONDS=900`, `LIVE_WINDOW_MAX_SECONDS=900`, `LIVE_READY_CUE=1`, `LIVE_START_TIMEOUT_S=5`, `LIVE_PREROLL_MAX_MS=5000`, `LIVE_STORE_SESSIONS=0`
 - **Wake word:** `WAKE_WORD_MODEL_PATH` (custom openWakeWord `.onnx`, relative to repo root), `MAX_WAKE_WORD_DETECTORS_PER_GUILD=10`, `MAX_WAKE_WORD_DETECTORS_GLOBAL=25`
 - **Model catalog advisory:** `CHECK_LATEST_MODELS=1` checks vendor `/models` in the background at startup and logs advice only (never auto-switches; set `0` to disable)
 - **`openai` and `gemini`:** `OPENAI_REALTIME_MODEL_NAME`, `GEMINI_REALTIME_MODEL_NAME`, `GEMINI_ENABLE_GOOGLE_SEARCH`, `OPENAI_REQUEST_TIMEOUT=10`
@@ -183,7 +185,7 @@ See [`.env.example`](.env.example) for the complete annotated list, including:
 - **Bot ignores `/connect`:** verify **Message Content Intent** is enabled in the Discord Developer Portal, check `COMMAND_PREFIX`, and check `ALLOWED_ROLE_IDS` / `ALLOWED_USER_IDS` (commands from people who are not on the list get no reply).
 - **No sound / `libopus` errors:** install it (`brew install opus` on macOS, `libopus0` on Debian and Ubuntu), or use Docker.
 - **"API key is missing" with Gemini only:** set `AI_SERVICE_PROVIDER=gemini-live` (or `gemini`) in `.env` and restart.
-- **Reactions do nothing:** verify the bot has `Add Reactions` and `Read Message History` in that channel. If 🎙️ stayed lit after a Live call ended, remove and re-add it.
+- **Reactions do nothing:** verify the bot has `Add Reactions` and `Read Message History` in that channel.
 - **After a restart** use `/connect` and the new card. Reactions on an old card do nothing.
 - **"Local tasks unavailable":** the log names the setting to check (`PI_COMMAND`, `PI_WORKDIR`, `PI_AGENT_DIR` or `PATH`/`HOME`).
 - **Wake word stopped working after `/set`:** switching vendor posts a new status card and resets consent — add 👂 on the new card.

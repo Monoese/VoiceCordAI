@@ -76,7 +76,8 @@ class ProviderSpec:
     catalog_models: Callable[[], tuple[str, ...]]
     catalog: CatalogEndpoint | None
     stored_retention_notice: str | None  # stored Live card copy
-    # Card copy: removing the push-to-talk reaction sends, it does not hang up.
+    # Push-to-talk asks one question. Without it the model holds one call that
+    # everybody shares, and a mixed voice cannot prove who asks for a local task.
     manual_turns: bool = False
 
     def create(self, preferences: SessionPreferences | None = None) -> LiveProvider:
@@ -197,6 +198,9 @@ PROVIDERS: Mapping[str, ProviderSpec] = MappingProxyType(
 )
 
 
+NO_LOCAL_TASKS = "Local tasks don't work in a call that everybody shares."
+
+
 def usable_provider_names(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> list[str]:
     """Providers whose API key is set, in registry order."""
     return [name for name, spec in specs.items() if spec.is_usable()]
@@ -223,19 +227,25 @@ def validate_selected_provider(
 
 
 def default_preferences(spec: ProviderSpec) -> SessionPreferences:
-    return resolve_preferences(
-        spec, SessionPreferences(spec.name), Config.DELEGATION_MODE
+    configured = SessionPreferences(
+        spec.name, parse_delegation_mode(Config.DELEGATION_MODE)
     )
+    return resolve_preferences(spec, configured, None)
 
 
 def resolve_preferences(
     spec: ProviderSpec, current: SessionPreferences, requested_mode: str | None
 ) -> SessionPreferences:
+    """`requested_mode` is an explicit wish. What was set before is only kept if it can be."""
     mode = (
         parse_delegation_mode(requested_mode)
         if requested_mode is not None
         else current.delegation_mode
     )
+    if mode == "local" and not spec.manual_turns:
+        if requested_mode is not None:
+            raise ConfigurationError(NO_LOCAL_TASKS)
+        mode = "cloud"
     if mode == "local":
         Config.validate_local_tasks()
     return SessionPreferences(spec.name, mode)
@@ -252,6 +262,14 @@ def startup_warnings(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> list[str]
             f"AI_SERVICE_PROVIDER={provider} needs {spec.key_env}, "
             f"which is not set. {Config.COMMAND_PREFIX}connect will fail. "
             f"Usable providers: {', '.join(usable) or 'none'}."
+        )
+    if (
+        spec is not None
+        and not spec.manual_turns
+        and parse_delegation_mode(Config.DELEGATION_MODE) == "local"
+    ):
+        warnings.append(
+            f"DELEGATION_MODE=local has no effect on {provider}: {NO_LOCAL_TASKS}"
         )
     warnings.extend(Config.startup_warnings())
     return warnings

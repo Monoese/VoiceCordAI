@@ -156,7 +156,9 @@ class LinkRecovery:
             interrupted, self._interrupted = self._interrupted, False
         logger.info("Gateway verified in guild %s.", self._deps.guild.id)
         if interrupted:
-            await self._deps.notices.gateway_reset(False)
+            await self._deps.notices.gateway_reset(
+                False, shared=self._live.desk is not None
+            )
 
     async def reconcile(self, generation: int | None = None) -> bool:
         """Re-read the card's reactions after READY/RESUME. False if control was lost.
@@ -257,7 +259,9 @@ class LinkRecovery:
             return False
         if revoked or before.permits:
             self._interrupted = False
-            await self._deps.notices.gateway_reset(revoked)
+            await self._deps.notices.gateway_reset(
+                revoked, shared=self._live.desk is not None
+            )
         return True
 
     def _withdraw(

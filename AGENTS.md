@@ -1,10 +1,10 @@
 # AGENTS.md
 
 VoiceCordAI is a Python 3.13 Discord voice bot managed with `uv`. OpenAI and
-Gemini share one streaming pipeline, one caller at a time. Manual models
-(`openai`, `gemini`) ask on push-to-talk release, then play the answer;
-`openai-live` and `gemini-live` are full-duplex. All can delegate background
-tasks to local Pi; `openai-live` can also delegate to the cloud.
+Gemini share one streaming pipeline. Manual models (`openai`, `gemini`) serve one
+person at a time: they ask on push-to-talk release, then play the answer, and can
+delegate background tasks to local Pi. `openai-live` and `gemini-live` hold one call
+that everybody shares, mixed into one stream, and have no local tasks.
 Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
 (default `/`), not Discord slash commands.
 
@@ -20,8 +20,11 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
   `providers/window_provider.py` holds how all of them open and shut down;
   `harness/pi_rpc.py` supervises Pi.
 - `src/bot/session/`: `GuildSession` routes events, owns the action lock and fans
-  out revocation. Put behavior in a collaborator: `LiveModeController`
-  (+ `live_window.py`, `live_policy.py`), `ProviderSwitcher`, `SessionNotices`,
+  out revocation. Put behavior in a collaborator: `LiveModeController` owns the
+  capture and picks by `capabilities.manual_turns`: `LiveWindowRuntime`
+  (`live_window.py`, `live_policy.py`) for one person, `CallDesk` + `LiveCall`
+  (`call_desk.py`, `live_call.py`, `call_roster.py`) for a shared call. `runtime.py`
+  is what both offer. Also `ProviderSwitcher`, `SessionNotices`,
   `TaskGateway` / `TaskCards`, `LinkRecovery`, `SessionFence` (fail closed).
 
 ## Consent and privacy
@@ -29,8 +32,8 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
 1. **Consent.** Unconsented audio must never leave the process. On withdrawal,
    synchronously fence the capture and publication of that exact grant before any
    await (`gate_close_sync` for Live). Never gate withdrawal on access. It ends the
-   listening, not what was said before. Removing 👂 leaves 🎙️ alone. PTT release
-   is not withdrawal: a manual window asks and answers, a duplex one closes.
+   listening, not what was said before. Removing 👂 leaves 🎙️ and Join alone. PTT
+   release is not withdrawal: the window asks and answers.
 2. **Logging.** Never log credentials, user content, provider error messages or
    exception text. For unexpected exceptions use only
    `src.utils.safe_log.log_unexpected(..., exc=exc)`. Report exception types and
@@ -43,7 +46,7 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
   knows whose words it depends on and goes to a vendor only if all of them are in
   `snapshot.agreed`. An answer, and a vendor's stored copy, depend on everybody that
   connection heard, transcribed or not. `/clear` ends the call and drops whatever was
-  said for the next one; tasks go on. A forgotten conversation ignores late writes.
+  said for the next one; tasks go on. A shared call keeps its people and reconnects. A forgotten conversation ignores late writes.
 - Authorize audio by packet arrival, not callback time. After any await, reject
   stale results: the same user may have a new grant, session or provider.
 - The gateway (reactions, commands) and voice link fail independently. After 5 s
@@ -51,6 +54,12 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
   the card's reactions are re-read. Revoke only entries older than that read.
   READY replaces guild objects, ending the session. A join event precedes the
   voice handshake.
+- Shared call: a person is in it exactly as long as the ledger holds their "call"
+  permit, which "Alexa" binds to 👂 and Join does not. Join is recorded before the
+  first await. Say or sound "joined" only once their voice reaches a connected call.
+  Everybody leaves for themselves; a connection without people closes, and there is
+  never a second one. `LiveCall` runs on the event loop only, its callbacks are
+  synchronous, and the card reads `CallStatus`, not `BotState`.
 - Each manual press gets one window and replaces the previous answer. Release
   seals capture and queues `UtteranceEnd`. Keep the permit until the window
   settles (`retire_permit`) so withdrawal can still reach it.
@@ -64,11 +73,12 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
 
 ## Local tasks
 
-- `openai-live` delegates to the client; other models call `run_task`. Each
-  delegation or tool call gets one output or, if none will come,
+- Only manual models have them (`resolve_preferences`): a mixed voice cannot prove who
+  asks. A shared call has no `TaskGateway` and answers a tool call with `NO_RESULT`.
+- Each delegation or tool call gets one output or, if none will come,
   `finish_client_delegation`. A manual answer finishes only after the reply
   to that output.
-- A job can outlive its call. Duplex PTT release, hangup, idle close or handoff ends
+- A job can outlive its call. Hangup, idle close or handoff ends
   voice delivery, not the job; only the original call may hear results. Recheck
   access before execution and each publication. Cards are channel-visible.
 - Invite retries only if the prompt never reached Pi; otherwise Pi may have acted.
@@ -102,13 +112,14 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
   in `tests/support/`. Prefer public collaborators (`session.live.runtime`); the
   invariant, ingress-consent and fuzz suites reach internals only via `probe.py`.
 - Test behavior required of all models in `tests/test_every_model.py`, which opens
-  each model both ways and covers Discord packets through playback.
+  each model both ways and covers Discord packets through playback. What several
+  people do in a shared session goes to `tests/test_call_desk.py`.
 - Settle session work with `session.wait_quiescent()`. Keep long-lived pollers out
   of `TaskRegistry.background`.
 - For consent or lifecycle changes, test the race (e.g. revoke then re-grant
   while work is pending), not just the end state. Raise `VCAI_FUZZ_SEEDS`
-  for deeper interleavings; `VCAI_FUZZ_START` splits session-interleaving
-  and manual-task runs into parallel parts.
+  for deeper interleavings; `VCAI_FUZZ_START` splits session-interleaving,
+  shared-session and manual-task runs into parallel parts.
 - In `tests/architecture/`, lower a limit when its metric shrinks. Never raise it
   to pass.
 

@@ -218,7 +218,7 @@ class TaskHarness:
             settle_s=settle_s,
         )
         self.provider = provider or CallOnlyProvider(self.consent)
-        s.live.runtime = self.rt = LiveWindowRuntime(
+        s.live.turns = self.rt = LiveWindowRuntime(
             guild_id=guild.id,
             provider=self.provider,
             output=FakeOutput(),
