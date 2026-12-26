@@ -37,6 +37,7 @@ class GeminiTurnSession(GeminiLiveWindowSession):
     def __init__(self, *, manual: bool, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._manual = manual
+        self._interrupted_stream: str | None = None
         self._loop = asyncio.get_running_loop()
         self._speaking = False
         self._asked_at: float | None = None

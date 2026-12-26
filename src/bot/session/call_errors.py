@@ -23,8 +23,8 @@ _CALL_ERRORS = {
     "immutable_field_update": _BAD_COMMAND,
 }
 _OPEN_ERRORS = {
-    "auth": "{vendor} rejected the API key; check {key}",
-    "not_found": "the model wasn't found; check {model}",
+    "auth": "{vendor} denied access; check {key} and permissions",
+    "not_found": "{vendor} couldn't find the requested resource; check {model}",
     "rate_limited": "{vendor} is rate-limiting or the account is out of quota",
     "timeout": "connecting to {vendor} timed out",
     "config": "the model's settings are incomplete; check the bot log",

@@ -252,7 +252,8 @@ async def test_a_call_by_word_ends_quietly_after_30_s(room):
 @pytest.mark.parametrize(
     ("reason", "code", "text"),
     [
-        ("expired", None, "time limit"),
+        ("expired", None, "the provider ended the connection"),
+        ("expired", "requires_reconnection", "the provider ended the connection"),
         ("error", "insufficient_quota", "out of quota"),
         ("disconnect", "insufficient_quota", "out of quota"),  # As the readers end.
         ("disconnect", None, "the connection broke"),

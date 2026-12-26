@@ -94,8 +94,7 @@ class GeminiLiveWindowSession:
         self._abort_requested = asyncio.Event()
         self._output_handle: PlaybackStreamHandle | None = None
         self._stream_id: str | None = None
-        self._interrupted_stream: str | None = None
-        self._ended_handle: PlaybackStreamHandle | None = None  # May still play.
+        self._ended_segments: set[str] = set()
         self._roles: dict[str, Literal["user", "assistant"]] = {}
         self._steps: dict[int, str] = {}
         self._calls: dict[str, str] = {}  # Names of the calls without a result yet.
@@ -406,89 +405,59 @@ class GeminiLiveWindowSession:
             return b""
 
     def _audio_event(self, kind: str, event: Any) -> None:
+        if not self._uplink.is_open:
+            return
         stream = _field(event, "stream_id")
-        pcm = None
-        if kind == "output.audio.append":
-            pcm = self._decode_pcm(event)
-            if not pcm:
+        # A segment boundary changes which frames we accept, not what Discord
+        # is playing. Only an explicit start can reuse a retired segment ID.
+        if kind != "output.audio.append":
+            if kind == "output.audio.stop" and stream and stream != self._stream_id:
                 return
-        flush_handle: PlaybackStreamHandle | None = None
-        end_handle: PlaybackStreamHandle | None = None
-        need_begin_name: str | None = None
-        enqueue_handle: PlaybackStreamHandle | None = None
+            if self._stream_id:
+                self._ended_segments.add(self._stream_id)
+            self._stream_id = stream if kind == "output.audio.start" else None
+            if kind == "output.interrupted":
+                with self._uplink.lock:
+                    handle, self._output_handle = self._output_handle, None
+                if handle is not None:
+                    self._output.flush(handle)
+                    logger.info(
+                        "Gemini Live window=%s.%s server interrupted active audio stream.",
+                        self.window_epoch,
+                        self.socket_epoch,
+                    )
+            return
+
+        if (
+            stream
+            and stream != self._stream_id
+            and (self._stream_id or stream in self._ended_segments)
+        ):
+            return
+        pcm = self._decode_pcm(event)
+        if not pcm:
+            return
+        if stream:
+            self._stream_id = stream  # First chunk may arrive without a start.
         with self._uplink.lock:
             if not self._uplink.is_open:
                 return
             handle = self._output_handle
-            if kind == "output.interrupted":
-                if handle is not None:
-                    self._interrupted_stream = self._stream_id
-                flush_handle = handle or self._ended_handle
-                self._output_handle = None
-                self._stream_id = None
-            elif kind == "output.audio.stop":
-                if stream and (
-                    stream == self._interrupted_stream
-                    or (self._stream_id and stream != self._stream_id)
-                ):
-                    return
-                if handle is not None:
-                    end_handle = self._ended_handle = handle
-                self._output_handle = None
-                self._stream_id = None
-            else:
-                if kind == "output.audio.start":
-                    if stream == self._interrupted_stream:
-                        self._interrupted_stream = None
-                    if handle is not None and self._stream_id != stream:
-                        end_handle = handle
-                        self._output_handle = None
-                        handle = None
-                    self._stream_id = stream
-                elif stream and (
-                    stream == self._interrupted_stream
-                    or (self._stream_id and stream != self._stream_id)
-                ):
-                    return  # A late frame from a superseded stream.
-                if handle is None:
-                    self._stream_id = stream
-                    need_begin_name = (
-                        stream or f"gemini-{self.window_epoch}-{self.socket_epoch}"
-                    )
-                else:
-                    enqueue_handle = handle
-
-        if flush_handle is not None:
-            logger.info(
-                "Gemini Live window=%s.%s server interrupted active audio stream.",
-                self.window_epoch,
-                self.socket_epoch,
-            )
-            self._output.flush(flush_handle)
-            return
-        if end_handle is not None:
-            self._output.end_stream(end_handle)
-            if kind == "output.audio.stop":
-                return
-        if need_begin_name is not None:
-            new_handle = self._output.begin(
-                need_begin_name,
+        if handle is None:
+            handle = self._output.begin(
+                f"gemini-{self.window_epoch}-{self.socket_epoch}",
                 self.response_audio_format,
                 profile=OutputProfile.LIVE,
             )
-            orphan_flush = False
             with self._uplink.lock:
-                if not self._uplink.is_open:
-                    orphan_flush = True
-                else:
-                    self._output_handle = new_handle
-                    enqueue_handle = new_handle
-            if orphan_flush:
-                self._output.flush(new_handle)
+                opened = self._uplink.is_open
+                if opened:
+                    self._output_handle = handle
+            if not opened:
+                self._output.flush(handle)
                 return
-        if pcm is not None and enqueue_handle is not None:
-            self._log_first_audio(self._started_at, len(pcm))
-            self._output.enqueue(enqueue_handle, pcm)
+        self._log_first_audio(self._started_at, len(pcm))
+        self._output.enqueue(handle, pcm)
 
     def _log_first_audio(self, since: float | None, size: int) -> None:
         if self._first_audio_recv:
