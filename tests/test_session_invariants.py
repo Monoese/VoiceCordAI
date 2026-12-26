@@ -112,7 +112,6 @@ async def test_gateway_reconcile_revokes_stale_live_permits():
 
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
 async def test_consent_changes_apply_in_order_without_waiting_for_an_action():
     """A waiting change would be invisible to a withdrawal or a gateway re-read."""
     session = await make_session()

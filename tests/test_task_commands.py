@@ -299,4 +299,5 @@ async def test_help_before_connect():
     }
     assert "local tasks" in models["openai-live"] and "aloud" in models["openai-live"]
     assert "no local tasks" in models["gemini-live"]
+    assert "To hear a result, use Join" in text and "Alexa" in text
     assert "30s of silence" in text and "only your" in text

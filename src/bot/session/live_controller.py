@@ -41,6 +41,7 @@ from src.bot.session.notices import (
     retry,
 )
 from src.bot.session.runtime import CallRuntime
+from src.bot.session.show_text import TextChannel
 from src.bot.session.task_board import ResultCallback, TaskBoard
 from src.bot.state import BotStateEnum
 from src.config.config import Config
@@ -69,6 +70,7 @@ class LiveModeController:
         self.turns: LiveWindowRuntime | None = None
         self.desk: CallDesk | None = None
         self._board = board
+        self._text_channel = TextChannel(deps)
         self._health_noticed_epochs: deque[int] = deque(maxlen=32)
         self.cued_epoch: int = 0
         self._open_cue_epoch: int = 0  # The call whose end cue is still due.
@@ -445,6 +447,7 @@ class LiveModeController:
                 provider,
                 self._on_capture_lost,
                 submit_tool=self._shared_tool if launch else None,
+                text_channel=self._text_channel,
             )
         self._deps.ui.make_buttons = self._make_buttons if self.desk else None
         if not self._start_live_capture():
@@ -468,6 +471,7 @@ class LiveModeController:
     def _start_turns(self, provider: LiveProvider) -> None:
         self.turns = LiveWindowRuntime(
             board=self._board,
+            text_channel=self._text_channel,
             guild_id=self._deps.guild.id,
             provider=provider,
             output=self._deps.voice.audio_playback_manager,

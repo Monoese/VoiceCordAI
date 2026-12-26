@@ -145,7 +145,7 @@ class Session:
         self.outputs.append((batch_id, [output.call_id for output in outputs]))
         return True
 
-    def finish_client_delegation(self, delegation_id: str) -> None:
+    def finish_delegation(self, delegation_id: str) -> None:
         self.finished.append(delegation_id)
 
     def result(self, reason, **changes) -> WindowCloseResult:
@@ -235,13 +235,16 @@ class Vendor:
 
 
 class CallHarness:
-    def __init__(self, *, provider=None, submit_tool=None, **settings) -> None:
+    def __init__(
+        self, *, provider=None, submit_tool=None, text_channel=None, **settings
+    ) -> None:
         self.consent = ConsentRegistry()
         self.memory = ConversationMemory()
         self.clock = FakeClock()
         self.output = FakeOutput()
         self.vendor = Vendor(self.consent)
         self.present = {ALICE, BOB, CAROL}
+        self.link_ok = True
         self.notices: list = []
         self.statuses: list = []
         self.seq = 0
@@ -253,12 +256,13 @@ class CallHarness:
             consent=self.consent,
             memory=self.memory,
             is_member_present=self.present.__contains__,
-            link_ok=lambda: True,
+            link_ok=lambda: self.link_ok,
             settings=replace(SETTINGS, **settings),
             clock=self.clock,
             tick_interval_s=None,
             on_notice=self.notices.append,
             submit_tool=submit_tool,
+            text_channel=text_channel,
             on_status_change=self.statuses.append,
         )
         self.ingresses: list[VoiceIngress] = []

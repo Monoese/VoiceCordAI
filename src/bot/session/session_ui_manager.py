@@ -131,6 +131,7 @@ class SessionUIManager:
         companies = " and ".join(dict.fromkeys(m.vendor_label for m in models))
         lines = (
             f"- **Privacy**: I detect “Alexa” locally. {during}.\n"
+            "- **Text**: I can post details here for everyone to read. Clearing my memory leaves those posts.\n"
             f"- **Memory**: {Config.REACTION_GRANT_CONSENT}, {Config.REACTION_TRIGGER_PTT} or **{JOIN}** means you agree for this session "
             f"to share one conversation with {companies or vendor}, including after a switch. "
             "Withdrawing or leaving stops listening, not sharing. Your words stay in memory "

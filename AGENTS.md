@@ -94,12 +94,16 @@ Fence a stop before awaiting a menu acknowledgement.
   and history, never PCM at a different rate. Otherwise end the turn or call
   synchronously. No gesture from the old model starts a new one.
 
+- All models can `show_text` in the status channel. Cancel pending posts with the call, acknowledge only after Discord accepts, and keep a scrubbed preview in that conversation.
+
 ## Local tasks
 
 - `ProviderSpec.local_tasks` determines whether `DELEGATION_MODE=local` can
   enable Pi.
 - One `TaskBoard` per session. A call answers each tool request immediately,
-  with one fresh-speech check per utterance. No connection waits for a job.
+  with one fresh-speech check per delegation. In a shared call, count speech
+  since the last accepted request, even without a pause. No connection waits
+  for a job.
 - Require a user or role list. Pi runs unsandboxed with host privileges. Send
   only the request on the card, after posting and any required owner approval.
   Allowlist the environment; never log task content, bot credentials or raw RPC.

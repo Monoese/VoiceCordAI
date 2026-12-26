@@ -15,6 +15,7 @@ from src.ai_services.providers.openai_live.config import (
     OpenAILiveSettings,
     build_delegation_param,
 )
+from src.ai_services.local_tools import SHOW_TEXT
 from src.config.config import Config
 from src.exceptions import ConfigurationError
 
@@ -80,7 +81,8 @@ def test_openai_live_validate_rules():
     valid.validate()
     with pytest.raises(ConfigurationError, match="LIVE_BACKEND_MODEL is required"):
         dataclasses.replace(valid, backend_model="").validate()
-    dataclasses.replace(valid, backend_model="", enable_web_search=False).validate()
+    with pytest.raises(ConfigurationError, match="LIVE_BACKEND_MODEL is required"):
+        dataclasses.replace(valid, backend_model="", enable_web_search=False).validate()
     dataclasses.replace(valid, api_key="").validate()
 
 
@@ -95,15 +97,16 @@ def test_delegation_and_create_params_take_settings():
     delegation = build_delegation_param(
         dataclasses.replace(OPENAI_LIVE_BASE, tools=(LOOKUP_TOOL,))
     )
-    assert delegation is not None
-    assert delegation["responses"]["tools"] == [LOOKUP_TOOL, {"type": "web_search"}]
-    assert (
-        build_delegation_param(
-            dataclasses.replace(OPENAI_LIVE_BASE, enable_web_search=False)
-        )
-        is None
+    assert delegation["responses"]["tools"] == [
+        SHOW_TEXT,
+        LOOKUP_TOOL,
+        {"type": "web_search"},
+    ]
+    no_search = build_delegation_param(
+        dataclasses.replace(OPENAI_LIVE_BASE, enable_web_search=False)
     )
+    assert no_search["responses"]["tools"] == [SHOW_TEXT]
     params = build_create_params(GEMINI_LIVE_BASE, ())
     assert params["model"] == "gemini-live-duplex-1"
     assert params["system_instruction"] == "Be brief."
-    assert params["tools"] == [{"type": "google_search"}]
+    assert params["tools"] == [{"type": "google_search"}, SHOW_TEXT]

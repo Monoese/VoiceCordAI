@@ -30,7 +30,7 @@ from src.ai_services.events import (
     WindowStartedEvent,
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession
-from src.ai_services.local_tools import NO_RESULT
+from src.ai_services.local_tools import NO_RESULT, SHOW_TEXT
 from src.ai_services.providers.window_provider import WindowOpenCancelledError
 from src.ai_services.providers.gemini_live import session as duplex_session
 from src.ai_services.providers.gemini_live.provider import (
@@ -182,11 +182,12 @@ async def test_config_and_readiness(window):
     extra = ({"type": "code_execution"},)
     assert build_gemini_live_tools(replace(config, tools=extra)) == [
         {"type": "google_search"},
+        SHOW_TEXT,
         *extra,
     ]
     assert build_gemini_live_tools(
         replace(config, enable_google_search=False, tools=extra)
-    ) == [*extra]
+    ) == [SHOW_TEXT, *extra]
     for key in ("model", "api_key"):
         with pytest.raises(ConfigurationError):
             GeminiLiveProvider(replace(config, **{key: " "})).validate_ready()
@@ -206,7 +207,7 @@ async def test_duplex(window):
         {
             "model": "gemini-live-duplex-1",
             "store": False,
-            "tools": [{"type": "google_search"}],
+            "tools": [{"type": "google_search"}, SHOW_TEXT],
             "system_instruction": "Be helpful",
             "generation_config": {
                 "audio_config": {
@@ -718,7 +719,7 @@ async def test_a_long_task_leaves_the_result_to_its_card(window, monkeypatch):
     assert not await session.submit_tool_outputs(
         "long", (ToolOutput("long", "Done"),), can_publish=lambda: True
     )
-    session.finish_client_delegation("long")
+    session.finish_delegation("long")
     await asyncio.sleep(0.05)
     assert [
         (frame["call_id"], frame["result"])

@@ -17,7 +17,7 @@ from src.ai_services.events import (
     WindowHealthEvent,
 )
 from src.ai_services.interface import TaskWindowSession
-from src.ai_services.local_tools import NO_RESULT, RUN_LOCAL_TASK, parse_task
+from src.ai_services.local_tools import NO_RESULT, RUN_LOCAL_TASK, SHOW_TEXT, parse_task
 from src.audio.contracts import PlaybackStreamHandle
 from tests.support.realtime_windows import CREATE, PCM, UPDATE, realtime_window
 
@@ -55,10 +55,11 @@ async def calling(window, *, spoken=False):
 async def test_a_task_is_offered_only_in_local_mode(window):
     session = await window.open()
     assert isinstance(session, TaskWindowSession)
-    (tool,) = window.server.frames[0]["session"]["tools"]
+    display, tool = window.server.frames[0]["session"]["tools"]
+    assert display == SHOW_TEXT
     assert tool == RUN_LOCAL_TASK and "strict" not in tool
     params = replace(window.config, delegation_mode="cloud").session_params(True)
-    assert "tools" not in params
+    assert params["tools"] == [SHOW_TEXT]
 
 
 async def test_a_manual_answer_ends_after_the_result_was_spoken(window):
@@ -159,7 +160,7 @@ async def test_a_task_cancelled_during_the_write_is_not_spoken(
     )
     await written.wait()
     allowed = False
-    session.finish_client_delegation("call_1_1")
+    session.finish_delegation("call_1_1")
     assert not window.of(ReplyFinishedEvent)
     release.set()
     assert not await submit
@@ -217,14 +218,14 @@ async def test_a_result_answer_still_queued_when_the_user_speaks_is_not_asked_fo
 async def test_a_task_without_a_result_ends_the_manual_answer(window, refused):
     session = await calling(window)
     before = len(window.server.frames)
-    session.finish_client_delegation("other")
+    session.finish_delegation("other")
     assert not window.of(ReplyFinishedEvent)
     if refused:
         assert not await session.submit_tool_outputs(
             "resp_1", result(), can_publish=lambda: False
         )
-    session.finish_client_delegation("call_1_1")
-    session.finish_client_delegation("call_1_1")
+    session.finish_delegation("call_1_1")
+    session.finish_delegation("call_1_1")
     assert len(window.of(ReplyFinishedEvent)) == 1
     await asyncio.sleep(0.05)
     assert len(window.server.frames) == before
@@ -235,7 +236,7 @@ async def test_a_closed_gate_sends_no_result(window):
     before = len(window.server.frames)
     session.gate_close_sync()
     assert not await session.submit_tool_outputs("resp_1", result(), can_publish=yes)
-    session.finish_client_delegation("call_1_1")
+    session.finish_delegation("call_1_1")
     await asyncio.sleep(0.05)
     assert len(window.server.frames) == before and not window.of(ReplyFinishedEvent)
 
@@ -379,7 +380,7 @@ async def test_a_refused_result_answer_does_not_end_the_call(window, owner):
 async def test_a_stopped_task_is_mentioned_but_not_answered(window):
     session = await conversation(window)
     server = window.server
-    session.finish_client_delegation("call_1_1")
+    session.finish_delegation("call_1_1")
     await server.wait_frames(2)
     assert server.frames[1]["item"]["output"] == NO_RESULT
     await asyncio.sleep(0.05)

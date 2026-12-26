@@ -146,6 +146,9 @@ class FakeLiveWSServer:
         )
 
     async def parallel_tools(self, name: str, arguments: list[dict[str, str]]) -> None:
+        await self.mixed_tools([(name, args) for args in arguments])
+
+    async def mixed_tools(self, calls: list[tuple[str, dict[str, str]]]) -> None:
         """Granular SDK items in reverse order; the final snapshot is empty."""
         await self.send(
             {
@@ -154,7 +157,8 @@ class FakeLiveWSServer:
                 "delegation": {"id": "d", "target": "responses", "response_id": "r"},
             }
         )
-        for index in reversed(range(len(arguments))):
+        for index in reversed(range(len(calls))):
+            name, args = calls[index]
             await self.send(
                 {
                     "type": "response.event",
@@ -166,7 +170,7 @@ class FakeLiveWSServer:
                             "type": "function_call",
                             "call_id": str(index),
                             "name": name,
-                            "arguments": json.dumps(arguments[index]),
+                            "arguments": json.dumps(args),
                         },
                     },
                 }

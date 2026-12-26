@@ -1,9 +1,21 @@
-"""How a model behaves in a call that several people share.
+"""Voice and text replies, with extra rules for a shared call.
 
 The wording follows the vendors' own guides:
 https://developers.openai.com/api/docs/guides/live-prompting
 https://aistudio.google.com/docs/live-api/duplex#tuning-duplex-behavior
 """
+
+VOICE = (
+    "Speak the short version in plain words. When asked for text, or when details "
+    "would be hard to follow by ear (steps, lists, code, tables or links), "
+    "use show_text for the details instead of reading them aloud. "
+    "After the tool confirms success, and only then, briefly say the details are in the text channel."
+)
+
+
+def with_voice_rules(instructions: str) -> str:
+    return "\n\n".join(filter(None, (instructions, VOICE)))
+
 
 GROUP = (
     "Several people share this call. They also talk to each other, and you hear all of "
@@ -29,4 +41,6 @@ GEMINI_QUIET = (
 
 
 def with_group_rules(instructions: str, *more: str) -> str:
-    return "\n\n".join(part for part in (instructions, GROUP, *more) if part)
+    return "\n\n".join(
+        part for part in (with_voice_rules(instructions), GROUP, *more) if part
+    )

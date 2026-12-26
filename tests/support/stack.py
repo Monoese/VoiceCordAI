@@ -6,6 +6,7 @@ to a loopback server, and a stand-in for discord.py's player hears what comes ou
 
 import asyncio
 import base64
+import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -123,6 +124,33 @@ class OpenAILive:
         data = reply(seconds)
         await self.server.send({"type": "session.output_audio.delta", "delta": data})
 
+    async def request_text(self, manual, **fields):
+        await self.server.parallel_tools("show_text", [fields])
+
+    @property
+    def outputs(self):
+        return [
+            f["item"]["output"]
+            for f in self.server.frames
+            if f.get("item", {}).get("type") == "function_call_output"
+        ]
+
+    async def after_text(self):
+        await wait_until(
+            lambda: any(f["type"] == "response.create" for f in self.server.frames)
+        )
+        await self.server.send(
+            {
+                "type": "response.event",
+                "delegation_id": "d",
+                "event": {
+                    "type": "response.completed",
+                    "response": {"id": "next", "output": []},
+                },
+            }
+        )
+        await self.answer("the steps?", "They're in chat.", manual=False)
+
     async def finish(self):
         """The answer is complete."""
 
@@ -180,6 +208,11 @@ class OpenAIRealtime(OpenAILive):
         return str(items or "")
 
     async def answer(self, question, text, *, manual, seconds=0.4):
+        key = await self.begin(question, manual)
+        await self.server.assistant(key, text=text)
+        await self.server.audio(base64.b64decode(reply(seconds)), key)
+
+    async def begin(self, question, manual):
         self.turn += 1
         key = str(self.turn)
         if manual:
@@ -192,8 +225,41 @@ class OpenAIRealtime(OpenAILive):
             await self._sent("response.create")
         await self.server.user(key, text=question)
         await self.server.created(key)
-        await self.server.assistant(key, text=text)
-        await self.server.audio(base64.b64decode(reply(seconds)), key)
+        return key
+
+    async def request_text(self, manual, **fields):
+        key = await self.begin("the steps?", manual)
+        await self.server.done(
+            key,
+            output=[
+                {
+                    "type": "function_call",
+                    "name": "show_text",
+                    "call_id": "display",
+                    "arguments": json.dumps(fields),
+                }
+            ],
+        )
+
+    async def after_text(self):
+        def followup():
+            return next(
+                (
+                    f["response"]["metadata"]
+                    for f in self.server.frames
+                    if f["type"] == "response.create"
+                    and "metadata" in f.get("response", {})
+                ),
+                None,
+            )
+
+        await wait_until(followup)
+        metadata = followup()
+        self.turn += 1
+        key = str(self.turn)
+        await self.server.created(key, metadata=metadata)
+        await self.server.assistant(key, text="They're in chat.")
+        await self.server.audio(base64.b64decode(reply(0.4)), key)
 
     async def finish(self):
         await self.server.done(str(self.turn))
@@ -232,6 +298,29 @@ class GeminiLive(OpenAILive):
     @property
     def told(self):
         return str(self.server.creates[-1].get("input") or "")
+
+    async def request_text(self, manual, **fields):
+        if manual:
+            await self.server.wait_for("input.audio.activity_end")
+        if self.manual:
+            await self._status("in_progress")
+        await self.server.send(
+            {
+                "event_type": "function_call",
+                "call_id": "display",
+                "name": "show_text",
+                "arguments": fields,
+            }
+        )
+        if self.manual:
+            await self._status("requires_action")
+
+    @property
+    def outputs(self):
+        return [f["result"] for f in self.server.of_type("function_result")]
+
+    async def after_text(self):
+        await self.answer("the steps?", "They're in chat.", manual=False)
 
     async def _status(self, value):
         await self.server.send(

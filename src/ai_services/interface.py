@@ -100,7 +100,7 @@ class TaskWindowSession(LiveWindowSession, Protocol):
         """
         ...
 
-    def finish_client_delegation(self, delegation_id: str) -> None:
+    def finish_delegation(self, delegation_id: str) -> None:
         """Nothing more follows for this delegation or tool call.
 
         A tool call that still has no output is then over without a result.
