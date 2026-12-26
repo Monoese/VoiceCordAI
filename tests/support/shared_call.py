@@ -242,6 +242,7 @@ class CallHarness:
         self.output = FakeOutput()
         self.vendor = Vendor(self.consent)
         self.present = {ALICE, BOB, CAROL}
+        self.link_ok = True
         self.notices: list = []
         self.statuses: list = []
         self.seq = 0
@@ -253,7 +254,7 @@ class CallHarness:
             consent=self.consent,
             memory=self.memory,
             is_member_present=self.present.__contains__,
-            link_ok=lambda: True,
+            link_ok=lambda: self.link_ok,
             settings=replace(SETTINGS, **settings),
             clock=self.clock,
             tick_interval_s=None,

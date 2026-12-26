@@ -181,15 +181,21 @@ class SubmitTool(Protocol):
 
 
 class _Announcement(NamedTuple):
-    conversation: Conversation
     line: Line
     ready_at: float
+
+    def report(self, now: float, *, sent: bool = False) -> None:
+        logger.info(
+            "Shared call: task result %s waited_s=%.1f.",
+            "sent" if sent else "not sent",
+            now - self.ready_at,
+        )
 
 
 class _Delegation(NamedTuple):
     since: float
     response_id: str | None
-    speech: int  # Fresh utterance at the start of this request, or zero.
+    speech_ms: int  # Speech at the start of this request, or zero if not fresh.
 
 
 class _Waiter(NamedTuple):
@@ -219,9 +225,7 @@ class _Connection:
     # Only speech sent on this connection counts. Neither history nor the
     # model reading out a result is permission for another task.
     speech_ms: int = 0
-    speech: int = 0
-    used_speech: int = 0
-    last_activity: float = 0.0
+    used_ms: int = 0
     next_announcement: float = 0.0
 
     def recent_error(self, now: float) -> str | None:
@@ -456,15 +460,8 @@ class LiveCall:
         if not conn.session.push(chunk):
             return False
         people = {permits[token] for token, _ in chunk.voices}
-        if chunk.speaking:
-            conn.last_activity = self._clock()
         if any(token in chunk.speaking for token, _ in chunk.voices):
-            threshold = max(1, self.settings.min_speech_s * 1000)
-            if conn.speech_ms < threshold <= conn.speech_ms + CHUNK_MS:
-                conn.speech += 1
             conn.speech_ms += CHUNK_MS
-        else:
-            conn.speech_ms = 0
         conn.heard |= people
         conn.conversation.heard(people)
         return True
@@ -482,6 +479,8 @@ class LiveCall:
 
     def _forget_speech(self) -> None:
         # Last departure and /clear end voice delivery, not the jobs.
+        while self._results:
+            self._results.popleft().report(self._clock())
         self._results = deque()
         self._kept.clear()
         self._lost_speech = False
@@ -709,7 +708,7 @@ class LiveCall:
                     self._replace("error", CallFailed("stalled", True))
                     return
                 self._kept.popleft()
-        conn.last_activity = conn.active_since = self._clock()
+        conn.active_since = self._clock()
         self._lost_speech = False
         logger.info("Shared call %s active, kept_chunks=%d.", conn.epoch, kept)
         self._confirm_joins()
@@ -861,10 +860,8 @@ class LiveCall:
             self._loop.call_soon_threadsafe(self._on_event, conn, event)
             return
         session = conn.session
-        if (
-            self._conn is not conn
-            or event.window_epoch != conn.epoch
-            or (session is not None and event.socket_epoch != session.socket_epoch)
+        if self._conn is not conn or (
+            session is not None and event.socket_epoch != session.socket_epoch
         ):
             return
         match event:
@@ -905,12 +902,12 @@ class LiveCall:
             case _ if conn.closing:
                 pass
             case DelegationStartedEvent():
-                fresh = conn.speech if conn.speech > conn.used_speech else 0
+                enough = max(1, self.settings.min_speech_s * 1000)
+                fresh = conn.speech_ms - conn.used_ms >= enough
                 conn.waits[event.delegation_id] = _Delegation(
-                    self._clock(), event.response_id, fresh
+                    self._clock(), event.response_id, conn.speech_ms if fresh else 0
                 )
             case DelegationFinishedEvent():
-                conn.last_activity = self._clock()
                 for key, wait in tuple(conn.waits.items()):
                     if key == event.delegation_id or (
                         wait.response_id is not None
@@ -929,7 +926,7 @@ class LiveCall:
         session: TaskWindowSession,
         event: ToolBatchRequestedEvent,
     ) -> None:
-        """Answer every call at once. Only a new utterance can start more work."""
+        """Answer every call at once. Batches in one delegation share its speech."""
 
         def current() -> bool:
             return self._conn is conn and not conn.closing and not self._stopping
@@ -937,7 +934,8 @@ class LiveCall:
         if not current() or not self._check_listeners():
             return
         wait = conn.waits.get(event.delegation_id) if event.delegation_id else None
-        speech = wait.speech if wait else 0
+        speech = wait.speech_ms if wait else 0
+        count = 0
         outputs = []
         for call in event.calls:
             reply = NOT_AVAILABLE
@@ -948,8 +946,15 @@ class LiveCall:
                     on_result=self._result_sink(conn.conversation),
                 )
                 if accepted:
-                    conn.used_speech = max(conn.used_speech, speech)
+                    count += 1
+                    conn.used_ms = max(conn.used_ms, speech)
             outputs.append(ToolOutput(call.call_id, reply))
+        logger.info(
+            "Shared call %s tool batch: accepted=%d refused=%d.",
+            conn.epoch,
+            count,
+            len(outputs) - count,
+        )
 
         async def respond() -> None:
             async with asyncio.timeout(3):
@@ -960,31 +965,26 @@ class LiveCall:
         self._spawn(respond(), "call-tools")
 
     def _result_sink(self, conversation: Conversation) -> ResultCallback:
-        queue, clock = self._results, self._clock
-        return conversation.task_result_sink(
-            lambda line: queue.append(_Announcement(conversation, line, clock()))
-        )
+        queue = self._results
+
+        def enqueue(line: Line) -> None:
+            result = _Announcement(line, self._clock())
+            if queue is self._results:
+                queue.append(result)
+            else:
+                result.report(self._clock())
+
+        return conversation.task_result_sink(enqueue)
 
     def _announce(self, conn: _Connection) -> None:
-        session = conn.session
+        session, queue = conn.session, self._results
         if not isinstance(session, AnnouncingSession):
-            self._results.clear()
+            queue.popleft().report(self._clock())
             return
-        queue = self._results
-        conversation, line, ready_at = queue[0]
-        if (
-            conversation is not conn.conversation
-            or conversation.forgotten
-            or not line.people <= self._consent.snapshot.agreed
-        ):
-            queue.popleft()
-            return
+        result = queue[0]
 
         def quiet() -> bool:
-            return (
-                not self._anybody_speaks
-                and self._clock() - conn.last_activity >= ANSWER_GAP_S
-            )
+            return not self._anybody_speaks and self._roster.quiet_s >= ANSWER_GAP_S
 
         def ready() -> bool:
             now = self._clock()
@@ -992,10 +992,8 @@ class LiveCall:
                 self._conn is conn
                 and not conn.closing
                 and queue is self._results
-                and not conversation.forgotten
-                and line.people <= self._consent.snapshot.agreed
                 and now >= conn.next_announcement
-                and (quiet() or now - ready_at >= WAIT_FOR_QUIET_S)
+                and (quiet() or now - result.ready_at >= WAIT_FOR_QUIET_S)
                 and not conn.waits
                 and self._output.snapshot().speech_state == "idle"
                 and self._check_listeners()
@@ -1007,24 +1005,29 @@ class LiveCall:
             # Don't let commentary borrow earlier conversation, but a late
             # announcement during a new question must not consume its speech.
             if quiet():
-                conn.used_speech = conn.speech
-            conversation.heard(line.people)
+                conn.used_ms = conn.speech_ms
+            conn.conversation.heard(result.line.people)
             return True
 
         async def send() -> None:
             # Only a definite non-send can be retried. A dropped socket
             # during the write is not evidence that nobody heard it.
-            sent = True
+            sent = None
             try:
                 async with asyncio.timeout(3):
-                    sent = await session.announce(line.text, can_publish=before_write)
+                    sent = await session.announce(
+                        result.line.text, can_publish=before_write
+                    )
             finally:
-                if sent:
-                    queue.popleft()
+                if sent is False and queue is self._results:
+                    queue.appendleft(result)
+                else:
+                    result.report(self._clock(), sent=sent is True)
                     conn.next_announcement = self._clock() + ANSWER_GAP_S
                 self._announcing = False
 
         if ready():
+            queue.popleft()
             self._announcing = True
             self._spawn(send(), "call-announce")
 
@@ -1036,7 +1039,6 @@ class LiveCall:
                     "user", event.delta, speakers=conn.heard, now=self._clock()
                 )
         elif not conn.closing:
-            conn.last_activity = self._clock()
             conn.conversation.record("assistant", event.delta, now=self._clock())
 
     def _ended_by_vendor(self, conn: _Connection, reason: CloseReason) -> None:
@@ -1111,8 +1113,6 @@ class LiveCall:
             or bool(conn.waits)
             or self._output.snapshot().speech_state != "idle"
         )
-        if conn and paused:
-            conn.last_activity = now
         for person in self._roster.tick(now, paused=paused):
             self.leave(person.user_id, "idle")
         if (
@@ -1121,7 +1121,7 @@ class LiveCall:
             and conn.expires_at is not None
         ):
             left = conn.expires_at - now
-            quiet = not paused and self._roster.quiet_s >= 3.0
+            quiet = not paused and self._roster.quiet_s >= ANSWER_GAP_S
             if left <= RENEW_BY_S or (quiet and left <= self.settings.expiry_margin_s):
                 self._replace("expired", CallFailed("expired", True))
                 return

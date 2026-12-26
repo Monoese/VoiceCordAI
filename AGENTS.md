@@ -97,7 +97,9 @@ Fence a stop before awaiting a menu acknowledgement.
 - `ProviderSpec.local_tasks` determines whether `DELEGATION_MODE=local` can
   enable Pi. Mixed audio and local execution are separate disclosure choices.
 - One `TaskBoard` per session. A call answers each tool request immediately,
-  with one fresh-speech check per utterance. No connection waits for a job.
+  with one fresh-speech check per delegation. In a shared call, count speech
+  since the last accepted request, even without a pause. No connection waits
+  for a job.
 - Require a user or role list. Pi runs unsandboxed with host privileges. Send
   only the request on the card, after posting and any required owner approval.
   Allowlist the environment; never log task content, bot credentials or raw RPC.
