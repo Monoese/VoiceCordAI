@@ -381,7 +381,7 @@ async def test_the_card_explains_every_model_in_plain_words(name):
     card = ui.get_message_content()
     assert "**Memory**" in card and len(card) <= 2000
     assert f"audio goes to {model.vendor_label} only during a call" in card
-    assert "one conversation in RAM" in card
+    assert "one conversation. It is never saved" in card
     assert "Pi can execute commands on the host" in card
     # The wake word needs the consent reaction, so that is named first.
     assert card.index(Config.REACTION_GRANT_CONSENT) < card.index("then say")

@@ -354,7 +354,7 @@ async def test_the_card_of_a_shared_call_is_plain_and_fits(name):
     assert len(card) <= 2000 and card.count("more") == 2 and "Use `" in card
     assert f"microphones of people in the call go to {model.vendor_label}" in card
     assert "the whole channel hears the answers" in card
-    assert "one conversation in RAM" in card
+    assert "one conversation. It is never saved" in card
     assert "what you said here earlier" in card
     assert "Pi" not in card and Config.REACTION_TRIGGER_PTT not in card.split("---")[1]
     assert ui.disclosure_version not in card
