@@ -44,7 +44,6 @@ from src.bot.session.runtime import CallRuntime
 from src.bot.session.task_board import ResultCallback, TaskBoard
 from src.bot.state import BotStateEnum
 from src.config.config import Config
-from src.core.consent import is_local_disclosure
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -220,7 +219,7 @@ class LiveModeController:
                 return
             advice = (
                 "If you asked for a task, check its card before asking again."
-                if is_local_disclosure(self._deps.consent.disclosure_version)
+                if self._deps.coordinator.active_pi_launch is not None
                 else "If you didn't get an answer, please ask again."
             )
             text = f"The call hit an error{call_error(notice.detail, spec)}. {advice}"
@@ -253,7 +252,6 @@ class LiveModeController:
         self,
         user_id: int,
         grant_token: int,
-        disclosure_epoch: int,
         serial: int,
     ) -> None:
         """Loop-thread callback from WakeWordPool for Live mode."""
@@ -262,7 +260,6 @@ class LiveModeController:
             or self._flags.control_lost
             or self._flags.control_link_down
             or self.runtime is None
-            or disclosure_epoch != self._deps.consent.disclosure_epoch
             or not in_voice_channel(self._deps.voice, user_id)
         ):
             return
@@ -473,8 +470,6 @@ class LiveModeController:
 
     def _make_buttons(self) -> CallButtons:
         """For a new card. They reach whatever call there is when they are pressed."""
-        ui = self._deps.ui
-        card = ui.message_epoch
 
         async def press(
             interaction: discord.Interaction, what: Literal["join", "leave"]
@@ -485,7 +480,7 @@ class LiveModeController:
                 return
             if what == "leave":
                 text = "You are not in the call, so nothing you say is sent."
-            elif card != ui.message_epoch:
+            elif buttons.is_finished():
                 text = "This card is out of date. Press **Join** on the newest one."
             elif desk is not None:
                 await desk.join_clicked(interaction)
@@ -495,7 +490,8 @@ class LiveModeController:
                 text = self._deps.notices.why("join", why or "voice")
             await deliver(interaction.response.send_message(text, ephemeral=True))
 
-        return CallButtons(press)
+        buttons = CallButtons(press)
+        return buttons
 
     def _on_capture_lost(self, reader_epoch: int) -> None:
         """The capture clock stopped by itself. Discord's reader may not know."""

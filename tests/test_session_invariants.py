@@ -16,9 +16,7 @@ import pytest
 from src.bot.session.live_window import LiveWindowRuntime
 from src.config.config import Config
 from tests.support import probe
-from tests.support.live_harness import FakeProvider
 from tests.support.sessions import make_session
-from tests.support.providers import spec
 
 
 def _reaction_with_users(emoji: str, user_ids: list[int]):
@@ -114,33 +112,6 @@ async def test_gateway_reconcile_revokes_stale_live_permits():
 
 
 @pytest.mark.asyncio
-async def test_switch_rebuild_failure_fails_closed():
-    """Kills M08: failed disclosure status-card rebuild on provider switch fails closed."""
-    session = await make_session()
-    try:
-        consent = probe.consent(session)
-        await session.handle_consent_reaction(1, True)
-        assert 1 in consent.snapshot.grants
-
-        candidate = FakeProvider(consent)
-        session.ai_coordinator.provider_specs["openai-live"] = spec(
-            "openai-live", factory=lambda **_: candidate
-        )
-        session.voice_connection.start_listening = MagicMock(return_value=True)
-        session.ui_manager.finish_disclosure_rebuild = AsyncMock(return_value=False)
-        session.on_session_lost = MagicMock()
-        ctx = SimpleNamespace(send=AsyncMock(), channel=MagicMock())
-
-        await session.set_provider(ctx, "openai-live")
-
-        session.on_session_lost.assert_called_once_with("status message unavailable")
-        ctx.send.assert_awaited_once()
-        assert "Failed to update the status message" in ctx.send.await_args.args[0]
-        assert consent.snapshot.grants == {}
-    finally:
-        await session.cleanup()
-
-
 @pytest.mark.asyncio
 async def test_consent_changes_apply_in_order_without_waiting_for_an_action():
     """A waiting change would be invisible to a withdrawal or a gateway re-read."""

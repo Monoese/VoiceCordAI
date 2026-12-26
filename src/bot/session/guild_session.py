@@ -61,7 +61,7 @@ class GuildSession:
             self.guild,
             self.bot_state,
             spec_lookup=lambda: self.ai_coordinator.active_spec,
-            provider_names=lambda: self.ai_coordinator.provider_specs.keys(),
+            providers=lambda: self.ai_coordinator.provider_specs.values(),
         )
         self.ui_manager.on_control_lost = self._on_ui_control_lost
         self.notices = SessionNotices(
@@ -99,9 +99,7 @@ class GuildSession:
             self.live,
             request_end=self._request_end,
         )
-        self.switcher = ProviderSwitcher(
-            self.deps, self.flags, self.live, revoke_sync=self._revoke_sync
-        )
+        self.switcher = ProviderSwitcher(self.deps, self.flags, self.live)
         self.interaction_handler = InteractionHandler(
             guild.id, bot, self.ui_manager, self
         )

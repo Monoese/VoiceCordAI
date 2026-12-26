@@ -322,11 +322,10 @@ async def test_wake_worker_scores_full_windows_and_splices_the_prefix_once(
         assert pool.detector_count() == 1 and pool.has_user(1)
         for seq in range(1, 5):
             write(sink, seq)
-        uid, token, epoch, serial = await asyncio.wait_for(hits.get(), 3)
-        assert (uid, token, epoch, serial) == (
+        uid, token, serial = await asyncio.wait_for(hits.get(), 3)
+        assert (uid, token, serial) == (
             1,
             grant.token,
-            grant.disclosure_epoch,
             4,
         )
         assert model.reset.called
@@ -393,7 +392,7 @@ async def test_overload_drops_stale_prediction_and_resets_features(monkeypatch):
         assert model.reset.called
         history = pool.preroll(1, grant.token, after_seq=0)
         assert [f.serial for f in history] == [17, 18, 19, 20]
-        sink.registry.advance_disclosure_epoch("live_local.v1")
+        sink.registry.revoke_all_sync()
         assert pool.detector_count() == 0
         assert not pool.preroll(1, grant.token, after_seq=0)
     finally:
@@ -728,7 +727,7 @@ def test_a_withdrawal_after_the_release_drops_the_end_too(sink):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stale", ["token", "reader", "disclosure"])
+@pytest.mark.parametrize("stale", ["token", "reader"])
 async def test_capture_never_starts_on_an_old_permission(sink, stale):
     old = sink.registry.grant(1)
     sink.registry.revoke_sync(1)
@@ -736,9 +735,11 @@ async def test_capture_never_starts_on_an_old_permission(sink, stale):
     wrong = {
         "token": {"grant_token": old.token},
         "reader": {"reader_epoch": sink.reader_epoch + 1},
-        "disclosure": {"disclosure_epoch": current.disclosure_epoch + 1},
     }[stale]
     pump = OwnerStreamPump(sink)
     with pytest.raises(ValueError, match="Stale"):
         pump.activate(replace(identity(sink, current), **wrong))
     pump.activate(identity(sink, current))
+    write(sink, 1, at=old.granted_at)  # Decoded under the new permission.
+    tick(pump, 6)
+    assert not any(any(chunk.pcm) for chunk in drain(pump.chunks))

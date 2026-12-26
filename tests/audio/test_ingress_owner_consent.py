@@ -23,7 +23,7 @@ from tests.support.ingress import identity, write
 @pytest.mark.parametrize("source", ["wake_word", "ptt"])
 def test_ingress_drops_owner_audio_after_revoke_standalone(source: str):
     """Kills D1: standalone VoiceIngress drops owner audio immediately on revoke."""
-    registry = ConsentRegistry("live.v1")
+    registry = ConsentRegistry()
     ingress = VoiceIngress(registry, reader_epoch=1)
     uid = 1
     try:
@@ -50,7 +50,7 @@ def test_ingress_drops_owner_audio_after_revoke_standalone(source: str):
 
 
 def test_every_speaker_has_a_queue_of_their_own():
-    registry = ConsentRegistry("live.v1")
+    registry = ConsentRegistry()
     ingress = VoiceIngress(registry, reader_epoch=1)
     try:
         permits = {uid: registry.join_call(uid) for uid in (1, 2)}
@@ -82,7 +82,7 @@ def test_every_speaker_has_a_queue_of_their_own():
 @pytest.mark.parametrize("scanned_after_word", [0, 1])
 def test_a_window_goes_on_right_after_what_the_ear_heard(scanned_after_word: int):
     """A packet still in the decoder when the wake word counts must not be lost."""
-    registry = ConsentRegistry("live.v1")
+    registry = ConsentRegistry()
     ingress = VoiceIngress(registry, reader_epoch=1)
     try:
         grant = registry.grant(1)

@@ -57,7 +57,6 @@ class CaptureIdentity:
     user_id: int
     consent_source: Literal["wake_word", "ptt", "call"]
     grant_token: int
-    disclosure_epoch: int
     captured_at: float
     seq: int
 

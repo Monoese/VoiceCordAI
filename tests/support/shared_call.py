@@ -236,7 +236,7 @@ class Vendor:
 
 class CallHarness:
     def __init__(self, *, provider=None, submit_tool=None, **settings) -> None:
-        self.consent = ConsentRegistry("shared.v1")
+        self.consent = ConsentRegistry()
         self.memory = ConversationMemory()
         self.clock = FakeClock()
         self.output = FakeOutput()

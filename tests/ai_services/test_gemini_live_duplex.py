@@ -52,7 +52,7 @@ from tests.ai_services.fake_gemini_live_server import (
 
 
 pytestmark = pytest.mark.asyncio
-OWNER = WindowOwner(12, 34, "owner", "ptt", 1, 2, "v1")
+OWNER = WindowOwner(12, 34, "owner", "ptt", 1)
 HISTORY = (
     ContinuityMessage("developer", "briefly"),
     ContinuityMessage("user", "hello"),

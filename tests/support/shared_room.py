@@ -119,6 +119,8 @@ class Room:
 
         async def edit(*, content, **_):
             card.content = content
+            if "view" in _:
+                card.view = _["view"]
 
         card.edit = AsyncMock(side_effect=edit)
         card.delete = AsyncMock()
@@ -207,7 +209,7 @@ class Room:
         if pool is not None and pool.has_user(uid):
             scan = pool.scans[uid]
             grant = scan.grant
-            live.on_wake_detected(uid, grant.token, grant.disclosure_epoch, scan.serial)
+            live.on_wake_detected(uid, grant.token, scan.serial)
         self._remember()
         await self.settle()
 

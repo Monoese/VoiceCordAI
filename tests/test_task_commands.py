@@ -10,7 +10,6 @@ from src.ai_services.registry import PROVIDERS
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.state import BotStateEnum
 from src.config.config import Config
-from src.core.consent import is_local_disclosure
 from src.core.preferences import SessionPreferences
 from tests.support import probe
 from tests.support.call_only_provider import FunctionCall
@@ -27,7 +26,7 @@ def context(h):
     return SimpleNamespace(guild=h.session.guild, author=h.member, send=AsyncMock())
 
 
-async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
+async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "PI_COMMAND", sys.executable)
     monkeypatch.setattr(Config, "PI_WORKDIR", tmp_path)
     monkeypatch.setattr(Config, "OPENAI_API_KEY", "SECRETMARKER")
@@ -43,12 +42,10 @@ async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
     await s.bot_state.set_state(BotStateEnum.STANDBY)
     s.live.start_live_mode = AsyncMock(return_value=True)
     s.ui_manager.standby_message.delete = AsyncMock()
-    s.ui_manager.finish_disclosure_rebuild = AsyncMock(return_value=True)
     ctx = context(h)
     try:
         h.consent.grant(42)
-        s.deps.memory.current.record("user", "SECRETMARKER", speakers=[42])
-        epoch = h.consent.disclosure_epoch
+        s.deps.memory.current.record("user", "SECRETMARKER")
         await s.switcher.set_brain(ctx, "local")
         assert "ALLOWED_USER_IDS" in ctx.send.await_args.args[0]
         assert coord.preferences.delegation_mode == "cloud"
@@ -63,13 +60,7 @@ async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
             == Config.DELEGATION_MODE
             == "cloud"
         )
-        assert is_local_disclosure(h.consent.disclosure_version)
-        assert (
-            h.consent.disclosure_epoch == epoch + 1
-            and not h.consent.snapshot.grants
-            and not h.consent.snapshot.agreed
-        )
-        s.ui_manager.finish_disclosure_rebuild.assert_awaited_once()
+        assert 42 in h.consent.snapshot.grants
         assert "without approval" in s.ui_manager.get_message_content()
         cog = VoiceCog(MagicMock(), PROVIDERS)
         cog.session_for = lambda ctx: s
@@ -136,7 +127,7 @@ async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
         await other.close()
 
 
-async def test_result_after_switch_waits_for_everyones_new_agreement():
+async def test_result_after_switch_is_available_without_a_new_agreement():
     h = TaskHarness()
     s = h.session
     other = FakeProvider(h.consent)
@@ -152,11 +143,10 @@ async def test_result_after_switch_waits_for_everyones_new_agreement():
     s.voice_connection.is_connected = lambda: True
     s.live.start_live_mode = AsyncMock(return_value=True)
     s.ui_manager.standby_message.delete = AsyncMock()
-    s.ui_manager.finish_disclosure_rebuild = AsyncMock(return_value=True)
     try:
         h.consent.grant(43)
         talk = s.conversation_memory.current
-        talk.record("user", "the list", speakers=[43], now=h.clock())
+        talk.record("user", "the list", now=h.clock())
         window = await h.ask()
         window.request(FunctionCall("a", "run_task", {"text": "List changes"}))
         job = await h.runner.started()
@@ -164,15 +154,13 @@ async def test_result_after_switch_waits_for_everyones_new_agreement():
         await s.wait_quiescent()
         await s.switcher.set_provider(context(h), "gemini", "cloud")
         assert s.ai_coordinator.active_ai_service_manager is other
-        assert not h.consent.snapshot.agreed and not job.abort
+        assert 43 in h.consent.snapshot.grants and not job.abort
         job.finish()
         await h.board.wait_settled()
         assert not other.calls
         assert s.conversation_memory.current is talk
-        h.consent.grant(42)
-        assert not talk.begin(h.consent.snapshot.agreed)
-        h.consent.grant(43)
-        assert [m.text for m in talk.begin(h.consent.snapshot.agreed)] == [
+        h.consent.revoke_sync(43)
+        assert [m.text for m in talk.begin()] == [
             "the list",
             'Result of task 1 ("List changes"): Done',
         ]

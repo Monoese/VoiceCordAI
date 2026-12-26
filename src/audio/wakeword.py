@@ -52,7 +52,7 @@ class WakeWordPool:
     def __init__(
         self,
         ingress: VoiceIngress,
-        on_detected: Callable[[int, int, int, int], None],
+        on_detected: Callable[[int, int, int], None],
         *,
         loop: asyncio.AbstractEventLoop | None = None,
         on_detector_failed: Callable[[int, int], None] | None = None,
@@ -246,7 +246,7 @@ class WakeWordPool:
             serial,
             (time.monotonic() - arrival_at) * 1000,  # Since its last packet arrived.
         )
-        self._on_detected(grant.user_id, grant.token, grant.disclosure_epoch, serial)
+        self._on_detected(grant.user_id, grant.token, serial)
 
     def _process(
         self,

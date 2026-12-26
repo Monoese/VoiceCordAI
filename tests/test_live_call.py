@@ -828,7 +828,7 @@ async def test_clearing_in_a_pause_forgets_both_the_conversation_and_kept_speech
 async def test_without_the_voice_channel_there_is_no_call(how):
     async with call() as h:
         await h.joined(ALICE, BOB)
-        h.memory.current.record("user", "earlier", speakers=[ALICE])
+        h.memory.current.record("user", "earlier")
         match how:
             case "lost":
                 h.call.on_voice_lost()
@@ -848,7 +848,7 @@ async def test_without_the_voice_channel_there_is_no_call(how):
 @pytest.mark.parametrize("state", ["opening", "active", "closing"])
 async def test_clearing_starts_over_and_nobody_has_to_join_again(state):
     async with call() as h:
-        h.memory.current.record("user", "earlier", speakers=[ALICE], now=h.clock.now)
+        h.memory.current.record("user", "earlier", now=h.clock.now)
         if state == "opening":
             h.vendor.may_open.clear()
             h.join(ALICE)
@@ -883,7 +883,7 @@ async def test_clearing_starts_over_and_nobody_has_to_join_again(state):
         assert h.consent.snapshot.calls[ALICE].token == old
 
 
-async def test_a_line_belongs_to_everybody_who_may_have_said_it():
+async def test_last_words_stay_after_everybody_leaves_but_not_unplayed_answers():
     async with call() as h:
         session = await h.joined(ALICE, BOB, CAROL)
         await h.talk(ALICE)
@@ -896,10 +896,10 @@ async def test_a_line_belongs_to_everybody_who_may_have_said_it():
         session.say("assistant", "never played")
         h.vendor.may_close.set()
         await h.settle()
-        assert [(line.text, line.people) for line in h.memory.current.lines] == [
-            ("one of us", {ALICE, BOB}),
-            ("I see", {ALICE, BOB}),
-            ("last words", {ALICE, BOB}),
+        assert [line.text for line in h.memory.current.begin()] == [
+            "one of us",
+            "I see",
+            "last words",
         ]
 
 

@@ -20,7 +20,7 @@ from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
 from src.exceptions import AIConnectionError
-from src.core.consent import DISCLOSURE_SHARED, ConsentRegistry, live_disclosure
+from src.core.consent import ConsentRegistry
 from src.core.tasks import TaskResult
 from tests.support.commands import Menu, command_bot, text_command
 from tests.support.fake_runner import FakeRunner
@@ -56,8 +56,8 @@ async def local(room, monkeypatch):
     notice = await room.command(
         ALICE, lambda ctx: session.switcher.set_brain(ctx, "local")
     )
-    assert "Privacy terms changed" in notice and old.view.is_finished()
-    assert not session.consent_registry.snapshot.agreed
+    assert "local" in notice and not old.view.is_finished()
+    assert ALICE in session.consent_registry.snapshot.grants
     assert "Pi can execute commands on the host" in room.card
     assert "aloud" in room.card and "this channel" in room.card
     assert "You're in" in (await room.click(ALICE)).answer
@@ -78,7 +78,6 @@ async def test_tasks_in_a_shared_call_speak_the_same_line_as_history(room, local
     await room.session.board.wait_settled()
     await room.let(5)
     (line,) = room.session.conversation_memory.current.lines
-    assert line.people == {ALICE}
     assert "Saved /notes. [redacted]" in line.text and "More details" not in line.text
     assert call.announcements == [line.text]
     assert (
@@ -181,11 +180,11 @@ async def test_after_switching_to_turns_the_next_question_can_ask_if_it_is_done(
     await room.click(ALICE, "Leave")
     await session.wait_quiescent()
     notice = await room.command(ALICE, lambda ctx: session.set_provider(ctx, "openai"))
-    assert "Privacy terms changed" in notice and not job.abort
+    assert "OPENAI" in notice and not job.abort
     job.finish()
     await session.board.wait_settled()
-    assert not first.announcements and not session.consent_registry.snapshot.agreed
-    assert not session.conversation_memory.current.begin(frozenset())
+    assert not first.announcements
+    assert session.conversation_memory.current.begin()
     window = await open_call(session, manual, uid=ALICE)
     (line,) = manual.calls[0]["history"]
     assert "Done" in line.text
@@ -334,9 +333,7 @@ async def test_no_sound_for_somebody_who_leaves_in_the_same_moment(room):
     await room.say_alexa(ALICE)
     scan = room.session.live.wake_pool.scans[ALICE]
     await room.talk(ALICE, frames=2)
-    room.session.live.on_wake_detected(
-        ALICE, scan.grant.token, scan.grant.disclosure_epoch, scan.serial
-    )
+    room.session.live.on_wake_detected(ALICE, scan.grant.token, scan.serial)
     assert room.call.leave(ALICE)  # Before the loop comes to the answer.
     await room.settle()
     assert room.cues == ["live_start"]
@@ -347,7 +344,7 @@ async def test_an_old_wake_word_calls_nobody(room):
     old = room.session.consent_registry.snapshot.grants[ALICE]
     await room.ear(ALICE, False)
     await room.ear(ALICE)
-    room.session.live.on_wake_detected(ALICE, old.token, old.disclosure_epoch, 0)
+    room.session.live.on_wake_detected(ALICE, old.token, 0)
     await room.settle()
     assert not room.inside and not room.cues
 
@@ -583,7 +580,7 @@ async def test_a_lost_gateway_ends_the_call_and_says_how_to_go_on(room, monkeypa
 
 
 @pytest.mark.parametrize("target", ["gemini-live", "openai"])
-async def test_a_switch_kills_the_old_buttons_and_asks_for_consent_again(room, target):
+async def test_an_idle_switch_keeps_the_card_and_updates_its_controls(room, target):
     def turn_based(**_):
         provider = FakeProvider(room.session.consent_registry)
         provider.capabilities = MANUAL_CAPS
@@ -598,12 +595,11 @@ async def test_a_switch_kills_the_old_buttons_and_asks_for_consent_again(room, t
     await room.settle()
     await room.ear(BOB)
     said = await room.command(ALICE, lambda ctx: session.set_provider(ctx, target))
-    assert "Privacy terms changed" in said
-    assert ("**Join**" in said) is (target == "gemini-live")
-    assert old.view.is_finished() and not session.consent_registry.snapshot.grants
-    new = room.cards[-1]
-    assert (new.view is None) is (target == "openai")
-    assert len(new.reactions) == (2 if target == "openai" else 1)
+    assert target.upper() in said
+    await room.settle()
+    assert BOB in session.consent_registry.snapshot.grants
+    assert room.cards == [old]
+    assert (old.view is None) is (target == "openai")
     if target == "gemini-live":
         assert "You're in" in (await room.click(ALICE)).answer
 
@@ -619,7 +615,8 @@ async def test_a_deleted_card_ends_everything_at_once(room):
 @pytest.mark.parametrize(
     "name", [n for n, s in PROVIDERS.items() if not s.manual_turns]
 )
-async def test_the_card_of_a_shared_call_is_plain_and_fits(name):
+async def test_the_card_of_a_shared_call_is_plain_and_fits(name, monkeypatch):
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {1})
     model = PROVIDERS[name]
     consent = ConsentRegistry()
     state = BotState(consent)
@@ -627,28 +624,19 @@ async def test_the_card_of_a_shared_call_is_plain_and_fits(name):
     members = {n: SimpleNamespace(display_name=f"_{n}_" * 8) for n in range(40)}
     guild = SimpleNamespace(id=1, get_member=members.get)
     ui = SessionUIManager(guild, state, spec_lookup=lambda: model)
-    ui.disclosure_version = DISCLOSURE_SHARED
     for uid in members:
         consent.grant(uid)
     people = tuple(
         Participant(uid, m.display_name, "button", False) for uid, m in members.items()
     )
-    status = CallStatus(LiveWindowState.OPENING, people, 1, DISCLOSURE_SHARED)
+    status = CallStatus(LiveWindowState.OPENING, people, 1)
     ui.call_card = CallCard(status, 1_800_000_000, "x" * 100)
     card = ui.get_message_content()
     assert len(card) <= 2000 and card.count("more") == 2 and "Use `" in card
     assert f"microphones of people in the call go to {model.vendor_label}" in card
     assert "the whole channel hears the answers" in card
-    assert "one conversation. It is never saved" in card
-    assert "what you said here earlier" in card
-    assert "Pi" not in card and Config.REACTION_TRIGGER_PTT not in card.split("---")[1]
-    assert ui.disclosure_version not in card
-    if model.local_tasks:
-        ui.disclosure_version = live_disclosure(local=True, shared=True)
-        card = ui.get_message_content()
-        assert "Pi can execute commands on the host" in card
-        assert f"{model.vendor_label} gets the summary to say aloud" in card
-        assert len(card) <= 2000 and card.count("more") == 2 and "Use `" in card
+    assert "share one conversation" in card and "stops listening" in card
+    assert ("Pi can execute commands on the host" in card) is model.local_tasks
 
 
 async def test_the_buttons_reach_the_call_that_there_is_now(room):
@@ -670,21 +658,12 @@ async def test_the_buttons_reach_the_call_that_there_is_now(room):
     assert room.inside == {BOB}
 
 
-async def test_a_click_on_an_old_card_takes_nobody_in_but_always_out(room):
-    old = room.cards[-1]
+async def test_the_same_buttons_still_work_after_changing_vendors(room):
+    old = room.cards[-1].view
     await room.command(ALICE, lambda c: room.session.set_provider(c, "gemini-live"))
-    clicks = []
-    for button, label in zip(old.view.children, ("Join", "Leave"), strict=True):
-        assert button.label == label
-        click = Click(room.people[ALICE])
-        await button.callback(click)  # It was on its way when the card was replaced.
-        clicks.append(click.answer)
-    assert "out of date" in clicks[0] and "not in the call" in clicks[1]
-    assert not room.inside
-    await room.click(ALICE)
-    click = Click(room.people[ALICE])
-    await old.view.children[1].callback(click)
-    assert "You left" in click.answer and not room.inside
+    assert old is room.cards[-1].view and not old.is_finished()
+    assert "You're in" in (await room.click(ALICE)).answer
+    assert "You left" in (await room.click(ALICE, "Leave")).answer
 
 
 @pytest.mark.parametrize("then", ["out", "back", "by word", "new call", "new model"])
@@ -852,25 +831,23 @@ async def test_a_clock_that_stops_counts_as_a_stopped_reader(room):
     assert "You're in" in (await room.click(ALICE)).answer
 
 
-async def test_a_new_card_catches_up_with_what_happened_while_it_was_posted(room):
+async def test_the_same_card_catches_up_if_the_reader_dies_during_an_edit(room):
     posting, release = asyncio.Event(), asyncio.Event()
+    card = room.cards[-1]
+    edit = card.edit
 
-    async def slow(content, *, view=None):
+    async def slow(**kwargs):
         posting.set()
         await release.wait()
-        return await room.post(content, view=view)
+        await edit(**kwargs)
 
-    room.text.send.side_effect = slow
-    ctx = SimpleNamespace(send=AsyncMock(), channel=room.text, author=None)
-    switch = asyncio.create_task(room.session.set_provider(ctx, "gemini-live"))
-    await posting.wait()
+    card.edit = slow
+    await room.session.set_provider(room.ctx, "gemini-live")
+    await asyncio.wait_for(posting.wait(), 1)
     room.session.deps.on_reader_stopped()
-    await room.settle()
     release.set()
-    await switch
     await room.settle()
-    assert "stopped receiving audio" in room.card
-    assert "failed to restart" in ctx.send.await_args.args[0]
+    assert room.cards == [card] and "stopped receiving audio" in room.card
 
 
 async def test_the_card_says_that_the_bot_is_deaf_until_it_is_not(room):
@@ -960,36 +937,6 @@ async def test_whoever_is_in_the_call_may_hang_up_without_access(
     assert room.inside == {BOB}
 
 
-@pytest.mark.parametrize("works", [True, False])
-async def test_a_click_counts_before_the_new_card_is_complete(room, works):
-    reacting, release = asyncio.Event(), asyncio.Event()
-
-    async def add_reaction(_):
-        reacting.set()
-        await release.wait()
-        if not works:
-            raise TimeoutError
-
-    async def post(content, *, view=None):
-        card = await room.post(content, view=view)
-        card.add_reaction = add_reaction
-        return card
-
-    room.text.send.side_effect = post
-    switch = asyncio.create_task(room.session.set_provider(room.ctx, "gemini-live"))
-    await reacting.wait()
-    assert "You're in" in (await room.click(ALICE)).answer
-    assert room.inside == {ALICE}
-    release.set()
-    await switch
-    if works:
-        assert "If you haven't yet" in room.ctx.send.await_args.args[0]
-    await room.settle()
-    # Without its reactions the card cannot be used, so the session ends.
-    assert room.inside == ({ALICE} if works else set())
-    assert bool(room.vendor.connected) is works
-
-
 @pytest.mark.parametrize("issue", ["control", "voice", "reader"])
 @pytest.mark.parametrize("name", list(PROVIDERS))
 async def test_the_card_of_a_broken_link_fits(monkeypatch, name, issue):
@@ -999,8 +946,5 @@ async def test_the_card_of_a_broken_link_fits(monkeypatch, name, issue):
     await state.enter_connection_error_state()
     model = PROVIDERS[name]
     ui = SessionUIManager(SimpleNamespace(id=1), state, spec_lookup=lambda: model)
-    ui.disclosure_version = live_disclosure(
-        local=model.local_tasks, shared=not model.manual_turns
-    )
     ui.connection_issue = issue
     assert len(ui.get_message_content()) <= 2000

@@ -8,11 +8,11 @@ import pytest
 
 from src.bot.session.live_policy import LiveWindowState
 from src.config.config import Config
-from src.core.consent import live_disclosure
 from tests.support.commands import command_bot, text_command
 from tests.support.live_harness import MANUAL_CAPS
 from tests.support.live_sessions import EAR, MIC, Card, ask, live_session, open_call
 from tests.support.sessions import wait_until
+from tests.support.providers import spec
 
 ALICE, BOB = 1, 2
 
@@ -27,7 +27,7 @@ async def room(capabilities=MANUAL_CAPS):
 async def call_by_word(session, provider, uid):
     await session.handle_consent_reaction(uid, True)
     grant = session.consent_registry.snapshot.grants[uid]
-    session.live.on_wake_detected(uid, grant.token, grant.disclosure_epoch, 0)
+    session.live.on_wake_detected(uid, grant.token, 0)
     await wait_until(lambda: provider.pending)
     provider.resolve_all()
     await wait_until(lambda: session.live.runtime.state is LiveWindowState.ACTIVE)
@@ -161,13 +161,12 @@ async def test_the_wake_word_during_ones_own_answer_starts_a_call():
     session, provider = await room(MANUAL_CAPS)
     await session.handle_consent_reaction(ALICE, True)
     token = session.consent_registry.snapshot.grants[ALICE].token
-    epoch = session.consent_registry.disclosure_epoch
     call = await open_call(session, provider, ALICE)
 
-    session.live.on_wake_detected(ALICE, token, epoch, 1)
+    session.live.on_wake_detected(ALICE, token, 1)
     assert not await told(session)  # Still recording: the word is part of it.
     await ask(session, call, ALICE)
-    session.live.on_wake_detected(ALICE, token, epoch, 2)
+    session.live.on_wake_detected(ALICE, token, 2)
     await wait_until(lambda: provider.pending)
     assert not await told(session)
     assert session.live.runtime.status.consent_source == "wake_word"
@@ -176,10 +175,14 @@ async def test_the_wake_word_during_ones_own_answer_starts_a_call():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("local", [False, True])
-async def test_every_broken_card_keeps_the_privacy_text(local):
+async def test_every_broken_card_keeps_the_privacy_text(local, monkeypatch):
     session, _ = await room()
     ui = session.ui_manager
-    ui.disclosure_version = live_disclosure(local=local)
+    session.ai_coordinator.provider_specs["openai"] = spec("openai")
+    monkeypatch.setattr(
+        Config, "ALLOWED_USER_IDS", frozenset({1}) if local else frozenset()
+    )
+    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", frozenset())
 
     async def card():
         async with session.deps.lock:
@@ -275,8 +278,7 @@ async def test_the_wake_word_during_a_switch_opens_nothing_and_says_why():
     await session.handle_consent_reaction(ALICE, True)
     token = session.consent_registry.snapshot.grants[ALICE].token
     switching(session)
-    epoch = session.consent_registry.disclosure_epoch
-    session.live.on_wake_detected(ALICE, token, epoch, 1)
+    session.live.on_wake_detected(ALICE, token, 1)
     [text] = await told(session)
     assert "switching" in text and "say 'Alexa' again" in text
     assert not provider.calls

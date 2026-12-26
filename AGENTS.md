@@ -45,10 +45,9 @@ Fence a stop before awaiting a menu acknowledgement.
 - Record reactions in the ledger before the first await. Waiting for a lock hides
   changes from withdrawal and re-reads.
 - A session has one `Conversation`, shared by everybody and every model, in RAM only
-  and in our own format; each provider converts it when a window opens. Each line
-  knows whose words it depends on and goes to a vendor only if all of them are in
-  `snapshot.agreed`. An answer depends on everybody the connection heard,
-  transcribed or not. Request no session storage and refuse a session reported
+  and bounded. One agreement (👂, 🎙️ or Join) covers the session, all configured
+  companies and local tasks. Tell people this on the card. Withdrawal stops
+  listening; it never filters earlier words or task summaries out of history. Request no session storage and refuse a session reported
   as stored. `/clear` ends the call and drops whatever was said for the next one;
   tasks go on. A shared call keeps its people and reconnects. A forgotten
   conversation ignores late writes.
@@ -88,21 +87,20 @@ Fence a stop before awaiting a menu acknowledgement.
   manual answers (`heard_reply.py`).
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under
   `publication_lock` with the exact grant. Take that lock before the policy lock.
-- A vendor or disclosure change resets consent and the status card. The conversation
-  stays. Stage the candidate off-lock, revalidate epochs before promotion, and
+- Keep the same card and 👂 grants across provider and task-mode changes. Stage the candidate off-lock, revalidate epochs before promotion, and
   finish a committed provider switch even if `/set` is cancelled.
 
 ## Local tasks
 
 - `ProviderSpec.local_tasks` determines whether `DELEGATION_MODE=local` can
-  enable Pi. Mixed audio and local execution are separate disclosure choices.
+  enable Pi.
 - One `TaskBoard` per session. A call answers each tool request immediately,
   with one fresh-speech check per utterance. No connection waits for a job.
 - Require a user or role list. Pi runs unsandboxed with host privileges. Send
   only the request on the card, after posting and any required owner approval.
   Allowlist the environment; never log task content, bot credentials or raw RPC.
 - Bind `conversation.task_result_sink()` at admission. The board labels the
-  scrubbed first paragraph with the request. Keep the original dependencies. Only
+  scrubbed first paragraph with the request. Only
   the original shared call may also send that line via `AnnouncingSession`, once.
   Wait for quiet for 15 s, then let the model pick a gap even if people keep talking.
   Never send over a pending or playing answer. A replacement socket can take

@@ -425,7 +425,7 @@ async def test_admission_denials():
 async def test_consent_revoke_during_opening_is_synchronous_and_pushes_nothing():
     h = await make_harness()
     grant = h.consent.grant(ALICE)
-    h.memory.current.record("user", "earlier", speakers=[ALICE], now=h.clock.now)
+    h.memory.current.record("user", "earlier", now=h.clock.now)
     h.rt.on_wake_word_detected(ALICE, grant.token)
     await h.settle()
     for i in range(4):
@@ -520,11 +520,7 @@ async def test_everybody_goes_on_with_the_same_conversation():
     assert h.rt.state is S.ACTIVE
     h.consent.revoke_sync(BOB)
     await h.settle()
-    assert [(line.text, line.people) for line in h.memory.current.lines] == [
-        ("Alice", {ALICE}),
-        ("Bob", {BOB}),
-        ("Hi", {ALICE, BOB}),
-    ]
+    assert [line.text for line in h.memory.current.begin()] == ["Alice", "Bob", "Hi"]
     await h.rt.shutdown()
 
 
@@ -532,7 +528,7 @@ async def test_everybody_goes_on_with_the_same_conversation():
 @pytest.mark.parametrize("state", ["opening", "active", "closing", "standby"])
 async def test_clearing_ends_a_call_and_nothing_comes_back(state):
     h = await make_harness()
-    h.memory.current.record("user", "earlier", speakers=[ALICE], now=h.clock.now)
+    h.memory.current.record("user", "earlier", now=h.clock.now)
     grant = h.consent.grant(ALICE)
     if state == "opening":
         h.rt.on_wake_word_detected(ALICE, grant.token)
@@ -946,21 +942,14 @@ async def test_voice_lost_keeps_memory_but_channel_move_and_disconnect_clear():
 
 
 @pytest.mark.asyncio
-async def test_a_new_disclosure_ends_the_call_and_keeps_the_words_for_later():
+async def test_withdrawing_stops_audio_immediately_but_keeps_earlier_words():
     h = await make_harness()
     session = await h.open_active(ALICE)
     h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "earlier", None, None))
-    h.consent.advance_disclosure_epoch("live_local.v1")
-    assert session.gate_calls == [True]
+    h.consent.revoke_sync(ALICE)
+    assert session.gate_calls
     await h.settle()
-    assert session.close_calls == [("consent_revoked", True)]
-    assert h.rt.status.disclosure_version == "live_local.v1"
-    # Bob agreed to the new terms, Alice did not yet.
     await h.open_active(BOB)
-    assert not h.provider.calls[-1]["history"]
-    h.rt.hangup()
-    await h.settle()
-    await h.open_active(ALICE)
     told = h.provider.calls[-1]["history"]
     assert [message.text for message in told] == ["earlier"]
     await h.rt.shutdown()
@@ -980,7 +969,6 @@ async def test_status_snapshots_and_callback():
         "wake_word",
     )
     assert status.session_id == session.session_id
-    assert status.disclosure_version == "live.v1"
     with pytest.raises(dataclasses.FrozenInstanceError):
         status.state = S.STANDBY  # type: ignore[misc]
     states = [s.state for s in h.statuses]
@@ -1399,7 +1387,7 @@ async def test_unknown_health_events_only_log_at_debug(caplog):
     [
         ("withdraw", True),
         ("bystander", False),
-        ("disclosure", True),
+        ("all", True),
         ("extra_press", False),
         ("next_speaker", True),
         ("left", True),
@@ -1431,8 +1419,8 @@ async def test_reply_after_a_server_close_stays_revocable(trigger, stops):
             h.consent.revoke_sync(ALICE)
         case "bystander":
             h.consent.revoke_sync(BOB)
-        case "disclosure":
-            h.consent.advance_disclosure_epoch("live_local.v1")
+        case "all":
+            h.consent.revoke_all_sync()
         case "extra_press":  # The wake word started this call, not the press.
             h.consent.revoke_ptt_permit_sync(ALICE)
         case "next_speaker":

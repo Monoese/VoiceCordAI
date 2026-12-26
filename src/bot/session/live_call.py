@@ -166,7 +166,6 @@ class CallStatus:
     state: LiveWindowState
     people: tuple[Participant, ...]
     window_epoch: int
-    disclosure_version: str
     reconnecting: bool = False
 
 
@@ -214,7 +213,7 @@ class _Connection:
     # Since when each code came up, None once it was told.
     troubles: dict[str, float | None] = field(default_factory=dict)
     overdue: bool = False  # It should be gone by now, and is not.
-    heard: set[int] = field(default_factory=set)  # Whose voice was sent.
+    sent_voice: bool = False
     waits: dict[str, _Delegation] = field(default_factory=dict)
     # Only speech sent on this connection counts. Neither history nor the
     # model reading out a result is permission for another task.
@@ -341,13 +340,11 @@ class LiveCall:
 
     @property
     def status(self) -> CallStatus:
-        snap = self._consent.snapshot
         active = self.state is LiveWindowState.ACTIVE
         return CallStatus(
             self.state,
             tuple(_participant(p, self.hears(p.user_id)) for p in self._roster),
             self._epoch,
-            snap.disclosure_version,
             bool(self._roster)
             and not active
             and (self._retry_at is not None or self._tries > 0),
@@ -452,10 +449,9 @@ class LiveCall:
     def _send(self, conn: _Connection, chunk: CallChunk) -> bool:
         """The only path to the vendor. The caller holds `publication_lock`."""
         assert conn.session is not None
-        chunk, permits = self._permitted(chunk)
+        chunk, _ = self._permitted(chunk)
         if not conn.session.push(chunk):
             return False
-        people = {permits[token] for token, _ in chunk.voices}
         if chunk.speaking:
             conn.last_activity = self._clock()
         if any(token in chunk.speaking for token, _ in chunk.voices):
@@ -465,8 +461,7 @@ class LiveCall:
             conn.speech_ms += CHUNK_MS
         else:
             conn.speech_ms = 0
-        conn.heard |= people
-        conn.conversation.heard(people)
+        conn.sent_voice |= bool(chunk.voices)
         return True
 
     def _note_speech(self, speaking: set[int], now: float) -> None:
@@ -551,7 +546,6 @@ class LiveCall:
             user_id=permit.user_id,
             consent_source="call",
             grant_token=permit.token,
-            disclosure_epoch=permit.disclosure_epoch,
             captured_at=time.monotonic(),
             seq=0,
         )
@@ -667,12 +661,9 @@ class LiveCall:
             return
         if self._retry_at is not None and self._clock() < self._retry_at:
             return
-        snap = self._consent.snapshot
         conversation = self._memory.current
         self._epoch += 1
-        self._conn = conn = _Connection(
-            self._epoch, conversation, conversation.begin(snap.agreed)
-        )
+        self._conn = conn = _Connection(self._epoch, conversation, conversation.begin())
         self._spawn(self._open(conn), "call-open")
 
     async def _open_session(self, conn: _Connection) -> None:
@@ -972,11 +963,7 @@ class LiveCall:
             return
         queue = self._results
         conversation, line, ready_at = queue[0]
-        if (
-            conversation is not conn.conversation
-            or conversation.forgotten
-            or not line.people <= self._consent.snapshot.agreed
-        ):
+        if conversation is not conn.conversation or conversation.forgotten:
             queue.popleft()
             return
 
@@ -993,7 +980,6 @@ class LiveCall:
                 and not conn.closing
                 and queue is self._results
                 and not conversation.forgotten
-                and line.people <= self._consent.snapshot.agreed
                 and now >= conn.next_announcement
                 and (quiet() or now - ready_at >= WAIT_FOR_QUIET_S)
                 and not conn.waits
@@ -1008,7 +994,6 @@ class LiveCall:
             # announcement during a new question must not consume its speech.
             if quiet():
                 conn.used_speech = conn.speech
-            conversation.heard(line.people)
             return True
 
         async def send() -> None:
@@ -1029,12 +1014,9 @@ class LiveCall:
             self._spawn(send(), "call-announce")
 
     def _record(self, conn: _Connection, event: TranscriptDeltaEvent) -> None:
-        """Anybody whose voice was sent may have said it: the vendor does not know."""
         if event.role == "user":
-            if conn.heard:
-                conn.conversation.record(
-                    "user", event.delta, speakers=conn.heard, now=self._clock()
-                )
+            if conn.sent_voice:
+                conn.conversation.record("user", event.delta, now=self._clock())
         elif not conn.closing:
             conn.last_activity = self._clock()
             conn.conversation.record("assistant", event.delta, now=self._clock())

@@ -20,7 +20,7 @@ from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
-from src.core.consent import ConsentRegistry, live_disclosure
+from src.core.consent import ConsentRegistry
 from tests.support import probe
 from tests.support.ingress import write
 from tests.support.live_harness import FakeProvider
@@ -374,19 +374,18 @@ async def test_status_message_bounded_and_escaped():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", [n for n, s in PROVIDERS.items() if s.manual_turns])
-async def test_the_card_explains_every_model_in_plain_words(name):
+async def test_the_card_explains_every_model_in_plain_words(name, monkeypatch):
+    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {7})
     model = PROVIDERS[name]
     ui = SessionUIManager(SimpleNamespace(id=1), BotState(), spec_lookup=lambda: model)
-    ui.disclosure_version = live_disclosure(local=True)
     card = ui.get_message_content()
     assert "**Memory**" in card and len(card) <= 2000
     assert f"audio goes to {model.vendor_label} only during a call" in card
-    assert "one conversation. It is never saved" in card
+    assert "share one conversation" in card
     assert "Pi can execute commands on the host" in card
     # The wake word needs the consent reaction, so that is named first.
     assert card.index(Config.REACTION_GRANT_CONSENT) < card.index("then say")
     assert "remove it to get the answer" in card
-    assert ui.disclosure_version not in card
 
 
 @pytest.mark.asyncio
