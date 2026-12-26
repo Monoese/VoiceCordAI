@@ -124,8 +124,8 @@ Fence a stop before awaiting a menu acknowledgement.
   while work is pending), not just the end state. Raise `VCAI_FUZZ_SEEDS`
   for deeper interleavings; `VCAI_FUZZ_START` splits session-interleaving,
   shared-session and manual-task runs into parallel parts.
-- In `tests/architecture/`, lower a limit when its metric shrinks. Never raise it
-  to pass.
+- In `tests/architecture/`, lower the private-access and `getattr` limits when
+  their counts shrink. Never raise them to pass.
 
 ```sh
 uv run --no-sync ruff check --no-cache .
