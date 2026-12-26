@@ -53,8 +53,7 @@ class LinkRecovery:
         live: LiveModeController,
         fence: SessionFence,
         *,
-        revoke_sync: Callable[[int], set[int]],
-        evict_detectors: Callable[[set[int]], None],
+        revoke_sync: Callable[[int], None],
         read_reactions: Callable[
             [discord.Message], Awaitable[tuple[set[int], set[int]]]
         ],
@@ -66,7 +65,6 @@ class LinkRecovery:
         self._live = live
         self._fence = fence
         self._revoke_sync = revoke_sync
-        self._evict_detectors = evict_detectors
         self._read_reactions = read_reactions
         self._on_status_deleted = on_status_deleted
         self._on_voice_restored = on_voice_restored
@@ -301,7 +299,6 @@ class LinkRecovery:
             self._revoke_sync(uid)
         for uid in released:
             self._live.abort_push_to_talk(uid)
-        self._evict_detectors(revoked)
         if self._ended:
             return None
         if revoked or released:

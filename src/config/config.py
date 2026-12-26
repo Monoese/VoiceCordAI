@@ -367,14 +367,6 @@ class Config:
         "GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", False
     )
 
-    # Each user listened to costs about 5 MB and 1-2 % of one core.
-    MAX_WAKE_WORD_DETECTORS_PER_GUILD: int = parse_positive_int_env(
-        "MAX_WAKE_WORD_DETECTORS_PER_GUILD", "10", max_value=1000
-    )
-    MAX_WAKE_WORD_DETECTORS_GLOBAL: int = parse_positive_int_env(
-        "MAX_WAKE_WORD_DETECTORS_GLOBAL", "25", max_value=1000
-    )
-
     # --- Logging Configuration ---
     LOG_FILE: str = os.getenv("LOG_FILE", str(BASE_DIR / "logs" / "discord_bot.log"))
     LOG_LEVEL: int | str = os.getenv("LOG_LEVEL", "INFO")
@@ -572,12 +564,6 @@ class Config:
         # Validate logging configuration
         parse_log_level("LOG_LEVEL", cls.LOG_LEVEL)
         parse_log_level("LOG_CONSOLE_LEVEL", cls.LOG_CONSOLE_LEVEL)
-
-        if cls.MAX_WAKE_WORD_DETECTORS_PER_GUILD > cls.MAX_WAKE_WORD_DETECTORS_GLOBAL:
-            raise ConfigurationError(
-                "MAX_WAKE_WORD_DETECTORS_PER_GUILD must not exceed "
-                "MAX_WAKE_WORD_DETECTORS_GLOBAL."
-            )
 
 
 Config.validate()  # Validate configuration on import

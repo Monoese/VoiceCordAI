@@ -282,7 +282,6 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
 
         # Early consent loads detector cleanly.
         await session.handle_consent_reaction(member.id, True)
-        assert member.id in session.budget.resident
         assert session.live.wake_pool.has_user(member.id)
 
         # PTT open plays cached ready cue once and renders PTT Live trigger copy.

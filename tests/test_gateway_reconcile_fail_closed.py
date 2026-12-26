@@ -85,7 +85,6 @@ async def test_uncertain_reset_ends_a_wake_word_call():
     assert call.gated
     assert session.consent_registry.snapshot.grants == {}
     assert not session.live.wake_pool.has_user(1)
-    assert session.budget.resident == set()
     await session.wait_quiescent()
     session.notices.send_notice.assert_awaited_once()
     text = session.notices.send_notice.await_args.args[0]

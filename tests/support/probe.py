@@ -12,7 +12,6 @@ from typing import Any
 
 from src.bot.cogs.voice_cog import VoiceCog
 from src.core.consent import ConsentRegistry
-from src.bot.session.context import GLOBAL_DETECTORS
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_window import LiveWindowRuntime
 from src.bot.state import BotState
@@ -38,17 +37,9 @@ def install_live_runtime(session: GuildSession, rt: Any) -> None:
     session.live.turns = rt
 
 
-def resident_detectors(session: GuildSession) -> set[int]:
-    return session.budget.resident
-
-
 def pending_tasks(session: GuildSession) -> set[asyncio.Task]:
     tasks = {*session.task_registry.background, *session.task_registry.control}
     return {t for t in tasks if not t.done()}
-
-
-def global_detectors() -> set[tuple[int, int]]:
-    return GLOBAL_DETECTORS
 
 
 def live_pump(session: GuildSession) -> Any:
@@ -68,28 +59,6 @@ def live_ingress(session: GuildSession) -> Any:
     return session.live.ingress
 
 
-class FastWakeWordPool:
-    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-        self._closed = False
-        self._users: set[int] = set()
-
-    def add_user(self, user_id: int, _token: int) -> bool:
-        if self._closed:
-            return False
-        self._users.add(user_id)
-        return True
-
-    def has_user(self, user_id: int) -> bool:
-        return user_id in self._users
-
-    def remove_user(self, user_id: int) -> None:
-        self._users.discard(user_id)
-
-    def close(self) -> None:
-        self._closed = True
-        self._users.clear()
-
-
 def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
     """Patch slow/threaded capture edges of GuildSession for deterministic fuzzing.
 
@@ -101,6 +70,7 @@ def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
     from src.bot.session import guild_session as gs_mod, live_controller
     from src.bot.session.live_window import LiveWindowRuntime as RealLiveWindowRuntime
     from tests.support.live_harness import FakeOutput, FakePump
+    from tests.support.shared_room import HandDrivenWakePool
 
     class _FastOwnerPump(FakePump):
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
@@ -119,7 +89,7 @@ def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
             kwargs.setdefault("tick_interval_s", None)
             super().__init__(*args, **kwargs)
 
-    monkeypatch.setattr(live_controller, "WakeWordPool", FastWakeWordPool)
+    monkeypatch.setattr(live_controller, "WakeWordPool", HandDrivenWakePool)
     monkeypatch.setattr(live_controller, "OwnerStreamPump", _FastOwnerPump)
     monkeypatch.setattr(live_controller, "LiveWindowRuntime", _DeterministicLiveRuntime)
     monkeypatch.setattr(gs_mod, "OutputController", lambda *_a, **_kw: FakeOutput())
