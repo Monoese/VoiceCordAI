@@ -33,7 +33,12 @@ from src.ai_services.events import (
 from src.ai_services.interface import PublishCheck
 from src.ai_services.live_uplink import GatedPcmUplink
 from src.ai_services.local_tools import NO_RESULT
-from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
+from src.audio.contracts import (
+    CallChunk,
+    OutputPort,
+    OutputProfile,
+    PlaybackStreamHandle,
+)
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
 
@@ -225,8 +230,11 @@ class GeminiLiveWindowSession:
         self._reader = asyncio.create_task(self._read())
         self._writer = asyncio.create_task(self._write())
 
-    def push(self, pcm: bytes) -> bool:
+    def push(self, pcm: bytes | CallChunk) -> bool:
         return self._uplink.push(pcm)
+
+    def drop_voice_sync(self, token: int) -> None:
+        self._uplink.drop_voice_sync(token)
 
     def gate_close_sync(self, *, quarantine: bool = False) -> None:
         handle: PlaybackStreamHandle | None = None

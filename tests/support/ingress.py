@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import struct
 import threading
 import time
@@ -52,6 +53,21 @@ def identity(sink, grant, seq: int = 0) -> CaptureIdentity:
         grant.granted_at,
         seq,
     )
+
+
+def tick(clock, count: int = 1) -> None:
+    """Drive a capture clock by hand: one call is 20 ms."""
+    for _ in range(count):
+        clock._tick()
+
+
+def drain(queue) -> list:
+    items = []
+    while True:
+        try:
+            items.append(queue.get_nowait())
+        except asyncio.QueueEmpty:
+            return items
 
 
 class BlockingModel:

@@ -145,6 +145,6 @@ def compute_config_fingerprint(settings: OpenAILiveSettings) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def compute_safety_identifier(guild_id: int, user_id: int, secret: bytes) -> str:
-    payload = f"{guild_id}:{user_id}".encode()
+def compute_safety_identifier(guild_id: int, subject: int, secret: bytes) -> str:
+    payload = f"{guild_id}:{subject}".encode()
     return hmac.new(secret, payload, hashlib.sha256).hexdigest()[:32]

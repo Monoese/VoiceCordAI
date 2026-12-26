@@ -55,6 +55,32 @@ class WindowOwner:
     disclosure_epoch: int
     disclosure_version: str
 
+    @property
+    def manual(self) -> bool:
+        """Push-to-talk: the speaker decides when the question ends."""
+        return self.consent_source == "ptt"
+
+    @property
+    def subject(self) -> int:
+        """Whose use of the vendor this is."""
+        return self.user_id
+
+
+@dataclass(frozen=True, slots=True)
+class SharedCall:
+    """A call that several people share. Nobody owns it."""
+
+    guild_id: int
+    channel_id: int
+    manual: Literal[False] = False
+
+    @property
+    def subject(self) -> int:
+        return self.channel_id
+
+
+type Caller = WindowOwner | SharedCall
+
 
 @dataclass(frozen=True, slots=True)
 class ContinuityMessage:

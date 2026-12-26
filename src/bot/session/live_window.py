@@ -733,7 +733,8 @@ class LiveWindowRuntime:
 
     def _on_consent_revoked_sync(self, grant: ConsentGrant) -> None:
         """Registry revoke listener. May run on any thread, under its lock."""
-        self._end_consent(grant.user_id, grant.source, grant.token)
+        if grant.source != "call":  # This window belongs to one speaker.
+            self._end_consent(grant.user_id, grant.source, grant.token)
 
     def _end_consent(
         self, user_id: int, source: ConsentSource, token: int | None

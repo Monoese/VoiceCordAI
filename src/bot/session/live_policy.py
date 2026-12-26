@@ -27,7 +27,7 @@ from src.ai_services.events import (
 )
 from src.audio.contracts import CaptureIdentity
 from src.config.config import Config
-from src.core.consent import Source
+from src.core.consent import SpeakerSource
 
 
 class LiveWindowState(Enum):
@@ -111,7 +111,7 @@ class RejectAction:
     user_id: int
     active_owner_user_id: int | None
     reason: BusyReason = "call"
-    source: Source = "ptt"  # What `user_id` tried.
+    source: SpeakerSource = "ptt"  # What `user_id` tried.
 
 
 @dataclass(frozen=True, slots=True)

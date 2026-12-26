@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Literal, Protocol, runtime_checkable
 
@@ -55,7 +55,7 @@ class CaptureIdentity:
     voice_epoch: int
     reader_epoch: int
     user_id: int
-    consent_source: Literal["wake_word", "ptt"]
+    consent_source: Literal["wake_word", "ptt", "call"]
     grant_token: int
     disclosure_epoch: int
     captured_at: float
@@ -68,6 +68,23 @@ class UtteranceEnd:
 
     identity: CaptureIdentity
     speech: bool  # Whether the local VAD heard any.
+
+
+@dataclass(frozen=True, slots=True)
+class CallChunk:
+    """40 ms of a shared call. Every voice stays apart until it is sent.
+
+    Each voice comes with the token of the permit it was captured under. People who
+    were silent are left out, so a chunk may hold no voice at all.
+    """
+
+    voices: tuple[tuple[int, bytes], ...]
+    size: int  # Bytes of one voice, and of the mix.
+    speaking: frozenset[int] = frozenset()  # Tokens, by the local VAD.
+
+    def without(self, token: int) -> CallChunk:
+        kept = tuple(voice for voice in self.voices if voice[0] != token)
+        return replace(self, voices=kept, speaking=self.speaking - {token})
 
 
 @dataclass(frozen=True)
