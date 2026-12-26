@@ -493,7 +493,7 @@ def _task_imports(source: str) -> list[int]:
         if isinstance(node, ast.Import):
             targets = [a.name for a in node.names]
         elif isinstance(node, ast.ImportFrom):
-            # These two files must not use relative imports or dynamic loaders.
+            # Task code must not use relative imports or dynamic loaders.
             if node.level:
                 violations.append(node.lineno)
                 continue
@@ -528,7 +528,7 @@ def _task_imports(source: str) -> list[int]:
 
 
 def test_neutral_task_boundary():
-    for name in ("task_gateway.py", "task_cards.py"):
+    for name in ("task_gateway.py", "task_cards.py", "task_board.py"):
         assert not _task_imports((SESSION_DIR / name).read_text())
     for bad in (
         "import src.ai_services.providers.openai_live as live",
