@@ -73,7 +73,7 @@ class OpenAILiveWindowSession:
         on_settled: Callable[[OpenAILiveWindowSession], None],
         config: OpenAILiveSettings,
         stored: bool,
-        routing_mode: Literal["client", "responses", "disabled"],
+        routing_mode: Literal["client", "responses", "refuse"],
     ) -> None:
         self.window_epoch = window_epoch
         self.socket_epoch = socket_epoch
@@ -321,16 +321,28 @@ class OpenAILiveWindowSession:
         *,
         thinking: bool,
     ) -> bool:
+        if self._routing == "refuse":
+            return False
         text = " ".join(re.sub(r"[^\w\s.,!?。！？、，：;:'%-]", " ", content).split())
         if len(text.encode()) > 480:
             text = text.encode()[:480].decode(errors="ignore")
             ends = list(re.finditer(r"[.!?。！？]", text))
             if ends:
                 text = text[: ends[-1].end()]
+        return await self._send_append(text, key, can_publish, thinking=thinking)
+
+    async def _send_append(
+        self,
+        text: str,
+        key: str | None,
+        can_publish: PublishCheck,
+        *,
+        thinking: bool,
+    ) -> bool:
         async with self._submit:
             if self._routing == "responses":
                 key = None
-            elif self._routing != "client" or key not in self._client_ids:
+            elif self._routing == "client" and key not in self._client_ids:
                 return False
             if (
                 not text
@@ -521,16 +533,6 @@ class OpenAILiveWindowSession:
             or (offset is not None and type(offset) is not int)
         ):
             return False
-        if target != self._routing:
-            # A Responses socket can only issue unbound commentary. Never
-            # register a mismatched client id, even for a refusal.
-            if target == "client" and self._routing == "responses":
-                await self.append_commentary(
-                    "Web search and external tools are unavailable in this mode.",
-                    delegation_id=None,
-                    can_publish=lambda: True,
-                )
-            return False
         if target == "client":
             if (
                 identifier in self._seen_clients
@@ -539,9 +541,21 @@ class OpenAILiveWindowSession:
             ):
                 return False
             self._seen_clients.add(identifier)
+            if self._routing != "client":
+                # Null delegation leaves the client responsible. Refuse without
+                # registering a task. Responses only accepts unbound commentary.
+                await self._send_append(
+                    "Web search and external tools are unavailable in this mode.",
+                    identifier,
+                    lambda: True,
+                    thinking=False,
+                )
+                return self._routing == "refuse"
             self._client_ids.add(identifier)
-        elif self._routing != "responses" or not self._steps.start(
-            identifier, response
+        elif (
+            target != "responses"
+            or self._routing != "responses"
+            or not self._steps.start(identifier, response)
         ):
             return False
         logger.info(
@@ -557,7 +571,7 @@ class OpenAILiveWindowSession:
                 response,
                 target,
                 offset,
-                background=target == "client" and self._routing == "client",
+                background=target == "client",
             )
         )
         return True
