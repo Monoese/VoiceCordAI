@@ -37,8 +37,8 @@ from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.live_window import (
     BusyNotice,
     LiveHealthNotice,
-    classify_open_error,
 )
+from src.bot.session.open_errors import classify_open_error
 from src.exceptions import ConfigurationError
 from tests.support.live_harness import (
     ALICE,

@@ -1,0 +1,892 @@
+"""One shared call per voice channel: people in it, and one connection to the AI.
+
+Taking part and the connection are separate. The connection opens with the first
+person and closes with the last. Nobody owns the call.
+
+A person takes part exactly as long as the consent registry holds a "call" permit
+for them. Whatever ends the permit ends the participation, in the same step.
+Everything here runs on the event loop, including withdrawals.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+from collections import deque
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass, field
+from typing import Any, Literal, NamedTuple
+
+from src.ai_services.events import (
+    AttemptCancelSignal,
+    CloseReason,
+    ContinuityPlan,
+    ControlEvent,
+    DelegationFinishedEvent,
+    DelegationStartedEvent,
+    SharedCall,
+    ToolBatchRequestedEvent,
+    ToolOutput,
+    TranscriptDeltaEvent,
+    WindowClosedEvent,
+    WindowCloseResult,
+    WindowClosingEvent,
+    WindowHealthEvent,
+    WindowStartedEvent,
+)
+from src.ai_services.interface import (
+    LiveProvider,
+    SharedCallSession,
+    TaskWindowSession,
+)
+from src.ai_services.local_tools import NO_RESULT
+from src.audio.call_mixer import CallMixer
+from src.audio.contracts import (
+    CallChunk,
+    CaptureIdentity,
+    OutputPort,
+    OwnerVadChanged,
+)
+from src.bot.session.call_roster import CallRoster, Person, Way
+from src.bot.session.conversation_memory import Conversation, ConversationMemory
+from src.bot.session.live_policy import LiveWindowSettings, LiveWindowState
+from src.bot.session.open_errors import classify_open_error
+from src.config.config import Config
+from src.core.consent import ConsentGrant, ConsentRegistry, is_stored_disclosure
+from src.exceptions import ConfigurationError
+from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
+
+logger = get_logger(__name__)
+
+CHUNK_MS = 40
+
+# How joining went. Everything but "joined" and "again" means: not in the call.
+type Outcome = Literal[
+    "joined", "again", "failed", "left", "absent", "denied", "no_capture"
+]
+
+# Somebody wanted it. For all other reasons, whoever still waits to join is told that
+# it failed.
+_ON_PURPOSE: frozenset[CloseReason] = frozenset(
+    {"user_hangup", "consent_revoked", "member_left", "channel_moved", "disconnect"}
+)
+
+
+class WakeWord(NamedTuple):
+    """What the detector knows about the word that somebody said to join."""
+
+    ear_token: int  # Their 👂: the permit ends with it.
+    after_seq: int | None = None  # What they said after this counts too.
+
+
+class Participant(NamedTuple):
+    user_id: int
+    name: str
+    way: Way
+    connected: bool  # False while they still wait to get in.
+
+
+class PersonLeft(NamedTuple):
+    person: Participant
+    reason: CloseReason
+
+
+class CallFailed(NamedTuple):
+    """The call is over for everybody, and nobody asked for it."""
+
+    category: str
+    opened: bool
+
+
+type CallNotice = PersonLeft | CallFailed
+
+
+@dataclass(frozen=True, slots=True)
+class CallStatus:
+    state: LiveWindowState
+    people: tuple[Participant, ...]
+    window_epoch: int
+    stored: bool
+    disclosure_version: str
+
+
+class _Waiter(NamedTuple):
+    outcome: asyncio.Future[Outcome]
+    success: Outcome
+
+
+@dataclass(slots=True, eq=False)
+class _Connection:
+    epoch: int
+    conversation: Conversation
+    plan: ContinuityPlan
+    disclosure_epoch: int
+    stored: bool
+    signal: AttemptCancelSignal = field(default_factory=AttemptCancelSignal)
+    session: SharedCallSession | None = None
+    close_reason: CloseReason | None = None
+    quarantine: bool = False
+    ended: bool = False  # The vendor hung up before we had the session.
+    failure: str | None = None  # Why it did not open, if the provider knows.
+    overdue: bool = False  # It should be gone by now, and is not.
+    heard: set[int] = field(default_factory=set)  # Whose voice was sent.
+    # Searches and tasks: since when, and for which response.
+    waits: dict[str, tuple[float, str | None]] = field(default_factory=dict)
+
+    @property
+    def closing(self) -> bool:
+        return self.close_reason is not None
+
+    @property
+    def state(self) -> LiveWindowState:
+        if self.closing:
+            return LiveWindowState.CLOSING
+        opening = self.session is None
+        return LiveWindowState.OPENING if opening else LiveWindowState.ACTIVE
+
+
+@dataclass(slots=True, eq=False)
+class _Capture:
+    mixer: CallMixer
+    guild_session_id: int
+    voice_epoch: int
+    reader_epoch: int
+    task: asyncio.Task[None] | None = None
+
+
+def _failure(task: asyncio.Task[Any]) -> BaseException | None:
+    return asyncio.CancelledError() if task.cancelled() else task.exception()
+
+
+def _participant(person: Person) -> Participant:
+    return Participant(person.user_id, person.name, person.way, person.connected)
+
+
+class LiveCall:
+    def __init__(
+        self,
+        *,
+        guild_id: int,
+        channel_id: int,
+        provider: LiveProvider,
+        output: OutputPort,
+        consent: ConsentRegistry,
+        memory: ConversationMemory,
+        is_member_present: Callable[[int], bool],
+        settings: LiveWindowSettings | None = None,
+        store_sessions: bool | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        tick_interval_s: float | None = 0.5,
+        on_status_change: Callable[[CallStatus], None] | None = None,
+        on_notice: Callable[[CallNotice], None] | None = None,
+    ) -> None:
+        self.provider = provider
+        self.settings = settings or LiveWindowSettings.from_config()
+        self._call = SharedCall(guild_id, channel_id)
+        self._output = output
+        self._consent = consent
+        self._memory = memory
+        self._is_member_present = is_member_present
+        self._store_sessions = (
+            Config.LIVE_STORE_SESSIONS if store_sessions is None else store_sessions
+        )
+        self._clock = clock
+        self._loop = asyncio.get_running_loop()
+        self._loop_thread = threading.get_ident()
+        self._tick_interval_s = tick_interval_s
+        self._ticker: asyncio.Task[None] | None = None
+        self._on_status_change = on_status_change
+        self._on_notice = on_notice
+        self._last_status: CallStatus | None = None
+        self._roster = CallRoster(
+            word_idle_s=self.settings.idle_timeout_s,
+            button_idle_s=self.settings.button_idle_s,
+            min_speech_s=self.settings.min_speech_s,
+        )
+        self._capture: _Capture | None = None
+        self._identities: dict[int, CaptureIdentity] = {}
+        self._waiting: dict[int, list[_Waiter]] = {}
+        self._leaving: dict[int, CloseReason] = {}
+        # What people said while there was no connection to send it to.
+        self._kept: deque[CallChunk] = deque(
+            maxlen=max(1, self.settings.preroll_max_ms // CHUNK_MS)
+        )
+        self._conn: _Connection | None = None
+        self._epoch = 0
+        self._anybody_speaks = False
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._notices: deque[CallNotice] = deque()
+        self._publishing = False
+        self._stopping = False  # Nothing new begins.
+        self._closed = False
+        self._shutdown_task: asyncio.Task[None] | None = None
+        consent.subscribe(self._on_permit_ended_sync)
+
+    # ============================================================ queries
+    @property
+    def state(self) -> LiveWindowState:
+        conn = self._conn
+        return LiveWindowState.STANDBY if conn is None else conn.state
+
+    @property
+    def has_capture(self) -> bool:
+        return self._capture is not None
+
+    @property
+    def status(self) -> CallStatus:
+        conn, snap = self._conn, self._consent.snapshot
+        return CallStatus(
+            self.state,
+            tuple(map(_participant, self._roster)),
+            self._epoch,
+            conn is not None and conn.stored,
+            snap.disclosure_version,
+        )
+
+    def __contains__(self, user_id: object) -> bool:
+        return user_id in self._roster
+
+    # ============================================================ capture
+    def attach_capture(
+        self,
+        mixer: CallMixer,
+        *,
+        guild_session_id: int,
+        voice_epoch: int,
+        reader_epoch: int,
+    ) -> None:
+        """Use this reader's mixer. Its owner closes it."""
+        self.detach_capture()
+        if self._stopping:
+            return
+        capture = _Capture(mixer, guild_session_id, voice_epoch, reader_epoch)
+        capture.task = self._loop.create_task(self._consume(capture))
+        self._capture = capture
+        if self._ticker is None and self._tick_interval_s is not None:
+            self._ticker = self._loop.create_task(self._tick_loop())
+
+    def detach_capture(self) -> None:
+        """Nobody can be heard any more, so nobody is in the call."""
+        capture, self._capture = self._capture, None
+        self._everybody_leaves("voice_lost")
+        if capture is not None and capture.task is not None:
+            self._track(capture.task)
+            if capture.task is not asyncio.current_task():
+                capture.task.cancel()
+
+    async def _consume(self, capture: _Capture) -> None:
+        """Until the reader ends, which also ends the call: nobody is heard any more."""
+        try:
+            while self._capture is capture:
+                chunk = await capture.mixer.chunks.get()
+                if self._capture is capture:
+                    self._on_chunk(chunk)
+        except asyncio.QueueShutDown:
+            pass
+        except Exception as exc:
+            log_unexpected(logger, "Shared call: listening failed", exc=exc)
+        if self._capture is capture:
+            logger.warning("Shared call: the voice reader ended.")
+            self.detach_capture()
+
+    def _on_chunk(self, chunk: CallChunk) -> None:
+        now, conn = self._clock(), self._conn
+        with self._consent.publication_lock:
+            chunk, permits = self._permitted(chunk)
+            speaking = {permits[token] for token in chunk.speaking}
+            # The VAD goes on for a while after a click. Sound must be there too.
+            sounding = {permits[token] for token, _ in chunk.voices}
+            self._roster.heard(speaking & sounding, CHUNK_MS / 1000, now)
+            if conn is not None and conn.state is LiveWindowState.ACTIVE:
+                sent = self._send(conn, chunk)
+            else:
+                # Silence before the first word would only delay it.
+                if self._roster and (self._kept or chunk.voices):
+                    self._kept.append(chunk)
+                sent = True
+        self._note_speech(speaking, now)
+        if not sent:
+            self._fail("stalled")
+
+    def _permitted(self, chunk: CallChunk) -> tuple[CallChunk, dict[int, int]]:
+        """Only the voices that may be sent now, and whose they are."""
+        calls = self._consent.snapshot.calls.values()
+        permits = {p.token: p.user_id for p in calls if p.user_id in self._roster}
+        for token in {t for t, _ in chunk.voices} | chunk.speaking:
+            if token not in permits:
+                chunk = chunk.without(token)
+        return chunk, permits
+
+    def _send(self, conn: _Connection, chunk: CallChunk) -> bool:
+        """The only path to the vendor. The caller holds `publication_lock`."""
+        assert conn.session is not None
+        chunk, permits = self._permitted(chunk)
+        if not conn.session.push(chunk):
+            return False
+        people = {permits[token] for token, _ in chunk.voices}
+        conn.heard |= people
+        conn.conversation.heard(people)
+        return True
+
+    def _note_speech(self, speaking: set[int], now: float) -> None:
+        """Somebody in the call begins or stops to speak: interrupts the AI."""
+        if self._anybody_speaks == bool(speaking):
+            return
+        self._anybody_speaks = bool(speaking)
+        if self.provider.capabilities.interruption_signal != "none":
+            return
+        identity = next(iter(self._identities.values()), None)
+        if identity is not None:
+            self._output.on_owner_vad(OwnerVadChanged(identity, bool(speaking), now))
+
+    def _forget_speech(self) -> None:
+        self._kept.clear()
+        self._anybody_speaks = False
+        self._roster.forget_speech()
+        self._output.reset_owner_vad()
+
+    # =============================================================== people
+    def join(
+        self, user_id: int, name: str, word: WakeWord | None = None
+    ) -> asyncio.Future[Outcome]:
+        """Hear this person from now on. The result says when they really are in.
+
+        Without a `word` they clicked the button, which does not depend on their 👂.
+        """
+        capture = self._capture
+        if self._stopping or capture is None:
+            return self._answer("no_capture")
+        if not self._is_member_present(user_id):
+            return self._answer("absent")
+        if self._conn is not None and self._conn.overdue:
+            return self._answer("failed")
+        with self._consent.publication_lock:
+            permit = self._consent.join_call(
+                user_id,
+                ear_token=word.ear_token if word else None,
+                called=word is not None,
+            )
+            if permit is None:
+                return self._answer("denied")
+            if user_id not in self._roster:
+                identity = self._identity(capture, permit)
+                try:
+                    capture.mixer.add(
+                        identity, after_seq=word.after_seq if word else None
+                    )
+                except (ValueError, RuntimeError) as exc:
+                    logger.warning("Shared call: no lane (%s).", type(exc).__name__)
+                    self._consent.leave_call_sync(user_id)
+                    # What they said before `/clear`, for example, calls nobody.
+                    stale = word is not None and isinstance(exc, ValueError)
+                    return self._answer("denied" if stale else "no_capture")
+                self._identities[user_id] = identity
+            way: Way = "word" if word else "button"
+            self._roster.join(user_id, name, way, self._clock())
+        capture.mixer.set_running(True)
+        outcome: asyncio.Future[Outcome] = self._loop.create_future()
+        person = self._roster.get(user_id)
+        success = "again" if person is not None and person.connected else "joined"
+        self._waiting.setdefault(user_id, []).append(_Waiter(outcome, success))
+        self._ensure_connection()
+        self._confirm_joins()
+        self._emit_status()
+        return outcome
+
+    def _answer(self, outcome: Outcome) -> asyncio.Future[Outcome]:
+        future: asyncio.Future[Outcome] = self._loop.create_future()
+        future.set_result(outcome)
+        return future
+
+    def _identity(self, capture: _Capture, permit: ConsentGrant) -> CaptureIdentity:
+        return CaptureIdentity(
+            guild_session_id=capture.guild_session_id,
+            voice_epoch=capture.voice_epoch,
+            reader_epoch=capture.reader_epoch,
+            user_id=permit.user_id,
+            consent_source="call",
+            grant_token=permit.token,
+            disclosure_epoch=permit.disclosure_epoch,
+            captured_at=time.monotonic(),
+            seq=0,
+        )
+
+    def _confirm_joins(self) -> None:
+        """Tell whoever waits that they are in, once they really are."""
+        capture = self._capture
+        if self.state is not LiveWindowState.ACTIVE or capture is None:
+            return
+        for person in self._roster:
+            identity = self._identities[person.user_id]
+            if capture.mixer.hears(person.user_id, identity.grant_token):
+                person.connected = True
+                self._resolve(person.user_id)
+            else:
+                self.leave(person.user_id, "error")
+
+    def _resolve(self, user_id: int, outcome: Outcome | None = None) -> None:
+        """Answer everybody who waits for this person. None: it worked."""
+        for waiter in self._waiting.pop(user_id, ()):
+            if not waiter.outcome.done():
+                waiter.outcome.set_result(outcome or waiter.success)
+
+    def leave(self, user_id: int, reason: CloseReason = "user_hangup") -> bool:
+        """This person is out at once. False if they were not in the call."""
+        if user_id not in self._roster:
+            return False
+        self._leaving[user_id] = reason
+        self._consent.leave_call_sync(user_id)
+        return True
+
+    def _everybody_leaves(self, reason: CloseReason) -> None:
+        for person in self._roster:
+            self.leave(person.user_id, reason)
+
+    def _on_permit_ended_sync(self, grant: ConsentGrant) -> None:
+        """The registry's listener: under its lock, without an await.
+
+        An error here makes the session end everything, which is right for a
+        withdrawal from another thread: playback could not be stopped at once.
+        """
+        if grant.source != "call" or self._closed:
+            return
+        if threading.get_ident() != self._loop_thread:
+            raise RuntimeError("A call permit must end on the event loop")
+        user_id, token = grant.user_id, grant.token
+        identity = self._identities.get(user_id)
+        if identity is None or identity.grant_token != token:
+            return
+        del self._identities[user_id]
+        person = self._roster.leave(user_id)
+        reason = self._leaving.pop(user_id, "consent_revoked")
+        self._kept = deque(
+            (chunk.without(token) for chunk in self._kept), self._kept.maxlen
+        )
+        conn = self._conn
+        if conn is not None and conn.session is not None:
+            conn.session.drop_voice_sync(token)
+        if not self._roster:
+            self._forget_speech()
+            self._close(reason)
+            if self._capture is not None:
+                self._capture.mixer.set_running(False)
+        self._resolve(user_id, "left" if reason in _ON_PURPOSE else "failed")
+        if person is not None and person.connected:
+            self._notify(PersonLeft(_participant(person), reason))
+        self._emit_status()
+
+    # =========================================================== connection
+    def _ensure_connection(self) -> None:
+        """Open one if somebody is in the call. The last one closes completely first."""
+        if self._stopping or not self._roster or self._conn is not None:
+            return
+        try:
+            fingerprint = self.provider.config_fingerprint()
+        except Exception as exc:
+            log_unexpected(logger, "Cannot open a shared call", exc=exc)
+            self._fail("config")
+            return
+        now, snap = self._clock(), self._consent.snapshot
+        if self._memory.current.expired(now, self.settings.context_ttl_s):
+            self._memory.forget()
+        conversation = self._memory.current
+        plan = conversation.plan(
+            agreed=snap.agreed,
+            # Server-side storage only under a disclosure that announces it.
+            store=self._store_sessions
+            and is_stored_disclosure(snap.disclosure_version),
+            config_fingerprint=fingerprint,
+            disclosure_epoch=snap.disclosure_epoch,
+        )
+        self._epoch += 1
+        self._conn = conn = _Connection(
+            self._epoch, conversation, plan, snap.disclosure_epoch, plan.store
+        )
+        self._spawn(self._open(conn), "call-open")
+
+    async def _open_session(self, conn: _Connection) -> SharedCallSession:
+        session = await self.provider.open_window(
+            window_epoch=conn.epoch,
+            continuity=conn.plan,
+            output=self._output,
+            events=lambda event: self._on_event(conn, event),
+            owner=self._call,
+            cancel_signal=conn.signal,
+            on_ready_check=lambda: not conn.closing and not self._stopping,
+        )
+        if not isinstance(session, SharedCallSession):
+            await session.close("error")  # It is paid for: do not leak it.
+            raise ConfigurationError("This model cannot hold a shared call")
+        return session
+
+    async def _open(self, conn: _Connection) -> None:
+        opening = self._loop.create_task(self._open_session(conn))
+        try:
+            await self._wait_for(opening, conn, self.settings.open_timeout_s)
+        except asyncio.CancelledError:
+            opening.cancel()
+            await asyncio.gather(opening, return_exceptions=True)
+            self._gone(conn)
+            raise
+        if (exc := _failure(opening)) is not None:
+            if conn.plan.mode == "fork" and not conn.signal.cancelled:
+                conn.conversation.drop_session_id()
+            asked = conn.closing
+            self._gone(conn)
+            if not asked:
+                category = conn.failure or classify_open_error(exc)
+                logger.warning(
+                    "Shared call %s failed to open: %s category=%s.",
+                    conn.epoch,
+                    type(exc).__name__,
+                    category,
+                )
+                self._fail(category, opened=False)
+            return
+        conn.session = session = opening.result()
+        if conn.closing:  # It came up although we had cancelled it.
+            session.gate_close_sync(quarantine=conn.quarantine)
+            await self._finish(conn)
+            return
+        if conn.ended:
+            self._fail("connection", opened=False)
+            return
+        with self._consent.publication_lock:
+            kept = tuple(self._kept)
+            self._kept.clear()
+            sent = all(self._send(conn, chunk) for chunk in kept)
+        logger.info("Shared call %s active, kept_chunks=%d.", conn.epoch, len(kept))
+        if not sent:
+            self._fail("stalled")
+            return
+        self._confirm_joins()
+        self._emit_status()
+
+    async def _wait_for(
+        self, task: asyncio.Task[Any], conn: _Connection, limit: float
+    ) -> None:
+        """Wait to the end, but let nobody wait for it longer than `limit`.
+
+        Until it ends the connection may still exist, so it keeps its place: there is
+        never a second one next to it.
+        """
+        done, _ = await asyncio.wait({task}, timeout=limit)
+        if not done:
+            logger.warning("Shared call %s: %s is late.", conn.epoch, conn.state.value)
+            self._overdue(conn, "timeout")
+            await asyncio.wait({task})
+
+    def _overdue(self, conn: _Connection, category: str) -> None:
+        conn.overdue = True
+        if self._conn is conn and self._roster:
+            self._fail(category, opened=False)
+
+    def _close(self, reason: CloseReason, *, quarantine: bool = False) -> None:
+        """End the connection. People who are still in get a new one.
+
+        On one that closes already, `quarantine` still makes it the hard way.
+        """
+        self._output.flush()
+        conn = self._conn
+        if conn is None or (conn.closing and (conn.quarantine or not quarantine)):
+            return
+        begun = conn.closing
+        conn.close_reason = conn.close_reason or reason
+        conn.quarantine = quarantine
+        conn.waits.clear()
+        if conn.session is None:
+            conn.signal.cancel(reason, quarantine=quarantine)
+            return
+        conn.session.gate_close_sync(quarantine=quarantine)
+        if not begun:
+            self._spawn(self._finish(conn), "call-close")
+
+    async def _finish(self, conn: _Connection) -> None:
+        session = conn.session
+        assert session is not None
+        reason = conn.close_reason or "error"
+        closing = self._loop.create_task(
+            session.close(reason, quarantine=conn.quarantine)
+        )
+        try:
+            await self._wait_for(closing, conn, self.settings.close_timeout_s)
+        except asyncio.CancelledError:
+            closing.cancel()
+            raise
+        if (exc := _failure(closing)) is None:
+            result = closing.result()
+        else:
+            log_unexpected(logger, "Shared call %s: close failed", conn.epoch, exc=exc)
+            self._overdue(conn, "connection")
+            result = WindowCloseResult(
+                session_id=session.session_id,
+                local_reason=reason,
+                server_reason=None,
+                finalized=False,
+                stored=False,
+                quarantined=conn.quarantine,
+                usage_seconds=None,
+                error=type(exc).__name__,
+            )
+        self._settle(conn, result)
+
+    def _settle(self, conn: _Connection, result: WindowCloseResult) -> None:
+        if self._conn is not conn:
+            return
+        conn.conversation.settle(
+            result,
+            config_fingerprint=conn.plan.config_fingerprint,
+            disclosure_epoch=conn.disclosure_epoch,
+            now=self._clock(),
+        )
+        logger.info(
+            "Shared call %s settled reason=%s finalized=%s usage=%s.",
+            conn.epoch,
+            result.local_reason,
+            result.finalized,
+            result.usage_seconds,
+        )
+        self._gone(conn)
+
+    def _gone(self, conn: _Connection) -> None:
+        """Nothing is left of this connection, so another one may open."""
+        if self._conn is not conn:
+            return
+        asked = conn.closing
+        self._conn = None
+        if asked:
+            self._ensure_connection()
+        self._emit_status()
+
+    def _fail(self, category: str, *, opened: bool = True) -> None:
+        """We cannot go on. Everybody is out, and they are told why."""
+        self._everybody_leaves("error")
+        self._notify(CallFailed(category, opened))
+
+    # =============================================================== events
+    def _on_event(self, conn: _Connection, event: ControlEvent) -> None:
+        if threading.get_ident() != self._loop_thread:
+            self._loop.call_soon_threadsafe(self._on_event, conn, event)
+            return
+        session = conn.session
+        if self._conn is not conn or (
+            session is not None and event.socket_epoch != session.socket_epoch
+        ):
+            return
+        match event:
+            case TranscriptDeltaEvent():
+                self._record(conn, event)
+            case WindowStartedEvent():
+                conn.stored, conn.ended = event.stored, False
+                self._emit_status()
+            case WindowClosingEvent() | WindowClosedEvent() if session is None:
+                conn.ended = True  # `open_window` is about to say so.
+            case WindowClosingEvent():
+                if not conn.closing:
+                    self._ended_by_vendor(conn, event.reason)
+                    self._spawn(self._finish(conn), "call-close")
+            case WindowClosedEvent():
+                if not conn.closing:
+                    self._ended_by_vendor(conn, event.result.local_reason)
+                self._settle(conn, event.result)
+            case WindowHealthEvent():
+                if event.kind == "open_failed":
+                    conn.failure = event.detail
+                known = event.kind != "unknown_event"
+                logger.log(
+                    logging.WARNING if known else logging.DEBUG,
+                    "Shared call health %s: %s",
+                    event.kind,
+                    event.detail,
+                )
+            case _ if conn.closing:
+                pass
+            case DelegationStartedEvent(background=True):
+                # It runs beside the call, and this call has no tasks yet.
+                if isinstance(session, TaskWindowSession):
+                    session.finish_client_delegation(event.delegation_id)
+            case DelegationStartedEvent():
+                conn.waits[event.delegation_id] = self._clock(), event.response_id
+            case DelegationFinishedEvent():
+                for key, (_, response_id) in tuple(conn.waits.items()):
+                    if key == event.delegation_id or (
+                        response_id is not None and response_id == event.response_id
+                    ):
+                        del conn.waits[key]
+            case ToolBatchRequestedEvent():
+                if isinstance(session, TaskWindowSession):
+                    self._spawn(self._refuse(conn, session, event), "call-tools")
+            case _:
+                pass
+
+    async def _refuse(
+        self,
+        conn: _Connection,
+        session: TaskWindowSession,
+        event: ToolBatchRequestedEvent,
+    ) -> None:
+        await session.submit_tool_outputs(
+            event.batch_id,
+            tuple(ToolOutput(call.call_id, NO_RESULT) for call in event.calls),
+            can_publish=lambda: self._conn is conn and not conn.closing,
+        )
+
+    def _record(self, conn: _Connection, event: TranscriptDeltaEvent) -> None:
+        """Anybody whose voice was sent may have said it: the vendor does not know."""
+        if event.role == "user":
+            if conn.heard:
+                conn.conversation.record(
+                    "user", event.delta, speakers=conn.heard, now=self._clock()
+                )
+        elif not conn.closing:
+            conn.conversation.record("assistant", event.delta, now=self._clock())
+
+    def _ended_by_vendor(self, conn: _Connection, reason: CloseReason) -> None:
+        """It listens no more. Nobody may believe that they are still heard."""
+        conn.close_reason = reason
+        conn.waits.clear()
+        self._everybody_leaves(reason)
+        self._notify(CallFailed(reason, True))
+
+    # ================================================================ whole
+    def forget(self) -> tuple[bool, bool]:
+        """``/clear``: start over. Whoever is in the call stays in it.
+
+        The connection knows the conversation, so a new one takes its place.
+        """
+        known = self._memory.forget()
+        in_call = bool(self._roster)
+        if self._capture is not None:
+            self._capture.mixer.forget_sync()
+        self._forget_speech()
+        self._close("cleared", quarantine=True)
+        self._emit_status()
+        return known, in_call
+
+    def hangup(self, reason: CloseReason = "user_hangup") -> bool:
+        """End it for everybody."""
+        in_call = bool(self._roster)
+        self._everybody_leaves(reason)
+        return in_call
+
+    def on_member_left(self, user_id: int) -> None:
+        self.leave(user_id, "member_left")
+
+    def on_voice_lost(self) -> None:
+        self.detach_capture()
+
+    def on_channel_moved(self) -> None:
+        self._end_and_forget("channel_moved")
+
+    def on_disconnect(self) -> None:
+        self._end_and_forget("disconnect")
+
+    def _end_and_forget(self, reason: CloseReason) -> None:
+        self._memory.forget()
+        self._everybody_leaves(reason)
+        self._close(reason, quarantine=True)
+        self.detach_capture()
+
+    # =============================================================== timers
+    async def _tick_loop(self) -> None:
+        assert self._tick_interval_s is not None
+        while not self._stopping:
+            await asyncio.sleep(self._tick_interval_s)
+            try:
+                self.tick()
+            except Exception as exc:
+                log_unexpected(logger, "Shared call: the timer failed", exc=exc)
+
+    def tick(self) -> None:
+        now, conn = self._clock(), self._conn
+        if conn is None:
+            if self._memory.current.expired(now, self.settings.context_ttl_s):
+                self._memory.forget()
+        else:
+            for key, (since, _) in tuple(conn.waits.items()):
+                if now - since >= self.settings.delegation_max_wait_s:
+                    del conn.waits[key]
+                    if isinstance(conn.session, TaskWindowSession):
+                        conn.session.finish_client_delegation(key)
+        paused = (
+            self.state is not LiveWindowState.ACTIVE
+            or conn is None
+            or bool(conn.waits)
+            or self._output.snapshot().speech_state != "idle"
+        )
+        for person in self._roster.tick(now, paused=paused):
+            self.leave(person.user_id, "idle")
+
+    # ============================================================= plumbing
+    def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> None:
+        self._track(self._loop.create_task(coro, name=f"{name}-{self._call.guild_id}"))
+
+    def _track(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.add(task)
+        task.add_done_callback(self._task_done)
+
+    def _task_done(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            log_unexpected(logger, "Shared call task failed", exc=exc)
+
+    def _notify(self, notice: CallNotice) -> None:
+        self._notices.append(notice)
+        self._emit_status()
+
+    def _emit_status(self) -> None:
+        """Tell the outside soon, not now: this may be the middle of a withdrawal."""
+        if not self._publishing:
+            self._publishing = True
+            self._loop.call_soon(self._publish)
+
+    def _publish(self) -> None:
+        self._publishing = False
+        while self._notices:
+            self._tell(self._on_notice, self._notices.popleft())
+        if (status := self.status) != self._last_status:
+            self._last_status = status
+            self._tell(self._on_status_change, status)
+
+    @staticmethod
+    def _tell(callback: Callable[[Any], None] | None, news: Any) -> None:
+        if callback is None:
+            return
+        try:
+            callback(news)
+        except Exception as exc:
+            log_unexpected(logger, "Shared call: a listener failed", exc=exc)
+
+    async def wait_idle(self) -> None:
+        """Wait until no connection opens or closes any more."""
+        while self._tasks:
+            await asyncio.wait(tuple(self._tasks))
+            await asyncio.sleep(0)
+
+    async def shutdown(self) -> None:
+        """End the call. The conversation stays: the next model may go on with it.
+
+        It goes on if the caller is cancelled, and can be awaited again.
+        """
+        self._stopping = True
+        if self._shutdown_task is None:
+            self._shutdown_task = self._loop.create_task(self._shutdown())
+        await asyncio.shield(self._shutdown_task)
+
+    async def _shutdown(self) -> None:
+        self.detach_capture()
+        if self._ticker is not None:
+            self._ticker.cancel()
+            await asyncio.gather(self._ticker, return_exceptions=True)
+        limit = self._loop.time() + self.settings.close_timeout_s + 5.0
+        while self._tasks and (left := limit - self._loop.time()) > 0:
+            await asyncio.wait(tuple(self._tasks), timeout=left)
+        for task in (late := tuple(self._tasks)):
+            task.cancel()
+        await asyncio.gather(*late, return_exceptions=True)
+        self._closed = True
+        self._consent.unsubscribe(self._on_permit_ended_sync)
+        self._publish()

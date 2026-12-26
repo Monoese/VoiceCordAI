@@ -275,6 +275,13 @@ class VoiceIngress(voice_recv.AudioSink):
         if self._owners.get(owner.grant.user_id) is owner:
             del self._owners[owner.grant.user_id]
 
+    def restart_owner(self, queue: OwnerQueue) -> None:
+        """Go on, but only with what arrives from now on."""
+        with self.routing_lock:
+            queue.started_at = time.monotonic()
+            queue.pending.clear()
+            queue.prefix = ()
+
     def close_owner(self, queue: OwnerQueue) -> None:
         with self.routing_lock:
             self._drop_owner(queue)

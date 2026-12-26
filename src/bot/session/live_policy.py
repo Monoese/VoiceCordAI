@@ -49,6 +49,7 @@ class LiveWindowSettings:
     """Timing and budget knobs. `from_config` reads the ``LIVE_*`` settings."""
 
     idle_timeout_s: float = 30.0
+    button_idle_s: float = 900.0  # In a shared call that was joined by button.
     max_window_s: float = 900.0
     delegation_max_wait_s: float = 120.0
     handoff_idle_s: float = 8.0
@@ -64,6 +65,7 @@ class LiveWindowSettings:
     def from_config(cls) -> LiveWindowSettings:
         return cls(
             idle_timeout_s=Config.LIVE_WINDOW_IDLE_SECONDS,
+            button_idle_s=Config.LIVE_BUTTON_IDLE_SECONDS,
             max_window_s=Config.LIVE_WINDOW_MAX_SECONDS,
             delegation_max_wait_s=Config.LIVE_DELEGATION_MAX_WAIT_S,
             handoff_idle_s=Config.LIVE_HANDOFF_IDLE_S,

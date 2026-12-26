@@ -28,7 +28,15 @@ def pcm(value: int) -> bytes:
 
 
 def write(
-    sink, seq: int, *, uid: int = 1, ssrc: int = 7, ts=None, at=None, value=None
+    sink,
+    seq: int,
+    *,
+    uid: int = 1,
+    ssrc: int = 7,
+    ts=None,
+    at=None,
+    value=None,
+    sound=None,
 ) -> None:
     packet = rtp(seq, ts, ssrc)
     sink.arrivals.record(packet, uid, time.monotonic() if at is None else at)
@@ -36,7 +44,7 @@ def write(
         SimpleNamespace(id=uid),
         SimpleNamespace(
             packet=packet,
-            pcm=pcm(value if value is not None else seq * 100),
+            pcm=sound or pcm(value if value is not None else seq * 100),
         ),
     )
 

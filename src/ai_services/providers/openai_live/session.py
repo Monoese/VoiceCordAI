@@ -27,6 +27,7 @@ from src.ai_services.events import (
     TranscriptDeltaEvent,
     UsageUpdatedEvent,
     WindowClosedEvent,
+    WindowClosingEvent,
     WindowCloseResult,
     WindowHealthEvent,
     WindowStartedEvent,
@@ -580,6 +581,7 @@ class OpenAILiveWindowSession:
         if self._settlement is None:
             self._uplink.mark_settling()
             self._settlement = asyncio.create_task(self._settle(reason))
+            self._events(WindowClosingEvent(*self._epochs, reason))
         return self._settlement
 
     async def close(

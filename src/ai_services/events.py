@@ -262,6 +262,15 @@ class ReplyFinishedEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class WindowClosingEvent:
+    """The session listens no more, whoever ended it. `WindowClosedEvent` follows."""
+
+    window_epoch: int
+    socket_epoch: int
+    reason: CloseReason
+
+
+@dataclass(frozen=True, slots=True)
 class WindowClosedEvent:
     window_epoch: int
     socket_epoch: int
@@ -284,6 +293,7 @@ ControlEvent = (
     | ToolBatchRequestedEvent
     | UsageUpdatedEvent
     | ReplyFinishedEvent
+    | WindowClosingEvent
     | WindowClosedEvent
     | WindowHealthEvent
 )

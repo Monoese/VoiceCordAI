@@ -1,0 +1,109 @@
+"""Who is in the shared call, and since when each of them has been silent.
+
+Pure: no I/O, and every method takes ``now``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Set
+from dataclasses import dataclass
+from typing import Literal
+
+type Way = Literal["button", "word"]
+
+# A longer gap between two ticks means that we were stuck, not that they were silent.
+_MAX_STEP_S = 2.0
+
+
+@dataclass(slots=True)
+class Person:
+    user_id: int
+    name: str
+    way: Way
+    counted_at: float  # Silence is counted up to here.
+    connected: bool = False  # They were told that they are in.
+    quiet_s: float = 0.0
+    speaking_s: float = 0.0  # Without a break until now.
+
+
+class CallRoster:
+    """Everybody has silence time of their own, so nobody ends the call for others.
+
+    The time stands still while the call is `paused`: the AI speaks, a result is
+    awaited, or the connection is not up yet. A click or a key is no speech.
+    """
+
+    def __init__(
+        self, *, word_idle_s: float, button_idle_s: float, min_speech_s: float
+    ):
+        self._idle_s: dict[Way, float] = {"word": word_idle_s, "button": button_idle_s}
+        self._min_speech_s = min_speech_s
+        self._people: dict[int, Person] = {}
+        self._was_paused = True
+
+    def __len__(self) -> int:
+        return len(self._people)
+
+    def __contains__(self, user_id: object) -> bool:
+        return user_id in self._people
+
+    def __iter__(self) -> Iterator[Person]:
+        return iter(tuple(self._people.values()))
+
+    def get(self, user_id: int) -> Person | None:
+        return self._people.get(user_id)
+
+    def join(self, user_id: int, name: str, way: Way, now: float) -> bool:
+        """True if they are new. Joining again restarts the silence time.
+
+        The button wins if both ways were used: it is the longer promise.
+        """
+        person = self._people.get(user_id)
+        if person is None:
+            self._people[user_id] = Person(user_id, name, way, now)
+            return True
+        person.name, person.quiet_s, person.counted_at = name, 0.0, now
+        if way == "button":
+            person.way = way
+        return False
+
+    def leave(self, user_id: int) -> Person | None:
+        return self._people.pop(user_id, None)
+
+    def heard(self, speaking: Set[int], seconds: float, now: float) -> None:
+        """Who spoke in the next `seconds` of audio, however late they are processed."""
+        for person in self._people.values():
+            if person.user_id in speaking:
+                person.speaking_s += seconds
+            else:
+                person.speaking_s = 0.0
+            if self._really_speaks(person):
+                person.quiet_s, person.counted_at = 0.0, now
+
+    def forget_speech(self) -> None:
+        """What they are saying right now does not count."""
+        for person in self._people.values():
+            person.speaking_s = 0.0
+
+    def _really_speaks(self, person: Person) -> bool:
+        return person.speaking_s >= self._min_speech_s - 1e-9
+
+    def tick(self, now: float, *, paused: bool) -> tuple[Person, ...]:
+        """Count the silence since the last tick. Returns whose time is up.
+
+        Nobody is out while a sound of theirs may still turn out to be speech.
+        """
+        counts = not (paused or self._was_paused)
+        self._was_paused = paused
+        for person in self._people.values():
+            passed = min(max(0.0, now - person.counted_at), _MAX_STEP_S)
+            person.counted_at = now
+            if counts and not self._really_speaks(person):
+                person.quiet_s += passed
+        if paused:
+            return ()
+        return tuple(
+            person
+            for person in self._people.values()
+            if person.quiet_s >= self._idle_s[person.way] and not person.speaking_s
+        )

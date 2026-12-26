@@ -316,6 +316,9 @@ class Config:
     LIVE_WINDOW_IDLE_SECONDS: float = parse_positive_float_env(
         "LIVE_WINDOW_IDLE_SECONDS", "30", max_value=300.0
     )
+    LIVE_BUTTON_IDLE_SECONDS: float = parse_positive_float_env(
+        "LIVE_BUTTON_IDLE_SECONDS", "900", max_value=7200.0
+    )
     LIVE_WINDOW_MAX_SECONDS: float = parse_positive_float_env(
         "LIVE_WINDOW_MAX_SECONDS", "900", max_value=3600.0
     )
