@@ -53,6 +53,9 @@ class ConsentSnapshot:
     grants: Mapping[int, ConsentGrant]
     permits: Mapping[int, ConsentGrant]
     calls: Mapping[int, ConsentGrant] = MappingProxyType({})
+    # Everybody who ever agreed to this disclosure epoch. Their words may still be
+    # sent under it after they left, because taking part ends only the listening.
+    agreed: frozenset[int] = frozenset()
 
     def get(self, user_id: int, source: Source = "wake_word") -> ConsentGrant | None:
         if source == "wake_word":
@@ -155,6 +158,7 @@ class ConsentRegistry:
                     snap.disclosure_epoch,
                     source,
                 )
+                snap = replace(snap, agreed=snap.agreed | {user_id})
             else:
                 del entries[user_id]
             ended = [] if previous is None else [previous]
@@ -228,7 +232,9 @@ class ConsentRegistry:
             if ear_token is not None:
                 self._ear_bound.add(user_id)
             self._snapshot = replace(
-                snap, calls=MappingProxyType({**snap.calls, user_id: permit})
+                snap,
+                calls=MappingProxyType({**snap.calls, user_id: permit}),
+                agreed=snap.agreed | {user_id},
             )
             return permit
 
@@ -257,7 +263,11 @@ class ConsentRegistry:
     def _clear(self, version: str, epoch: int) -> None:
         old = self._snapshot
         self._snapshot = ConsentSnapshot(
-            version, epoch, MappingProxyType({}), MappingProxyType({})
+            version,
+            epoch,
+            MappingProxyType({}),
+            MappingProxyType({}),
+            agreed=old.agreed if epoch == old.disclosure_epoch else frozenset(),
         )
         self._ear_bound.clear()
         self._notify(

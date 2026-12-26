@@ -98,6 +98,10 @@ class SessionUIManager:
             return f"ended after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s of silence"
         if reason == "user_hangup":
             return f"was ended with {Config.COMMAND_PREFIX}hangup"
+        if reason == "cleared":
+            return f"was ended with {Config.COMMAND_PREFIX}clear"
+        if reason == "member_left":
+            return "ended because the caller left the voice channel"
         if reason == "handoff":
             return "was handed to another user"
         if reason in ("expired", "window_cap"):
@@ -127,6 +131,12 @@ class SessionUIManager:
         lines = (
             f"- **Privacy**: The wake word is detected on the bot's own machine. "
             f"Your audio goes to {vendor} only during a call; {storage}.\n"
+            "- **Memory**: Everyone here shares one conversation, and each call starts with "
+            f"its text. With {Config.REACTION_GRANT_CONSENT} or {Config.REACTION_TRIGGER_PTT} "
+            f"you let {vendor} have what you said here earlier too, in anybody's call. It "
+            "stays when you stop, until "
+            f"`{Config.COMMAND_PREFIX}clear`, {int(Config.LIVE_CONTEXT_TTL_S // 60)} min "
+            "without a call, or I leave.\n"
         )
 
         if is_local_disclosure(self.disclosure_version):
@@ -252,7 +262,7 @@ class SessionUIManager:
         wake_line = (
             f"- **Hands-free**: Add {consent} once, then say '{wake_word}' to start a call. "
             f"{hangup} or {silence} ends it. "
-            f"Remove {consent} to withdraw your consent.\n"
+            f"Remove {consent} and I stop listening for you.\n"
         )
 
         return (

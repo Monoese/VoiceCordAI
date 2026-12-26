@@ -175,7 +175,7 @@ def test_delegation_and_create_params_take_settings():
         )
         is None
     )
-    params = build_create_params(GEMINI_LIVE_BASE, ContinuityPlan("fresh"), None)
+    params = build_create_params(GEMINI_LIVE_BASE, ContinuityPlan("fresh"))
     assert params["model"] == "gemini-live-duplex-1"
     assert params["system_instruction"] == "Be brief."
     assert params["tools"] == [{"type": "google_search"}]

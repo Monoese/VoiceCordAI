@@ -424,16 +424,17 @@ async def make_harness(
     *,
     disclosure: str = "live.v1",
     store: bool = False,
-    scope: str = "user",
     settings: LiveWindowSettings = SETTINGS,
     status_hook: Callable[[LiveWindowStatus], Awaitable[None]] | None = None,
     health_hook: Callable[[LiveHealthNotice], Awaitable[None]] | None = None,
     is_member_present: Callable[[int], bool] | None = None,
     manual: bool = False,
+    memory: ConversationMemory | None = None,
+    tick_interval_s: float | None = None,
 ) -> Harness:
     loop = asyncio.get_running_loop()
     consent = ConsentRegistry(disclosure)
-    memory = ConversationMemory(scope)  # type: ignore[arg-type]
+    memory = memory or ConversationMemory()
     clock = FakeClock()
     output = FakeOutput()
     provider = FakeProvider(consent)
@@ -471,7 +472,7 @@ async def make_harness(
         settings=settings,
         store_sessions=store,
         clock=clock,
-        tick_interval_s=None,
+        tick_interval_s=tick_interval_s,
         on_status_change=on_status,
         on_busy=on_busy,
         on_health=on_health,

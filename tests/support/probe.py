@@ -12,7 +12,6 @@ from typing import Any
 
 from src.bot.cogs.voice_cog import VoiceCog
 from src.core.consent import ConsentRegistry
-from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.context import GLOBAL_DETECTORS
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_window import LiveWindowRuntime
@@ -46,10 +45,6 @@ def resident_detectors(session: GuildSession) -> set[int]:
 def pending_tasks(session: GuildSession) -> set[asyncio.Task]:
     tasks = {*session.task_registry.background, *session.task_registry.control}
     return {t for t in tasks if not t.done()}
-
-
-def conversation_memory(session: GuildSession) -> ConversationMemory:
-    return session.conversation_memory
 
 
 def global_detectors() -> set[tuple[int, int]]:

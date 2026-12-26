@@ -33,6 +33,7 @@ from src.bot.session.live_policy import (
     OpenWindowAction,
     RejectAction,
 )
+from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.live_window import (
     BusyNotice,
     LiveHealthNotice,
@@ -43,7 +44,6 @@ from tests.support.live_harness import (
     ALICE,
     BOB,
     CHANNEL,
-    GUILD,
     S,
     SETTINGS,
     active_policy,
@@ -566,16 +566,7 @@ async def test_admission_denials():
 async def test_consent_revoke_during_opening_is_synchronous_and_pushes_nothing():
     h = await make_harness()
     grant = h.consent.grant(ALICE)
-    key = h.memory.key_for(GUILD, user_id=ALICE)
-    h.memory.record_transcript_delta(key, "user", "old secret", now=0.0)
-    h.memory.record_window_closed(
-        key,
-        closed_result(),
-        config_fingerprint="fp-v1",
-        grant_token=grant.token,
-        disclosure_epoch=0,
-        now=h.clock.now,
-    )
+    h.memory.current.record("user", "earlier", speakers=[ALICE], now=h.clock.now)
     h.rt.on_wake_word_detected(ALICE, grant.token)
     await h.settle()
     for i in range(4):
@@ -588,16 +579,16 @@ async def test_consent_revoke_during_opening_is_synchronous_and_pushes_nothing()
     h.consent.revoke_sync(ALICE)
 
     # Everything below happened inside the revoke callback, with no awaits.
-    assert signal.cancelled and signal.quarantine and signal.reason == "consent_revoked"
+    assert signal.cancelled and signal.reason == "consent_revoked"
+    assert not signal.quarantine  # What was said with consent stays.
     assert h.pump.gates > gates_before
     assert h.output.flushes > flushes_before
-    assert key not in h.memory
-    assert h.rt.state is S.QUARANTINE_CLOSE
+    assert h.rt.state is S.CLOSING
     assert h.provider.calls[-1]["on_ready_check"]() is False
     await h.settle()
     assert h.rt.state is S.STANDBY
     assert h.provider.sessions == []
-    assert key not in h.memory
+    assert [line.text for line in h.memory.current.lines] == ["earlier"]
     await h.rt.shutdown()
 
 
@@ -614,15 +605,15 @@ async def test_revoke_during_opening_when_provider_still_returns_session():
     await h.settle()
     session = h.provider.sessions[-1]
     assert session.pushes == []
-    assert session.close_calls == [("consent_revoked", True)]
-    assert session.gate_calls and all(session.gate_calls)
+    assert session.close_calls == [("consent_revoked", False)]
+    assert session.gate_calls
     assert h.rt.state is S.STANDBY
     assert h.provider.violations == []
     await h.rt.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_consent_revoke_during_active_fences_session_and_wipes_memory():
+async def test_consent_revoke_during_active_fences_session_and_keeps_what_was_said():
     h = await make_harness(disclosure="live_stored.v1", store=True)
     session = await h.open_active(ALICE)
     for i in range(3):
@@ -630,68 +621,173 @@ async def test_consent_revoke_during_active_fences_session_and_wipes_memory():
     await h.settle()
     assert len(session.pushes) == 3
     h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "private", None, None))
-    key = h.memory.key_for(GUILD, user_id=ALICE)
-    assert key in h.memory
     flushes = h.output.flushes
 
     h.consent.revoke_sync(ALICE)
 
-    assert session.gate_calls == [True]
+    assert session.gate_calls == [False]
     assert h.pump.identity is None
     assert h.output.flushes == flushes + 1
-    assert key not in h.memory
-    assert h.rt.state is S.QUARANTINE_CLOSE
+    assert h.rt.state is S.CLOSING
     for i in range(3):
         h.pump.feed(chunk(10 + i))  # The pump is gated: nothing to feed.
-    h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "assistant", "leak?", None, None))
+    h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "assistant", "late", None, None))
     await h.settle()
     assert len(session.pushes) == 3
     assert session.push_after_gate == 0
-    assert session.close_calls == [("consent_revoked", True)]
-    assert key not in h.memory
-    # Re-granting never forks the quarantined session.
+    assert session.close_calls == [("consent_revoked", False)]
     grant = h.consent.grant(ALICE)
     h.rt.on_wake_word_detected(ALICE, grant.token)
     await h.settle()
-    assert h.provider.calls[-1]["continuity"].mode == "fresh"
+    said = h.provider.calls[-1]["continuity"].initial_input
+    assert [message.text for message in said] == ["private"]
     assert h.provider.violations == []
     await h.rt.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_channel_new_owner_revocation_wipes_unsettled_transcript_synchronously():
-    h = await make_harness(scope="channel")
+async def test_everybody_goes_on_with_the_same_conversation():
+    h = await make_harness()
     await h.open_active(ALICE)
     h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "Alice", None, None))
     h.rt.hangup()
     await h.settle()
-    key = h.memory.key_for(GUILD, user_id=ALICE, channel_id=CHANNEL)
     await h.open_active(BOB)
+    told = h.provider.calls[-1]["continuity"].initial_input
+    assert [message.text for message in told] == ["Alice"]
     h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "Bob", None, None))
-    entry = h.memory.entry(key)
-    assert entry.settled and set(entry.participant_tokens) == {ALICE, BOB}
-    assert entry.open_segment is not None
-
+    h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "assistant", "Hi", None, None))
+    h.consent.revoke_sync(ALICE)  # Not in this call: it goes on.
+    assert h.rt.state is S.ACTIVE
     h.consent.revoke_sync(BOB)
-    assert h.memory.entry(key) is None
     await h.settle()
-    assert h.memory.entry(key) is None
+    assert [(line.text, line.people) for line in h.memory.current.lines] == [
+        ("Alice", {ALICE}),
+        ("Bob", {BOB}),
+        ("Hi", {ALICE, BOB}),
+    ]
     await h.rt.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_tick_expires_idle_history_but_preserves_reused_active_entry():
-    h = await make_harness(settings=dataclasses.replace(SETTINGS, context_ttl_s=5))
-    for uid in (ALICE, BOB):
-        await h.open_active(uid)
-        h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "keep", None, None))
-        h.rt.hangup()
+@pytest.mark.parametrize("state", ["opening", "active", "closing", "standby"])
+async def test_clearing_ends_a_call_and_nothing_comes_back(state):
+    h = await make_harness(disclosure="live_stored.v1", store=True)
+    h.memory.current.record("user", "earlier", speakers=[ALICE], now=h.clock.now)
+    grant = h.consent.grant(ALICE)
+    if state == "opening":
+        h.rt.on_wake_word_detected(ALICE, grant.token)
         await h.settle()
-    await h.open_active(BOB)
+    else:
+        session = await h.open_active(ALICE)
+    if state in ("closing", "standby"):
+        h.provider.may_close.clear()
+        h.rt.hangup()
+        await asyncio.sleep(0)
+    if state == "standby":
+        h.provider.may_close.set()
+        await h.settle()
+    known, ended = h.rt.forget()
+    assert known and ended is (state != "standby")
+    if state == "active":
+        late = TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "late", None, None)
+        h.emit(late)
+    h.provider.may_close.set()
+    await h.settle()
+    if state == "active":
+        assert session.close_calls == [("cleared", True)]
+    assert h.rt.state is S.STANDBY and not h.memory.current
+    assert ALICE in h.consent.snapshot.grants
+    await h.open_active(ALICE)
+    assert h.provider.calls[-1]["continuity"].mode == "fresh"
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_clearing_drops_the_call_that_waits_for_its_turn():
+    h = await make_harness()
+    await h.open_active(ALICE)
+    h.clock.advance(SETTINGS.handoff_idle_s)
+    h.provider.may_close.clear()
+    bob = h.consent.grant(BOB)
+    assert h.rt.on_wake_word_detected(BOB, bob.token, after_seq=1) == "handoff"
+    h.rt.forget()
+    h.provider.may_close.set()
+    await h.settle()
+    assert h.rt.state is S.STANDBY and len(h.provider.calls) == 1
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["hangup", "withdraw", "clear"])
+async def test_words_transcribed_during_the_close_still_count(end):
+    h = await make_harness()
+    session = await h.open_active(ALICE)
+    epoch = h.rt.window_epoch
+    h.provider.may_close.clear()
+    match end:
+        case "withdraw":
+            h.consent.revoke_sync(ALICE)
+        case "clear":
+            h.rt.forget()
+        case _:
+            h.rt.hangup()
+    for socket, role, text in (
+        (session.socket_epoch + 1, "user", "from another socket"),
+        (session.socket_epoch, "assistant", "never played"),
+        (session.socket_epoch, "user", "last words"),
+    ):
+        h.emit(TranscriptDeltaEvent(epoch, socket, role, text, None, None))
+    h.provider.may_close.set()
+    await h.settle()
+    h.emit(TranscriptDeltaEvent(epoch, 1, "user", "after the end", None, None))
+    kept = [line.text for line in h.memory.current.lines]
+    assert kept == ([] if end == "clear" else ["last words"])
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_caller_who_leaves_ends_only_their_own_call():
+    h = await make_harness()
+    await h.open_active(ALICE)
+    tail = PlaybackStreamHandle("reply", 7, (24000, 1), OutputProfile.LIVE)
+    h.output.active_handle = tail
+    h.emit(WindowClosedEvent(h.rt.window_epoch, 1, closed_result("expired")))
+    await h.settle()
+    await h.open_active(BOB)  # Alice's answer still plays.
+    h.rt.on_member_left(BOB)
+    await h.settle()
+    assert h.rt.status.last_close_reason == "member_left"
+    assert not h.output.flushed
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_an_old_conversation_expires_even_if_nobody_calls():
+    memory = ConversationMemory()
+    memory.current.record("user", "earlier", speakers=[ALICE], now=0.0)
+    h = await make_harness(memory=memory, tick_interval_s=0.0)
+    assert memory.current
+    h.clock.advance(SETTINGS.context_ttl_s + h.clock.now + 1)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not memory.current
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_long_pause_ends_the_conversation_but_a_call_keeps_it():
+    h = await make_harness(settings=dataclasses.replace(SETTINGS, context_ttl_s=5))
+    await h.open_active(ALICE)
+    h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "keep", None, None))
     h.clock.advance(6)
     h.rt.tick()
-    assert h.memory.entry(h.memory.key_for(GUILD, user_id=ALICE)) is None
-    assert h.memory.entry(h.memory.key_for(GUILD, user_id=BOB)).messages
+    assert h.memory.current
+    h.rt.hangup()
+    await h.settle()
+    h.clock.advance(6)
+    h.rt.tick()
+    assert not h.memory.current
     await h.rt.shutdown()
 
 
@@ -732,8 +828,7 @@ async def test_ptt_add_open_release_and_stale_release_noop():
     h.consent.revoke_ptt_permit_sync(ALICE)  # GuildSession's follow-up: no quarantine.
     await h.settle()
     assert session.close_calls == [("ptt_released", False)]
-    key = h.memory.key_for(GUILD, user_id=ALICE)
-    assert h.memory.entry(key).messages[0].text == "ptt words"
+    assert h.memory.current.lines[0].text == "ptt words"
 
     # Second press: the window idles out while the reaction is still held.
     session2 = await h.open_active(ALICE, via="ptt")
@@ -749,7 +844,7 @@ async def test_ptt_add_open_release_and_stale_release_noop():
     await h.settle()
     assert h.rt.state is S.STANDBY
     assert h.rt.status.stale_ptt_hint is False
-    assert h.memory.entry(key) is not None  # A PTT release never wipes memory.
+    assert h.memory.current
     await h.rt.shutdown()
 
 
@@ -770,20 +865,18 @@ async def test_ptt_permit_revoke_alone_releases_cleanly():
 
 
 @pytest.mark.asyncio
-async def test_wake_consent_revoke_discards_memory_of_ptt_window():
+async def test_taking_the_ear_off_does_not_touch_a_call_started_with_the_mic():
     h = await make_harness()
     wake = h.consent.grant(ALICE)
     session = await h.open_active(ALICE, via="ptt")
-    h.emit(
-        TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "do not keep", None, None)
-    )
+    h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "still said", None, None))
     h.consent.revoke_sync(ALICE)  # Withdraw consent; the PTT permit itself stays.
     assert wake.user_id == ALICE
     assert h.rt.state is S.ACTIVE
     h.rt.hangup()
     await h.settle()
     assert session.close_calls == [("user_hangup", False)]
-    assert h.memory.key_for(GUILD, user_id=ALICE) not in h.memory
+    assert [line.text for line in h.memory.current.lines] == ["still said"]
     await h.rt.shutdown()
 
 
@@ -970,8 +1063,7 @@ async def test_stale_epoch_events_from_old_window_are_discarded():
     await h.settle()
     assert h.rt.state is S.ACTIVE
     assert h.rt.status.pending_delegations == 0
-    entry = h.memory.entry(h.memory.key_for(GUILD, user_id=ALICE))
-    assert entry is None or entry.open_segment is None
+    assert not h.memory.current
     await h.rt.shutdown()
 
 
@@ -994,7 +1086,7 @@ async def test_server_initiated_close_settles_and_content_wipes():
     )
     await h.settle()
     assert h.rt.state is S.STANDBY
-    assert h.memory.key_for(GUILD, user_id=ALICE) not in h.memory
+    assert not h.memory.current
     assert session.close_calls == []
     await h.rt.shutdown()
 
@@ -1050,8 +1142,7 @@ async def test_voice_lost_keeps_memory_but_channel_move_and_disconnect_clear():
         await h.settle()
         assert session.close_calls == [(reason, False)], hook
         assert h.rt.state is S.STANDBY
-        key = h.memory.key_for(GUILD, user_id=ALICE)
-        assert (key in h.memory) is keeps, hook
+        assert bool(h.memory.current) is keeps, hook
         # Capture is detached until GuildSession re-attaches the new reader.
         grant = h.consent.snapshot.grants[ALICE]
         assert h.rt.on_wake_word_detected(ALICE, grant.token) == "no_capture"
@@ -1070,24 +1161,23 @@ async def test_voice_lost_keeps_memory_but_channel_move_and_disconnect_clear():
 
 
 @pytest.mark.asyncio
-async def test_disclosure_epoch_advance_quarantines_and_clears_guild():
-    h = await make_harness()
+async def test_a_new_disclosure_ends_the_call_and_keeps_the_words_for_later():
+    h = await make_harness(store=True)
     session = await h.open_active(ALICE)
-    bob_key = h.memory.key_for(GUILD, user_id=BOB)
-    h.memory.record_window_closed(
-        bob_key,
-        closed_result(),
-        config_fingerprint="fp-v1",
-        grant_token=5,
-        disclosure_epoch=0,
-        now=h.clock.now,
-    )
+    h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "earlier", None, None))
     h.consent.advance_disclosure_epoch("live_stored.v1")
     assert session.gate_calls == [True]
-    assert len(h.memory) == 0
     await h.settle()
     assert session.close_calls == [("consent_revoked", True)]
     assert h.rt.status.disclosure_version == "live_stored.v1"
+    # Bob agreed to the new terms, Alice did not yet.
+    await h.open_active(BOB)
+    assert h.provider.calls[-1]["continuity"].mode == "fresh"
+    h.rt.hangup()
+    await h.settle()
+    await h.open_active(ALICE)
+    told = h.provider.calls[-1]["continuity"].initial_input
+    assert [message.text for message in told] == ["earlier"]
     await h.rt.shutdown()
 
 
@@ -1130,8 +1220,7 @@ async def test_open_failure_invalidates_fork_and_returns_to_standby():
     await h.settle()
     assert h.rt.state is S.STANDBY
     assert h.pump.identity is None
-    entry = h.memory.entry(h.memory.key_for(GUILD, user_id=ALICE))
-    assert entry is not None and entry.last_session_id is None
+    assert h.memory.current.session_id is None
     await h.rt.shutdown()
 
 
@@ -1318,13 +1407,13 @@ async def test_background_ticker_drives_idle_close(expire_before_shutdown):
     await h.settle()
     assert session.close_calls == [("idle", False)]
     assert h.rt.state is S.STANDBY
-    assert len(h.memory) == 1
+    assert h.memory.current
     assert not ticker.done()
     if expire_before_shutdown:
         h.clock.advance(SETTINGS.context_ttl_s + 1)
         for _ in range(3):
             await asyncio.sleep(0)
-        assert not h.memory
+        assert not h.memory.current
         assert ticker.done()  # Park only once standby history is empty.
     await h.rt.shutdown()
     assert ticker.done()
@@ -1339,12 +1428,11 @@ async def test_revoke_from_foreign_thread_fences_synchronously():
     flushes = h.output.flushes
     await asyncio.to_thread(h.consent.revoke_sync, ALICE)
     # The ingress gates ran on the revoking thread. Loop-affine work hops back.
-    assert session.gate_calls == [True]
+    assert session.gate_calls == [False]
     assert h.pump.identity is None
-    assert h.memory.key_for(GUILD, user_id=ALICE) not in h.memory
     await h.settle()
     assert h.output.flushes > flushes
-    assert session.close_calls == [("consent_revoked", True)]
+    assert session.close_calls == [("consent_revoked", False)]
     assert session.pushes == [chunk(0)]
     assert h.rt.state is S.STANDBY
     assert h.provider.violations == []
@@ -1374,6 +1462,7 @@ OPS: dict[str, int] = {
     "tick": 4,
     "output": 2,
     "voice_lost": 1,
+    "clear": 1,
     "hangup": 2,
     "yield": 3,
 }
@@ -1394,11 +1483,12 @@ async def test_seeded_state_machine_invariants(seed, stored):
     last_epoch = 0
     seen_calls = 0
     payload = 0
+    cleared = -1
 
     def current_sink():
         return h.provider.sink() if h.provider.calls else None
 
-    for step in range(300):
+    for step in range(600):
         op = rng.choices(op_names, op_weights)[0]
         user = rng.choice(users)
         epoch = h.rt.window_epoch
@@ -1417,13 +1507,11 @@ async def test_seeded_state_machine_invariants(seed, stored):
                 h.rt.on_ptt_removed(user)
                 h.consent.revoke_ptt_permit_sync(user)
             case "revoke":
-                if h.consent.revoke_sync(user) is not None:
-                    # Every session this user ever owned is now unforkable.
-                    h.provider.tainted.update(
-                        x.session_id
-                        for x in h.provider.sessions
-                        if x.owner.user_id == user
-                    )
+                h.consent.revoke_sync(user)
+            case "clear":
+                h.rt.forget()
+                cleared = step
+                h.provider.tainted.update(x.session_id for x in h.provider.sessions)
             case "vad":
                 h.pump.vad(rng.random() < 0.5, h.clock.now)
             case "chunk":
@@ -1518,12 +1606,17 @@ async def test_seeded_state_machine_invariants(seed, stored):
             assert status.owner_user_id in users
         if live:
             assert live[0].owner.user_id == status.owner_user_id, (seed, step, op)
-        # Revoked, quarantined, content-closed or unfinalized sessions never fork.
+        # Cleared, quarantined, content-closed or unfinalized sessions never fork.
         for call in h.provider.calls[seen_calls:]:
+            if call["cancel_signal"].cancelled:
+                continue  # Nothing is sent.
             plan = call["continuity"]
             if plan.mode == "fork":
                 assert plan.fork_session_id not in h.provider.tainted, (seed, step, op)
                 assert plan.initial_input is not None
+            said = " ".join(message.text for message in plan.initial_input)
+            told = [int(word[1:]) for word in said.split()]
+            assert all(at > cleared for at in told), (seed, step, op)
         seen_calls = len(h.provider.calls)
 
     await h.rt.shutdown()
@@ -1559,41 +1652,29 @@ async def test_unknown_health_events_only_log_at_debug(caplog):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("trigger", "scope", "stops"),
+    ("trigger", "stops"),
     [
-        ("withdraw", "user", True),
-        ("bystander", "user", False),
-        ("bystander", "channel", True),  # The shared history held their words.
-        ("disclosure", "user", True),
-        ("extra_press", "user", False),
-        ("silent_call", "user", True),
-        ("silent_bystander", "user", False),
-        ("expired_history", "channel", True),
-        ("replaced_history", "channel", True),
-        ("left", "user", True),
-        ("hangup", "user", True),
-        ("disconnect", "user", True),
-        ("nothing", "user", False),
+        ("withdraw", True),
+        ("bystander", False),
+        ("disclosure", True),
+        ("extra_press", False),
+        ("silent_call", True),
+        ("silent_bystander", False),
+        ("left", True),
+        ("hangup", True),
+        ("clear", True),
+        ("disconnect", True),
+        ("nothing", False),
     ],
 )
-async def test_reply_after_a_server_close_stays_revocable(trigger, scope, stops):
-    settings = dataclasses.replace(SETTINGS, context_ttl_s=0.5)
-    h = await make_harness(scope=scope, settings=settings)
+async def test_reply_after_a_server_close_stays_revocable(trigger, stops):
+    h = await make_harness()
     h.consent.grant(BOB)
-    carol = 3
 
     async def server_closes():
         h.emit(WindowClosedEvent(h.rt.window_epoch, 1, closed_result("expired")))
         await h.settle()
 
-    if scope == "channel":
-        await h.open_active(BOB)
-        h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "hi", None, None))
-        await server_closes()
-    if trigger == "replaced_history":
-        await h.open_active(carol, via="ptt")
-        await server_closes()
-        h.consent.revoke_ptt_permit_sync(carol)
     await h.open_active(ALICE)
     if trigger == "extra_press":
         h.consent.issue_ptt_permit(ALICE)
@@ -1619,20 +1700,14 @@ async def test_reply_after_a_server_close_stays_revocable(trigger, scope, stops)
         case "silent_bystander":  # Bob withdraws before his own call says anything.
             await h.open_active(BOB)
             h.consent.revoke_sync(BOB)
-        case "expired_history":
-            h.clock.advance(0.6)
-            h.rt.tick()
-            h.consent.revoke_sync(BOB)
-        case "replaced_history":  # Carol's new grant starts a new history.
-            await h.open_active(carol)
-            await server_closes()
-            h.consent.revoke_sync(BOB)
         case "left":
             h.rt.on_member_left(BOB)
             assert not h.output.flushed
             h.rt.on_member_left(ALICE)
         case "hangup":
             h.rt.hangup("voice_lost")
+        case "clear":
+            h.rt.forget()
         case "disconnect":
             h.rt.on_disconnect()
     await h.settle()
@@ -1641,8 +1716,7 @@ async def test_reply_after_a_server_close_stays_revocable(trigger, scope, stops)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("withdraws", [False, True])
-async def test_ptt_owner_stops_a_reply_that_outlived_its_call(withdraws):
+async def test_ptt_owner_stops_a_reply_that_outlived_its_call():
     h = await make_harness()
     h.consent.grant(ALICE)
     h.consent.issue_ptt_permit(ALICE)
@@ -1657,9 +1731,8 @@ async def test_ptt_owner_stops_a_reply_that_outlived_its_call(withdraws):
     h.consent.issue_ptt_permit(BOB)
     h.consent.revoke_ptt_permit_sync(BOB)  # Someone else's press changes nothing.
     assert not h.output.flushed
-    if withdraws:
-        h.consent.revoke_sync(ALICE)  # The press is still held.
-    else:
-        h.consent.revoke_ptt_permit_sync(ALICE)
+    h.consent.revoke_sync(ALICE)  # The press is still held.
+    assert not h.output.flushed
+    h.consent.revoke_ptt_permit_sync(ALICE)
     assert h.output.flushed == [tail]
     await h.rt.shutdown()

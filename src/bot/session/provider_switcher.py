@@ -210,7 +210,7 @@ class ProviderSwitcher:
                         # From here a grant would be for the provider being replaced.
                         self._flags.switching_provider = True
                         if disclosure_changed:
-                            self._revoke_sync()  # Clears all history as well.
+                            self._revoke_sync()
                             self._deps.consent.advance_disclosure_epoch(new_version)
                             old_status_msg, rebuild_channel = (
                                 self._deps.ui.detach_for_disclosure(new_version)
@@ -275,11 +275,13 @@ class ProviderSwitcher:
             )
             if disclosure_changed:
                 url = self._deps.ui.status_jump_url()
-                where = f": {url}" if url else "."
+                where = f": {url}\n" if url else ". "
                 await ctx.send(
-                    f"Switched to '{provider_name.upper()}'. Privacy terms changed, so wake-word "
-                    f"consent and conversation history were reset; re-add {Config.REACTION_GRANT_CONSENT} "
-                    f"on the new status message{where}{notice}"
+                    f"Switched to '{provider_name.upper()}'. Privacy terms changed, so I stopped "
+                    f"listening; re-add {Config.REACTION_GRANT_CONSENT} on the new status "
+                    f"message{where}What was said before goes to the new provider only after "
+                    f"the people who said it add {Config.REACTION_GRANT_CONSENT} or "
+                    f"{Config.REACTION_TRIGGER_PTT} there.{notice}"
                 )
             else:
                 await ctx.send(

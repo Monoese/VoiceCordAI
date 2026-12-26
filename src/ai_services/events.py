@@ -12,6 +12,8 @@ from typing import Literal, NamedTuple
 CloseReason = Literal[
     "idle",
     "user_hangup",
+    "cleared",
+    "member_left",
     "ptt_released",
     "consent_revoked",
     "voice_lost",
@@ -36,7 +38,7 @@ class ProviderCapabilities(NamedTuple):
     output_format: tuple[int, int]
     turn_boundaries: bool
     interruption_signal: Literal["server_event", "none"]
-    continuity: Literal["fork", "resumption", "none"]
+    continuity: Literal["fork", "none"]  # Of a copy the vendor stored.
     # Push-to-talk ends the utterance and the reply follows; see ManualTurnSession.
     manual_turns: bool = False
     # How long the model can wait for a task before it makes up a result.

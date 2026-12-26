@@ -107,7 +107,7 @@ async def test_a_press_gets_one_answer_and_closes_when_it_has_played(slow_connec
     assert session.close_calls == [("answered", False)]
     assert not h.consent.snapshot.permits  # Used up, without a revocation.
     assert not h.rt.status.stale_ptt_hint and not h.health
-    assert len(h.memory) == 1
+    assert [line.text for line in h.memory.current.lines] == ["hello"]
     assert not h.provider.violations
     await h.rt.shutdown()
 
@@ -129,7 +129,7 @@ async def test_a_silent_press_asks_nothing_and_says_so(slow_connect):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["opening", "held", "draining", "answering"])
 @pytest.mark.parametrize(
-    "stop", ["abort", "ear", "disclosure", "hangup", "left", "voice", "disconnect"]
+    "stop", ["abort", "clear", "disclosure", "hangup", "left", "voice", "disconnect"]
 )
 async def test_a_stop_in_any_phase_asks_for_nothing_more(phase, stop):
     h = await make_harness(manual=True)
@@ -145,8 +145,8 @@ async def test_a_stop_in_any_phase_asks_for_nothing_more(phase, stop):
         case "abort":
             h.rt.on_ptt_removed(ALICE)
             h.consent.revoke_ptt_permit_sync(ALICE)
-        case "ear":
-            h.consent.revoke_sync(ALICE)
+        case "clear":
+            h.rt.forget()
         case "disclosure":
             h.consent.advance_disclosure_epoch("live_stored.v1")
         case "hangup":
@@ -280,7 +280,7 @@ async def test_a_silent_press_during_the_close_opens_nothing():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("released", [False, True])
-@pytest.mark.parametrize("stop", ["abort", "ear", "hangup", "left", "voice"])
+@pytest.mark.parametrize("stop", ["abort", "hangup", "left", "voice"])
 async def test_a_stop_during_the_close_forgets_the_waiting_press(released, stop):
     h = await make_harness(manual=True)
     await press_while_closing(h)
@@ -291,8 +291,6 @@ async def test_a_stop_during_the_close_forgets_the_waiting_press(released, stop)
         case "abort":
             h.rt.on_ptt_removed(ALICE)
             h.consent.revoke_ptt_permit_sync(ALICE)
-        case "ear":
-            h.consent.revoke_sync(ALICE)
         case "hangup":
             h.rt.hangup()
         case "left":
@@ -309,11 +307,9 @@ async def test_a_stop_during_the_close_forgets_the_waiting_press(released, stop)
     await h.rt.shutdown()
 
 
-async def queue_bob(h, *, ear=True):
+async def queue_bob(h):
     """Bob presses while Alice's idle wake word call hands over to them."""
     h.consent.grant(ALICE)
-    if ear:
-        h.consent.grant(BOB)
     await h.open_active(ALICE)
     h.clock.advance(SETTINGS.handoff_idle_s)
     h.provider.may_close.clear()
@@ -323,19 +319,14 @@ async def queue_bob(h, *, ear=True):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["ear", "unrecorded ear", "all ears", "left"])
-async def test_a_waiting_speaker_who_withdraws_or_leaves_sends_nothing(stop):
+@pytest.mark.parametrize("stop", ["abort", "left"])
+async def test_a_waiting_speaker_who_stops_or_leaves_sends_nothing(stop):
     h = await make_harness(manual=True)
-    await queue_bob(h, ear=stop == "ear")
-    match stop:
-        case "ear":
-            h.consent.revoke_sync(BOB)
-        case "unrecorded ear":
-            h.rt.withdraw_sync(BOB)
-        case "all ears":  # The ledger does not know that Bob's is lit.
-            h.rt.withdraw_sync()
-        case "left":
-            h.rt.on_member_left(BOB)
+    await queue_bob(h)
+    if stop == "abort":
+        h.consent.revoke_ptt_permit_sync(BOB)
+    else:
+        h.rt.on_member_left(BOB)
     assert h.pump.identity is None
     h.provider.may_close.set()
     await h.settle()
@@ -346,12 +337,71 @@ async def test_a_waiting_speaker_who_withdraws_or_leaves_sends_nothing(stop):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("released", [False, True])
+async def test_clearing_drops_the_question_that_waits_for_its_turn(released):
+    h = await make_harness(manual=True)
+    await queue_bob(h)
+    if released:
+        await release(h, BOB)
+    h.rt.forget()
+    assert h.pump.identity is None
+    h.provider.may_close.set()
+    await h.settle()
+    assert h.rt.state is S.STANDBY and len(h.provider.calls) == 1
+    assert h.rt.status.stale_ptt_user_id == (None if released else BOB)
+    assert (BOB in h.consent.snapshot.permits) is not released
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_caller_who_leaves_does_not_cancel_who_is_next():
+    h = await make_harness(manual=True)
+    await queue_bob(h)
+    h.rt.on_member_left(ALICE)
+    assert h.pump.identity.user_id == BOB
+    h.provider.may_close.set()
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    assert h.provider.sessions[-1].owner.user_id == BOB
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["opening", "held", "answering", "waiting"])
+async def test_taking_the_ear_off_leaves_a_question_alone(phase):
+    """The ear only listens for the wake word. This question was asked with the mic."""
+    h = await make_harness(manual=True)
+    h.consent.grant(ALICE)
+    if phase == "waiting":
+        await press_while_closing(h)
+    else:
+        await press(h, opened=phase != "opening")
+    await speak(h)
+    if phase == "answering":
+        await release(h)
+    h.consent.revoke_sync(ALICE)
+    h.provider.may_close.set()
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    if phase != "answering":
+        await release(h)
+    assert h.provider.sessions[-1].ended_after == 2 and h.rt.status.answering
+    finish_reply(h)
+    h.rt.tick()
+    await h.settle()
+    assert h.rt.state is S.STANDBY and not h.health
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_a_withdrawal_on_another_thread_stops_the_waiting_press_at_once():
     h = await make_harness(manual=True)
     await press_while_closing(h)
 
     def withdraw():
-        h.consent.revoke_sync(ALICE)
+        h.consent.revoke_ptt_permit_sync(ALICE)
         assert h.pump.identity is None
 
     await asyncio.to_thread(withdraw)

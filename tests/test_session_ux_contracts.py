@@ -27,7 +27,7 @@ from tests.support.providers import spec
 async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
     monkeypatch,
 ):
-    """#21: a cross-vendor switch reply informs users about consent/history reset and links the new status card."""
+    """#21: a cross-vendor switch reply says that listening stopped and links the new status card."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
     monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
 
@@ -58,119 +58,11 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
         await session.set_provider(ctx, "gemini-live")
         reply = ctx.send.call_args[0][0]
         assert "GEMINI-LIVE" in reply
-        assert "consent" in reply.lower()
-        assert "reset" in reply.lower()
+        assert "stopped listening" in reply and "Privacy terms changed" in reply
+        assert "only after the people who said it add" in reply
         assert "https://discord.com/channels/" in reply
     finally:
         await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_bulk_consent_clear_closes_history_tainted_ptt_window(monkeypatch):
-    """#23 (Invariant I2): bulk-clearing 👂 MUST still quarantine-close a Live PTT window tainted by revoked user history."""
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
-    monkeypatch.setattr(Config, "LIVE_CONTEXT_SCOPE", "channel")
-
-    guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
-    bot = MagicMock(user=SimpleNamespace(id=9999))
-    bob = SimpleNamespace(
-        id=2002,
-        display_name="Bob",
-        name="Bob",
-        bot=False,
-        voice=SimpleNamespace(channel=voice_channel),
-    )
-    voice_channel.voice_states[bob.id] = object()
-    orig_get_member = guild.get_member
-    guild.get_member = MagicMock(
-        side_effect=lambda uid: bob if uid == bob.id else orig_get_member(uid)
-    )
-
-    async with FakeLiveWSServer() as server:
-        live_cfg = OpenAILiveSettings(
-            api_key="local-only",
-            model="gpt-live-1.2",
-            voice="marin",
-            backend_model="gpt-6-luna",
-            backend_reasoning_effort="low",
-            enable_web_search=False,
-            websocket_base_url=server.base_url,
-            websocket_connection_options={"proxy": None, "close_timeout": 1},
-        )
-        session = GuildSession(
-            guild=guild,
-            bot=bot,
-            provider_specs={
-                "openai-live": spec("openai-live", OpenAILiveProvider, live_cfg)
-            },
-        )
-        session.voice_connection._owned_client = vc
-        session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
-        session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
-        session.voice_connection.disconnect = AsyncMock()
-        ctx = MagicMock(
-            guild=guild, channel=text_channel, author=member, send=AsyncMock()
-        )
-
-        try:
-            assert await session.initialize_session(ctx) is True
-            # Bob grants wake consent and settles a channel-scoped history turn.
-            await session.handle_consent_reaction(bob.id, True)
-            import time
-            from src.ai_services.events import WindowCloseResult
-
-            mem_key = session.conversation_memory.key_for(
-                guild.id, user_id=bob.id, channel_id=voice_channel.id
-            )
-            now = time.monotonic()
-            session.conversation_memory.record_transcript_delta(
-                mem_key, "user", "bob's secret context", now=now
-            )
-            session.conversation_memory.record_transcript_delta(
-                mem_key, "assistant", "noted", now=now
-            )
-            session.conversation_memory.record_window_closed(
-                mem_key,
-                WindowCloseResult(
-                    session_id="s_bob",
-                    local_reason="idle",
-                    server_reason="client",
-                    usage_seconds=1.0,
-                    finalized=True,
-                    stored=False,
-                    quarantined=False,
-                ),
-                config_fingerprint=session.ai_coordinator.active_ai_service_manager.config_fingerprint,
-                grant_token=session.consent_registry.snapshot.grants[bob.id],
-                disclosure_epoch=session.consent_registry.snapshot.disclosure_epoch,
-                now=now,
-                user_id=bob.id,
-            )
-            # Alice opens a Live window via PTT — because scope="channel", her window carries Bob's history!
-            await session.handle_pushtotalk_reaction(member.id, True, member)
-            await wait_until(
-                lambda: (
-                    session.live.runtime is not None
-                    and session.live.runtime.state is LiveWindowState.ACTIVE
-                )
-            )
-            assert session.live.runtime._ctx is not None
-            assert session.live.runtime._ctx.plan.initial_input
-
-            # Clearing the 👂 reaction group revokes Bob's grant -> MUST quarantine-close Alice's PTT window!
-            await session.handle_reactions_cleared("consent")
-            await wait_until(
-                lambda: (
-                    session.live.runtime is not None
-                    and session.live.runtime.state is LiveWindowState.STANDBY
-                )
-            )
-            assert session.consent_registry.snapshot.grants == {}
-            assert session.conversation_memory.entry(mem_key) is None
-            assert session.live.runtime.status.last_close_reason == "consent_revoked"
-        finally:
-            await session.cleanup()
 
 
 @pytest.mark.asyncio
@@ -474,13 +366,16 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
 
 
 @pytest.mark.asyncio
-async def test_clearing_all_reactions_beats_a_call_that_is_still_closing(monkeypatch):
+async def test_clearing_all_reactions_while_a_call_closes_keeps_what_was_said(
+    monkeypatch,
+):
     monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", True)
     session = await make_session()
     provider = session.ai_coordinator.active_ai_service_manager
     session.consent_registry.advance_disclosure_epoch("live_stored.v1")
     await session.live.start_live_mode(provider)
     await open_call(session, provider)
+    session.conversation_memory.current.record("user", "earlier", speakers=[1])
     provider.may_close.clear()
     await session.handle_pushtotalk_reaction(1, False)
     await asyncio.sleep(0)
@@ -488,17 +383,17 @@ async def test_clearing_all_reactions_beats_a_call_that_is_still_closing(monkeyp
     provider.may_close.set()
     await session.live.runtime.wait_idle()
     await open_call(session, provider)
-    assert provider.calls[-1]["continuity"].mode == "fresh"
+    told = provider.calls[-1]["continuity"].initial_input
+    assert [message.text for message in told] == ["earlier"]
     await session.cleanup()
 
 
 @pytest.mark.asyncio
-async def test_clear_covers_a_shared_history_the_caller_has_not_joined(monkeypatch):
-    monkeypatch.setattr(Config, "LIVE_CONTEXT_SCOPE", "channel")
+async def test_anybody_may_clear_the_shared_conversation():
     session, provider = await live_session()
     session.voice_connection.current_channel().voice_states[2] = None
     await open_call(session, provider)
-    session.conversation_memory.record_transcript_delta((1, 7), "user", "private")
+    session.conversation_memory.current.record("user", "private", speakers=[1])
     await session.handle_pushtotalk_reaction(1, False)
     await session.live.runtime.wait_idle()
     ctx = SimpleNamespace(author=SimpleNamespace(id=2), send=AsyncMock())
@@ -506,4 +401,27 @@ async def test_clear_covers_a_shared_history_the_caller_has_not_joined(monkeypat
     assert "Done." in ctx.send.await_args.args[0]
     await open_call(session, provider, 2)
     assert provider.calls[-1]["continuity"].mode == "fresh"
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["one", "all"])
+@pytest.mark.parametrize("recorded", [False, True])
+async def test_removing_the_ear_touches_neither_a_mic_call_nor_the_words(how, recorded):
+    """A lit 👂 can be missing in the ledger, after an outage or a refused click."""
+    session, provider = await live_session()
+    if recorded:
+        session.consent_registry.grant(1)
+    await open_call(session, provider)
+    runtime, memory = session.live.runtime, session.conversation_memory
+    memory.current.record("user", "before", speakers=[1])
+    if how == "one":
+        await session.handle_consent_reaction(1, False)
+    else:
+        await session.handle_reactions_cleared("consent")
+    await session.wait_quiescent()
+    assert runtime.state is LiveWindowState.ACTIVE
+    await session.handle_consent_reaction(1, True)
+    assert runtime.state is LiveWindowState.ACTIVE
+    assert [line.text for line in memory.current.lines] == ["before"]
     await session.cleanup()

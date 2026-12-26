@@ -54,9 +54,8 @@ from tests.ai_services.fake_gemini_live_server import (
 pytestmark = pytest.mark.asyncio
 OWNER = WindowOwner(12, 34, "owner", "ptt", 1, 2, "v1")
 FRESH = ContinuityPlan("fresh")
-FORK = ContinuityPlan(
-    "fork",
-    fork_session_id="prior",
+HISTORY = ContinuityPlan(
+    "input",
     store=True,
     initial_input=(
         ContinuityMessage("developer", "briefly"),
@@ -79,7 +78,6 @@ class Window:
             enable_google_search=True,
             log_provider_content=False,
             close_timeout_s=1,
-            fork_timeout_ms=1500,
         )
         self.output = Mock(spec=OutputPort)
         self.output.begin.side_effect = lambda stream, fmt, profile: (
@@ -132,8 +130,8 @@ async def window():
 
 async def test_sdk_contract(window):
     assert Version(genai.__version__) >= Version("3.11")
-    for plan, previous in [(FRESH, None), (FORK, "prior"), (FORK, None)]:
-        body = build_create_params(window.config, plan, previous)
+    for plan in (FRESH, HISTORY):
+        body = build_create_params(window.config, plan)
         model = interactions.CreateModelInteraction.model_validate(body)
         assert find_pydantic_extras(model) == []
         assert model.model_dump(exclude_none=True) == body
@@ -428,37 +426,19 @@ async def test_open_cancellation(window, stage):
         assert server.connections[0].closed
 
 
-@pytest.mark.parametrize("failure", [None, 400, 404, 500, "ws", "no_store"])
-async def test_continuity(window, failure):
-    server = window.server
-    server.connected_event = "interaction.created"
-    if failure != "no_store":
-        server.reject_resumption = failure
-    session = await window.open(replace(FORK, store=failure != "no_store"))
-    if failure != "no_store":
-        assert server.creates[0]["previous_interaction_id"] == "prior"
-        assert "input" not in server.creates[0]
-    if failure:
-        assert len(server.creates) == (1 if failure == "no_store" else 2)
-        assert "previous_interaction_id" not in server.creates[-1]
-        assert server.creates[-1]["input"] == [
-            {"type": "system_input", "content": [{"type": "text", "text": "briefly"}]},
-            {"type": "user_input", "content": [{"type": "text", "text": "hello"}]},
-            {"type": "model_output", "content": [{"type": "text", "text": "hi"}]},
-        ]
-    else:
-        assert len(server.creates) == 1
-    if failure == "ws":
-        assert [f["event_type"] for f in server.frames] == [
-            "interaction.connect",
-            "interaction.cancel",
-            "interaction.connect",
-        ]
-    assert len(window.of_type(WindowStartedEvent)) == 1 and not window.of_type(
-        WindowClosedEvent
-    )
+async def test_history_is_silent_text_and_google_stores_nothing(window):
+    """Google refuses a duplex session with `store`, and would answer spoken input."""
+    session = await window.open(HISTORY)
+    (body,) = window.server.creates
+    assert body["store"] is False and "previous_interaction_id" not in body
+    assert body["input_mode"] == "silent"
+    assert body["input"].splitlines()[1:-1] == [
+        "Context: briefly",
+        "User: hello",
+        "Assistant: hi",
+    ]
     result = await session.close("idle")
-    assert result.stored == (failure != "no_store") and result.finalized
+    assert result.finalized and not result.stored
 
 
 async def test_preroll_then_steady_state(window):
@@ -593,9 +573,9 @@ async def test_cancelled_close_waiter_and_late_quarantine(window):
     assert window.of_type(WindowClosedEvent) == [WindowClosedEvent(45, 1, result)]
 
 
-async def test_cancelled_resumption_never_opens_fresh(window):
+async def test_hangup_while_opening_opens_nothing_else(window):
     window.server.allow_connected.clear()
-    opening = asyncio.create_task(window.open(FORK))
+    opening = asyncio.create_task(window.open(HISTORY))
     await window.server.wait_for("interaction.connect")
     window.signal.cancel("user_hangup")
     with pytest.raises(WindowOpenCancelledError) as error:
@@ -665,30 +645,6 @@ async def test_fresh_create_timeout_reaps_late_interaction(window):
     window.server.allow_create.set()
     assert await window.server.wait_for_cancel(1) == "int_1"
     assert window.server.cancels == ["int_1"]
-
-
-async def test_slow_resumption_create_reaps_orphan_before_fresh_fallback(window):
-    """B1 regression (R2): slow resumption create() exceeding fork_timeout_ms is reaped while fallback opens int_2."""
-    window.config = replace(window.config, fork_timeout_ms=150)
-    window.server.allow_create.clear()
-
-    async def _release_after_fallback():
-        await window.server.wait_for_create(2)
-        window.server.allow_create.set()
-
-    releaser = asyncio.create_task(_release_after_fallback())
-    try:
-        session = await window.open(FORK)
-    finally:
-        await releaser
-    assert session.session_id == "int_2"
-    assert [c.get("previous_interaction_id") for c in window.server.creates] == [
-        "prior",
-        None,
-    ]
-    assert await window.server.wait_for_cancel(1) == "int_1"
-    assert window.server.cancels == ["int_1"]
-    await session.close("user_hangup")
 
 
 async def test_activate_is_monotonic_after_quarantine(window):

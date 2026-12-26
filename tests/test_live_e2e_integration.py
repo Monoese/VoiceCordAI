@@ -323,84 +323,23 @@ async def test_b4_and_nb1_handoff_state_sync_and_duplicate_ptt_add(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
-    """Regressions for Codex cross-model findings B1 (revoked history/descendant), B2 (foreign-thread signal), B4 (4s/10s pre-roll), B5 (hangup cancels handoff), NB1 (fresh output snapshot at admission)."""
+async def test_codex_b2_b4_b5_regressions_with_real_sdk():
+    """Regressions for Codex cross-model findings B2 (foreign-thread signal), B4 (4s/10s pre-roll), B5 (hangup cancels handoff), NB1 (fresh output snapshot at admission)."""
     import threading
 
     from src.bot.session.live_policy import LiveWindowSettings
     from tests.support.live_harness import (
         ALICE,
         BOB,
-        CHANNEL,
-        GUILD,
         S,
         chunk,
         make_harness,
     )
     from tests.support.live_windows import Window as LiveTestWindow
 
-    async def _seed_alice(h, server):
-        g = h.consent.grant(ALICE)
-        assert h.rt.on_wake_word_detected(ALICE, g.token) == "opened"
-        await _wait_until(lambda: h.rt.state is S.ACTIVE)
-        await server.send(
-            {"type": "session.input_transcript.delta", "delta": "alice-secret"}
-        )
-        key = h.memory.key_for(GUILD, user_id=ALICE, channel_id=CHANNEL)
-        await _wait_until(lambda: key in h.memory)
-        h.rt.hangup()
-        await h.rt.wait_idle()
-        assert h.rt.state is S.STANDBY
-        return key
-
-    # 1. B1 (user_ptt): PTT open inheriting Alice's wake history + wake revoke before I/O must NOT replay history.
+    # 3. B2: Foreign-thread revoke cancels the opening synchronously, and keeps what was said.
     async with FakeLiveWSServer() as server:
-        h = await make_harness(disclosure="live.v1", store=False, scope="user")
-        h.rt._provider = OpenAILiveProvider(LiveTestWindow(server).config)
-        try:
-            key = await _seed_alice(h, server)
-            h.consent.issue_ptt_permit(ALICE)
-            assert h.rt.on_ptt_added(ALICE) == "opened"
-            h.consent.revoke_sync(ALICE)
-            assert key not in h.memory
-            await h.rt.wait_idle()
-            await _wait_until(lambda: h.rt.state is S.STANDBY)
-            assert len(server.paths) == 1  # No second socket sent Alice's history!
-        finally:
-            await h.rt.shutdown()
-            await h.rt.provider.aclose()
-
-    # 2. B1 (channel_revoke + descendant fork): Alice revoking during Bob's forked window must quarantine and block descendant fork.
-    async with FakeLiveWSServer() as server:
-        h = await make_harness(disclosure="live_stored.v1", store=True, scope="channel")
-        h.rt._provider = OpenAILiveProvider(LiveTestWindow(server).config)
-        try:
-            key = await _seed_alice(h, server)
-            g_bob = h.consent.grant(BOB)
-            assert h.rt.on_wake_word_detected(BOB, g_bob.token) == "opened"
-            await _wait_until(lambda: h.rt.state is S.ACTIVE)
-            assert server.paths[-1].endswith("/sess_1/fork")
-            # Alice revokes while Bob's descendant window is ACTIVE: Bob's window MUST quarantine!
-            h.consent.revoke_sync(ALICE)
-            assert key not in h.memory
-            await h.rt.wait_idle()
-            assert h.rt.state is S.STANDBY
-            assert h.rt.last_result is not None and h.rt.last_result.quarantined is True
-            # Next window for Bob MUST open fresh (NOT /sess_2/fork) and contain no alice-secret.
-            assert h.rt.on_wake_word_detected(BOB, g_bob.token) == "opened"
-            await _wait_until(lambda: h.rt.state is S.ACTIVE)
-            assert server.paths[-1] == "/v1/live/sessions"
-            last_start = [f for f in server.frames if f.get("type") == "session.start"][
-                -1
-            ]
-            assert "input" not in last_start["session"]
-        finally:
-            await h.rt.shutdown()
-            await h.rt.provider.aclose()
-
-    # 3. B2: Foreign-thread revoke immediately sets signal.cancelled & signal.quarantine synchronously.
-    async with FakeLiveWSServer() as server:
-        h = await make_harness(disclosure="live.v1", store=False, scope="user")
+        h = await make_harness(disclosure="live.v1", store=False)
         h.rt._provider = OpenAILiveProvider(LiveTestWindow(server).config)
         server.allow_started.clear()
         try:
@@ -412,7 +351,7 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
             t.join(2)
             assert not t.is_alive()
             assert sig.cancelled is True
-            assert sig.quarantine is True
+            assert sig.quarantine is False
             server.allow_started.set()
             await h.rt.wait_idle()
             await _wait_until(lambda: h.rt.state is S.STANDBY)
@@ -428,7 +367,6 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
             h = await make_harness(
                 disclosure="live.v1",
                 store=False,
-                scope="user",
                 settings=LiveWindowSettings(preroll_max_ms=preroll_ms),
             )
             h.rt._provider = OpenAILiveProvider(cfg)
@@ -473,7 +411,7 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
 
     # 5. B5 & NB1: Hangup during soft handoff cancels pending handoff (1 socket, STANDBY); active output between ticks rejects handoff.
     async with FakeLiveWSServer() as server:
-        h = await make_harness(disclosure="live.v1", store=False, scope="user")
+        h = await make_harness(disclosure="live.v1", store=False)
         h.clock.now = time.monotonic()
         h.rt._provider = OpenAILiveProvider(LiveTestWindow(server).config)
         try:
@@ -508,10 +446,10 @@ async def test_codex_b1_b2_b4_b5_regressions_with_real_sdk():
 
 
 @pytest.mark.asyncio
-async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retargets_pump(
+async def test_cross_vendor_live_switch_resets_consent_and_keeps_the_conversation(
     monkeypatch,
 ):
-    """Switching openai-live <-> gemini-live wipes memory (even with 0 active grants), revokes consent, rebuilds UI, and retargets OwnerStreamPump."""
+    """Switching openai-live <-> gemini-live resets consent, rebuilds the card and retargets the capture. What was said goes along once its speaker agrees there."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
     monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
 
@@ -541,7 +479,6 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
             model="gemini-live-duplex-1",
             voice="Kore",
             enable_google_search=True,
-            fork_timeout_ms=1500,
             instructions="",
             log_provider_content=False,
             base_url=gemini_server.base_url,
@@ -588,10 +525,7 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
                     "delta": "OpenAI private note",
                 }
             )
-            key = session.conversation_memory.key_for(
-                guild.id, user_id=member.id, channel_id=voice_channel.id
-            )
-            await _wait_until(lambda: key in session.conversation_memory)
+            await _wait_until(lambda: bool(session.conversation_memory.current))
             await session.live.hangup_live_window(ctx)
             await session.handle_pushtotalk_reaction(member.id, False, member)
             assert session.consent_registry.snapshot.grants == {}
@@ -600,7 +534,7 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
             # Switch openai-live -> gemini-live!
             await session.set_provider(ctx, "gemini-live")
             assert session.consent_registry.disclosure_epoch == epoch1 + 1
-            assert key not in session.conversation_memory
+            assert session.conversation_memory.current.lines[0].people == {member.id}
             assert session.live.pump is not None
             assert session.live.pump.target_rate == 16000
             msg1.delete.assert_awaited_once()
@@ -608,7 +542,8 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
             assert msg2 is not None and msg2.id != msg1.id
             assert "Google Gemini" in session.ui_manager.get_message_content()
 
-            # Opening PTT on gemini-live must NOT leak OpenAI's private note.
+            # The new vendor gets the words only now that their speaker presses there.
+            assert not gemini_server.creates
             await session.handle_pushtotalk_reaction(member.id, True, member)
             await _wait_until(
                 lambda: (
@@ -616,7 +551,7 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
                     and session.live.runtime.state is LiveWindowState.ACTIVE
                 )
             )
-            assert "input" not in gemini_server.creates[0]
+            assert "User: OpenAI private note" in gemini_server.creates[0]["input"]
             await session.live.hangup_live_window(ctx)
             await session.handle_pushtotalk_reaction(member.id, False, member)
 

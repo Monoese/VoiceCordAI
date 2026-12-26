@@ -40,8 +40,7 @@ async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
     ctx = context(h)
     try:
         h.consent.grant(42)
-        key = s.deps.memory.key_for(s.guild.id, user_id=42, channel_id=h.voice.id)
-        s.deps.memory.record_transcript_delta(key, "user", "SECRETMARKER", now=0)
+        s.deps.memory.current.record("user", "SECRETMARKER", speakers=[42])
         epoch = h.consent.disclosure_epoch
         for roles in (frozenset(), frozenset({7})):
             monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", roles)
@@ -66,7 +65,7 @@ async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
         assert (
             h.consent.disclosure_epoch == epoch + 1
             and not h.consent.snapshot.grants
-            and key not in s.deps.memory
+            and not h.consent.snapshot.agreed
         )
         s.ui_manager.finish_disclosure_rebuild.assert_awaited_once()
         assert "1,500" in s.ui_manager.get_message_content()

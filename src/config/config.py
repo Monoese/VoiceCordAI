@@ -332,7 +332,6 @@ class Config:
         "LIVE_FORK_TIMEOUT_MS", "1500", max_value=15000
     )
     LIVE_STORE_SESSIONS: bool = parse_bool_env("LIVE_STORE_SESSIONS", False)
-    LIVE_CONTEXT_SCOPE: str = os.getenv("LIVE_CONTEXT_SCOPE", "user").strip().lower()
     LIVE_CONTEXT_TTL_S: float = parse_positive_float_env(
         "LIVE_CONTEXT_TTL_S", "1800", max_value=86400.0
     )
@@ -561,10 +560,6 @@ class Config:
         if cls.LIVE_SPEECH_EAGERNESS not in {"", "low", "medium", "high"}:
             raise ConfigurationError(
                 "LIVE_SPEECH_EAGERNESS must be empty, low, medium or high."
-            )
-        if cls.LIVE_CONTEXT_SCOPE not in ("user", "channel"):
-            raise ConfigurationError(
-                f"LIVE_CONTEXT_SCOPE must be 'user' or 'channel', got {cls.LIVE_CONTEXT_SCOPE!r}."
             )
 
         # AI_SERVICE_PROVIDER is validated by src.ai_services.registry

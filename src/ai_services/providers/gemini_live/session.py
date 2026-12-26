@@ -66,7 +66,6 @@ class GeminiLiveWindowSession:
         on_settled: Callable[[GeminiLiveWindowSession], None],
         on_orphaned_create: Callable[[asyncio.Task[Any], float], None] | None = None,
         config: GeminiLiveSettings,
-        stored: bool,
     ) -> None:
         self.window_epoch = window_epoch
         self.socket_epoch = socket_epoch
@@ -81,7 +80,6 @@ class GeminiLiveWindowSession:
         self._model = config.model
         self._api_version = config.api_version
         self._log_content = config.log_provider_content
-        self._stored = stored
         self._interactions = client.aio.interactions
         self._transport = AsyncExitStack()
         self._conn: InteractionWebSocketConnection | None = None
@@ -196,17 +194,16 @@ class GeminiLiveWindowSession:
                 self._uplink.mark_started()
                 self._started_at = time.monotonic()
                 logger.info(
-                    "Gemini Live window=%s.%s connected interaction=%s model=%s store=%s ack_ms=%d.",
+                    "Gemini Live window=%s.%s connected interaction=%s model=%s ack_ms=%d.",
                     self.window_epoch,
                     self.socket_epoch,
                     self.session_id,
                     self._model,
-                    self._stored,
                     (self._started_at - connected) * 1000,
                 )
                 self._events(
                     WindowStartedEvent(
-                        *self._epochs, self.session_id, None, self._stored, self._model
+                        *self._epochs, self.session_id, None, False, self._model
                     )
                 )
                 return
@@ -702,7 +699,7 @@ class GeminiLiveWindowSession:
             local_reason=reason,
             server_reason=self._server_reason,
             finalized=self._server_reason == "close_requested",
-            stored=self.started and self._stored,
+            stored=False,
             quarantined=quarantined,
             usage_seconds=self._seconds,
             error=self._error,

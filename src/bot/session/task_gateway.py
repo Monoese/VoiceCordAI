@@ -423,10 +423,11 @@ class TaskGateway:
             j = self.jobs.get(w.owner.user_id)
             if j and j.window is w:
                 j.voice = False
-                if quarantine or reason in (
-                    "consent_revoked",
-                    "voice_lost",
-                    "channel_moved",
+                # `/clear` is about the conversation. The job goes on, on its card.
+                if reason != "cleared" and (
+                    quarantine
+                    or reason
+                    in ("consent_revoked", "member_left", "voice_lost", "channel_moved")
                 ):
                     self._abort(j, "consent_revoked")
                 else:

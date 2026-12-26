@@ -41,7 +41,7 @@ from src.bot.session.notices import (
 from src.bot.session.task_gateway import TaskGateway
 from src.bot.state import BotStateEnum
 from src.config.config import Config
-from src.core.consent import is_local_disclosure, is_stored_disclosure
+from src.core.consent import is_local_disclosure
 from src.core.tasks import CancelCause
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -472,6 +472,7 @@ class LiveModeController:
         self._deps.notices.notice_at.pop(("live_health",), None)
         self.runtime = rt
         if not self._start_live_capture():
+            self._deps.memory.forget()  # Without a runtime it would never expire.
             await self.teardown_live_mode()
             return False
         return True
@@ -507,44 +508,21 @@ class LiveModeController:
         else:
             await ctx.send("Ending the call...")
 
-    def forget_sync(self, users: set[int] | None) -> None:
-        """Wipe the history these people had a part in. None means everyone's."""
-        memory, guild_id = self._deps.memory, self._deps.guild.id
-        if users is not None:
-            for user_id in users:
-                if self.runtime is not None:
-                    self.runtime.withdraw_sync(user_id)
-                memory.clear_user(guild_id, user_id)
-            return
-        if self.runtime is not None:
-            self.runtime.withdraw_sync()
-        memory.clear_guild(guild_id)
-
     async def clear_history(self, ctx: commands.Context) -> None:
-        """Forget the caller's earlier calls. Under channel scope that is everyone's."""
-        if self.runtime is None or self.runtime.state is not LiveWindowState.STANDBY:
-            # A call that is still open or closing would write its history back.
-            prefix = Config.COMMAND_PREFIX
-            await ctx.send(
-                f"End the call first (`{prefix}hangup`), then `{prefix}clear`."
-            )
+        """Start over, for everybody. A running call ends, because it knows it all."""
+        runtime, memory = self.runtime, self._deps.memory
+        if self.ingress is not None:
+            self.ingress.forget_wake()  # A word said before must not call again.
+        known, ended = (memory.forget(), False) if runtime is None else runtime.forget()
+        if not (known or ended):
+            await ctx.send("There is no earlier conversation to forget.")
             return
-        consent, memory = self._deps.consent, self._deps.memory
-        guild_id, user_id = self._deps.guild.id, ctx.author.id
-        with consent.publication_lock:
-            known = bool(memory.clear_user(guild_id, user_id))
-            channel = self._deps.voice.current_channel()
-            if channel is not None and user_id in channel.voice_states:
-                # A shared history would reach them even if they never spoke in it.
-                key = memory.key_for(guild_id, user_id=user_id, channel_id=channel.id)
-                known |= key in memory
-                memory.wipe(key)
-        if not known:
-            text = "There is no earlier conversation to forget."
-        else:
-            text = "Done. The next call starts without the earlier conversation."
-            if is_stored_disclosure(consent.disclosure_version):
-                text += " The provider still keeps its stored copy."
+        text = "Done. The next call starts without the earlier conversation."
+        if ended:
+            text = "Done. I ended the call and forgot the conversation."
+        text += " Posted cards stay, and so does any copy a provider stored."
+        if self.has_pending_tasks:
+            text += " A running task goes on."
         await ctx.send(text)
 
     def on_capture_lost(self) -> None:

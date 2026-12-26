@@ -56,6 +56,7 @@ class SessionFence:
             lambda: self._live.revoke_tasks_sync(cause="control_lost"),
             deps.consent.revoke_all_sync,
             runtime.on_disconnect if runtime is not None else lambda: None,
+            deps.memory.forget,
             deps.voice.stop_playback,
         )
 
