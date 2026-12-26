@@ -424,7 +424,9 @@ async def test_dead_reader_ends_the_call_and_refuses_new_ones():
     await session.wait_quiescent()
 
     assert len(provider.calls) == 1
-    session.notices.send_notice.assert_awaited_once()
+    lost, refused = session.notices.send_notice.await_args_list
+    assert "does not recover by itself" in lost.args[0]
+    assert "stopped receiving audio" in refused.args[0]
     await session.cleanup()
 
 

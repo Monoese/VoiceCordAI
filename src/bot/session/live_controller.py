@@ -20,6 +20,7 @@ from src.bot.session.context import (
     DetectorBudget,
     SessionDeps,
     SessionFlags,
+    connection_issue,
     in_voice_channel,
 )
 from src.bot.session.live_policy import LiveWindowState
@@ -29,8 +30,12 @@ from src.bot.session.live_window import (
     LiveWindowRuntime,
     LiveWindowStatus,
 )
-from src.bot.session.notices import SAFE_CODE, escape_inline, member_display_name
-from src.bot.session.session_ui_manager import (
+from src.bot.session.notices import (
+    SAFE_CODE,
+    IgnoredReason,
+    escape_inline,
+    member_display_name,
+    retry,
     wake_word_name,
 )
 from src.bot.session.task_gateway import TaskGateway
@@ -252,20 +257,22 @@ class LiveModeController:
         self._deps.notices.spawn_notice(text)
 
     async def on_busy(self, notice: BusyNotice) -> None:
-        if (
-            notice.active_owner_user_id is not None
-            and notice.user_id == notice.active_owner_user_id
-        ):
-            return
         requester = self._deps.notices.member_name(notice.user_id)
-        owner = self._deps.notices.member_name(notice.active_owner_user_id)
-        idle_s = int(Config.LIVE_HANDOFF_IDLE_S)
-        wake = wake_word_name()
+        holder = self._deps.notices.member_name(notice.active_owner_user_id)
+        again = retry("word" if notice.source == "wake_word" else "ptt")
+        end = f"({holder} can end it with `{Config.COMMAND_PREFIX}hangup`.)"
+        text = {
+            "call": f"{holder} is in a call, and there is no queue. After the answer and "
+            f"~{int(Config.LIVE_HANDOFF_IDLE_S)}s of quiet, {again}. {end}",
+            "question": f"{holder} is asking a question, and there is no queue. "
+            f"When its answer is over, {again}. {end}",
+            "queued": f"{holder} is next, and there is no longer queue. "
+            f"When they are done, {again}.",
+            "ending": f"the last call is still ending. In a moment, {again}.",
+        }[notice.reason]
         self._deps.notices.throttled_notice(
             ("busy", notice.user_id, notice.active_owner_user_id),
-            f"{requester}: {owner} is in a call, and there is no queue. After the answer "
-            f"and ~{idle_s}s of quiet, say '{wake}' again or remove and re-add {Config.REACTION_TRIGGER_PTT}. "
-            f"({owner} can end it with `{Config.COMMAND_PREFIX}hangup`.)",
+            f"{requester}: {text}",
             20.0,
         )
 
@@ -286,10 +293,20 @@ class LiveModeController:
             or not in_voice_channel(self._deps.voice, user_id)
         ):
             return
+        if self._flags.switching_provider:
+            self._deps.notices.ignored(user_id, "word", "switching")
+            return
         name = member_display_name(self._deps.guild, user_id)
-        self.runtime.on_wake_word_detected(
+        admission = self.runtime.on_wake_word_detected(
             user_id, grant_token, user_name=name, after_seq=serial
         )
+        if admission == "already_owner" and self.runtime.answers(user_id):
+            self._deps.notices.throttled_notice(
+                ("wake_answer", user_id),
+                f"{escape_inline(name)}: I'm still on your last question. "
+                f"Add {Config.REACTION_TRIGGER_PTT} to ask something else.",
+                20.0,
+            )
 
     def suspend_wake(self) -> None:
         if self.ingress is not None:
@@ -417,7 +434,7 @@ class LiveModeController:
             self.gateway.revoke_tasks_sync(user_id, cause)
 
     def cancel_task(self, user_id: int) -> bool:
-        return bool(self.gateway and self.gateway.cancel_task(user_id))
+        return self.gateway is not None and self.gateway.cancel_task(user_id)
 
     async def start_live_mode(
         self, provider: LiveProvider, runner: LocalTaskRunner | None = None
@@ -495,10 +512,12 @@ class LiveModeController:
         memory, guild_id = self._deps.memory, self._deps.guild.id
         if users is not None:
             for user_id in users:
+                if self.runtime is not None:
+                    self.runtime.withdraw_sync(user_id)
                 memory.clear_user(guild_id, user_id)
             return
         if self.runtime is not None:
-            self.runtime.discard_history()
+            self.runtime.withdraw_sync()
         memory.clear_guild(guild_id)
 
     async def clear_history(self, ctx: commands.Context) -> None:
@@ -583,14 +602,12 @@ class LiveModeController:
             if rt is None or not rt.on_ptt_released(user_id):
                 self.abort_push_to_talk(user_id)
             return
-        if (
-            rt is None
-            or self._flags.closed
-            or self._flags.control_lost
-            or self._flags.control_link_down
-            or not in_voice_channel(self._deps.voice, user_id)
-        ):
+        if self._flags.closed or self._flags.control_lost:
             return
+        if why := self._cannot_hear(user_id):
+            self._deps.notices.ignored(user_id, "ptt", why, member)
+            return
+        assert rt is not None  # Checked by _cannot_hear().
         if rt.answers(user_id):
             # A new press replaces the answer to the last one.
             self._deps.consent.revoke_ptt_permit_sync(user_id)
@@ -606,6 +623,14 @@ class LiveModeController:
                 f"Use `{Config.COMMAND_PREFIX}hangup` when you're done.",
                 60.0,
             )
+
+    def _cannot_hear(self, user_id: int) -> IgnoredReason | None:
+        """Why push-to-talk cannot start a call for this person now."""
+        if issue := connection_issue(self._flags, self._deps.voice):
+            return issue
+        if self.runtime is None or not self.runtime.has_capture:
+            return "voice"  # It is back, but not attached yet.
+        return None if in_voice_channel(self._deps.voice, user_id) else "absent"
 
     def answers(self, user_id: int) -> bool:
         return self.runtime is not None and self.runtime.answers(user_id)

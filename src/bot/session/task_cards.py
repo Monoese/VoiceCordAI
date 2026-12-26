@@ -86,13 +86,18 @@ class CancelView(discord.ui.View):
     async def cancel(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                "Only the person who asked for this task can cancel it. / 只有发起人可以取消。",
+                ephemeral=True,
+            )
+            return
         if (
             not self.is_finished()
             and interaction.guild_id == self.guild_id
             and interaction.channel_id == self.channel_id
             and interaction.message
             and self.message_id == interaction.message.id
-            and interaction.user.id == self.owner_id
         ):
             self.cancel_job(self.owner_id, self.job_id)
         await interaction.response.defer()

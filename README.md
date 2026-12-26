@@ -133,7 +133,8 @@ Update, as the account that owns the folder: `git pull && uv sync --locked --no-
 | **👂 + say `"Alexa"`** | Add 👂 once to opt in, then say `"Alexa"`. Auto-hangs up after 30 s of silence (`$0` while idle). | The same: a call you can talk in freely until it goes quiet. |
 
 **Good to know:**
-- **One speaker at a time (soft handoff):** a call serves one speaker at a time so background voices don't hijack it. If another user says `"Alexa"` or clicks 🎙️, the bot tells them so. There is no queue: they try again once the answer is over and it has been quiet for ~8 s, or right after `/hangup`.
+- **One speaker at a time (soft handoff):** a call serves one speaker at a time so background voices don't hijack it. If another user says `"Alexa"` or clicks 🎙️, the bot tells them so. There is no queue: they try again once the answer is over and it has been quiet for ~8 s, or right after `/hangup`. A 🎙️ question in `openai` and `gemini` ends with its answer, without the wait.
+- **If 🎙️, 👂 or `"Alexa"` could not be used**, the bot says why in the channel, but not again for every repeat. Stage channels are refused.
 - **Standby costs `$0`:** calls open on demand and last at most `LIVE_WINDOW_MAX_SECONDS` (default 15 min). Except for push-to-talk in `openai` and `gemini`, they also close after `LIVE_WINDOW_IDLE_SECONDS` of quiet (default 30 s).
 - **Lit 🎙️ after auto-hangup:** Discord does not let the bot remove your reaction without `Manage Messages`. If a Live call auto-closed or ended via `/hangup`, **remove and re-add 🎙️** to start the next call. In `openai` and `gemini` you have already removed it.
 
@@ -143,7 +144,7 @@ Update, as the account that owns the folder: `git pull && uv sync --locked --no-
 
 - **Opt-in consent (👂):** wake-word listening is off per user until they add 👂. Removing 👂 immediately stops wake-word listening, ends wake-word calls, push-to-talk questions in `openai` and `gemini`, and calls using the cleared history, and wipes that user's local continuity memory. In `openai-live` and `gemini-live`, a call started with 🎙️ can continue until you remove 🎙️.
 - **No server audio storage by default:** `LIVE_STORE_SESSIONS=0` keeps short-term continuity in local RAM only. Every switch clears memory. A switch between OpenAI and Gemini, or one that changes what is stored or run locally, also revokes prior consent and posts a fresh status card (re-add 👂 on the new card).
-- **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — everyone else is ignored silently (removing an existing reaction and cancelling your own task always work).
+- **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — commands from anyone else get no reply, because other bots may share the prefix, and their reactions get one short notice (removing an existing reaction and cancelling your own task always work).
 - **Fail-closed boundaries:** clearing status reactions revokes consent/PTT; deleting the status message or moving the bot to another voice channel ends the session immediately.
 
 ---
@@ -177,7 +178,7 @@ See [`.env.example`](.env.example) for the complete annotated list, including:
 ## Troubleshooting
 
 - **Exits with status 78:** a setting is wrong or missing, the Discord token was rejected, or **Message Content Intent** is off. The last line says which. The systemd unit does not restart it then.
-- **Bot ignores `/connect`:** verify **Message Content Intent** is enabled in the Discord Developer Portal, check `COMMAND_PREFIX`, and check `ALLOWED_ROLE_IDS` / `ALLOWED_USER_IDS` (unauthorized users are ignored silently).
+- **Bot ignores `/connect`:** verify **Message Content Intent** is enabled in the Discord Developer Portal, check `COMMAND_PREFIX`, and check `ALLOWED_ROLE_IDS` / `ALLOWED_USER_IDS` (commands from people who are not on the list get no reply).
 - **No sound / `libopus` errors:** install it (`brew install opus` on macOS, `libopus0` on Debian and Ubuntu), or use Docker.
 - **"API key is missing" with Gemini only:** set `AI_SERVICE_PROVIDER=gemini-live` (or `gemini`) in `.env` and restart.
 - **Reactions do nothing:** verify the bot has `Add Reactions` and `Read Message History` in that channel. If 🎙️ stayed lit after a Live call ended, remove and re-add it.

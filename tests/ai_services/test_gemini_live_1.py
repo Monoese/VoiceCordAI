@@ -1309,6 +1309,21 @@ async def test_cancelling_before_any_pause_ends_the_answer(window):
     assert len(window.of_type(ReplyFinishedEvent)) == 1
 
 
+async def test_a_call_after_the_task_was_stopped_is_ignored(window):
+    session = await window.ask()
+    await window.send(*said("u", "user", "tidy up"), *audio("a"))
+    await window.audio_enqueued.wait()
+    await window.heard(0)
+    await window.send(FUNCTION_CALL)
+    await window.wait_for(ToolBatchRequestedEvent)
+    session.finish_client_delegation("c1")
+    await window.send(FUNCTION_CALL | {"call_id": "c2"}, *said("u2", "user", "late"))
+    await window.wait_for(TranscriptDeltaEvent, 2)
+    assert len(window.of_type(ToolBatchRequestedEvent)) == 1
+    await window.heard(1000)
+    await window.wait_for(ReplyFinishedEvent)
+
+
 async def test_cancelling_while_the_first_words_play_lets_them_end(window):
     session = await window.ask()
     await window.send(*said("u", "user", "tidy up"), *audio("a"))

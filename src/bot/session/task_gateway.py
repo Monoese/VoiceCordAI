@@ -76,6 +76,9 @@ _NOTHING_NEW = (
 )
 
 
+WORDS_WAIT_S = 2.0  # How long a call waits for the transcript of its request.
+
+
 def amendment(text: str) -> TaskAction:
     return (
         "follow_up"
@@ -120,6 +123,11 @@ class Transcript:
             return None
         lower, self.offset = self.offset, upper
         return lower, upper
+
+    def skip(self) -> None:
+        """No later request may use what was said until now."""
+        ends = (event.end_ms or 0 for event in self.lines)
+        self.offset = max(self.offset, *ends, 0)
 
     def select(
         self, interval: tuple[int, int]
@@ -183,6 +191,15 @@ class _Ticket:
     context: tuple[TranscriptLine, ...] = ()
 
 
+@dataclass(slots=True, eq=False)
+class _Asked:
+    """The last task of a call. Only new words of its owner allow another."""
+
+    speech_count: int
+    again: asyncio.Event = field(default_factory=asyncio.Event)
+    waiting: int = 0  # Calls that wait for the words of new speech.
+
+
 @dataclass(slots=True)
 class _Job:
     id: str
@@ -204,6 +221,7 @@ class _Job:
     thinking: asyncio.TimerHandle | None = None
     progress: str = ""
     unsafe: bool = False
+    texts: set[str] = field(default_factory=set)  # Every call it was asked with.
 
 
 class TaskGateway:
@@ -227,8 +245,8 @@ class TaskGateway:
         self._timelines: dict[TaskWindow, Transcript] = {}
         self._static: dict[TaskWindow, deque[float]] = {}
         self._seen: dict[TaskWindow, set[str]] = {}
-        # Calls with a task that may have run, and whether the user spoke since.
-        self._acted: dict[TaskWindow, bool] = {}
+        self._acted: set[TaskWindow] = set()  # Calls with a task that may have run.
+        self._asked: dict[TaskWindow, _Asked] = {}
         self._posted: dict[TaskWindow, set[str]] = {}
         self._admissions: WeakSet[TaskAdmission] = WeakSet()
         self._reply_rights: dict[TaskWindow, object] = {}
@@ -326,9 +344,15 @@ class TaskGateway:
 
     def cancel_task(self, user_id: int, job_id: str | None = None) -> bool:
         with self.lock:
+            waiting = False
+            for w, asked in tuple(self._asked.items()):
+                if job_id is None and asked.waiting and w.owner.user_id == user_id:
+                    self._asked[w] = _Asked(w.speech().count)
+                    asked.again.set()  # The call sees that it was replaced.
+                    waiting = True
             j = self.jobs.get(user_id)
             if not j or job_id is not None and j.id != job_id:
-                return False
+                return waiting
             self._abort(j, "card_button" if job_id else "user_cancel")
             return True
 
@@ -339,6 +363,10 @@ class TaskGateway:
         logger.info("Local task %s cancelled cause=%s.", j.id[:8], cause)
         self._reply_rights.pop(j.window, None)
         self.jobs.pop(j.principal.user_id, None)
+        if j.window in self._asked:  # Words from before the stop ask for nothing.
+            self._asked[j.window] = _Asked(j.window.speech().count)
+        if timeline := self._timelines.get(j.window):
+            timeline.skip()
         if j.handle:
             j.handle.abort_sync(cause)
         if threading.get_ident() == self._loop_thread:
@@ -381,7 +409,8 @@ class TaskGateway:
         self._timelines.pop(w, None)
         self._static.pop(w, None)
         self._seen.pop(w, None)
-        self._acted.pop(w, None)
+        self._acted.discard(w)
+        self._asked.pop(w, None)
         self._posted.pop(w, None)
 
     def on_task_start(self, admission: TaskAdmission) -> None:
@@ -434,7 +463,10 @@ class TaskGateway:
                     w.session.finish_client_delegation(event.delegation_id)
                     self._hold(w, event.delegation_id)
                 elif isinstance(event, ToolBatchRequestedEvent):
-                    self._close_calls(w, event)
+                    if is_local_disclosure(w.owner.disclosure_version):
+                        self._close_calls(w, event)
+                    else:
+                        self._spawn(self._cloud(w, event), control=True)
                 return
             local = is_local_disclosure(w.owner.disclosure_version)
             if isinstance(event, DelegationFinishedEvent) and event.status == "expired":
@@ -447,8 +479,12 @@ class TaskGateway:
                         self._close_calls(w, j.root.batch)
                 return
             if isinstance(event, TranscriptDeltaEvent):
-                if event.role == "user" and w in self._acted:
-                    self._acted[w] = True
+                asked = self._asked.get(w)
+                # A transcript can be late: these may still be the old words.
+                if asked and event.role == "user" and event.delta.strip():
+                    speech = w.speech()
+                    if speech.speaking or speech.count > asked.speech_count:
+                        asked.again.set()
                 if local:
                     self._timelines.setdefault(w, Transcript()).add(event)
                 return
@@ -523,10 +559,16 @@ class TaskGateway:
             self._reject(w, t, _BUSY)
             return
         root = j is None
-        if root and t.batch and w in self._acted:
+        asked = self._asked.get(w)
+        spoke = asked is None or w.speech().count > asked.speech_count
+        if root and t.batch and asked:
             # The model may repeat a call after its result. Nobody asked for that.
-            if w.one_question or not self._acted[w]:
+            if w.one_question or not spoke:
                 self._reject(w, t, _NOTHING_NEW)
+                return
+            if not asked.again.is_set():
+                asked.waiting += 1
+                self._spawn(self._await_words(w, t, asked))
                 return
         if not j:
             j = _Job(
@@ -554,16 +596,44 @@ class TaskGateway:
                         True,
                     )
                 )
+        elif t.batch and t.text in j.texts and not spoke:
+            self._reject(w, t, _RUNNING)  # The same call again, in the same turn.
+            return
         else:
             j.newest_at = self.clock()
             if not t.batch:
                 self._hold(w, t.request_id)
+        # A change uses up the words that asked for it, like the task itself.
+        self._asked[w] = _Asked(w.speech().count)
+        j.texts.add(t.text)
         j.pending.append(t)
         if t.interval:
             t.timer = self.loop.call_later(self.settle_s, self._freeze, j, t)
         else:
             t.ready.set()
         self._spawn(self._run(j) if root else self._amend(j, t))
+
+    async def _await_words(self, w: TaskWindow, t: _Ticket, asked: _Asked) -> None:
+        """The owner has spoken again, but what they said is not known yet."""
+        try:
+            async with asyncio.timeout(WORDS_WAIT_S):
+                await asked.again.wait()
+        except TimeoutError:
+            pass
+        with self.lock:
+            asked.waiting -= 1
+            if self.closed or not w.current():
+                return
+            j = self.jobs.get(w.owner.user_id)
+            # Another call of the same turn may have started the task meanwhile.
+            valid = self._asked.get(w) is asked or j is not None and j.window is w
+            if w.admission.revoked:
+                if t.batch:
+                    self._close_calls(w, t.batch)
+            elif asked.again.is_set() and valid:
+                self._admit(w, t)
+            else:
+                self._reject(w, t, _NOTHING_NEW)
 
     def _reject(
         self, w: TaskWindow, t: _Ticket, text: str, *, silent: bool = False
@@ -727,7 +797,7 @@ class TaskGateway:
                 can_prompt=lambda: not j.pending,
             )
             if j.window.current():  # A call that ended has been forgotten already.
-                self._acted[j.window] = False
+                self._acted.add(j.window)
         return True
 
     async def _run(self, j: _Job) -> None:
@@ -825,8 +895,18 @@ class TaskGateway:
         p = self._principal(w)
 
         def current() -> bool:
-            return w in self._seen and w.current() and not self.closed
+            return w.current() and not self.closed
 
+        def allowed() -> bool:
+            with self.lock:
+                return (
+                    current()
+                    and w in self._seen
+                    and not w.admission.revoked
+                    and self._authorized(p, "post_card")
+                )
+
+        # A withdrawal stops the cards, but the model still waits for every output.
         outputs = []
         for call in event.calls:
             if not current():
@@ -835,17 +915,7 @@ class TaskGateway:
             if len(event.calls) <= 4 and call.name == POST_CARD["name"]:
                 try:
                     card = parse_card(call.arguments_json)
-
-                    def allowed() -> bool:
-                        return current() and self._authorized(p, "post_card")
-
-                    times = self._static.setdefault(w, deque())
-                    while times and times[0] <= self.clock() - 60:
-                        times.popleft()
-                    posted = self._posted.setdefault(w, set())
-                    if len(times) < 3 and call.call_id not in posted and allowed():
-                        posted.add(call.call_id)
-                        times.append(self.clock())
+                    if self._reserve_card(w, call.call_id, allowed):
                         async with asyncio.timeout(10):
                             if await TaskCards(self.deps, allowed).send(
                                 card.title + "\n" + card.body
@@ -859,6 +929,22 @@ class TaskGateway:
                 await w.session.submit_tool_outputs(
                     event.batch_id, tuple(outputs), can_publish=current
                 )
+
+    def _reserve_card(
+        self, w: TaskWindow, call_id: str, allowed: Callable[[], bool]
+    ) -> bool:
+        with self.lock:
+            if not allowed():
+                return False  # Nothing may be kept for a call that was forgotten.
+            times = self._static.setdefault(w, deque())
+            while times and times[0] <= self.clock() - 60:
+                times.popleft()
+            posted = self._posted.setdefault(w, set())
+            if len(times) >= 3 or call_id in posted:
+                return False
+            posted.add(call_id)
+            times.append(self.clock())
+            return True
 
     async def wait_settled(self) -> None:
         await asyncio.sleep(0)

@@ -216,14 +216,9 @@ class GuildSession:
         assert self._action_lock.locked(), "_reconcile_locked requires _action_lock"
         if self.flags.closed or self.flags.control_lost:
             return
-        voice_up = (
-            self.voice_ok and self.reader_ok and self.voice_connection.is_connected()
-        )
-        if self.flags.control_link_down:
-            self.ui_manager.connection_issue = "control"
-        else:
-            self.ui_manager.connection_issue = None if voice_up else "voice"
-        if self.ui_manager.connection_issue is None:
+        issue = context.connection_issue(self.flags, self.voice_connection)
+        self.ui_manager.show_connection(issue)
+        if issue is None:
             await self.bot_state.recover_to_standby()
         else:
             await self.bot_state.enter_connection_error_state()
@@ -290,26 +285,25 @@ class GuildSession:
 
     def _on_reader_stopped(self) -> None:
         """Called on the loop thread when the owned voice reader exits."""
-        if self.flags.closed or self.flags.control_lost:
+        if self.flags.closed or self.flags.control_lost or not self.flags.reader_ok:
             return
         # The callback belongs to the current reader. Nothing can be heard any more.
+        self.flags.reader_ok = False
         self.live.on_capture_lost()
         self.task_registry.spawn(self._handle_reader_lost(self.flags.reader_epoch))
 
     async def _handle_reader_lost(self, reader_epoch: int) -> None:
         async with self._action_lock:
-            stale = not self.flags.reader_ok or reader_epoch != self.flags.reader_epoch
+            stale = reader_epoch != self.flags.reader_epoch
             if self.flags.closed or self.flags.control_lost or stale:
                 return
             logger.error("Voice reader stopped in guild %s.", self.guild.id)
-            self.flags.reader_ok = False
             await self._reconcile_locked()
         if not self.voice_connection.is_connected():
             return  # The voice link itself went down; its own path reports that.
         await self.send_notice(
-            "I stopped receiving voice audio. "
-            f"Use `{Config.COMMAND_PREFIX}disconnect` and "
-            f"`{Config.COMMAND_PREFIX}connect` if it does not recover."
+            "I stopped receiving voice audio, and this does not recover by itself. "
+            f"Use `{Config.COMMAND_PREFIX}disconnect` and `{Config.COMMAND_PREFIX}connect`."
         )
 
     def _revoke_sync(
@@ -329,9 +323,8 @@ class GuildSession:
             lambda: self.live.revoke_tasks_sync(user_id),
             # Last, because an open window first compares its own history. During
             # a handoff there is no window to do this.
-            lambda: self.live.forget_sync(
-                None if user_id is None and not wake_only else users
-            ),
+            # The ledger can miss a lit reaction, so clearing them all means everyone.
+            lambda: self.live.forget_sync(None if user_id is None else users),
         )
         return users
 
@@ -347,7 +340,8 @@ class GuildSession:
         if flags.closed or flags.control_lost:
             return
         if added:
-            if context.add_denied(flags, self.guild, user_id, member):
+            if why := context.refusal(flags, self.guild, user_id, member):
+                self.notices.ignored(user_id, "ear", why, member)
                 return
             self.consent_registry.grant(user_id)
             self.links.reaction_seen(user_id, "wake_word")
@@ -394,9 +388,10 @@ class GuildSession:
         added: bool,
         member: discord.Member | discord.User | None = None,
     ) -> None:
-        if added and context.add_denied(self.flags, self.guild, user_id, member):
-            return
-        if added:
+        if added:  # A removal always counts.
+            if why := context.refusal(self.flags, self.guild, user_id, member):
+                self.notices.ignored(user_id, "ptt", why, member)
+                return
             self.links.reaction_seen(user_id, "ptt")
         self.live.handle_pushtotalk_reaction(user_id, added, member)
 

@@ -309,10 +309,11 @@ async def test_a_stop_during_the_close_forgets_the_waiting_press(released, stop)
     await h.rt.shutdown()
 
 
-async def queue_bob(h):
+async def queue_bob(h, *, ear=True):
     """Bob presses while Alice's idle wake word call hands over to them."""
     h.consent.grant(ALICE)
-    h.consent.grant(BOB)
+    if ear:
+        h.consent.grant(BOB)
     await h.open_active(ALICE)
     h.clock.advance(SETTINGS.handoff_idle_s)
     h.provider.may_close.clear()
@@ -322,14 +323,19 @@ async def queue_bob(h):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["ear", "left"])
+@pytest.mark.parametrize("stop", ["ear", "unrecorded ear", "all ears", "left"])
 async def test_a_waiting_speaker_who_withdraws_or_leaves_sends_nothing(stop):
     h = await make_harness(manual=True)
-    await queue_bob(h)
-    if stop == "ear":
-        h.consent.revoke_sync(BOB)
-    else:
-        h.rt.on_member_left(BOB)
+    await queue_bob(h, ear=stop == "ear")
+    match stop:
+        case "ear":
+            h.consent.revoke_sync(BOB)
+        case "unrecorded ear":
+            h.rt.withdraw_sync(BOB)
+        case "all ears":  # The ledger does not know that Bob's is lit.
+            h.rt.withdraw_sync()
+        case "left":
+            h.rt.on_member_left(BOB)
     assert h.pump.identity is None
     h.provider.may_close.set()
     await h.settle()

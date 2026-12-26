@@ -216,6 +216,34 @@ async def test_cloud_batch():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("before", [False, True])
+async def test_a_withdrawal_stops_the_card_but_not_its_answer(before):
+    h = TaskHarness(local=False)
+    try:
+        h.consent.grant(42)
+        window = await h.open()
+        h.sent.clear()
+        if before:
+            h.consent.revoke_sync(42)
+        window.request(
+            FunctionCall("c", "post_card", {"title": "card", "body": "hello"})
+        )
+        if not before:
+            await h.sending.wait()
+            h.consent.revoke_sync(42)
+        h.sent.set()
+        await h.gateway.wait_settled()
+        assert [r.output for batch in window.responses for r in batch] == [
+            "Unavailable"
+        ]
+        assert all(card.delete.await_count for card in h.cards)
+        assert len(h.cards) == (not before)
+        assert h.rt.session is window  # Their push-to-talk call goes on.
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("initial", [False, True])
 async def test_revoke_during_render_blocks_discord_write(initial, monkeypatch):
     h = TaskHarness()
@@ -400,5 +428,28 @@ async def test_a_wrong_tool_after_the_task_does_not_invite_a_repeat():
         window.request(FunctionCall("other", "unknown_tool", {}))
         await h.gateway.wait_settled()
         assert "no new task" in str(window.responses[-1])
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_a_later_delegation_cannot_use_words_from_before_a_cancel():
+    h = TaskHarness(provider=ClientProvider(ConsentRegistry("live.v1")))
+    try:
+        window = await h.open()
+        window.delegate("tidy up")
+        await h.runner.started()
+        epoch = h.rt.window_epoch
+        window.emit(TranscriptDeltaEvent(epoch, 1, "user", " the photos", 100, 200))
+        assert h.gateway.cancel_task(42)
+        await h.gateway.wait_settled()
+        for offset in (200, 300):  # Silence follows the old words.
+            window.emit(
+                DelegationStartedEvent(
+                    epoch, 1, str(offset) + "x", None, "client", offset, True
+                )
+            )
+            await h.gateway.wait_settled()
+        assert len(h.runner.jobs) == 1
     finally:
         await h.close()

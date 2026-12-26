@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from src.ai_services.events import (
     CloseReason,
@@ -27,6 +27,7 @@ from src.ai_services.events import (
 )
 from src.audio.contracts import CaptureIdentity
 from src.config.config import Config
+from src.core.consent import Source
 
 
 class LiveWindowState(Enum):
@@ -57,6 +58,7 @@ class LiveWindowSettings:
     close_timeout_s: float = 20.0
     context_ttl_s: float = 1800.0
     answer_timeout_s: float = 30.0
+    min_speech_s: float = 0.2  # A shorter sound may be a click or a key.
 
     @classmethod
     def from_config(cls) -> LiveWindowSettings:
@@ -68,6 +70,15 @@ class LiveWindowSettings:
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             context_ttl_s=Config.LIVE_CONTEXT_TTL_S,
         )
+
+
+# Held by a call or one question, closing, or promised to someone else already.
+type BusyReason = Literal["call", "question", "ending", "queued"]
+
+
+class OwnerSpeech(NamedTuple):
+    count: int  # Clicks do not count.
+    speaking: bool
 
 
 type Admission = Literal[
@@ -99,7 +110,8 @@ class RejectAction:
 
     user_id: int
     active_owner_user_id: int | None
-    reason: Literal["busy"] = "busy"
+    reason: BusyReason = "call"
+    source: Source = "ptt"  # What `user_id` tried.
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +181,8 @@ class LiveWindowPolicy:
         self.usage_seconds: float | None = None
         self.last_voice_activity_at = self.last_activity_at = now
         self.owner_speaking = False
+        self.speech_started_at = now
+        self.speech_turns = 0
         self.output_busy = False
         self.pending_delegations: dict[str, _Delegation] = {}
         self.close_reason: CloseReason | None = None
@@ -203,19 +217,43 @@ class LiveWindowPolicy:
         A manual press keeps its turn until it is answered, except while it only
         waits for a background task: that one reports on its card as well.
         """
-        waits_for_task = self.released and any(
-            d.background for d in self.pending_delegations.values()
-        )
         return (
             self.state is LiveWindowState.ACTIVE
-            and (not self.manual or waits_for_task)
+            and not self._holds_question()
             and not self.owner_speaking
             and not self.output_busy
             and not any(not d.background for d in self.pending_delegations.values())
             and now - self.last_voice_activity_at >= self.settings.handoff_idle_s
         )
 
+    def _holds_question(self) -> bool:
+        waits_for_task = self.released and any(
+            d.background for d in self.pending_delegations.values()
+        )
+        return self.manual and not waits_for_task
+
     # ----------------------------------------------------------- admission
+    def _refuse(self, owner: WindowOwner) -> AdmissionDecision:
+        holder = self.owner
+        reason: BusyReason = "call"
+        if self.pending_handoff is not None:
+            holder, reason = self.pending_handoff[0], "queued"
+        elif self.state not in _OPEN_STATES:
+            reason = "ending"
+        elif self._holds_question():
+            reason = "question"
+        return AdmissionDecision(
+            "busy",
+            (
+                RejectAction(
+                    owner.user_id,
+                    holder.user_id if holder else None,
+                    reason,
+                    owner.consent_source,
+                ),
+            ),
+        )
+
     def _begin_open(
         self, owner: WindowOwner, now: float, after_seq: int | None
     ) -> Actions:
@@ -255,19 +293,14 @@ class LiveWindowPolicy:
                 # Quarantine close, or another user's handoff is queued: the
                 # lit reaction does nothing, so tell them to re-add it.
                 self.stale_ptt_user_id = owner.user_id
-            return AdmissionDecision(
-                "busy", (RejectAction(owner.user_id, current.user_id),)
-            )
+            return self._refuse(owner)
         pending = self.pending_handoff
         if pending is not None and pending[0].user_id == owner.user_id:
             return AdmissionDecision("handoff")
         if pending is None and self.can_handoff(now):
             self.pending_handoff = (owner, after_seq)
             return AdmissionDecision("handoff", self.request_close("handoff", now))
-        return AdmissionDecision(
-            "busy",
-            (RejectAction(owner.user_id, current.user_id if current else None),),
-        )
+        return self._refuse(owner)
 
     def answers(self, user_id: int) -> bool:
         """True while `user_id`'s released press is still to be answered."""
@@ -316,15 +349,9 @@ class LiveWindowPolicy:
             return self.request_close("ptt_released", now)
         return ()
 
-    def drop_pending_handoff(
-        self, user_id: int | None = None, grant_token: int | None = None
-    ) -> None:
+    def drop_pending_handoff(self, user_id: int | None = None) -> None:
         pending = self.pending_handoff
-        if pending is None:
-            return
-        if (user_id is None or pending[0].user_id == user_id) and (
-            grant_token is None or pending[0].grant_token == grant_token
-        ):
+        if pending is not None and user_id in (None, pending[0].user_id):
             self.pending_handoff = None
 
     # --------------------------------------------------------------- close
@@ -497,9 +524,18 @@ class LiveWindowPolicy:
         return True
 
     def on_owner_vad(
-        self, identity: CaptureIdentity, speaking: bool, now: float
+        self,
+        identity: CaptureIdentity,
+        speaking: bool,
+        now: float,
+        *,
+        heard_at: float | None = None,
     ) -> bool:
-        """Owner VAD transition. Both edges count as activity."""
+        """Owner VAD transition. Both edges count as activity.
+
+        `heard_at` is when it was heard: a busy loop may deliver both edges at once.
+        """
+        heard_at = now if heard_at is None else heard_at
         owner = self.owner
         if (
             owner is None
@@ -511,9 +547,24 @@ class LiveWindowPolicy:
         ):
             return False
         self.last_voice_activity_at = now
+        if speaking and not self.owner_speaking:
+            self.speech_started_at = heard_at
+        elif self.owner_speaking and not speaking:
+            self.speech_turns += self._speaking_long_enough(heard_at)
         self.owner_speaking = speaking
         self._touch(now)
         return True
+
+    def _speaking_long_enough(self, now: float) -> bool:
+        return (
+            self.owner_speaking
+            and now - self.speech_started_at >= self.settings.min_speech_s
+        )
+
+    def speech(self, now: float) -> OwnerSpeech:
+        """How often the owner has spoken in this window, and whether they do now."""
+        count = self.speech_turns + self._speaking_long_enough(now)
+        return OwnerSpeech(count, self.owner_speaking)
 
     def observe_output(self, output_state: str, playing_cue: bool, now: float) -> None:
         """Record output activity. Playback keeps the window alive."""

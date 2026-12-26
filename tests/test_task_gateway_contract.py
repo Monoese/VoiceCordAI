@@ -70,7 +70,7 @@ async def test_voice_and_work_rights(transport, end):
                     message=card,
                     channel_id=h.channel.id,
                     guild_id=h.session.guild.id,
-                    response=SimpleNamespace(defer=AsyncMock()),
+                    response=AsyncMock(),
                 )
                 await view.cancel.callback(click)
             case "cancel":
@@ -140,10 +140,12 @@ async def test_owner_only_and_synchronous_release(transport):
             message=card,
             channel_id=peer.h.channel.id,
             guild_id=peer.h.session.guild.id,
-            response=SimpleNamespace(defer=AsyncMock()),
+            response=AsyncMock(),
         )
         await view.cancel.callback(click)
         assert not job.abort
+        click.response.send_message.assert_awaited_once()
+        assert click.response.send_message.await_args.kwargs["ephemeral"]
         assert peer.h.gateway.cancel_task(42)
         assert job.abort and not peer.h.rt.policy.pending_delegations
         await peer.h.gateway.wait_settled()

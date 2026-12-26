@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import discord
 from discord.ext import commands
@@ -17,6 +18,11 @@ if TYPE_CHECKING:
     from src.bot.session.session_ui_manager import SessionUIManager
 
 logger = get_logger(__name__)
+
+type Trigger = Literal["ear", "ptt", "word"]
+type IgnoredReason = Literal[
+    "access", "switching", "control", "voice", "reader", "absent", "missed"
+]
 
 SAFE_CODE = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 CODE_SPAN_TICK = "\u02bc"
@@ -44,6 +50,29 @@ def _single_line(text: str) -> str:
 
 def escape_inline(text: str) -> str:
     return discord.utils.escape_markdown(_single_line(text))
+
+
+def wake_word_name() -> str:
+    """Derive display name of the configured wake word from its model filename."""
+    model_filename = os.path.basename(Config.WAKE_WORD_MODEL_PATH)
+    return model_filename.split("_")[0].capitalize()
+
+
+def _label(trigger: Trigger) -> str:
+    if trigger == "word":
+        return f"'{wake_word_name()}'"
+    ear = trigger == "ear"
+    return Config.REACTION_GRANT_CONSENT if ear else Config.REACTION_TRIGGER_PTT
+
+
+def retry(trigger: Trigger) -> str:
+    # A reaction stays lit although it did nothing.
+    label = _label(trigger)
+    return (
+        f"say {label} again"
+        if trigger == "word"
+        else f"remove {label} and add it again"
+    )
 
 
 def code_span_safe(text: str, limit: int | None = None) -> str:
@@ -106,6 +135,37 @@ class SessionNotices:
                 30.0,
             )
 
+    def ignored(
+        self,
+        user_id: int,
+        trigger: Trigger,
+        reason: IgnoredReason,
+        member: discord.Member | discord.User | None = None,
+    ) -> None:
+        """Say why a click or the wake word did nothing, and what to do."""
+        name = escape_inline(member_display_name(self.guild, user_id, member))
+        if reason == "access":
+            self.throttled_notice(
+                ("ignored", user_id, reason),
+                f"{name}: you are not on the list of people who can talk to me here.",
+                600.0,
+            )
+            return
+        prefix, again = Config.COMMAND_PREFIX, retry(trigger)
+        why = {
+            "switching": f"I'm switching to another model. When that is done, {again}.",
+            "control": f"I'm reconnecting to Discord. When the card is back to normal, {again}.",
+            "voice": f"I lost the voice connection. When the card is back to normal, {again}.",
+            "reader": f"I stopped receiving audio. Use `{prefix}disconnect` and `{prefix}connect`.",
+            "absent": f"You are not in my voice channel. Join it, then {again}.",
+            "missed": f"I was reconnecting to Discord. Please {again}.",
+        }[reason]
+        self.throttled_notice(
+            ("ignored", user_id, trigger, reason),
+            f"{name}: {_label(trigger)} did nothing. {why}",
+            20.0,
+        )
+
     async def safe_ctx_send(self, ctx: commands.Context, text: str) -> None:
         try:
             await ctx.send(text)
@@ -155,6 +215,12 @@ class SessionNotices:
     async def check_permissions(
         self, ctx: commands.Context, voice_channel: object
     ) -> bool:
+        if isinstance(voice_channel, discord.StageChannel):
+            await self.safe_ctx_send(
+                ctx,
+                "I can't talk in a Stage channel. Join a normal voice channel and try again.",
+            )
+            return False
         missing_text, missing_voice = self._missing_permissions(ctx, voice_channel)
         if missing_text or missing_voice:
             parts = []

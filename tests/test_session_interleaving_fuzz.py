@@ -841,7 +841,7 @@ async def _task_seed(seed):
                     guild_id=h.session.guild.id,
                     channel_id=h.channel.id,
                     message=card,
-                    response=SimpleNamespace(defer=AsyncMock()),
+                    response=AsyncMock(),
                 )
                 await card.kwargs["view"].cancel.callback(interaction)
             elif op == "mode_switch" and h.gateway.jobs:

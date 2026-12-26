@@ -1,0 +1,278 @@
+"""Whoever clicks, speaks or types in vain is told why, and the card is truthful."""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+import pytest
+
+from src.bot.cogs.voice_cog import VoiceCog
+from src.bot.session.live_policy import LiveWindowState
+from src.config.config import Config
+from src.core.consent import live_disclosure
+from tests.support.live_harness import MANUAL_CAPS, FakeProvider
+from tests.support.live_sessions import EAR, MIC, Card, ask, live_session, open_call
+from tests.support.sessions import wait_until
+
+ALICE, BOB = 1, 2
+
+
+async def room(capabilities=FakeProvider.capabilities):
+    """Alice and Bob share the bot's voice channel."""
+    session, provider = await live_session(capabilities)
+    session.voice_connection.current_channel().voice_states[BOB] = None
+    return session, provider
+
+
+async def told(session) -> list[str]:
+    await session.wait_quiescent()
+    return [call.args[0] for call in session.notices.send_notice.await_args_list]
+
+
+def switching(session):
+    session.flags.switching_provider = True
+
+
+def reconnecting(session):
+    session.flags.control_link_down = True
+
+
+def deaf(session):
+    session.flags.reader_ok = False
+
+
+def without_voice(session):
+    session.voice_connection.is_connected.return_value = False
+    session.voice_connection.current_channel.return_value = None
+
+
+def elsewhere(session):
+    del session.voice_connection.current_channel().voice_states[ALICE]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trouble", "why"),
+    [
+        (switching, "switching to another model"),
+        (reconnecting, "reconnecting to Discord"),
+        (deaf, "stopped receiving audio"),
+        (without_voice, "lost the voice connection"),
+        (elsewhere, "not in my voice channel"),
+    ],
+)
+async def test_a_mic_that_does_nothing_says_why_once(trouble, why):
+    session, provider = await room()
+    trouble(session)
+    for _ in range(3):
+        await session.handle_pushtotalk_reaction(ALICE, True)
+        await session.handle_pushtotalk_reaction(ALICE, False)
+    [text] = await told(session)
+    assert why in text and MIC in text
+    assert not provider.calls and not session.consent_registry.snapshot.permits
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_an_ear_during_a_switch_says_why():
+    session, _ = await room()
+    switching(session)
+    await session.handle_consent_reaction(ALICE, True)
+    [text] = await told(session)
+    assert "switching" in text and EAR in text
+    assert not session.consent_registry.snapshot.grants
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_someone_without_access_is_told_once_for_both_reactions(monkeypatch):
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE})
+    session, _ = await room()
+    session.guild.get_member = lambda uid: None
+    for _ in range(2):
+        await session.handle_consent_reaction(BOB, True)
+        await session.handle_pushtotalk_reaction(BOB, True)
+    [text] = await told(session)
+    assert "not on the list" in text
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_removal_is_never_refused(monkeypatch):
+    session, _ = await room()
+    await session.handle_consent_reaction(ALICE, True)
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+    switching(session)
+    await session.handle_consent_reaction(ALICE, False)
+    assert not session.consent_registry.snapshot.grants
+    assert not await told(session)
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("one_question", [True, False])
+async def test_the_next_person_hears_when_to_try_again(one_question):
+    session, provider = await room(
+        MANUAL_CAPS if one_question else FakeProvider.capabilities
+    )
+    await open_call(session, provider, ALICE)
+    await session.handle_pushtotalk_reaction(BOB, True)
+    [text] = await told(session)
+    # A question ends with its answer; only a call has to go quiet first.
+    assert ("When its answer is over" in text) is one_question
+    assert ("of quiet" in text) is not one_question
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_the_wake_word_during_ones_own_answer_gets_a_hint():
+    session, provider = await room(MANUAL_CAPS)
+    await session.handle_consent_reaction(ALICE, True)
+    token = session.consent_registry.snapshot.grants[ALICE].token
+    epoch = session.consent_registry.disclosure_epoch
+    call = await open_call(session, provider, ALICE)
+
+    session.live.on_wake_detected(ALICE, token, epoch, 1)
+    assert not await told(session)  # Still recording: the word is part of it.
+    await ask(session, call, ALICE)
+    session.live.on_wake_detected(ALICE, token, epoch, 2)
+    [text] = await told(session)
+    assert "still on your last question" in text
+    assert session.live.runtime.state is LiveWindowState.ACTIVE
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local", [False, True])
+async def test_every_broken_card_keeps_the_privacy_text(local):
+    session, _ = await room()
+    ui = session.ui_manager
+    ui.disclosure_version = live_disclosure(stored=False, local=local)
+
+    async def card():
+        async with session.deps.lock:
+            await session.deps.reconcile_under_lock()
+        text = ui.get_message_content()
+        assert len(text) <= 2000
+        assert "**Privacy**" in text and ("**Local tasks**" in text) is local
+        return text
+
+    session.flags.control_link_down = True
+    assert "Reconnecting automatically" in await card()
+    session.flags.control_link_down = False
+    session.flags.voice_ok = False
+    assert "Reconnecting automatically" in await card()
+    # Nothing restarts a dead reader while the voice link is healthy.
+    session.flags.voice_ok, session.flags.reader_ok = True, False
+    text = await card()
+    assert "Reconnecting" not in text and "does not recover by itself" in text
+    session.flags.reader_ok = True
+    assert "connection problem" not in await card()
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_stage_channel_is_refused_before_anything_starts():
+    session, _ = await room()
+    session.ai_coordinator.ensure_ready = AsyncMock()
+    stage = MagicMock(spec=discord.StageChannel)
+    author = SimpleNamespace(voice=SimpleNamespace(channel=stage))
+    ctx = MagicMock(author=author, send=AsyncMock())
+    assert await session.initialize_session(ctx) is False
+    assert "Stage" in ctx.send.await_args.args[0]
+    session.ai_coordinator.ensure_ready.assert_not_awaited()
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connected", [True, False])
+async def test_cancel_without_a_task_says_so(connected, monkeypatch):
+    session, _ = await room()
+    cog = VoiceCog(MagicMock(), {})
+    cog.session_for = lambda ctx: session if connected else None
+    ctx = MagicMock(author=SimpleNamespace(id=ALICE), send=AsyncMock())
+    await cog.cancel_command.callback(cog, ctx)
+    ctx.send.assert_awaited_once_with("You have no running Pi task.")
+    # The prefix may belong to another bot, so outsiders get no reply.
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+    await cog.cancel_command.callback(cog, ctx)
+    ctx.send.assert_awaited_once()
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_the_card_is_edited_when_only_the_cause_changes():
+    session, _ = await room()
+    message = MagicMock(id=5, edit=AsyncMock())
+    session.ui_manager.standby_message = message
+    session.ui_manager.start()
+
+    async def shows(text):
+        async with session.deps.lock:
+            await session.deps.reconcile_under_lock()
+        await wait_until(
+            lambda: (
+                message.edit.await_count
+                and text in message.edit.await_args.kwargs["content"]
+            )
+        )
+
+    session.flags.control_link_down = True
+    await shows("can't see reactions")
+    session.deps.on_reader_stopped()
+    await session.handle_pushtotalk_reaction(ALICE, True)  # Same cause as the card.
+    session.flags.control_link_down = False
+    await shows("does not recover by itself")
+    texts = await told(session)
+    assert any("reconnecting to Discord" in text for text in texts)
+    message.delete = AsyncMock()
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_click_right_after_the_reader_died_names_the_reader():
+    session, _ = await room()
+    session.deps.on_reader_stopped()
+    await session.handle_pushtotalk_reaction(ALICE, True)
+    assert any(MIC in t and "stopped receiving" in t for t in await told(session))
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_the_wake_word_during_a_switch_opens_nothing_and_says_why():
+    session, provider = await room()
+    await session.handle_consent_reaction(ALICE, True)
+    token = session.consent_registry.snapshot.grants[ALICE].token
+    switching(session)
+    epoch = session.consent_registry.disclosure_epoch
+    session.live.on_wake_detected(ALICE, token, epoch, 1)
+    [text] = await told(session)
+    assert "switching" in text and "say 'Alexa' again" in text
+    assert not provider.calls
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_an_ear_added_while_discord_was_unreachable_must_be_added_again():
+    session, _ = await room()
+    Card(session, ear={ALICE, 3})  # The third person is not in the voice channel.
+    assert await session.reconcile_after_gateway_reset()
+    [text] = await told(session)
+    assert EAR in text and "add it again" in text
+    assert not session.consent_registry.snapshot.grants
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_the_card_does_not_ask_for_more_speech_after_the_release():
+    session, provider = await room(MANUAL_CAPS)
+    await session.handle_pushtotalk_reaction(ALICE, True)
+    await wait_until(lambda: provider.pending)
+    await session.wait_quiescent()
+    assert "you can speak now" in session.ui_manager.get_message_content()
+    await session.handle_pushtotalk_reaction(ALICE, False)
+    await session.wait_quiescent()
+    card = session.ui_manager.get_message_content()
+    assert "you can speak now" not in card and "is saved" in card
+    provider.resolve_all()
+    await session.cleanup()
