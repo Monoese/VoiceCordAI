@@ -22,7 +22,6 @@ from src.bot.session.context import current_access_policy
 from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
 from src.core.access import Action
-from src.core.consent import is_stored_disclosure
 from src.core.tasks import DELEGATION_MODES
 from src.exceptions import StateTransitionError
 from src.utils.logger import get_logger
@@ -906,7 +905,6 @@ class VoiceCog(commands.Cog):
         coord = session.ai_coordinator
         gateway = session.live.gateway
         active = bool(gateway and ctx.author.id in gateway.jobs)
-        stored = is_stored_disclosure(session.consent_registry.disclosure_version)
         wait_s = Config.LIVE_DELEGATION_MAX_WAIT_S
         manager = coord.active_ai_service_manager
         if manager is not None and (cap := manager.capabilities.tool_wait_s):
@@ -932,7 +930,7 @@ class VoiceCog(commands.Cog):
         await ctx.send(
             f"**{spec.name}** · {spec.vendor_label}\n"
             f"Background tasks: {coord.preferences.delegation_mode}\n"
-            f"Live storage: {'on' if stored else 'off'} · {timers}\n"
+            f"{timers}\n"
             f"Cards: {'configured channel' if Config.TASK_CARD_CHANNEL else 'status channel'} · {pi}Your task: {'active' if active else 'none'}"
         )
 

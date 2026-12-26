@@ -26,14 +26,11 @@ class Session:
         self.closed = True
         if self.error:
             raise self.error
-        return WindowCloseResult(None, reason, None, True, False, quarantine, None)
+        return WindowCloseResult(None, reason, None, True, quarantine, None)
 
 
 class Provider(WindowProvider):
     capabilities = processing_audio_format = response_audio_format = None
-
-    def config_fingerprint(self):
-        return ""
 
     def validate_ready(self):
         pass

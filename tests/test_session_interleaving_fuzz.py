@@ -135,7 +135,7 @@ async def _run_fuzz_seed(
             opened = await super().open_window(**kwargs)
             if not kwargs["cancel_signal"].cancelled:
                 agreed = consent.snapshot.agreed
-                for message in kwargs["continuity"].initial_input:
+                for message in kwargs["history"]:
                     for word in message.text.split():
                         if word in forgotten_words or not known_words[word] <= agreed:
                             leaks.append(word)
@@ -542,7 +542,6 @@ async def _run_fuzz_seed(
                                         socket_epoch=1,
                                         session_id=last_sess.session_id or "",
                                         expires_at_mono=None,
-                                        stored=last_sess.stored,
                                         model="gpt-live",
                                     )
                                 )
@@ -940,9 +939,7 @@ def test_push_oracle_reports_audio_without_a_grant():
     owner = WindowOwner(
         1, 1, "Ada", "wake_word", grant.token, grant.disclosure_epoch, "live.v1"
     )
-    session = FakeSession(
-        provider, window_epoch=1, session_id="s", owner=owner, stored=False
-    )
+    session = FakeSession(provider, window_epoch=1, session_id="s", owner=owner)
     assert session.push(b"") and not provider.violations
     consent.revoke_sync(1)
     session.push(b"")

@@ -78,13 +78,6 @@ def test_spec_metadata(
     assert provider.load() is factory
     monkeypatch.setattr(Config, key_env, "a-key")
     assert isinstance(provider.create(), factory)
-    if name == "openai-live":
-        assert (
-            provider.stored_retention_notice
-            and vendor in provider.stored_retention_notice
-        )
-    else:
-        assert provider.stored_retention_notice is None
 
 
 def test_only_providers_with_a_key_are_loaded_at_startup():
@@ -190,11 +183,10 @@ def test_real_specs_build_distinct_settings_per_call(provider):
 
 @pytest.mark.parametrize("provider", list(PROVIDERS.values()), ids=list(PROVIDERS))
 def test_card_and_provider_agree(monkeypatch, provider):
-    """The card speaks before a provider exists, so the spec repeats two facts."""
+    """The card speaks before a provider exists, so the spec repeats the mode."""
     monkeypatch.setattr(Config, provider.key_env, "a-key")
     capabilities = provider.create().capabilities
     assert capabilities.manual_turns == provider.manual_turns
-    assert (capabilities.continuity != "none") == bool(provider.stored_retention_notice)
 
 
 def test_live_settings_follow_config_changes(monkeypatch):

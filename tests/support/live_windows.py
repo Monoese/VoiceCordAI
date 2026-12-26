@@ -8,7 +8,6 @@ from unittest.mock import Mock
 
 from src.ai_services.events import (
     AttemptCancelSignal,
-    ContinuityPlan,
     WindowOwner,
 )
 from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
@@ -16,7 +15,6 @@ from src.audio.contracts import OutputPort, PlaybackStreamHandle
 from tests.support.providers import openai_live_settings
 
 OWNER = WindowOwner(321, 123456789, "owner", "ptt", 10, 1, "v1")
-FRESH_PLAN = ContinuityPlan("fresh")
 
 
 class Window:
@@ -63,12 +61,12 @@ class Window:
                 await self.changed.wait()
         return self.of_type(cls)[count - 1]
 
-    async def open(self, plan=FRESH_PLAN, ready=None):
+    async def open(self, history=(), ready=None):
         if self.provider is None:
             self.provider = OpenAILiveProvider(self.config)
         return await self.provider.open_window(
             window_epoch=45,
-            continuity=plan,
+            history=history,
             output=self.output,
             events=self.emit,
             owner=OWNER,

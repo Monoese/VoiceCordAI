@@ -157,7 +157,7 @@ async def test_the_wake_word_during_ones_own_answer_gets_a_hint():
 async def test_every_broken_card_keeps_the_privacy_text(local):
     session, _ = await room()
     ui = session.ui_manager
-    ui.disclosure_version = live_disclosure(stored=False, local=local)
+    ui.disclosure_version = live_disclosure(local=local)
 
     async def card():
         async with session.deps.lock:

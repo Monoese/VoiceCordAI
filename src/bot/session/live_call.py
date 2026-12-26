@@ -22,7 +22,7 @@ from typing import Any, Literal, NamedTuple
 from src.ai_services.events import (
     AttemptCancelSignal,
     CloseReason,
-    ContinuityPlan,
+    History,
     ControlEvent,
     DelegationFinishedEvent,
     DelegationStartedEvent,
@@ -34,7 +34,6 @@ from src.ai_services.events import (
     WindowCloseResult,
     WindowClosingEvent,
     WindowHealthEvent,
-    WindowStartedEvent,
 )
 from src.ai_services.interface import (
     LiveProvider,
@@ -53,8 +52,7 @@ from src.bot.session.call_roster import CallRoster, Person, Way
 from src.bot.session.conversation_memory import Conversation, ConversationMemory
 from src.bot.session.live_policy import LiveWindowSettings, LiveWindowState
 from src.bot.session.open_errors import classify_open_error
-from src.config.config import Config
-from src.core.consent import ConsentGrant, ConsentRegistry, is_stored_disclosure
+from src.core.consent import ConsentGrant, ConsentRegistry
 from src.exceptions import AIConnectionError, ConfigurationError
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected, safe_code
@@ -126,7 +124,6 @@ class CallStatus:
     state: LiveWindowState
     people: tuple[Participant, ...]
     window_epoch: int
-    stored: bool
     disclosure_version: str
 
 
@@ -139,9 +136,7 @@ class _Waiter(NamedTuple):
 class _Connection:
     epoch: int
     conversation: Conversation
-    plan: ContinuityPlan
-    disclosure_epoch: int
-    stored: bool
+    history: History
     signal: AttemptCancelSignal = field(default_factory=AttemptCancelSignal)
     session: SharedCallSession | None = None
     close_reason: CloseReason | None = None
@@ -197,7 +192,6 @@ class LiveCall:
         memory: ConversationMemory,
         is_member_present: Callable[[int], bool],
         settings: LiveWindowSettings | None = None,
-        store_sessions: bool | None = None,
         clock: Callable[[], float] = time.monotonic,
         tick_interval_s: float | None = 0.5,
         on_status_change: Callable[[CallStatus], None] | None = None,
@@ -211,9 +205,6 @@ class LiveCall:
         self._consent = consent
         self._memory = memory
         self._is_member_present = is_member_present
-        self._store_sessions = (
-            Config.LIVE_STORE_SESSIONS if store_sessions is None else store_sessions
-        )
         self._clock = clock
         self._loop = asyncio.get_running_loop()
         self._loop_thread = threading.get_ident()
@@ -260,13 +251,12 @@ class LiveCall:
 
     @property
     def status(self) -> CallStatus:
-        conn, snap = self._conn, self._consent.snapshot
+        snap = self._consent.snapshot
         active = self.state is LiveWindowState.ACTIVE
         return CallStatus(
             self.state,
             tuple(_participant(p, active and p.connected) for p in self._roster),
             self._epoch,
-            conn is not None and conn.stored,
             snap.disclosure_version,
         )
 
@@ -509,34 +499,20 @@ class LiveCall:
         """Open one if somebody is in the call. The last one closes completely first."""
         if self._stopping or not self._roster or self._conn is not None:
             return
-        try:
-            fingerprint = self.provider.config_fingerprint()
-        except Exception as exc:
-            log_unexpected(logger, "Cannot open a shared call", exc=exc)
-            self._fail("config")
-            return
         now, snap = self._clock(), self._consent.snapshot
         if self._memory.current.expired(now, self.settings.context_ttl_s):
             self._memory.forget()
         conversation = self._memory.current
-        plan = conversation.plan(
-            agreed=snap.agreed,
-            # Server-side storage only under a disclosure that announces it.
-            store=self._store_sessions
-            and is_stored_disclosure(snap.disclosure_version),
-            config_fingerprint=fingerprint,
-            disclosure_epoch=snap.disclosure_epoch,
-        )
         self._epoch += 1
         self._conn = conn = _Connection(
-            self._epoch, conversation, plan, snap.disclosure_epoch, plan.store
+            self._epoch, conversation, conversation.begin(snap.agreed)
         )
         self._spawn(self._open(conn), "call-open")
 
     async def _open_session(self, conn: _Connection) -> None:
         session = await self.provider.open_window(
             window_epoch=conn.epoch,
-            continuity=conn.plan,
+            history=conn.history,
             output=self._output,
             events=lambda event: self._on_event(conn, event),
             owner=self._call,
@@ -584,8 +560,6 @@ class LiveCall:
             log_unexpected(logger, "Shared call %s failed", conn.epoch, exc=exc)
             self._fail("error")
             return
-        if conn.plan.mode == "fork" and not conn.signal.cancelled:
-            conn.conversation.drop_session_id()
         asked = conn.closing
         self._gone(conn)
         if not asked:
@@ -660,7 +634,6 @@ class LiveCall:
                 local_reason=reason,
                 server_reason=None,
                 finalized=False,
-                stored=False,
                 quarantined=conn.quarantine,
                 usage_seconds=None,
                 error=type(exc).__name__,
@@ -670,12 +643,7 @@ class LiveCall:
     def _settle(self, conn: _Connection, result: WindowCloseResult) -> None:
         if self._conn is not conn:
             return
-        conn.conversation.settle(
-            result,
-            config_fingerprint=conn.plan.config_fingerprint,
-            disclosure_epoch=conn.disclosure_epoch,
-            now=self._clock(),
-        )
+        conn.conversation.settle(result, now=self._clock())
         logger.info(
             "Shared call %s settled reason=%s finalized=%s usage=%s.",
             conn.epoch,
@@ -715,9 +683,6 @@ class LiveCall:
         match event:
             case TranscriptDeltaEvent():
                 self._record(conn, event)
-            case WindowStartedEvent():
-                conn.stored, conn.ended = event.stored, False
-                self._emit_status()
             case WindowClosingEvent() | WindowClosedEvent() if session is None:
                 conn.ended = True  # `open_window` is about to say so.
             case WindowClosingEvent():

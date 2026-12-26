@@ -27,7 +27,7 @@ from collections.abc import Iterable, Set
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
-from src.ai_services.events import ContinuityMessage, ContinuityPlan, WindowCloseResult
+from src.ai_services.events import ContinuityMessage, History, WindowCloseResult
 
 MAX_CONTINUITY_MESSAGES = 128
 """Hard cap on replayed messages, comfortably under ``SessionConfigParam.input`` limits."""
@@ -37,9 +37,6 @@ MAX_CONTINUITY_TOKENS = 8192
 
 SEGMENT_GAP_S = 1.2
 """A same-role delta later than this starts a new message (no ``transcript.done`` exists)."""
-
-FORKABLE_SERVER_REASONS = frozenset({"close_requested", "expired"})
-"""Server close reasons after which a stored session may be forked."""
 
 type TranscriptRole = Literal["user", "assistant"]
 
@@ -119,33 +116,20 @@ class _OpenLine:
         return Line(self.role, text, frozenset(self.people)) if text else None
 
 
-@dataclass(frozen=True, slots=True)
-class _StoredCopy:
-    """What a vendor stored of the last call. It may hold more than our lines do."""
-
-    session_id: str
-    config_fingerprint: str
-    disclosure_epoch: int
-    people: frozenset[int]  # Everybody it heard or was told about.
-    missing: tuple[Line, ...]  # Lines it was not told.
-
-
 class Conversation:
-    """The lines so far, and the vendor's stored copy if the last call left one."""
+    """The lines so far and the people the current connection has heard."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._lines: list[Line] = []
         self._open: _OpenLine | None = None
         self._known: set[int] = set()  # Whose words the connected model has.
-        self._untold: tuple[Line, ...] = ()  # What it was not told.
-        self._copy: _StoredCopy | None = None
         self._updated_at = 0.0
         self._forgotten = False
 
     def __bool__(self) -> bool:
         with self._lock:
-            return bool(self._lines or self._open or self._copy)
+            return bool(self._lines or self._open)
 
     @property
     def forgotten(self) -> bool:
@@ -156,12 +140,6 @@ class Conversation:
         with self._lock:
             line = self._open.sealed() if self._open is not None else None
             return (*self._lines, *((line,) if line else ()))
-
-    @property
-    def session_id(self) -> str | None:
-        """The vendor's stored copy that the next call may go on from."""
-        copy = self._copy
-        return copy.session_id if copy is not None else None
 
     def expired(self, now: float, ttl_s: float) -> bool:
         with self._lock:
@@ -225,102 +203,33 @@ class Conversation:
         if line is not None and (sealed := line.sealed()) is not None:
             self._lines = bound_lines([*self._lines, sealed])
 
-    def settle(
-        self,
-        result: WindowCloseResult,
-        *,
-        config_fingerprint: str,
-        disclosure_epoch: int,
-        now: float,
-    ) -> None:
-        """A connection is over.
-
-        Its stored copy counts only if the vendor closed it in an orderly way. What the
-        vendor refused for its content would be refused again, so all of it goes.
-        """
+    def settle(self, result: WindowCloseResult, *, now: float) -> None:
+        """Seal the last line. Do not replay content the vendor refused."""
         with self._lock:
             if result.local_reason == "content" or result.server_reason == "content":
                 self.forget()
             if self._forgotten:
                 return
             self._seal()
-            usable = (
-                result.stored
-                and result.finalized
-                and not result.quarantined
-                and result.server_reason in FORKABLE_SERVER_REASONS
-            )
-            self._copy = (
-                _StoredCopy(
-                    result.session_id,
-                    config_fingerprint,
-                    disclosure_epoch,
-                    frozenset(self._known),
-                    self._untold,
-                )
-                if usable and result.session_id
-                else None
-            )
             self._known.clear()
             self._updated_at = now
-
-    def drop_session_id(self) -> None:
-        """The vendor did not accept its stored copy."""
-        with self._lock:
-            self._copy = None
 
     def forget(self) -> None:
         """For good: nothing is written into it any more."""
         with self._lock:
             self._forgotten = True
             self._lines.clear()
-            self._open = self._copy = None
+            self._open = None
             self._known.clear()
-            self._untold = ()
 
     # ------------------------------------------------------------------ read
-    def plan(
-        self,
-        *,
-        agreed: Set[int],
-        store: bool,
-        config_fingerprint: str,
-        disclosure_epoch: int,
-    ) -> ContinuityPlan:
-        """What the next connection starts with.
-
-        The stored copy is used only under the terms and settings it was made with, and
-        only while it has every line the vendor may know. The plan still carries the
-        text, in case the vendor refuses the copy. The answers then still count as if it
-        had been used: that may hold a line back, but never sends one too many.
-        """
+    def begin(self, agreed: Set[int]) -> History:
+        """Start a connection with the lines everybody involved has agreed to share."""
         with self._lock:
             self._seal()
             lines = [line for line in self._lines if line.people <= agreed]
-            self._untold = tuple(
-                line for line in self._lines if not line.people <= agreed
-            )
             self._known = {person for line in lines for person in line.people}
-            copy, fork = self._copy, None
-            if (
-                store
-                and copy is not None
-                and (copy.config_fingerprint, copy.disclosure_epoch)
-                == (config_fingerprint, disclosure_epoch)
-                and copy.people <= agreed
-                and not any(line.people <= agreed for line in copy.missing)
-            ):
-                fork = copy.session_id
-                self._known |= copy.people
-            return ContinuityPlan(
-                mode="fork" if fork else "input" if lines else "fresh",
-                fork_session_id=fork,
-                initial_input=tuple(
-                    ContinuityMessage(line.role, line.text) for line in lines
-                ),
-                store=store,
-                config_fingerprint=config_fingerprint,
-            )
+            return tuple(ContinuityMessage(line.role, line.text) for line in lines)
 
 
 class ConversationMemory:

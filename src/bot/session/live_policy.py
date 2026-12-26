@@ -176,7 +176,6 @@ class LiveWindowPolicy:
         self.active_since: float | None = None
         self.activated = False  # True once this attempt reached ACTIVE.
         self.session_id: str | None = None
-        self.stored = False
         self.expires_at_mono: float | None = None
         self.usage_seconds: float | None = None
         self.last_voice_activity_at = self.last_activity_at = now
@@ -493,7 +492,6 @@ class LiveWindowPolicy:
             case WindowStartedEvent():
                 self.session_id = event.session_id
                 self.expires_at_mono = event.expires_at_mono
-                self.stored = event.stored
                 self._touch(now)
             case TranscriptDeltaEvent():
                 self.last_voice_activity_at = now

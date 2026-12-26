@@ -1,8 +1,7 @@
-"""OpenAI Live startup settings and the identity of a fork-compatible config."""
+"""OpenAI Live startup settings."""
 
 import hashlib
 import hmac
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -21,7 +20,6 @@ OPENAI_LIVE_CAPABILITIES = ProviderCapabilities(
     output_format=(24000, 1),
     turn_boundaries=False,
     interruption_signal="none",
-    continuity="fork",
 )
 
 # The OpenAI Live SDK models pcm_24khz as AudioPCM with an explicit rate.
@@ -43,7 +41,6 @@ class OpenAILiveSettings:
     backend_model: str = ""
     backend_reasoning_effort: str = "low"
     enable_web_search: bool = False
-    fork_timeout_ms: int = 1500
     preroll_max_ms: int = 10000
     start_timeout_s: float = 5.0
     close_timeout_s: float = 3.0
@@ -52,7 +49,6 @@ class OpenAILiveSettings:
     websocket_base_url: str | None = None
     websocket_connection_options: Mapping[str, Any] = MappingProxyType({})
     safety_hmac_key: bytes | str | None = None
-    safety_key_version: int = 1
     acknowledgement_delay_ms: int = 0
     tools: tuple[Mapping[str, Any], ...] = ()
     delegation_mode: DelegationMode = "cloud"
@@ -69,7 +65,6 @@ class OpenAILiveSettings:
             backend_model=Config.LIVE_BACKEND_MODEL,
             backend_reasoning_effort=Config.LIVE_BACKEND_REASONING_EFFORT,
             enable_web_search=Config.LIVE_ENABLE_WEB_SEARCH,
-            fork_timeout_ms=Config.LIVE_FORK_TIMEOUT_MS,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
             instructions=with_group_rules(Config.SYSTEM_INSTRUCTION),
@@ -124,22 +119,6 @@ def build_delegation_param(settings: OpenAILiveSettings) -> dict[str, Any] | Non
         },
         "acknowledgement_delay_ms": settings.acknowledgement_delay_ms,
     }
-
-
-def compute_config_fingerprint(settings: OpenAILiveSettings) -> str:
-    """Identity of a fork-compatible config. Pinned by golden values in tests."""
-    locked = {
-        "model": settings.model,
-        "speech_eagerness": settings.speech_eagerness,
-        "instructions": effective_instructions(settings),
-        "delegation_mode": settings.delegation_mode,
-        "voice": settings.voice,
-        "delegation": build_delegation_param(settings),
-        "audio": {"format": PCM_24KHZ},
-        "safety_key_version": settings.safety_key_version,
-    }
-    encoded = json.dumps(locked, sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def compute_safety_identifier(guild_id: int, subject: int, secret: bytes) -> str:

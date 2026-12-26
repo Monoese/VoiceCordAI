@@ -28,11 +28,12 @@ _DEFAULT_WORKDIR = "~/.voicecordai/pi-work"
 _DEFAULT_ALLOWLIST = "PATH,HOME,USER,LOGNAME,SHELL,LANG,LC_ALL,LC_CTYPE,TERM,TMPDIR,XDG_CONFIG_HOME,XDG_DATA_HOME,XDG_CACHE_HOME"
 _CREDENTIALS = {"DISCORD_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY"}
 
-# Settings of the removed record-then-send pipeline.
 _REMOVED = (
     "AUDIO_OUTPUT_BACKEND",
     "GEMINI_REQUEST_TIMEOUT",
     "GEMINI_SESSION_SETUP_TIMEOUT",
+    "LIVE_FORK_TIMEOUT_MS",
+    "LIVE_STORE_SESSIONS",
     "MAX_RECORDING_SECONDS",
     "OPENAI_SESSION_SETUP_TIMEOUT",
     "VAD_GRACE_PERIOD_MS",
@@ -330,10 +331,6 @@ class Config:
     LIVE_PREROLL_MAX_MS: int = parse_positive_int_env(
         "LIVE_PREROLL_MAX_MS", "5000", max_value=10000
     )
-    LIVE_FORK_TIMEOUT_MS: int = parse_positive_int_env(
-        "LIVE_FORK_TIMEOUT_MS", "1500", max_value=15000
-    )
-    LIVE_STORE_SESSIONS: bool = parse_bool_env("LIVE_STORE_SESSIONS", False)
     LIVE_CONTEXT_TTL_S: float = parse_positive_float_env(
         "LIVE_CONTEXT_TTL_S", "1800", max_value=86400.0
     )
@@ -509,14 +506,10 @@ class Config:
         if unused := [name for name in _REMOVED if os.getenv(name)]:
             warnings.append(f"No longer used, please remove: {', '.join(unused)}.")
         budget_ms = cls.LIVE_START_TIMEOUT_S * 1000
-        timeout_settings = "LIVE_START_TIMEOUT_S"
-        if cls.LIVE_STORE_SESSIONS:
-            budget_ms += cls.LIVE_FORK_TIMEOUT_MS
-            timeout_settings += " plus LIVE_FORK_TIMEOUT_MS"
         if cls.LIVE_PREROLL_MAX_MS < budget_ms:
             warnings.append(
                 f"LIVE_PREROLL_MAX_MS={cls.LIVE_PREROLL_MAX_MS} is shorter than the "
-                f"Live startup budget ({budget_ms:g} ms from {timeout_settings}). "
+                f"Live startup budget ({budget_ms:g} ms from LIVE_START_TIMEOUT_S). "
                 "Slow starts may drop initial speech."
             )
         return warnings

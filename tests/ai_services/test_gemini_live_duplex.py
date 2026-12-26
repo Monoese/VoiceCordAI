@@ -17,7 +17,6 @@ from packaging.version import Version
 from src.ai_services.events import (
     AttemptCancelSignal,
     ContinuityMessage,
-    ContinuityPlan,
     DelegationFinishedEvent,
     DelegationStartedEvent,
     ToolBatchRequestedEvent,
@@ -40,7 +39,6 @@ from src.ai_services.providers.gemini_live.provider import (
 from src.ai_services.providers.gemini_live.config import (
     build_create_params,
     build_gemini_live_tools,
-    compute_config_fingerprint,
 )
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.audio.output import OutputController
@@ -55,15 +53,10 @@ from tests.ai_services.fake_gemini_live_server import (
 
 pytestmark = pytest.mark.asyncio
 OWNER = WindowOwner(12, 34, "owner", "ptt", 1, 2, "v1")
-FRESH = ContinuityPlan("fresh")
-HISTORY = ContinuityPlan(
-    "input",
-    store=True,
-    initial_input=(
-        ContinuityMessage("developer", "briefly"),
-        ContinuityMessage("user", "hello"),
-        ContinuityMessage("assistant", "hi"),
-    ),
+HISTORY = (
+    ContinuityMessage("developer", "briefly"),
+    ContinuityMessage("user", "hello"),
+    ContinuityMessage("assistant", "hi"),
 )
 AUDIO = "input.audio.append"
 APPEND = {"event_type": "output.audio.append", "stream_id": "a", "data": "AQI="}
@@ -104,12 +97,12 @@ class Window:
                 await self.changed.wait()
         return self.of_type(cls)[count - 1]
 
-    async def open(self, plan=FRESH, ready=None):
+    async def open(self, history=(), ready=None):
         if self.provider is None:
             self.provider = GeminiLiveProvider(self.config)
         return await self.provider.open_window(
             window_epoch=45,
-            continuity=plan,
+            history=history,
             output=self.output,
             events=self.emit,
             owner=OWNER,
@@ -132,8 +125,8 @@ async def window():
 
 async def test_sdk_contract(window):
     assert Version(genai.__version__) >= Version("3.11")
-    for plan in (FRESH, HISTORY):
-        body = build_create_params(window.config, plan)
+    for history in ((), HISTORY):
+        body = build_create_params(window.config, history)
         model = interactions.CreateModelInteraction.model_validate(body)
         assert find_pydantic_extras(model) == []
         assert model.model_dump(exclude_none=True) == body
@@ -186,21 +179,6 @@ async def test_config_and_readiness(window):
     assert provider.processing_audio_format == (16000, 1)
     assert provider.response_audio_format == (24000, 1)
     provider.validate_ready()
-    fingerprint = provider.config_fingerprint()
-    assert len(fingerprint) == 64
-    assert fingerprint == compute_config_fingerprint(
-        replace(config, api_key="different")
-    )
-    for key, value in [
-        ("voice", "Aoede"),
-        ("model", "another"),
-        ("instructions", ""),
-        ("enable_google_search", False),
-        ("tools", ({"type": "code_execution"},)),
-    ]:
-        assert fingerprint != compute_config_fingerprint(
-            replace(config, **{key: value})
-        )
     extra = ({"type": "code_execution"},)
     assert build_gemini_live_tools(replace(config, tools=extra)) == [
         {"type": "google_search"},
@@ -249,7 +227,7 @@ async def test_duplex(window):
     session = await opening
     assert isinstance(session, LiveWindowSession)
     assert window.events == [
-        WindowStartedEvent(45, 1, "int_1", None, False, "gemini-live-duplex-1")
+        WindowStartedEvent(45, 1, "int_1", None, "gemini-live-duplex-1")
     ]
     pcm = b"\x01\x00" * 640
     assert session.push(pcm)
@@ -314,7 +292,7 @@ async def test_duplex(window):
         call.enqueue(handle, b"\x01\x02"),
     ]
     a, b = await asyncio.gather(session.close("idle"), session.close("idle"))
-    assert a is b and a.finalized and not a.stored and not a.quarantined
+    assert a is b and a.finalized and not a.quarantined
     assert a.local_reason == "idle" and a.server_reason == "close_requested"
     assert a.usage_seconds == 7 and a.error is None
     assert window.of_type(WindowClosedEvent) == [WindowClosedEvent(45, 1, a)]
@@ -503,7 +481,7 @@ async def test_history_is_silent_text_and_google_stores_nothing(window):
         "Assistant: hi",
     ]
     result = await session.close("idle")
-    assert result.finalized and not result.stored
+    assert result.finalized
 
 
 async def test_preroll_then_steady_state(window):

@@ -169,24 +169,39 @@ async def test_openai_says_why_it_refuses_to_start():
         assert h.notices == [CallFailed("connection", False, "insufficient_quota")]
 
 
-async def test_a_copy_that_openai_refuses_is_no_trouble_of_the_new_connection():
-    async with wire(OpenAILive, stored=True) as (h, server):
-        assert await h.join(ALICE) == "joined"
-        h.call.leave(ALICE)
-        await h.call.wait_idle()
-        h.notices.clear()
-        server.fork_failure = "error"
-        assert await h.join(ALICE) == "joined"
-        await h.let(5)
-        assert not h.notices and len(server.connections) == 3
+async def test_openai_starts_each_call_with_text_and_storage_off(monkeypatch):
+    async with stack(OpenAILive, "press", monkeypatch) as bot:
+        await bot.open()
+        await bot.ask("remember the blue key", "Noted.")
+        await bot.session.live.hangup_live_window(bot.ctx)
+        await wait_until(lambda: bot.standby)
+        await bot.open()
+        server = bot.model.server
+        assert server.paths == ["/v1/live/sessions"] * 2
+        first, second = [
+            f["session"] for f in server.frames if f["type"] == "session.start"
+        ]
+        assert first["store"] is second["store"] is False
+        assert "input" not in first
+        assert [item["content"][0]["text"] for item in second["input"]] == [
+            "remember the blue key",
+            "Noted.",
+        ]
 
 
 async def test_openai_that_wants_to_store_is_refused_and_the_reason_is_told():
     async with wire(OpenAILive) as (h, server):
         server.echo_store = True
-        assert await h.join(ALICE) == "failed"
+        server.allow_started.clear()
+        joining = h.join(ALICE)
+        await server.wait_frames(1)
+        h.speak(ALICE, frames=16)
+        await h.settle()
+        server.allow_started.set()
+        assert await joining == "failed"
         await h.settle()
         assert h.notices == [CallFailed("storage", False)]
+        assert not sounds(server)
 
 
 async def test_openai_gets_an_answer_to_every_request_for_a_tool():

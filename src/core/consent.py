@@ -14,32 +14,18 @@ from typing import Literal
 type SpeakerSource = Literal["wake_word", "ptt"]  # What starts one speaker's window.
 type Source = SpeakerSource | Literal["call"]  # Being in a shared call.
 DISCLOSURE_LIVE_LOCAL = "live_local.v1"
-DISCLOSURE_LIVE_STORED_LOCAL = "live_stored_local.v1"
-_LIVE = {
-    (False, False): "live.v1",
-    (True, False): "live_stored.v1",
-    (False, True): DISCLOSURE_LIVE_LOCAL,
-    (True, True): DISCLOSURE_LIVE_STORED_LOCAL,
-}
+DISCLOSURE_LIVE = "live.v1"
 # People in a shared call agree to more: their voices are mixed into one stream.
-_SHARED = {False: "shared.v1", True: "shared_stored.v1"}
-_VERSIONS = frozenset({*_LIVE.values(), *_SHARED.values()})
+DISCLOSURE_SHARED = "shared.v1"
+_VERSIONS = frozenset({DISCLOSURE_LIVE, DISCLOSURE_LIVE_LOCAL, DISCLOSURE_SHARED})
 
 
-def live_disclosure(*, stored: bool, local: bool) -> str:
-    return _LIVE[stored, local]
-
-
-def shared_disclosure(*, stored: bool) -> str:
-    return _SHARED[stored]
-
-
-def is_stored_disclosure(version: str) -> bool:
-    return version in (_LIVE[True, False], _LIVE[True, True], _SHARED[True])
+def live_disclosure(*, local: bool) -> str:
+    return DISCLOSURE_LIVE_LOCAL if local else DISCLOSURE_LIVE
 
 
 def is_local_disclosure(version: str) -> bool:
-    return version in (_LIVE[False, True], _LIVE[True, True])
+    return version == DISCLOSURE_LIVE_LOCAL
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +69,7 @@ class ConsentRegistry:
     else before a new grant is issued.
     """
 
-    def __init__(self, disclosure_version: str = "live.v1"):
+    def __init__(self, disclosure_version: str = DISCLOSURE_LIVE):
         if disclosure_version not in _VERSIONS:
             raise ValueError("Unknown disclosure version")
         self.publication_lock = threading.RLock()
