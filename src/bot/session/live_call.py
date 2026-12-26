@@ -507,7 +507,7 @@ class LiveCall:
         )
         self._spawn(self._open(conn), "call-open")
 
-    async def _open_session(self, conn: _Connection) -> SharedCallSession:
+    async def _open_session(self, conn: _Connection) -> None:
         session = await self.provider.open_window(
             window_epoch=conn.epoch,
             continuity=conn.plan,
@@ -520,40 +520,18 @@ class LiveCall:
         if not isinstance(session, SharedCallSession):
             await session.close("error")  # It is paid for: do not leak it.
             raise ConfigurationError("This model cannot hold a shared call")
-        return session
-
-    async def _open(self, conn: _Connection) -> None:
-        opening = self._loop.create_task(self._open_session(conn))
-        try:
-            await self._wait_for(opening, conn, self.settings.open_timeout_s)
-        except asyncio.CancelledError:
-            opening.cancel()
-            await asyncio.gather(opening, return_exceptions=True)
-            self._gone(conn)
-            raise
-        if (exc := _failure(opening)) is not None:
-            if conn.plan.mode == "fork" and not conn.signal.cancelled:
-                conn.conversation.drop_session_id()
-            asked = conn.closing
-            self._gone(conn)
-            if not asked:
-                category = conn.failure or classify_open_error(exc)
-                logger.warning(
-                    "Shared call %s failed to open: %s category=%s.",
-                    conn.epoch,
-                    type(exc).__name__,
-                    category,
-                )
-                self._fail(category, opened=False)
-            return
-        conn.session = session = opening.result()
+        # No await from here on. The session already runs: its first events need to find
+        # it, and its writer must find what was said meanwhile.
+        conn.session = session
         if conn.closing:  # It came up although we had cancelled it.
             session.gate_close_sync(quarantine=conn.quarantine)
-            await self._finish(conn)
-            return
-        if conn.ended:
+            self._spawn(self._finish(conn), "call-close")
+        elif conn.ended:
             self._fail("connection", opened=False)
-            return
+        else:
+            self._connected(conn)
+
+    def _connected(self, conn: _Connection) -> None:
         with self._consent.publication_lock:
             kept = tuple(self._kept)
             self._kept.clear()
@@ -564,6 +542,35 @@ class LiveCall:
             return
         self._confirm_joins()
         self._emit_status()
+
+    async def _open(self, conn: _Connection) -> None:
+        opening = self._loop.create_task(self._open_session(conn))
+        try:
+            await self._wait_for(opening, conn, self.settings.open_timeout_s)
+        except asyncio.CancelledError:
+            opening.cancel()
+            await asyncio.gather(opening, return_exceptions=True)
+            self._gone(conn)
+            raise
+        if (exc := _failure(opening)) is None:
+            return
+        if conn.session is not None:  # It is open, and we failed to use it.
+            log_unexpected(logger, "Shared call %s failed", conn.epoch, exc=exc)
+            self._fail("error")
+            return
+        if conn.plan.mode == "fork" and not conn.signal.cancelled:
+            conn.conversation.drop_session_id()
+        asked = conn.closing
+        self._gone(conn)
+        if not asked:
+            category = conn.failure or classify_open_error(exc)
+            logger.warning(
+                "Shared call %s failed to open: %s category=%s.",
+                conn.epoch,
+                type(exc).__name__,
+                category,
+            )
+            self._fail(category, opened=False)
 
     async def _wait_for(
         self, task: asyncio.Task[Any], conn: _Connection, limit: float
@@ -887,6 +894,9 @@ class LiveCall:
         for task in (late := tuple(self._tasks)):
             task.cancel()
         await asyncio.gather(*late, return_exceptions=True)
+        # One that is still closing belongs to its provider now, which ends it in
+        # `aclose`. Nothing it says may get into the conversation of the next call.
+        self._conn = None
         self._closed = True
         self._consent.unsubscribe(self._on_permit_ended_sync)
         self._publish()

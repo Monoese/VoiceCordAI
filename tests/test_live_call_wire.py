@@ -64,6 +64,37 @@ async def test_after_clearing_the_new_connection_hears_nothing_old(model):
         assert len(server.connections) == 2
 
 
+@BOTH
+async def test_a_long_sentence_during_the_connecting_arrives_as_a_whole(model):
+    async with wire(model) as (h, server):
+        gate = getattr(server, "allow_started", None) or server.allow_connected
+        gate.clear()
+        joining = h.join(ALICE)
+        await wait_until(lambda: server.connections)
+        for _ in range(80):
+            h.speak(ALICE, frames=2)
+            await h.settle()
+        gate.set()
+        assert await joining == "joined"
+        await wait_until(lambda: len(sounds(server)) >= 78)
+
+
+async def test_openai_that_asks_for_a_tool_at_once_gets_an_answer():
+    async with wire(OpenAILive) as (h, server):
+        server.allow_started.clear()
+        joining = h.join(ALICE)
+        await server.wait_frames(1)
+        session = {"id": "sess_1", "status": "active", "model": "gpt-live-1.1"}
+        await server.send(
+            {"type": "session.started", "event_id": "start", "session": session}
+        )
+        await server.parallel_cards(2)
+        assert await joining == "joined"
+        await wait_until(
+            lambda: any(f["type"] == "response.create" for f in server.frames)
+        )
+
+
 async def test_openai_never_has_two_connections_even_if_one_does_not_close():
     async with wire(OpenAILive, provider_close_s=0.5, close_timeout_s=0.05) as (
         h,
