@@ -27,7 +27,7 @@ _OPEN_ERRORS = {
     "not_found": "{vendor} couldn't find the requested resource; check {model}",
     "rate_limited": "{vendor} is rate-limiting or the account is out of quota",
     "timeout": "connecting to {vendor} timed out",
-    "config": "the model's settings are incomplete; check the bot log",
+    "config": "check the model settings",
     "storage": "{vendor} reported storage ON despite our request for OFF; no audio was sent",
 }
 

@@ -80,6 +80,8 @@ def status_lines(card: CallCard, *, waiting: bool) -> str:
         if card.since is not None:
             text += f" <t:{card.since}:R>"
         text += ". Connected time costs money, silence too"
+    elif status and status.reconnecting:
+        text = "🟡 Connection ended. Reconnecting. Wait for 🟢 before you say much"
     elif people:
         text = "🟡 Connecting. You can speak now, but wait for 🟢 before you say much"
     elif state is LiveWindowState.STANDBY:

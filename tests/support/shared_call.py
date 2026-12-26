@@ -220,6 +220,7 @@ class CallHarness:
             consent=self.consent,
             memory=self.memory,
             is_member_present=self.present.__contains__,
+            link_ok=lambda: True,
             settings=replace(SETTINGS, **settings),
             clock=self.clock,
             tick_interval_s=None,
