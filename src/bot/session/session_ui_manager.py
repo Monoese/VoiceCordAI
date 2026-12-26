@@ -121,7 +121,7 @@ class SessionUIManager:
             return "ended because the caller left the voice channel"
         if reason == "handoff":
             return "was handed to another user"
-        if reason in ("expired", "window_cap"):
+        if reason == "window_cap":
             return "hit the session time limit"
         if reason == "voice_lost":
             return "ended when the connection to Discord dropped"
@@ -129,7 +129,7 @@ class SessionUIManager:
             return "ended on a connection error" if opened else "couldn't connect"
         if reason == "open_cancelled":
             return "couldn't connect (timed out)"
-        if reason == "content":
+        if reason in ("expired", "content"):
             return "was ended by the provider"
         if reason == "consent_revoked":
             return "ended because consent was withdrawn"
