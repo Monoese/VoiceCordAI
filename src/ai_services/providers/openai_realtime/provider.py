@@ -1,8 +1,6 @@
 """One independent, non-resumable WebSocket per Realtime window."""
 
 import asyncio
-import hashlib
-import json
 from collections.abc import Callable
 
 from openai import AsyncOpenAI
@@ -10,7 +8,7 @@ from openai import AsyncOpenAI
 from src.ai_services.events import (
     AttemptCancelSignal,
     Caller,
-    ContinuityPlan,
+    History,
     ControlEventSink,
     ProviderCapabilities,
 )
@@ -37,18 +35,11 @@ class OpenAIRealtimeProvider(WindowProvider[OpenAIRealtimeWindowSession]):
         if not (self._config.api_key or "").strip():
             raise ConfigurationError("OPENAI_API_KEY is required for openai.")
 
-    def config_fingerprint(self) -> str:
-        config = self._config
-        identity = json.dumps(
-            [config.model, config.instructions, config.voice, config.delegation_mode]
-        )
-        return hashlib.sha256(identity.encode()).hexdigest()
-
     async def open_window(
         self,
         *,
         window_epoch: int,
-        continuity: ContinuityPlan,
+        history: History,
         output: OutputPort,
         events: ControlEventSink,
         owner: Caller,
@@ -79,7 +70,7 @@ class OpenAIRealtimeProvider(WindowProvider[OpenAIRealtimeWindowSession]):
         self._opening[settled] = cancel_signal
         try:
             setup = asyncio.create_task(
-                session.start(self._client, continuity, cancel_signal)
+                session.start(self._client, history, cancel_signal)
             )
             cancelled = asyncio.create_task(cancel_signal.wait())
             try:

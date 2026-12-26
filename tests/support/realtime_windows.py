@@ -11,7 +11,7 @@ from src.ai_services.providers.openai_realtime.provider import OpenAIRealtimePro
 from src.audio.contracts import OutputPort, PlaybackStreamHandle
 from src.config.config import Config
 from tests.ai_services.fake_openai_realtime_server import RealtimeServer
-from tests.support.live_windows import FRESH_PLAN, OWNER
+from tests.support.live_windows import OWNER
 
 PCM = b"\x01\x02" * 960
 FORMAT = {"type": "audio/pcm", "rate": 24000}
@@ -66,11 +66,11 @@ class Window:
     def history(self):
         return [(event.role, event.delta) for event in self.of(TranscriptDeltaEvent)]
 
-    async def open(self, *, manual=True, plan=FRESH_PLAN, ready=None):
+    async def open(self, *, manual=True, history=(), ready=None):
         self.provider = OpenAIRealtimeProvider(self.config)
         return await self.provider.open_window(
             window_epoch=17,
-            continuity=plan,
+            history=history,
             output=self.output,
             events=self.record,
             owner=OWNER if manual else replace(OWNER, consent_source="wake_word"),

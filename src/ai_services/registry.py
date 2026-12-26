@@ -47,7 +47,6 @@ class ProviderSpec:
     validate: Callable[
         [SessionPreferences | None], None
     ]  # raises ConfigurationError; offline
-    stored_retention_notice: str | None  # stored Live card copy
     # Push-to-talk asks one question. Without it the model holds one call that
     # everybody shares, and a mixed voice cannot prove who asks for a local task.
     manual_turns: bool = False
@@ -104,7 +103,6 @@ OPENAI = ProviderSpec(
         preferences
     ).validate(),
     manual_turns=True,
-    stored_retention_notice=None,
 )
 
 OPENAI_LIVE = ProviderSpec(
@@ -119,10 +117,6 @@ OPENAI_LIVE = ProviderSpec(
     validate=lambda preferences=None: OpenAILiveSettings.from_config(
         preferences
     ).validate(),
-    stored_retention_notice=(
-        "**OpenAI keeps the audio & transcripts for about 30 days** "
-        "(they can't be deleted through the API)"
-    ),
 )
 
 GEMINI = ProviderSpec(
@@ -138,7 +132,6 @@ GEMINI = ProviderSpec(
         preferences
     ).validate(),
     manual_turns=True,
-    stored_retention_notice=None,
 )
 
 GEMINI_LIVE = ProviderSpec(
@@ -153,7 +146,6 @@ GEMINI_LIVE = ProviderSpec(
     validate=lambda preferences=None: GeminiLiveSettings.from_config(
         preferences
     ).validate(),
-    stored_retention_notice=None,
 )
 
 # Insertion order is user-visible (warnings, `/set` hints); keep it stable.

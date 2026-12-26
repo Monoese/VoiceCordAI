@@ -1,14 +1,8 @@
-"""Typed, frozen provider settings built from Config at call time.
-
-The golden fingerprints include the OpenAI delegation mode. They
-pin the fork/resumption continuity identity: if one changes, stored sessions
-can no longer be continued after an upgrade.
-"""
+"""Typed, frozen provider settings built from Config at call time."""
 
 from __future__ import annotations
 
 import dataclasses
-from types import MappingProxyType
 
 import pytest
 
@@ -16,18 +10,11 @@ from src.ai_services.providers.gemini_live.config import (
     GeminiLiveSettings,
     build_create_params,
 )
-from src.ai_services.providers.gemini_live.config import (
-    compute_config_fingerprint as gemini_fingerprint,
-)
 from src.ai_services.providers.openai_realtime.config import OpenAIRealtimeSettings
 from src.ai_services.providers.openai_live.config import (
     OpenAILiveSettings,
     build_delegation_param,
 )
-from src.ai_services.providers.openai_live.config import (
-    compute_config_fingerprint as openai_fingerprint,
-)
-from src.ai_services.events import ContinuityPlan
 from src.config.config import Config
 from src.exceptions import ConfigurationError
 
@@ -43,7 +30,6 @@ OPENAI_LIVE_BASE = OpenAILiveSettings(
     backend_reasoning_effort="low",
     enable_web_search=True,
     acknowledgement_delay_ms=0,
-    safety_key_version=1,
 )
 GEMINI_LIVE_BASE = GeminiLiveSettings(
     api_key="k",
@@ -52,64 +38,6 @@ GEMINI_LIVE_BASE = GeminiLiveSettings(
     voice="Kore",
     enable_google_search=True,
 )
-
-
-@pytest.mark.parametrize(
-    "base, fingerprint, overrides",
-    [
-        pytest.param(base, fingerprint, overrides, id=f"{name}-{next(iter(overrides))}")
-        for name, base, fingerprint, changes in (
-            (
-                "openai-live",
-                OPENAI_LIVE_BASE,
-                openai_fingerprint,
-                (
-                    {"enable_web_search": False},
-                    {"speech_eagerness": ""},
-                    {"safety_key_version": 2},
-                    {"acknowledgement_delay_ms": 250},
-                    {"delegation_mode": "local"},
-                    {"tools": (LOOKUP_TOOL,)},
-                    {"model": "another"},
-                    {"instructions": "Talk a lot."},
-                ),
-            ),
-            (
-                "gemini-live",
-                GEMINI_LIVE_BASE,
-                gemini_fingerprint,
-                (
-                    {"enable_google_search": False},
-                    {"voice": "Puck"},
-                    {"tools": (LOOKUP_TOOL,)},
-                    {"model": "another"},
-                    {"instructions": "Talk a lot."},
-                ),
-            ),
-        )
-        for overrides in changes
-    ],
-)
-def test_fingerprint_changes_with_everything_the_model_was_told(
-    base, fingerprint, overrides
-):
-    assert fingerprint(dataclasses.replace(base, **overrides)) != fingerprint(base)
-
-
-def test_fingerprints_ignore_secrets_and_transport():
-    rotated = dataclasses.replace(
-        OPENAI_LIVE_BASE,
-        api_key="rotated",
-        safety_hmac_key=b"rotated",
-        websocket_base_url="ws://127.0.0.1:1",
-        websocket_connection_options=MappingProxyType({"proxy": None}),
-        start_timeout_s=1.0,
-    )
-    assert openai_fingerprint(rotated) == openai_fingerprint(OPENAI_LIVE_BASE)
-    moved = dataclasses.replace(
-        GEMINI_LIVE_BASE, api_key="other", base_url="http://127.0.0.1:1"
-    )
-    assert gemini_fingerprint(moved) == gemini_fingerprint(GEMINI_LIVE_BASE)
 
 
 @pytest.mark.parametrize(
@@ -175,7 +103,7 @@ def test_delegation_and_create_params_take_settings():
         )
         is None
     )
-    params = build_create_params(GEMINI_LIVE_BASE, ContinuityPlan("fresh"))
+    params = build_create_params(GEMINI_LIVE_BASE, ())
     assert params["model"] == "gemini-live-duplex-1"
     assert params["system_instruction"] == "Be brief."
     assert params["tools"] == [{"type": "google_search"}]

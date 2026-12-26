@@ -15,7 +15,7 @@ from google.genai.interactions import APIWebSocketError, InteractionWebSocketCon
 from src.ai_services.events import (
     AttemptCancelSignal,
     ContinuityMessage,
-    ContinuityPlan,
+    History,
     ReplyFinishedEvent,
     ToolBatchRequestedEvent,
     ToolCall,
@@ -56,16 +56,10 @@ pytestmark = pytest.mark.asyncio
 
 PTT_OWNER = WindowOwner(12, 34, "caller", "ptt", 1, 2, "v2")
 WAKE_OWNER = WindowOwner(12, 34, "caller", "wake_word", 1, 2, "v2")
-FRESH = ContinuityPlan("fresh")
-HISTORY_PLAN = ContinuityPlan(
-    "fork",
-    fork_session_id="prior_id",
-    store=True,
-    initial_input=(
-        ContinuityMessage("developer", "keep it short"),
-        ContinuityMessage("user", "what is the capital of France?"),
-        ContinuityMessage("assistant", "Paris."),
-    ),
+HISTORY = (
+    ContinuityMessage("developer", "keep it short"),
+    ContinuityMessage("user", "what is the capital of France?"),
+    ContinuityMessage("assistant", "Paris."),
 )
 AUDIO = "input.audio.append"
 ACTIVITY_START = "input.audio.activity_start"
@@ -189,14 +183,14 @@ class Live1Window:
         self,
         *,
         owner: WindowOwner = PTT_OWNER,
-        plan: ContinuityPlan = FRESH,
+        history: History = (),
         ready=None,
     ):
         if self.provider is None:
             self.provider = GeminiLiveProvider(self.config)
         return await self.provider.open_window(
             window_epoch=9,
-            continuity=plan,
+            history=history,
             output=self.output,
             events=self.emit,
             owner=owner,
@@ -224,7 +218,6 @@ async def test_settings_capabilities_and_sdk_schema(window, monkeypatch):
     monkeypatch.setattr(Config, "GEMINI_ENABLE_GOOGLE_SEARCH", False)
     monkeypatch.setattr(Config, "GEMINI_LIVE_VOICE", "Aoede")
     monkeypatch.setattr(Config, "SYSTEM_INSTRUCTION", "Stay brief.")
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", True)
 
     settings = GeminiLiveSettings.from_gemini_config()
     assert settings.api_key == "g-key"
@@ -236,7 +229,6 @@ async def test_settings_capabilities_and_sdk_schema(window, monkeypatch):
     assert settings.capabilities.input_format == (16000, 1)
     assert settings.capabilities.output_format == (24000, 1)
     assert settings.capabilities.interruption_signal == "server_event"
-    assert settings.capabilities.continuity == "none"
     assert settings.capabilities.manual_turns is True
     assert settings.capabilities.turn_boundaries is True
 
@@ -256,8 +248,8 @@ async def test_settings_capabilities_and_sdk_schema(window, monkeypatch):
     await provider.aclose()
 
     for vad_mode in ("auto", "manual"):
-        for plan in (FRESH, HISTORY_PLAN):
-            body = build_create_params(window.config, plan, vad_mode=vad_mode)
+        for history in ((), HISTORY):
+            body = build_create_params(window.config, history, vad_mode=vad_mode)
             assert body["store"] is False
             assert "previous_interaction_id" not in body
             assert body["generation_config"]["audio_config"]["vad_mode"] == vad_mode
@@ -282,8 +274,8 @@ async def test_settings_capabilities_and_sdk_schema(window, monkeypatch):
     } <= tags(interactions.ServerEvent)
 
 
-async def test_silent_history_seeding_never_forks_or_stores(window):
-    session = await window.open(owner=WAKE_OWNER, plan=HISTORY_PLAN)
+async def test_silent_history_seeding_with_storage_off(window):
+    session = await window.open(owner=WAKE_OWNER, history=HISTORY)
     assert len(window.server.creates) == 1
     body = window.server.creates[0]
     assert body["model"] == "gemini-live-1"
@@ -296,10 +288,9 @@ async def test_silent_history_seeding_never_forks_or_stores(window):
     assert "Assistant: Paris." in body["input"]
     assert "Context: keep it short" in body["input"]
 
-    (started,) = window.of_type(WindowStartedEvent)
-    assert started.stored is False
+    assert window.of_type(WindowStartedEvent)
     result = await session.close("idle")
-    assert result.stored is False and result.finalized is True
+    assert result.finalized
 
 
 async def test_manual_turn_multi_segment_reply_and_turn_profile(window):
@@ -1096,11 +1087,9 @@ async def test_open_failure_keeps_the_http_status_for_the_advice(
 
 
 async def test_withdrawal_before_the_request_starts_keeps_history_here(window):
-    plan = replace(
-        FRESH, mode="input", initial_input=(ContinuityMessage("user", "private"),)
-    )
+    history = (ContinuityMessage("user", "private"),)
     window.provider = GeminiLiveProvider(window.config)
-    opening = asyncio.create_task(window.open(plan=plan))
+    opening = asyncio.create_task(window.open(history=history))
 
     def request_waits() -> bool:
         return any(
