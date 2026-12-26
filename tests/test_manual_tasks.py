@@ -105,17 +105,21 @@ class GeminiPeer(FakeGeminiLiveServer):
         await self.status("idle")
 
 
+async def press_and_ask(h, server, *tasks):
+    await h.open()
+    assert h.pump.feed(chunk(1))
+    assert h.rt.on_ptt_released(42)
+    h.pump.end(speech=True)
+    await server.call(*tasks)
+
+
 @asynccontextmanager
 async def asked(peer, *tasks):
     """A real adapter on a loopback server, asked for `tasks` by one press."""
     async with peer() as server:
         h = TaskHarness(provider=server.provider())
         try:
-            await h.open()
-            assert h.pump.feed(chunk(1))
-            assert h.rt.on_ptt_released(42)
-            h.pump.end(speech=True)
-            await server.call(*tasks)
+            await press_and_ask(h, server, *tasks)
             yield h, server
         finally:
             await h.close()
@@ -157,6 +161,32 @@ async def test_a_refused_task_is_said_in_the_same_window():
         await wait_until(lambda: closed(h))
         assert not h.runner.jobs and not h.cards
         assert h.rt.status.last_close_reason == "answered"
+
+
+@pytest.mark.asyncio
+@both
+@pytest.mark.parametrize("known", ["others", "own", "withdrawn"])
+async def test_a_task_comes_from_the_words_of_one_person_only(peer, known):
+    async with peer() as server:
+        h = TaskHarness(provider=server.provider())
+        try:
+            said = h.session.deps.memory.current
+            speaker = 42 if known == "own" else 43
+            if known != "withdrawn":  # Otherwise the model is not told.
+                h.consent.grant(speaker)
+            said.record("user", "delete the old photos", speakers=(speaker,), now=0)
+            said.record("assistant", "Which ones?", now=0)
+            await press_and_ask(h, server, "tidy up")
+            if known in ("own", "withdrawn"):
+                assert (await h.runner.started()).request.text == "tidy up"
+                return
+            await wait_until(lambda: server.outputs)
+            assert "/clear" in server.outputs[0]
+            await server.speak_result()
+            await wait_until(lambda: closed(h))
+            assert not h.runner.jobs and not h.cards
+        finally:
+            await h.close()
 
 
 @pytest.mark.asyncio

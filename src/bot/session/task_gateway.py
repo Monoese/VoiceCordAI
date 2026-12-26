@@ -76,6 +76,15 @@ _NOTHING_NEW = (
 )
 
 
+def _others() -> str:
+    clear = f"{Config.COMMAND_PREFIX}clear"
+    return (
+        "No task was started: this conversation holds words of other people, and a "
+        f"task must come from you alone. Use {clear}, then ask again. / "
+        f"没有开始任务：对话里还有其他人说的话。请先用 {clear} 清空对话，再说一次。"
+    )
+
+
 WORDS_WAIT_S = 2.0  # How long a call waits for the transcript of its request.
 
 
@@ -550,6 +559,9 @@ class TaskGateway:
             or self.flags.switching_provider
         ):
             self._reject(w, t, _FAILED)
+            return
+        if w.knows_others:  # Their words could be what the model acts on.
+            self._reject(w, t, _others())
             return
         if (
             j

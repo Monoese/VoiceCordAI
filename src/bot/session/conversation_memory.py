@@ -174,6 +174,11 @@ class Conversation:
             if not self._forgotten:
                 self._known.update(people)
 
+    def knows_others(self, user_id: int) -> bool:
+        """True if the connected model may repeat or follow words of somebody else."""
+        with self._lock:
+            return bool(self._known - {user_id})
+
     def record(
         self,
         role: TranscriptRole,

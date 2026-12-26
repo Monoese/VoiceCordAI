@@ -195,6 +195,7 @@ class TaskWindow:
     apply: Callable[[ControlEvent], None]
     one_question: bool = False  # A manual press: no user input follows.
     speech: Callable[[], OwnerSpeech] = lambda: OwnerSpeech(0, False)
+    knows_others: bool = False  # The model was told what other people said.
 
     @property
     def owner(self) -> WindowOwner:
@@ -1212,6 +1213,7 @@ class LiveWindowRuntime:
                     self._event_sink,
                     self._policy.manual,
                     lambda: self._policy.speech(self._clock()),
+                    ctx.conversation.knows_others(ctx.owner.user_id),
                 )
             early, ctx.admission.early = ctx.admission.early, []
             for event in early:
