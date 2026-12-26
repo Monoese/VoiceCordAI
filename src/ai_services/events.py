@@ -20,7 +20,6 @@ CloseReason = Literal[
     "channel_moved",
     "disconnect",
     "handoff",
-    "window_cap",
     "expired",
     "error",
     "content",

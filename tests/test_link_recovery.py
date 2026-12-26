@@ -606,7 +606,10 @@ async def test_wake_audio_from_a_suspension_never_opens_a_call(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("in_call", [False, True])
-async def test_wake_audio_from_before_a_clear_never_opens_a_call(monkeypatch, in_call):
+@pytest.mark.parametrize("stop", ["clear", "hangup", "other"])
+async def test_a_stop_invalidates_only_the_affected_wake_audio(
+    monkeypatch, in_call, stop
+):
     model = BlockingModel(1)  # Every scan "hears" the wake word.
     monkeypatch.setattr(wakeword, "WakeWordModel", lambda _: model)
     session, provider = await live_session()
@@ -620,7 +623,21 @@ async def test_wake_audio_from_before_a_clear_never_opens_a_call(monkeypatch, in
         write(live.ingress, seq, value=9000)
     assert await asyncio.to_thread(model.entered.wait, 3)
     late = time.monotonic()  # Arrived now, decoded only after the clear.
-    await live.clear_history(MagicMock(send=AsyncMock()))
+    ctx = MagicMock(send=AsyncMock(), defer=AsyncMock())
+    if stop == "clear":
+        await live.clear_history(ctx)
+    else:
+        ctx.author.id = 2 if stop == "other" else 1
+        await live.hangup_live_window(ctx)
+    if stop == "other":
+        model.resume.set()
+        if in_call:
+            await wait_until(lambda: len(model.samples) > 1)
+            assert not provider.sessions[-1].gated
+        else:
+            await wait_until(lambda: provider.pending)
+        await session.cleanup()
+        return
     for seq in range(17, 25):
         write(live.ingress, seq, at=late, value=9000)
     scans = len(model.samples)

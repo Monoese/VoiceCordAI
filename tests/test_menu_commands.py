@@ -171,6 +171,32 @@ async def test_stop_while_discord_acknowledges_connect_prevents_join(
     assert "session changed" in request.answer
 
 
+@pytest.mark.parametrize("menu", [True, False])
+async def test_hangup_is_personal_even_after_losing_access(monkeypatch, menu):
+    session, provider = await live_session()
+    call = await open_call(session, provider)
+    bot = await command_bot(session=session)
+
+    async def hangup(uid):
+        user = SimpleNamespace(id=uid)
+        if menu:
+            request = Menu(user)
+            await request.invoke(bot, session.guild, "hangup")
+            return request.answer
+        reply = await text_command(bot, session.guild, user, "hangup")
+        return reply.await_args.args[0]
+
+    try:
+        assert "someone else" in await hangup(2)
+        assert not call.gated
+        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {2})
+        assert "ended" in await hangup(1)
+        assert call.gated
+    finally:
+        await bot.remove_cog("VoiceCog")
+        await session.cleanup()
+
+
 @pytest.mark.parametrize("name", ["hangup", "disconnect", "clear"])
 async def test_a_stop_takes_effect_before_discord_can_answer(name):
     session, provider = await live_session()

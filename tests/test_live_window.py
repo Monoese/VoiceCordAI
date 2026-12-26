@@ -151,12 +151,12 @@ def test_policy_delegation_watchdog_expires_stuck_delegation():
     assert p.pending_delegations == {}
 
 
-def test_policy_hard_window_cap_overrides_activity():
+def test_speaking_has_no_local_time_limit():
     p = active_policy()
     p.on_owner_vad(identity_for(owner()), True, 899.0)
     p.observe_output("playing", False, 899.0)
     assert p.tick(899.9) == ()
-    assert p.tick(900.0) == (CloseWindowAction(1, "window_cap", False),)
+    assert p.tick(3600.0) == ()
 
 
 def test_policy_server_expiry_safe_point_and_forced_close():
@@ -196,7 +196,7 @@ def test_policy_ptt_release_and_stale_release_noop():
     # A close by the server leaves a stale PTT reaction behind.
     p.request_open(dataclasses.replace(ptt, grant_token=21), 10.0)
     p.on_open_succeeded(2, 10.0)
-    assert p.tick(40.0) == ()  # A held press never idles out.
+    assert p.tick(39.0) == ()
     p.on_window_closed(2, closed_result("expired"), 40.5)
     assert p.stale_ptt_user_id == ALICE
     assert p.ptt_released(ALICE, 41.0) == ()  # Clean no-op.
@@ -687,10 +687,10 @@ async def test_ptt_add_open_release_and_stale_release_noop():
     # Second press: the call reaches its limit while the reaction is still held.
     session2 = await h.open_active(ALICE, via="ptt")
     assert [m.text for m in h.provider.calls[-1]["history"]] == ["ptt words"]
-    h.clock.advance(SETTINGS.max_window_s)
+    h.emit(WindowStartedEvent(h.rt.window_epoch, 1, "s", h.clock() + 5, "m"))
     h.rt.tick()
     await h.settle()
-    assert session2.close_calls == [("window_cap", False)]
+    assert session2.close_calls == [("expired", False)]
     assert h.rt.state is S.STANDBY
     assert h.rt.status.stale_ptt_hint is True
     assert h.rt.on_ptt_removed(ALICE) is False  # Stale removal: clean no-op.
@@ -826,7 +826,7 @@ async def test_delegation_timeout_emits_health_then_idle_closes():
 
 
 @pytest.mark.asyncio
-async def test_window_cap_and_server_expiry_at_runtime():
+async def test_only_server_expiry_limits_speech_at_runtime():
     h = await make_harness()
     session = await h.open_active(ALICE)
     h.pump.vad(True, h.clock.now)
@@ -834,14 +834,14 @@ async def test_window_cap_and_server_expiry_at_runtime():
     h.clock.advance(900.0)
     h.rt.tick()
     await h.settle()
-    assert session.close_calls == [("window_cap", False)]
-
-    session2 = await h.open_active(ALICE)
+    assert not session.close_calls
+    h.pump.vad(False, h.clock())
+    await h.settle()
     h.emit(
         WindowStartedEvent(
             h.rt.window_epoch,
             1,
-            session2.session_id or "",
+            session.session_id or "",
             h.clock.now + 60.0,
             "m",
         )
@@ -849,7 +849,8 @@ async def test_window_cap_and_server_expiry_at_runtime():
     h.clock.advance(46.0)  # 14 s left, quiet: a safe point.
     h.rt.tick()
     await h.settle()
-    assert session2.close_calls == [("expired", False)]
+    assert session.close_calls == [("expired", False)]
+    assert [n.kind for n in h.health] == ["expired"]
     await h.rt.shutdown()
 
 
@@ -1080,18 +1081,17 @@ async def test_status_exposes_last_close_and_stale_user():
     assert (status.last_close_reason, status.last_close_opened) == (None, False)
     assert status.stale_ptt_user_id is None
     await h.open_active(ALICE, via="ptt")
-    h.clock.advance(SETTINGS.max_window_s)
-    h.rt.tick()
+    h.emit(WindowClosedEvent(h.rt.window_epoch, 1, closed_result("expired")))
     await h.settle()
     status = h.rt.status
     assert status.state is S.STANDBY
-    assert status.last_close_reason == "window_cap" and status.last_close_opened is True
+    assert status.last_close_reason == "expired" and status.last_close_opened is True
     assert status.stale_ptt_hint is True and status.stale_ptt_user_id == ALICE
     assert h.statuses[-1] == status
     h.consent.revoke_ptt_permit_sync(ALICE)  # The 🎙️ is gone: no hint, no user.
     status = h.rt.status
     assert status.stale_ptt_hint is False and status.stale_ptt_user_id is None
-    assert status.last_close_reason == "window_cap"
+    assert status.last_close_reason == "expired"
     await h.rt.shutdown()
 
 

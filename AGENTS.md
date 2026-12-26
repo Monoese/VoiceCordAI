@@ -34,7 +34,9 @@ Fence a stop before awaiting a menu acknowledgement.
    synchronously fence the capture and publication of that exact grant before any
    await (`gate_close_sync` for Live). Never gate withdrawal on access. It ends the
    listening, not what was said before. Removing 👂 leaves 🎙️ and Join alone. PTT
-   release is not withdrawal: the window asks and answers.
+   release is not withdrawal: the window asks and answers. After 30 s without
+   speech seal the same way, even before opening. A lit mic cannot start again
+   until removed and re-added. Its late removal must not cancel the answer.
 2. **Logging.** Never log credentials, user content, provider error messages or
    exception text. For unexpected exceptions use only
    `src.utils.safe_log.log_unexpected(..., exc=exc)`. Report exception types and
@@ -73,6 +75,10 @@ Fence a stop before awaiting a menu acknowledgement.
   local queues evict frames, the drain leaves any behind, chunks are missing or
   upload times out, never commit and ask for a repeat. Keep the permit until
   gated (`retire_permit`) so withdrawal can still reach it.
+- No local call duration cap. Bound silence, unanswered questions and pending
+  delegations; tell people when the vendor ends a turn at its limit.
+  `/hangup` stops only the caller's turn, even without access, and invalidates
+  their pending wake audio, never other people's. System stops still fence all.
 - History keeps questions when transcripts arrive and only the played portion of
   manual answers (`heard_reply.py`).
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under

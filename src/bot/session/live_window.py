@@ -211,7 +211,6 @@ class _Recording:
     capture: _CaptureBinding
     admission: TaskAdmission
     preroll: deque[bytes] = field(default_factory=deque)
-    released: bool = False
     end: UtteranceEnd | None = None
 
 
@@ -306,6 +305,7 @@ class LiveWindowRuntime:
         self._ctx: _WindowContext | None = None
         self._capture: _CaptureBinding | None = None
         self._recording: _Recording | None = None
+        self._idle_mics: set[int] = set()  # Exact permits sealed before removal.
         self._tail: _Tail | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._open_tasks: set[asyncio.Task[Any]] = set()
@@ -570,6 +570,7 @@ class LiveWindowRuntime:
         """
         if self._closed or grant.source == "call":  # This window has one speaker.
             return
+        self._idle_mics.discard(grant.token)
         if self._tail is not None and self._tail.owner.grant_token == grant.token:
             self._flush_tail()
         rec = self._recording
@@ -610,11 +611,15 @@ class LiveWindowRuntime:
             return "denied"
         return self._admit(snap, grant, "wake_word", user_name, after_seq)
 
+    def mic_timed_out(self, user_id: int) -> bool:
+        grant = self._consent.snapshot.permits.get(user_id)
+        return grant is not None and grant.token in self._idle_mics
+
     def on_ptt_added(self, user_id: int, *, user_name: str = "") -> Admission:
         """PTT reaction added. Requires a live PTT permit in the registry."""
         snap = self._consent.snapshot
         grant = snap.permits.get(user_id)
-        if grant is None:
+        if grant is None or grant.token in self._idle_mics:
             return "denied"
         return self._admit(snap, grant, "ptt", user_name, None)
 
@@ -689,26 +694,38 @@ class LiveWindowRuntime:
             with self._lock:
                 if rec is None or rec.owner is self._policy.owner:
                     return
+                lit = self._policy.stale_ptt_user_id == rec.owner.user_id
             self._recording = None
             rec.capture.pump.gate_close_sync()
             rec.preroll.clear()
-            if rec.released:
+            if (
+                rec.owner.manual
+                and not lit
+                and rec.owner.grant_token not in self._idle_mics
+            ):
                 self._consent.retire_permit(rec.owner.grant_token)
 
     def answers(self, user_id: int) -> bool:
         with self._lock:
             return self._policy.answers(user_id)
 
-    def on_ptt_released(self, user_id: int) -> bool:
-        """Seal once. Its permit still covers the audio already captured."""
+    def on_ptt_released(self, user_id: int, *, automatic: bool = False) -> bool:
+        """A late removal only turns off the lit mic; it must not abort the answer."""
         with self._consent.publication_lock:
             with self._lock:
-                if not self._policy.release_manual(user_id):
+                seal = self._policy.release_manual(
+                    user_id, self._clock(), automatic=automatic
+                )
+                if not seal and not self._policy.answers(user_id):
                     return False
-            rec = self._recording
-            if rec is not None and not rec.released:
-                rec.released = True
-                rec.capture.pump.finish_sync()
+            if self._recording is not None:
+                token = self._recording.owner.grant_token
+                if automatic:
+                    self._idle_mics.add(token)
+                else:
+                    self._idle_mics.discard(token)
+                if seal:
+                    self._recording.capture.pump.finish_sync()
         self._emit_status()
         return True
 
@@ -726,14 +743,19 @@ class LiveWindowRuntime:
         """End capture and playback, including any waiting recording. Keep memory."""
         return self._close_now(reason)
 
+    def hangup_turn(self, user_id: int, reason: CloseReason = "user_hangup") -> bool:
+        """Stop only this person's recording or remaining playback."""
+        with self._consent.publication_lock:
+            if self._recording is not None and self._recording.owner.user_id == user_id:
+                self._request_close(reason)
+                return True
+            if self._tail is not None and self._tail.owner.user_id == user_id:
+                self._flush_tail()
+                return True
+            return False
+
     def on_member_left(self, user_id: int) -> None:
-        """Keep listening if it was somebody else who left."""
-        with self._lock:
-            owner = self._policy.owner
-        if self._tail is not None and self._tail.owner.user_id == user_id:
-            self._flush_tail()
-        if owner is not None and owner.user_id == user_id:
-            self._request_close("member_left")
+        self.hangup_turn(user_id, "member_left")
 
     def on_voice_lost(self) -> None:
         """``A -> None`` reconnect: close, keep memory for a later ``A -> A``."""
@@ -777,7 +799,7 @@ class LiveWindowRuntime:
 
     # ============================================================ timers
     def tick(self) -> None:
-        """Evaluate idle, cap, expiry and delegation timers once."""
+        """Evaluate both the recording and connection clocks."""
         if self._closed:
             return
         snapshot = self._output.snapshot()
@@ -787,9 +809,13 @@ class LiveWindowRuntime:
             now, self.settings.context_ttl_s
         ):
             self._memory.forget()
-        with self._lock:
-            self._policy.observe_output(snapshot.speech_state, cue, now)
-            actions = self._policy.tick(now)
+        with self._consent.publication_lock:
+            with self._lock:
+                self._policy.observe_output(snapshot.speech_state, cue, now)
+                actions = self._policy.tick(now)
+                forgotten = self._policy.forgotten_mic(now)
+            if forgotten is not None:
+                self.on_ptt_released(forgotten, automatic=True)
         self._dispatch(actions)
         self._emit_status()
 
@@ -1228,6 +1254,10 @@ class LiveWindowRuntime:
             if not accepted:
                 return
             self.last_result = result
+            if self._policy.last_close_reason == "expired":
+                self._notify_health(
+                    LiveHealthNotice(ctx.epoch, "expired", user_id=ctx.owner.user_id)
+                )
             ctx.conversation.settle(result, now=now)
             self._teardown_publication_fenced(ctx)
         self._reset_output_owner_vad()

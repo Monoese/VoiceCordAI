@@ -151,3 +151,4 @@ async def test_help_before_connect():
     text = ctx.send.await_args.args[0]
     assert all(name in text for name in PROVIDERS)
     assert "另外" in text and "/cancel" in text
+    assert "30s of silence" in text and "only your" in text

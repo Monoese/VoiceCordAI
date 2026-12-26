@@ -524,7 +524,8 @@ async def _run_fuzz_seed(
             elif op == "live_pump_and_events":
                 rt = probe.live_runtime(session)
                 if rt is not None:
-                    clock.advance(rng.uniform(0.1, 2.0))
+                    gap = rt.status.consent_source == "ptt" and rng.random() < 0.2
+                    clock.advance(30 if gap else rng.uniform(0.1, 2.0))
                     rt.tick()
                     # Emit WindowStartedEvent and TranscriptDeltaEvent for an active Live session, and push a PCM chunk.
                     st = rt.status
@@ -565,7 +566,10 @@ async def _run_fuzz_seed(
             elif op == "hangup":
                 if probe.live_runtime(session) is not None:
                     ctx = SimpleNamespace(
-                        send=AsyncMock(), defer=AsyncMock(), channel=MagicMock()
+                        author=member,
+                        send=AsyncMock(),
+                        defer=AsyncMock(),
+                        channel=MagicMock(),
                     )
                     _spawn(session.live.hangup_live_window(ctx))
 

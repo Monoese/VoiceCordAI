@@ -26,6 +26,7 @@ from src.audio.owner_pump import OwnerStreamPump
 from src.bot.session import link_recovery
 from src.bot.session.live_policy import LiveWindowSettings, LiveWindowState as S
 from src.bot.state import BotStateEnum
+from tests.support import probe
 from tests.support.ingress import tick, write
 from tests.support.live_harness import (
     ALICE,
@@ -33,6 +34,7 @@ from tests.support.live_harness import (
     CHANNEL,
     MANUAL_CAPS,
     SETTINGS,
+    FakeClock,
     FakePump,
     FakeSession,
     chunk,
@@ -281,17 +283,129 @@ async def test_stopping_a_waiting_wake_capture_drops_its_first_words(stop):
 
 
 @pytest.mark.asyncio
-async def test_a_held_press_outlasts_the_idle_limit_but_not_the_cap():
+@pytest.mark.parametrize("release", ["first", "late", "never"])
+async def test_silence_releases_once_even_when_the_real_release_races(release):
     h = await make_harness()
-    await press(h)
-    h.clock.advance(SETTINGS.idle_timeout_s * 3)
+    call = await h.open_active(ALICE, via="ptt")
+    h.pump.vad(True, h.clock())
+    await speak(h)
+    h.clock.advance(3600)
     h.rt.tick()
-    assert h.rt.state is S.ACTIVE
-    h.clock.advance(SETTINGS.max_window_s)
+    assert not h.pump.finished and not call.gated
+    h.pump.vad(False, h.clock())
+    await breathe()
+    h.clock.advance(29.99)
+    h.rt.tick()
+    assert not h.pump.finished
+    h.clock.advance(0.01)
+    if release == "first":
+        assert h.rt.on_ptt_released(ALICE)
+    h.rt.tick()
+    assert h.pump.finished == 1 and h.rt.answers(ALICE)
+    if release == "late":
+        assert h.rt.on_ptt_released(ALICE)
+    h.rt.tick()
+    assert h.pump.finished == 1
+    h.pump.end()
+    await h.settle()
+    assert call.ended_after == 2 and not h.provider.violations
+    finish_reply(h)
     h.rt.tick()
     await h.settle()
     assert h.rt.state is S.STANDBY
-    assert h.rt.status.stale_ptt_hint  # The reaction is still lit.
+    assert h.rt.status.stale_ptt_hint is (release == "never")
+    assert not h.health
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("speech", [True, False])
+async def test_a_forgotten_mic_uses_the_pumps_speech_decision(speech):
+    h = await make_harness()
+    call = await h.open_active(ALICE, via="ptt")
+    await speak(h)
+    h.clock.advance(30)
+    h.rt.tick()
+    assert h.pump.finished == 1
+    h.pump.end(speech=speech)
+    await h.settle()
+    if speech:
+        assert call.ended_after == 2
+        h.clock.advance(30)
+        h.rt.tick()
+        await h.settle()
+    else:
+        assert call.ended_after is None
+    assert [n.kind for n in h.health] == ["no_answer" if speech else "no_speech"]
+    assert h.rt.state is S.STANDBY and h.rt.status.stale_ptt_user_id == ALICE
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["withdraw_first", "withdraw_last", "takeover"])
+async def test_no_question_escapes_a_stop_during_automatic_release(stop):
+    h = await make_harness()
+    call = await h.open_active(ALICE, via="ptt")
+    await speak(h)
+    h.clock.advance(30)
+    if stop == "withdraw_first":
+        h.consent.revoke_ptt_permit_sync(ALICE)
+    h.rt.tick()
+    if stop != "withdraw_first":
+        assert h.pump.finished == 1
+        h.pump.end()  # Queued but not yet delivered.
+    if stop == "takeover":
+        assert await press(h, BOB, opened=False) == "handoff"
+        assert not h.health  # A silent mic was never owed an answer.
+        assert not h.rt.on_ptt_released(ALICE)
+        h.rt.on_ptt_removed(ALICE)
+        h.consent.revoke_ptt_permit_sync(ALICE)
+    else:
+        h.consent.revoke_ptt_permit_sync(ALICE)
+        assert h.pump.identity is None
+        assert await press(h, ALICE, opened=False) == "handoff"
+    await breathe()
+    assert call.gated and call.ended_after is None
+    assert h.pump.identity.user_id == (BOB if stop == "takeover" else ALICE)
+    assert not h.pump.finished and not h.provider.violations
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting", [True, False])
+async def test_the_silence_clock_starts_at_capture_not_connection(waiting):
+    h = await make_harness()
+    if waiting:
+        await queue_bob(h)
+    else:
+        await press(h, BOB, opened=False)
+        await speak(h)
+    h.clock.advance(25)
+    h.provider.may_close.set()
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    h.clock.advance(5)
+    h.rt.tick()
+    assert h.pump.finished == 1
+    h.pump.end()
+    await h.settle()
+    assert h.provider.sessions[-1].ended_after == 2
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_only_the_waiting_speaker_can_hang_up_the_waiting_question():
+    h = await make_harness()
+    await queue_bob(h)
+    await release(h, BOB)
+    assert not h.rt.hangup_turn(ALICE)
+    assert h.rt.answers(BOB)
+    assert h.rt.hangup_turn(BOB)
+    assert not h.rt.answers(BOB)
+    h.provider.may_close.set()
+    await h.settle()
+    assert len(h.provider.calls) == 1
     await h.rt.shutdown()
 
 
@@ -789,6 +903,42 @@ async def manual_session():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("during_answer", [True, False])
+async def test_a_lit_mic_cannot_ask_again_until_removed(monkeypatch, during_answer):
+    clock = FakeClock()
+    pumps = []
+    probe.patch_fuzz_edges(monkeypatch, clock, pumps)
+    session, provider = await manual_session()
+    try:
+        rt = session.live.turns
+        call = await open_call(session, provider)
+        mic = session.handle_pushtotalk_reaction
+        pumps[-1].feed(chunk(1))
+        clock.advance(30)
+        rt.tick()
+        assert pumps[-1].finished
+        pumps[-1].end(speech=during_answer)
+        await session.wait_quiescent()
+        if during_answer:
+            await wait_until(lambda: call.ended_after == 1)
+        else:
+            await wait_until(lambda: rt.state is S.STANDBY)
+            await session.wait_quiescent()
+            assert (
+                "didn't hear anything" in session.notices.send_notice.await_args.args[0]
+            )
+        await mic(1, True)  # A repeated add, without a removal.
+        assert rt.window_epoch == 1 and len(pumps[-1].activations) == 1
+        await mic(1, False)
+        assert call.gated is not during_answer
+        await mic(1, True)
+        await wait_until(lambda: rt.window_epoch == 2)
+        assert pumps[-1].identity.grant_token != call.owner.grant_token
+    finally:
+        await session.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_pressing_again_replaces_the_answer():
     session, provider = await manual_session()
     runtime = session.live.runtime
@@ -886,7 +1036,7 @@ async def test_random_interleavings_never_send_without_permission():
                     h.clock.advance(rng.choice([0.1, 5, 31]))
                     h.rt.tick()
                 case 9:
-                    h.rt.hangup()
+                    h.rt.hangup_turn(user)
                 case 11:
                     if h.provider.may_close.is_set():
                         h.provider.may_close.clear()
@@ -912,6 +1062,7 @@ async def test_random_interleavings_never_send_without_permission():
                 h.consent.revoke_ptt_permit_sync(user)
         if h.pump.finished:
             h.pump.end(speech=False)
+        h.pump.vad(False, h.clock())  # A wake speaker also stops talking.
         await h.settle()
         h.provider.resolve_all()
         await h.settle()
