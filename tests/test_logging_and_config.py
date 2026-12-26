@@ -1,6 +1,5 @@
 """Offline checks for explicit logging setup and environment validation."""
 
-import asyncio
 import logging
 import os
 import shutil
@@ -288,9 +287,14 @@ async def test_main_configures_logging_before_startup(monkeypatch, caplog):
     bot.__aenter__.side_effect = configure.assert_called_once_with
     monkeypatch.setattr(main, "configure_logging", configure)
     monkeypatch.setattr(main, "bot", bot)
-    monkeypatch.setattr(main, "check_configured_models", AsyncMock())
-    with caplog.at_level(logging.INFO):
+    monkeypatch.setattr(Config, "OPENAI_API_KEY", "fake")
+    # With Discord stubbed out, startup should not contact anyone.
+    with (
+        patch("socket.getaddrinfo", side_effect=OSError) as resolve,
+        caplog.at_level(logging.INFO),
+    ):
         await main.main()
+    resolve.assert_not_called()
     configure.assert_called_once_with()
     bot.add_cog.assert_awaited_once()
     bot.start.assert_awaited_once_with(Config.DISCORD_TOKEN)
@@ -298,35 +302,15 @@ async def test_main_configures_logging_before_startup(monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("enabled", [True, False])
-async def test_main_catalog_lifetime_and_voice_preflight(monkeypatch, enabled):
-    started, stopped = asyncio.Event(), asyncio.Event()
-
-    async def catalog():
-        started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            stopped.set()
-
-    async def start(_token):
-        if enabled:
-            await asyncio.wait_for(started.wait(), 1)
-
+async def test_main_voice_preflight(monkeypatch):
     bot = AsyncMock()
-    bot.start.side_effect = start
     monkeypatch.setattr(main, "bot", bot)
     monkeypatch.setattr(main, "configure_logging", Mock())
     monkeypatch.setattr(
         main, "verify_dave_receive_environment", Mock(side_effect=RuntimeError())
     )
     monkeypatch.setattr(main, "verify_opus_available", Mock(side_effect=RuntimeError()))
-    monkeypatch.setattr(Config, "CHECK_LATEST_MODELS", enabled)
-    check = AsyncMock(side_effect=catalog)
-    monkeypatch.setattr(main, "check_configured_models", check)
-    await asyncio.wait_for(main.main(), 2)
-    assert check.call_count == int(enabled)
-    assert stopped.is_set() is enabled
+    await main.main()
     main.verify_opus_available.assert_called_once()
     assert bot.add_cog.await_args.args[0].voice_preflight_error == "DAVE"
 
@@ -395,7 +379,7 @@ def test_system_instruction_default_and_override():
         check_services
         + """
         assert "Discord voice" in Config.SYSTEM_INSTRUCTION
-        assert Config.LIVE_READY_CUE and Config.CHECK_LATEST_MODELS
+        assert Config.LIVE_READY_CUE
         assert Config.LIVE_START_TIMEOUT_S == 5
         assert Config.LIVE_SPEECH_EAGERNESS == ""
         """,
@@ -405,7 +389,7 @@ def test_system_instruction_default_and_override():
         check_services
         + """
         assert Config.SYSTEM_INSTRUCTION == ""
-        assert not Config.LIVE_READY_CUE and not Config.CHECK_LATEST_MODELS
+        assert not Config.LIVE_READY_CUE
         assert Config.LIVE_START_TIMEOUT_S == 7.5
         assert Config.LIVE_SPEECH_EAGERNESS == "high"
         """,
@@ -413,7 +397,6 @@ def test_system_instruction_default_and_override():
         SYSTEM_INSTRUCTION="",
         LIVE_START_TIMEOUT_S="7.5",
         LIVE_SPEECH_EAGERNESS=" HIGH ",
-        CHECK_LATEST_MODELS="0",
         LIVE_READY_CUE="0",
     )
 

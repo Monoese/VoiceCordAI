@@ -221,7 +221,6 @@ class Config:
     DISCORD_TOKEN: str | None = os.getenv("DISCORD_TOKEN")
     COMMAND_PREFIX: str = os.getenv("COMMAND_PREFIX", "/")  # Prefix for bot commands
     AI_SERVICE_PROVIDER: str = os.getenv("AI_SERVICE_PROVIDER", "openai-live").lower()
-    CHECK_LATEST_MODELS: bool = parse_bool_env("CHECK_LATEST_MODELS", True)
 
     DELEGATION_MODE = os.getenv("DELEGATION_MODE", "cloud").strip().lower()
     PI_COMMAND = os.getenv("PI_COMMAND", "pi")
