@@ -1,27 +1,32 @@
 """One push-to-talk press is one utterance and its answer."""
 
 import asyncio
+import logging
 import os
 import random
-from unittest.mock import AsyncMock, MagicMock
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from src.ai_services.events import (
+    DelegationStartedEvent,
     ReplyFinishedEvent,
     TranscriptDeltaEvent,
     WindowClosedEvent,
 )
+from src.ai_services.live_uplink import GatedPcmUplink
 from src.audio.contracts import (
     OutputProfile,
     OwnerVadChanged,
     PlaybackStreamHandle,
 )
+from src.audio.ingress import VoiceIngress
+from src.audio.owner_pump import OwnerStreamPump
 from src.bot.session import link_recovery
-from src.bot.session.live_policy import LiveWindowState as S
+from src.bot.session.live_policy import LiveWindowSettings, LiveWindowState as S
 from src.bot.state import BotStateEnum
-from src.config.config import Config
-from src.core.consent import is_stored_disclosure
+from tests.support.ingress import tick, write
 from tests.support.live_harness import (
     ALICE,
     BOB,
@@ -29,7 +34,7 @@ from tests.support.live_harness import (
     MANUAL_CAPS,
     SETTINGS,
     FakePump,
-    capabilities,
+    FakeSession,
     chunk,
     closed_result,
     identity_for,
@@ -38,6 +43,7 @@ from tests.support.live_harness import (
 from tests.support.live_sessions import MIC, Card, ask, live_session, open_call
 from tests.support.providers import spec
 from tests.support.sessions import wait_until
+from tests.support.stack import VOICE, Gemini, OpenAIRealtime, receive, stack
 
 REPLY = PlaybackStreamHandle("reply", 7, (24000, 1), OutputProfile.TURN)
 
@@ -148,7 +154,7 @@ async def test_a_stop_in_any_phase_asks_for_nothing_more(phase, stop):
         case "clear":
             h.rt.forget()
         case "disclosure":
-            h.consent.advance_disclosure_epoch("live_stored.v1")
+            h.consent.advance_disclosure_epoch("live_local.v1")
         case "hangup":
             h.rt.hangup()
         case "left":
@@ -170,16 +176,107 @@ async def test_a_stop_in_any_phase_asks_for_nothing_more(phase, stop):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["held", "answering"])
-async def test_someone_else_cannot_take_over_a_press(phase):
+async def test_a_held_press_protects_its_speaker_until_release():
     h = await make_harness()
     await press(h)
-    if phase == "answering":
-        await release(h)
-    h.clock.advance(SETTINGS.idle_timeout_s + SETTINGS.handoff_idle_s - 10)
-    h.rt.tick()
+    h.clock.advance(20)
     assert await press(h, BOB) == "busy"
     assert h.rt.status.owner_user_id == ALICE
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake", [False, True])
+@pytest.mark.parametrize("third", [False, True])
+async def test_takeover_records_from_the_first_word_while_the_answer_closes(
+    wake, third
+):
+    h = await make_harness()
+    await press(h)
+    await speak(h)
+    await release(h)
+    old = h.provider.sessions[-1]
+    h.output.state = "playing"
+    h.provider.may_close.clear()
+    if wake:
+        grant = h.consent.grant(BOB)
+        assert h.rt.on_wake_word_detected(BOB, grant.token, after_seq=7) == "handoff"
+        assert h.pump.activations[-1][1] == 7
+    else:
+        assert await press(h, BOB, opened=False) == "handoff"
+    assert old.gated and h.output.flushes == 1
+    assert h.rt.status.owner_user_id == BOB
+    assert h.pump.feed(chunk(17))
+    carol = h.consent.grant(3)
+    assert h.rt.on_wake_word_detected(3, carol.token) == "busy"
+    h.pump.vad(True, h.clock())
+    h.clock.advance(5)
+    await breathe()
+    assert h.rt.on_wake_word_detected(3, carol.token) == "busy"
+    if wake:
+        h.pump.vad(False, h.clock())
+        await breathe()
+        h.clock.advance(1.99)
+        assert h.rt.on_wake_word_detected(3, carol.token) == "busy"
+        h.clock.advance(0.02)
+    else:
+        await release(h, BOB)
+    h.output.state = "idle"
+    if third:
+        assert h.rt.on_wake_word_detected(3, carol.token) == "handoff"
+        assert h.pump.feed(chunk(18))
+    await breathe()
+    assert len(h.provider.calls) == 1
+    assert all(n.active_owner_user_id == BOB for n in h.busy)
+    assert [(n.kind, n.user_id) for n in h.health] == (
+        [("replaced", BOB)] if third else []
+    )
+    h.provider.may_close.set()
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    _, current = h.provider.sessions
+    assert current.owner.user_id == (3 if third else BOB)
+    assert current.pushes == [chunk(18 if third else 17)]
+    assert current.ended_after == (1 if not wake and not third else None)
+    assert not h.provider.violations
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["leave", "revoke", "clear", "voice"])
+async def test_stopping_a_waiting_wake_capture_drops_its_first_words(stop):
+    h = await make_harness()
+    await press(h)
+    await speak(h)
+    await release(h)
+    h.provider.may_close.clear()
+    first = h.consent.grant(BOB)
+    assert h.rt.on_wake_word_detected(BOB, first.token) == "handoff"
+    await speak(h)
+    assert [(n.kind, n.user_id) for n in h.health] == [("replaced", ALICE)]
+    match stop:
+        case "leave":
+            h.rt.on_member_left(BOB)
+        case "revoke":
+            h.consent.revoke_sync(BOB)
+        case "clear":
+            h.rt.forget()
+        case "voice":
+            h.rt.on_voice_lost()
+    assert h.pump.identity is None
+    if stop == "revoke":
+        fresh = h.consent.grant(BOB)
+        assert h.rt.on_wake_word_detected(BOB, first.token) == "denied"
+        assert h.rt.on_wake_word_detected(BOB, fresh.token) == "handoff"
+        h.pump.feed(chunk(9))
+    h.provider.may_close.set()
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    assert [s.pushes for s in h.provider.sessions[1:]] == (
+        [[chunk(9)]] if stop == "revoke" else []
+    )
     await h.rt.shutdown()
 
 
@@ -307,11 +404,209 @@ async def test_a_stop_during_the_close_forgets_the_waiting_press(released, stop)
     await h.rt.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_one_frame_60_ms_late_still_asks_the_model():
+    h = await make_harness()
+    ingress = VoiceIngress(h.consent)
+    pump = OwnerStreamPump(ingress)
+    h.rt.attach_capture(
+        pump, guild_session_id=7, voice_epoch=1, reader_epoch=ingress.reader_epoch
+    )
+    try:
+        session = await h.open_active(ALICE, via="ptt")
+        for seq, frame in enumerate(VOICE * 2):
+            if seq != 5:
+                write(ingress, seq, sound=frame)
+            if seq == 8:  # Three 20 ms slots after its peers.
+                write(ingress, 5, sound=VOICE[5])
+            tick(pump)
+        assert h.rt.on_ptt_released(ALICE)
+        tick(pump, 10)
+        await h.settle()
+        assert session.ended_after == len(session.pushes) > 0
+        assert not h.health
+    finally:
+        await h.rt.shutdown()
+        ingress.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["waiting", "opening", "bridge", "flush", "upload"])
+async def test_lost_audio_never_commits_a_shorter_question(where, monkeypatch):
+    h = await make_harness()
+    if where == "waiting":
+        await press_while_closing(h)
+    else:
+        await press(h, opened=where in ("upload", "bridge"))
+    if where in ("flush", "upload"):
+        original = FakeSession.push
+
+        def refuse_second(session, pcm):
+            return len(session.pushes) != 1 and original(session, pcm)
+
+        monkeypatch.setattr(FakeSession, "push", refuse_second)
+    # At the bridge even the end marker itself can push an audio chunk out.
+    count = {"waiting": 300, "opening": 300, "bridge": 4096}.get(where, 2)
+    for i in range(count):
+        assert h.pump.feed(chunk(i))
+    assert h.rt.on_ptt_released(ALICE)
+    assert h.pump.end()
+    h.provider.may_close.set()
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    monkeypatch.undo()
+    attempts = h.provider.sessions[1:] if where == "waiting" else h.provider.sessions
+    assert all(s.ended_after is None for s in attempts)
+    assert [n.kind for n in h.health] == ["incomplete"]
+    assert h.rt.state is S.STANDBY and not h.consent.snapshot.permits
+    await press(h)
+    await speak(h)
+    await release(h)
+    assert h.provider.sessions[-1].ended_after == 2
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [Gemini, OpenAIRealtime])
+@pytest.mark.parametrize("loss", ["frames", "upload"])
+async def test_an_incomplete_question_never_reaches_the_wire_commit(
+    model, loss, monkeypatch
+):
+    async with stack(model, "press", monkeypatch) as bot:
+        await bot.open()
+        await bot.speak()
+        if loss == "frames":
+            for _ in range(50):
+                bot.seq += 1
+                receive(bot.session, bot.member, bot.seq, VOICE[0])
+        else:
+            monkeypatch.setattr(GatedPcmUplink, "DRAIN_TIMEOUT_S", 0)
+        await bot.release()
+        await wait_until(lambda: bot.standby)
+        await wait_until(lambda: bot.notices)
+        assert len(bot.notices) == 1 and "Please ask again" in bot.notices[0]
+        if model is Gemini:
+            assert not bot.model.server.of_type("input.audio.activity_end")
+        else:
+            assert "input_audio_buffer.commit" not in bot.model.server.types
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [Gemini, OpenAIRealtime])
+@pytest.mark.parametrize("wake", [False, True])
+async def test_another_speaker_interrupts_and_gets_the_answer(model, wake, monkeypatch):
+    async with stack(model, "press", monkeypatch) as bot:
+        bob = SimpleNamespace(id=BOB, display_name="Bob", roles=[])
+        bot.voice.voice_states[BOB] = None
+        if wake:
+            await bot.session.handle_consent_reaction(BOB, True, bob)
+            await wait_until(lambda: bot.session.live.wake_pool.has_user(BOB))
+        await bot.open()
+        bot.pace = 0.02
+        await bot.ask("first question", "one two three four five six last", seconds=4)
+        await bot.model.finish()
+        talk = bot.session.conversation_memory.current
+        await wait_until(lambda: any(line.role == "assistant" for line in talk.lines))
+        if not wake:
+            await bot.session.handle_pushtotalk_reaction(BOB, True, bob)
+        sounds = bot.model.sounds
+        for seq, frame in enumerate(VOICE * (3 if wake else 1), 1):
+            receive(bot.session, bob, seq, frame)
+            await asyncio.sleep(0.02)
+        await wait_until(lambda: bot.model.calls == 2 and bot.active)
+        assert bot.runtime.status.owner_user_id == BOB and await bot.silent()
+        assert "first question" in bot.model.told and "one" in bot.model.told
+        assert "last" not in bot.model.told
+        await wait_until(lambda: bot.model.sounds > sounds)
+        if not wake:
+            await bot.session.handle_pushtotalk_reaction(BOB, False, bob)
+            if model is Gemini:
+                await wait_until(
+                    lambda: (
+                        len(bot.model.server.of_type("input.audio.activity_end")) == 2
+                    )
+                )
+        before = bot.played
+        await bot.model.answer("second question", "second answer", manual=not wake)
+        await wait_until(lambda: bot.played > before)
+        assert not bot.notices
+
+
+@pytest.mark.asyncio
+async def test_eight_seconds_of_speech_wait_for_the_previous_connection(caplog):
+    h = await make_harness(settings=LiveWindowSettings.from_config())
+    await queue_bob(h)
+    await speak(h, 198)  # With the first two chunks, 200 x 40 ms.
+    h.clock.advance(8)
+    await release(h, BOB)
+    with caplog.at_level(logging.INFO, logger="src.bot.session.live_window"):
+        h.provider.may_close.set()
+        await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    first, second = h.provider.sessions
+    assert not first.pushes and second.ended_after == 200
+    assert second.pushes == [chunk(1), chunk(2)] + [chunk(i) for i in range(1, 199)]
+    assert any("settled" in m and "close_s=8.0" in m for m in caplog.messages)
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_repeating_the_wake_word_during_ones_own_reply_keeps_the_call():
+    h = await make_harness()
+    session = await h.open_active(ALICE)
+    h.clock.advance(3)  # No longer protected by the first breath.
+    h.output.state = "playing"
+    assert (
+        h.rt.on_wake_word_detected(ALICE, session.owner.grant_token) == "already_owner"
+    )
+    await h.settle()
+    assert h.rt.session is session and not session.gated and not h.output.flushed
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answered", ["reply", "transcript", "playback", "task"])
+async def test_no_missed_answer_notice_after_the_answer_or_task_started(answered):
+    h = await make_harness()
+    await press(h)
+    await speak(h)
+    await release(h)
+    epoch = h.rt.window_epoch
+    match answered:
+        case "reply":
+            finish_reply(h)
+        case "transcript":
+            h.emit(TranscriptDeltaEvent(epoch, 1, "assistant", "yes", None, None))
+        case "playback":
+            h.output.state = "playing"
+            h.rt.tick()
+            h.output.state = "idle"
+        case "task":
+            h.emit(DelegationStartedEvent(epoch, 1, "task", None, "tool", None, True))
+    assert await press(h, BOB) == "handoff"
+    assert not h.health
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_close_does_not_free_the_socket_on_a_timer():
+    h = await make_harness(settings=replace(SETTINGS, close_timeout_s=0.01))
+    await queue_bob(h)
+    await asyncio.sleep(0.03)
+    assert len(h.provider.calls) == 1
+    h.provider.may_close.set()
+    await h.settle()
+    assert len(h.provider.calls) == 2
+    await h.rt.shutdown()
+
+
 async def queue_bob(h):
     """Bob presses while Alice's idle wake word call hands over to them."""
     h.consent.grant(ALICE)
     await h.open_active(ALICE)
-    h.clock.advance(SETTINGS.handoff_idle_s)
+    h.clock.advance(2.0)
     h.provider.may_close.clear()
     assert await press(h, BOB, opened=False) == "handoff"
     await speak(h)
@@ -459,7 +754,7 @@ async def test_the_last_owner_cannot_cut_the_next_speaker():
     h = await make_harness()
     h.consent.grant(ALICE)
     await h.open_active(ALICE)  # By wake word, and quiet for long enough.
-    h.clock.advance(SETTINGS.handoff_idle_s)
+    h.clock.advance(2.0)
     h.provider.may_close.clear()
     assert await press(h, BOB, opened=False) == "handoff"
     await speak(h)
@@ -546,13 +841,23 @@ async def test_a_long_outage_stops_an_answer(monkeypatch):
 # ------------------------------------------------------------------ interleavings
 @pytest.mark.asyncio
 async def test_random_interleavings_never_send_without_permission():
-    for seed in range(int(os.getenv("VCAI_FUZZ_SEEDS", "150"))):
+    start = int(os.getenv("VCAI_FUZZ_START", "0"))
+    for seed in range(start, start + int(os.getenv("VCAI_FUZZ_SEEDS", "150"))):
         rng = random.Random(seed)
         h = await make_harness()
         held: set[int] = set()
         for _ in range(40):
-            user = rng.choice([ALICE, BOB])
-            match rng.randrange(12):
+            user = rng.choice([ALICE, BOB, 3])
+            match rng.randrange(16):
+                case 12:
+                    grant = h.consent.grant(user)
+                    h.rt.on_wake_word_detected(user, grant.token)
+                case 13:
+                    h.consent.revoke_sync(user)
+                case 14:
+                    h.pump.vad(rng.choice([True, False]), h.clock())
+                case 15:
+                    h.rt.on_member_left(user)
                 case 0 | 1:
                     if user not in held:
                         held.add(user)
@@ -567,8 +872,8 @@ async def test_random_interleavings_never_send_without_permission():
                             h.consent.revoke_ptt_permit_sync(user)
                 case 4:
                     h.provider.resolve_all()
-                case 5:
-                    h.pump.feed(chunk(rng.randrange(200)))
+                case 5 if h.pump.identity:
+                    h.pump.feed(chunk(h.pump.identity.user_id))
                 case 6:
                     if h.pump.finished:
                         h.pump.finished = 0
@@ -591,6 +896,11 @@ async def test_random_interleavings_never_send_without_permission():
                     held.discard(user)
                     h.rt.on_ptt_removed(user)
                     h.consent.revoke_ptt_permit_sync(user)
+            for call in h.provider.sessions:
+                assert all(pcm == chunk(call.owner.user_id) for pcm in call.pushes), (
+                    seed
+                )
+            assert sum(not call.gated for call in h.provider.sessions) <= 1
             if rng.random() < 0.6:
                 await asyncio.sleep(0)
         assert not h.provider.violations, (seed, h.provider.violations)
@@ -600,7 +910,9 @@ async def test_random_interleavings_never_send_without_permission():
             if not h.rt.on_ptt_released(user):
                 h.rt.on_ptt_removed(user)
                 h.consent.revoke_ptt_permit_sync(user)
-        h.pump.end(speech=False)
+        if h.pump.finished:
+            h.pump.end(speech=False)
+        await h.settle()
         h.provider.resolve_all()
         await h.settle()
         h.clock.advance(3600)
@@ -632,20 +944,6 @@ async def test_the_card_says_what_removing_the_reaction_does():
     await session.handle_pushtotalk_reaction(1, False)
     session.ui_manager.live_status = runtime.status
     assert "⏳ Answering" in card()
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("continuity", ["none", "fork"])
-async def test_a_provider_that_stores_nothing_is_never_labelled_stored(
-    monkeypatch, continuity
-):
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", True)
-    session, provider = await live_session(capabilities(continuity=continuity))
-    session.live.start_live_mode = AsyncMock(return_value=True)
-    assert await session.switcher.initialize_capture(MagicMock())
-    version = session.consent_registry.disclosure_version
-    assert is_stored_disclosure(version) is (continuity == "fork")
     await session.cleanup()
 
 

@@ -1,6 +1,5 @@
 """Offline checks for explicit logging setup and environment validation."""
 
-import asyncio
 import logging
 import os
 import shutil
@@ -288,9 +287,14 @@ async def test_main_configures_logging_before_startup(monkeypatch, caplog):
     bot.__aenter__.side_effect = configure.assert_called_once_with
     monkeypatch.setattr(main, "configure_logging", configure)
     monkeypatch.setattr(main, "bot", bot)
-    monkeypatch.setattr(main, "check_configured_models", AsyncMock())
-    with caplog.at_level(logging.INFO):
+    monkeypatch.setattr(Config, "OPENAI_API_KEY", "fake")
+    # With Discord stubbed out, startup should not contact anyone.
+    with (
+        patch("socket.getaddrinfo", side_effect=OSError) as resolve,
+        caplog.at_level(logging.INFO),
+    ):
         await main.main()
+    resolve.assert_not_called()
     configure.assert_called_once_with()
     bot.add_cog.assert_awaited_once()
     bot.start.assert_awaited_once_with(Config.DISCORD_TOKEN)
@@ -298,51 +302,27 @@ async def test_main_configures_logging_before_startup(monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("enabled", [True, False])
-async def test_main_catalog_lifetime_and_voice_preflight(monkeypatch, enabled):
-    started, stopped = asyncio.Event(), asyncio.Event()
-
-    async def catalog():
-        started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            stopped.set()
-
-    async def start(_token):
-        if enabled:
-            await asyncio.wait_for(started.wait(), 1)
-
+async def test_main_voice_preflight(monkeypatch):
     bot = AsyncMock()
-    bot.start.side_effect = start
     monkeypatch.setattr(main, "bot", bot)
     monkeypatch.setattr(main, "configure_logging", Mock())
     monkeypatch.setattr(
         main, "verify_dave_receive_environment", Mock(side_effect=RuntimeError())
     )
     monkeypatch.setattr(main, "verify_opus_available", Mock(side_effect=RuntimeError()))
-    monkeypatch.setattr(Config, "CHECK_LATEST_MODELS", enabled)
-    check = AsyncMock(side_effect=catalog)
-    monkeypatch.setattr(main, "check_configured_models", check)
-    await asyncio.wait_for(main.main(), 2)
-    assert check.call_count == int(enabled)
-    assert stopped.is_set() is enabled
+    await main.main()
     main.verify_opus_available.assert_called_once()
     assert bot.add_cog.await_args.args[0].voice_preflight_error == "DAVE"
 
 
-def test_wake_caps_and_model_path_read_from_env():
+def test_wake_model_path_read_from_env():
     run_python(
         """
         from src.config.config import Config
-        assert Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD == 3
-        assert Config.MAX_WAKE_WORD_DETECTORS_GLOBAL == 4
         assert Config.WAKE_WORD_MODEL_PATH.is_absolute()
         assert Config.WAKE_WORD_MODEL_PATH == Config.BASE_DIR / "assets/wakeword_models/alexa_v0.1.onnx"
         """,
         Config.BASE_DIR,
-        MAX_WAKE_WORD_DETECTORS_PER_GUILD="3",
-        MAX_WAKE_WORD_DETECTORS_GLOBAL="4",
         WAKE_WORD_MODEL_PATH="assets/wakeword_models/alexa_v0.1.onnx",
     )
     run_python(
@@ -358,13 +338,11 @@ def test_wake_caps_and_model_path_read_from_env():
 @pytest.mark.parametrize(
     "name,value",
     [
-        ("MAX_WAKE_WORD_DETECTORS_PER_GUILD", "0"),
-        ("MAX_WAKE_WORD_DETECTORS_GLOBAL", "1001"),
         ("LIVE_SPEECH_EAGERNESS", "fast"),
         ("LIVE_START_TIMEOUT_S", "15.1"),
     ],
 )
-def test_invalid_live_and_wake_settings(name, value):
+def test_invalid_live_settings(name, value):
     run_python(
         f"""
         from src.exceptions import ConfigurationError
@@ -395,7 +373,7 @@ def test_system_instruction_default_and_override():
         check_services
         + """
         assert "Discord voice" in Config.SYSTEM_INSTRUCTION
-        assert Config.LIVE_READY_CUE and Config.CHECK_LATEST_MODELS
+        assert Config.LIVE_READY_CUE
         assert Config.LIVE_START_TIMEOUT_S == 5
         assert Config.LIVE_SPEECH_EAGERNESS == ""
         """,
@@ -405,7 +383,7 @@ def test_system_instruction_default_and_override():
         check_services
         + """
         assert Config.SYSTEM_INSTRUCTION == ""
-        assert not Config.LIVE_READY_CUE and not Config.CHECK_LATEST_MODELS
+        assert not Config.LIVE_READY_CUE
         assert Config.LIVE_START_TIMEOUT_S == 7.5
         assert Config.LIVE_SPEECH_EAGERNESS == "high"
         """,
@@ -413,7 +391,6 @@ def test_system_instruction_default_and_override():
         SYSTEM_INSTRUCTION="",
         LIVE_START_TIMEOUT_S="7.5",
         LIVE_SPEECH_EAGERNESS=" HIGH ",
-        CHECK_LATEST_MODELS="0",
         LIVE_READY_CUE="0",
     )
 
@@ -422,7 +399,7 @@ def test_default_startup_has_no_budget_warning():
     run_python(
         """
         from src.config.config import Config
-        assert Config.LIVE_PREROLL_MAX_MS == 5000
+        assert Config.LIVE_PREROLL_MAX_MS == 10000
         assert Config.startup_warnings() == []
         """,
         Config.BASE_DIR,
@@ -450,22 +427,38 @@ def test_startup_warnings_for_missing_default_key(monkeypatch):
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "x")
     monkeypatch.setattr(Config, "LIVE_START_TIMEOUT_S", 5)
     monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 5000)
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
     (warning,) = registry.startup_warnings()
     assert "OPENAI_API_KEY" in warning and "gemini, gemini-live" in warning
     assert "x" not in warning
     assert Config.startup_warnings() == []
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", True)
+    monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 4999)
     assert "LIVE_PREROLL_MAX_MS" in registry.startup_warnings()[1]
+    assert "ask again" in registry.startup_warnings()[1]
 
 
-def test_settings_of_the_old_turn_pipeline_are_named_at_startup(monkeypatch):
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
+@pytest.mark.parametrize("timeout", ["1500", "unused"])
+def test_old_session_storage_settings_only_get_a_removal_hint(timeout):
+    result = run_python(
+        """
+        from src.config.config import Config
+        print(*Config.startup_warnings())
+        """,
+        Config.BASE_DIR,
+        LIVE_STORE_SESSIONS="1",
+        LIVE_FORK_TIMEOUT_MS=timeout,
+    )
+    assert result.stdout.strip() == (
+        "No longer used, please remove: LIVE_FORK_TIMEOUT_MS, LIVE_STORE_SESSIONS."
+    )
+
+
+def test_removed_settings_are_named_at_startup(monkeypatch):
     monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 60_000)
     monkeypatch.setenv("AUDIO_OUTPUT_BACKEND", "ffmpeg")
     monkeypatch.setenv("MAX_RECORDING_SECONDS", "60")
+    monkeypatch.setenv("LIVE_HANDOFF_IDLE_S", "8")
     (warning,) = Config.startup_warnings()
-    assert "AUDIO_OUTPUT_BACKEND, MAX_RECORDING_SECONDS" in warning
+    assert "AUDIO_OUTPUT_BACKEND, LIVE_HANDOFF_IDLE_S, MAX_RECORDING_SECONDS" in warning
     assert "ffmpeg" not in warning  # Names only, never values.
 
 
@@ -621,9 +614,7 @@ def test_chunk_sizes_are_derived_from_formats():
         samples_for_ms(44100, 1)  # 44.1 samples is not a whole sample
 
 
-def test_explicit_session_limits_have_defaults():
-    assert Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD == 10
-    assert Config.MAX_WAKE_WORD_DETECTORS_GLOBAL == 25
+def test_log_provider_content_is_boolean():
     assert isinstance(Config.LOG_PROVIDER_CONTENT, bool)
 
 
@@ -632,12 +623,6 @@ def test_invalid_whole_number_settings(monkeypatch, value):
     monkeypatch.setenv("SOME_LIMIT", value)
     with pytest.raises(ConfigurationError, match="SOME_LIMIT"):
         parse_positive_int_env("SOME_LIMIT", "10", max_value=100)
-
-
-def test_per_guild_detector_cap_cannot_exceed_global(monkeypatch):
-    monkeypatch.setattr(Config, "MAX_WAKE_WORD_DETECTORS_PER_GUILD", 30)
-    with pytest.raises(ConfigurationError, match="MAX_WAKE_WORD_DETECTORS_PER_GUILD"):
-        Config.validate()
 
 
 @pytest.mark.parametrize(

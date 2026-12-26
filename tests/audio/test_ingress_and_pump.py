@@ -393,7 +393,7 @@ async def test_overload_drops_stale_prediction_and_resets_features(monkeypatch):
         assert model.reset.called
         history = pool.preroll(1, grant.token, after_seq=0)
         assert [f.serial for f in history] == [17, 18, 19, 20]
-        sink.registry.advance_disclosure_epoch("live_stored.v1")
+        sink.registry.advance_disclosure_epoch("live_local.v1")
         assert pool.detector_count() == 0
         assert not pool.preroll(1, grant.token, after_seq=0)
     finally:
@@ -692,6 +692,22 @@ def test_a_release_sends_what_arrived_before_it_and_then_an_end(sink, monkeypatc
     tick(pump, 5)
     assert not drain(pump.chunks)
     sink.registry.issue_ptt_permit(1)  # The capture is free for the next press.
+
+
+@pytest.mark.parametrize("lost", ["ingress", "drain", "none"])
+def test_a_press_detects_queue_eviction_and_unfinished_drain(sink, lost):
+    pump = pump_for(sink)
+    # A full, contiguous burst must fit. A sparse one can outlast the drain.
+    for seq in range(40 if lost == "ingress" else 32):
+        write(sink, seq, ts=seq * 960 * (2 if lost == "drain" else 1))
+    if lost == "ingress":
+        tick(pump, 50)  # Plenty of time to drain what fit.
+    pump.finish_sync()
+    tick(pump, 70)
+    *chunks, end = drain(pump.chunks)
+    assert isinstance(end, UtteranceEnd)
+    assert end.complete is (lost == "none")
+    assert end.identity.seq == len(chunks)
 
 
 def test_a_silent_press_is_reported_as_such(sink):

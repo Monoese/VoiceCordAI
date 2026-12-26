@@ -45,9 +45,11 @@ Fence a stop before awaiting a menu acknowledgement.
 - A session has one `Conversation`, shared by everybody and every model, in RAM only
   and in our own format; each provider converts it when a window opens. Each line
   knows whose words it depends on and goes to a vendor only if all of them are in
-  `snapshot.agreed`. An answer, and a vendor's stored copy, depend on everybody that
-  connection heard, transcribed or not. `/clear` ends the call and drops whatever was
-  said for the next one; tasks go on. A shared call keeps its people and reconnects. A forgotten conversation ignores late writes.
+  `snapshot.agreed`. An answer depends on everybody the connection heard,
+  transcribed or not. Request no session storage and refuse a session reported
+  as stored. `/clear` ends the call and drops whatever was said for the next one;
+  tasks go on. A shared call keeps its people and reconnects. A forgotten
+  conversation ignores late writes.
 - Authorize audio by packet arrival, not callback time. After any await, reject
   stale results: the same user may have a new grant, session or provider.
 - The gateway (reactions, commands) and voice link fail independently. After 5 s
@@ -63,9 +65,14 @@ Fence a stop before awaiting a menu acknowledgement.
   sent. Everybody leaves for themselves, also without access; a connection without people closes, and there is
   never a second one. `LiveCall` runs on the event loop only, its callbacks are
   synchronous, and the card reads `CallStatus`, not `BotState`.
-- Each manual press gets one window and replaces the previous answer. Release
-  seals capture and queues `UtteranceEnd`. Keep the permit until the window
-  settles (`retire_permit`) so withdrawal can still reach it.
+- On turn-based models, protect a held 🎙️ or wake speech (including the first
+  two seconds and two-second pauses), not the answer. Either trigger can replace
+  the answer. Capture the new speaker immediately; only opening waits for the
+  last connection to close. Each manual press is one question. Release
+  seals capture and queues `UtteranceEnd`. Late packets are ordinary gaps. If
+  local queues evict frames, the drain leaves any behind, chunks are missing or
+  upload times out, never commit and ask for a repeat. Keep the permit until
+  gated (`retire_permit`) so withdrawal can still reach it.
 - History keeps questions when transcripts arrive and only the played portion of
   manual answers (`heard_reply.py`).
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under
@@ -124,8 +131,8 @@ Fence a stop before awaiting a menu acknowledgement.
   while work is pending), not just the end state. Raise `VCAI_FUZZ_SEEDS`
   for deeper interleavings; `VCAI_FUZZ_START` splits session-interleaving,
   shared-session and manual-task runs into parallel parts.
-- In `tests/architecture/`, lower a limit when its metric shrinks. Never raise it
-  to pass.
+- In `tests/architecture/`, lower the private-access and `getattr` limits when
+  their counts shrink. Never raise them to pass.
 
 ```sh
 uv run --no-sync ruff check --no-cache .

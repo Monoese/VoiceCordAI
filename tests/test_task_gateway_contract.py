@@ -89,11 +89,14 @@ async def test_voice_and_work_rights(transport, end):
                 h.rt.tick()
             case "handoff":
                 assert h.rt.on_ptt_released(42)  # Now it only waits for the task.
-                h.clock.advance(8)
                 h.consent.issue_ptt_permit(43)
                 assert h.rt.on_ptt_added(43) == "handoff"
                 await wait_until(
-                    lambda: h.rt.status.owner_user_id == 43 and h.rt.session is not None
+                    lambda: (
+                        h.rt.status.owner_user_id == 43
+                        and h.rt.session is not None
+                        and h.rt.session is not peer.window
+                    )
                 )
         hard = end in {"button", "cancel", "ear", "leave"}
         assert bool(job.abort) == hard
@@ -342,7 +345,7 @@ async def test_hold_expiry_preserves_conversation_not_speech(transport):
                     119100,
                 )
             )
-        await wait_until(lambda: h.rt.policy.last_voice_activity_at == h.clock())
+        await wait_until(lambda: h.rt.policy.last_activity_at == h.clock())
         h.clock.advance(1)
         h.rt.tick()
         assert h.rt.session is peer.window and not h.rt.policy.pending_delegations

@@ -25,7 +25,6 @@ OPENAI_REALTIME_CAPABILITIES = ProviderCapabilities(
     output_format=(24000, 1),
     turn_boundaries=True,
     interruption_signal="server_event",
-    continuity="none",
     manual_turns=True,
 )
 

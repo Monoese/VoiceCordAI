@@ -19,42 +19,26 @@ from src.bot.session.conversation_memory import (
 
 ALICE, BOB, CAROL = 1, 2, 3
 TTL = 1800.0
-FP = "fp-v1"
 CLOSED = WindowCloseResult(
     session_id="sess_1",
     local_reason="idle",
     server_reason="close_requested",
     finalized=True,
-    stored=True,
     quarantined=False,
     usage_seconds=12.0,
 )
 
 
-def settle(talk, now=100.0, epoch=0, **changes):
-    talk.settle(
-        replace(CLOSED, **changes),
-        config_fingerprint=FP,
-        disclosure_epoch=epoch,
-        now=now,
-    )
-
-
-def plan(talk, agreed=frozenset({ALICE, BOB, CAROL}), store=True, fp=FP, epoch=0):
-    return talk.plan(
-        agreed=frozenset(agreed),
-        store=store,
-        config_fingerprint=fp,
-        disclosure_epoch=epoch,
-    )
+def settle(talk, now=100.0, **changes):
+    talk.settle(replace(CLOSED, **changes), now=now)
 
 
 def texts(talk):
     return [line.text for line in talk.lines]
 
 
-def sent(continuity):
-    return [message.text for message in continuity.initial_input]
+def sent(talk, agreed):
+    return [message.text for message in talk.begin(agreed)]
 
 
 # --------------------------------------------------------------- lines
@@ -153,126 +137,43 @@ def test_a_line_goes_to_a_vendor_only_with_the_consent_of_all_it_depends_on():
     talk.record("user", "from alice", speakers=[ALICE], now=0)
     talk.record("assistant", "to alice", now=1)
     settle(talk, now=2)
-    plan(talk)
+    talk.begin({ALICE, BOB, CAROL})
     talk.record("user", "from bob", speakers=[BOB], now=3)
     talk.record("assistant", "to both", now=4)
-    settle(talk, now=5, epoch=0)
+    settle(talk, now=5)
     # Another vendor: everybody has to agree again.
-    assert plan(talk, agreed=(), epoch=1).mode == "fresh"
-    assert sent(plan(talk, agreed={BOB}, epoch=1)) == ["from bob"]
-    assert sent(plan(talk, agreed={ALICE}, epoch=1)) == ["from alice", "to alice"]
+    assert not talk.begin(set())
+    assert sent(talk, {BOB}) == ["from bob"]
+    assert sent(talk, {ALICE}) == ["from alice", "to alice"]
     # What waited is not lost, and nothing was reordered.
     everything = ["from alice", "to alice", "from bob", "to both"]
-    assert sent(plan(talk, agreed={ALICE, BOB}, epoch=1)) == everything
+    assert sent(talk, {ALICE, BOB}) == everything
 
 
 def test_an_answer_that_knows_the_earlier_lines_depends_on_their_people():
     talk = Conversation()
     talk.record("user", "secret", speakers=[ALICE], now=0)
     settle(talk, now=1)
-    plan(talk, agreed={ALICE, BOB})
+    talk.begin({ALICE, BOB})
     talk.record("user", "what did she say?", speakers=[BOB], now=2)
     talk.record("assistant", "secret", now=3)
     assert talk.lines[-1].people == {ALICE, BOB}
     settle(talk, now=4)
     # A connection that never got her words does not depend on her.
-    plan(talk, agreed={BOB}, epoch=1)
+    talk.begin({BOB})
     talk.record("assistant", "hello", now=5)
     assert talk.lines[-1].people == {BOB}
 
 
-# --------------------------------------------------------------- stored copies
-def test_a_stored_copy_goes_on_with_the_text_as_a_fallback():
+@pytest.mark.parametrize("finalized", [False, True])
+def test_a_connection_starts_with_only_the_text_even_after_an_unclean_end(finalized):
     talk = Conversation()
-    talk.record("user", "remember the blue key", speakers=[ALICE], now=50)
-    talk.record("assistant", "Noted.", now=51)
-    settle(talk)
-    assert plan(talk) == replace(
-        plan(talk),
-        mode="fork",
-        fork_session_id="sess_1",
-        store=True,
-        config_fingerprint=FP,
-        initial_input=(
-            ContinuityMessage("user", "remember the blue key"),
-            ContinuityMessage("assistant", "Noted."),
-        ),
-    )
-
-
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"stored": False},
-        {"finalized": False},
-        {"server_reason": "error"},
-        {"server_reason": None},
-        {"session_id": None},
-        {"quarantined": True},
-    ],
-)
-def test_after_an_unclean_end_only_the_text_goes_on(changes):
-    talk = Conversation()
+    talk.heard([CAROL])  # No transcript came back from her audio.
     talk.record("user", "hello", speakers=[ALICE], now=50)
-    settle(talk, **changes)
-    assert plan(talk).mode == "input" and talk.session_id is None
-
-
-@pytest.mark.parametrize(
-    "changes", [{"store": False}, {"fp": "other settings"}, {"epoch": 1}]
-)
-def test_a_stored_copy_never_crosses_other_settings_or_terms(changes):
-    talk = Conversation()
-    talk.record("user", "hello", speakers=[ALICE], now=50)
-    settle(talk, server_reason="expired")
-    assert plan(talk).mode == "fork"
-    continuity = plan(talk, **changes)
-    assert continuity.mode == "input" and continuity.fork_session_id is None
-
-
-def test_a_refused_copy_leaves_the_text():
-    talk = Conversation()
-    talk.record("user", "hello", speakers=[ALICE], now=50)
-    settle(talk)
-    talk.drop_session_id()
-    assert plan(talk).mode == "input"
-
-
-def test_a_stored_copy_without_words_can_go_on():
-    talk = Conversation()
-    settle(talk)
-    assert talk and plan(talk).mode == "fork"
-    empty = Conversation()
-    settle(empty, stored=False)
-    assert not empty and plan(empty).mode == "fresh"
-
-
-def test_an_answer_from_a_stored_copy_depends_on_everybody_it_heard():
-    talk = Conversation()
-    talk.heard([ALICE])  # Her audio was sent, but no transcript came back.
-    settle(talk)
-    assert plan(talk).mode == "fork"
-    talk.heard([BOB])
-    talk.record("assistant", "echo of alice", now=101)
-    settle(talk)
-    assert not sent(plan(talk, agreed={BOB}, epoch=1))
-    assert sent(plan(talk, agreed={ALICE, BOB}, epoch=1)) == ["echo of alice"]
-
-
-def test_a_stored_copy_that_misses_a_line_is_left_once_its_speaker_agrees():
-    talk = Conversation()
-    talk.record("user", "from alice", speakers=[ALICE], now=0)
-    settle(talk, stored=False)
-    assert plan(talk, agreed={BOB}, epoch=1).mode == "fresh"
-    talk.record("user", "from bob", speakers=[BOB], now=10)
-    settle(talk, epoch=1)
-    assert plan(talk, agreed={BOB}, epoch=1).mode == "fork"
-    talk.record("assistant", "to bob", now=20)  # It knows nothing of Alice.
-    assert talk.lines[-1].people == {BOB}
-    settle(talk, epoch=1)
-    continuity = plan(talk, agreed={ALICE, BOB}, epoch=1)
-    assert continuity.mode == "input"
-    assert sent(continuity) == ["from alice", "from bob", "to bob"]
+    settle(talk, finalized=finalized)
+    assert talk.begin({ALICE, BOB, CAROL}) == (ContinuityMessage("user", "hello"),)
+    talk.record("assistant", "Hello!", now=101)
+    assert talk.lines[-1].people == {ALICE}
 
 
 def test_a_line_always_has_a_speaker():
@@ -281,58 +182,41 @@ def test_a_line_always_has_a_speaker():
         talk.record("user", "from nobody")
     talk.record("user", "from alice", speakers=iter([ALICE]))
     settle(talk)
-    assert not sent(plan(talk, agreed={BOB}, epoch=1))
+    assert not sent(talk, {BOB})
 
 
 @pytest.mark.parametrize("seed", range(20))
 def test_no_vendor_ever_gets_words_without_consent(seed):
-    """Plays the vendor: what each connection and stored copy really knows."""
+    """Track what each connection really knows, independently of the ledger."""
     rng = random.Random(seed)
     people = (ALICE, BOB, CAROL)
-    memory, copies = ConversationMemory(), {}
-    agreed, epoch, said, forks, late = set(), 0, 0, 0, 0
+    memory = ConversationMemory()
+    agreed = set()
     whose: dict[str, set[int]] = {}  # Every line, and whose words it really holds.
     for call in range(120):
         now = call * 100.0
         match rng.randrange(8):
             case 0:
-                agreed, epoch = set(), epoch + 1
+                agreed.clear()
             case 1:
                 memory.forget()
                 whose.clear()
         speaker = rng.choice(people)
         agreed.add(speaker)
         talk = memory.current
-        continuity = plan(talk, agreed=agreed, epoch=epoch)
-        if fork := continuity.fork_session_id:
-            forks += 1
-            knows, of_epoch, had = copies[fork]
-            assert of_epoch == epoch
-            may_know = {t for t, who in whose.items() if who <= agreed}
-            assert may_know <= had | {t for t in whose if t not in texts(talk)}
-            told = set(had)
-        else:
-            knows, told = set(), set(sent(continuity))
-            assert told <= whose.keys()  # Nothing from before the last clear.
-            for text in told:
-                knows |= whose[text]
+        told = sent(talk, agreed)
+        assert told == [t for t in texts(talk) if whose[t] <= agreed]
+        knows = {person for t in told for person in whose[t]}
         assert knows <= agreed
         talk.heard([speaker])
-        knows = knows | {speaker}
+        knows.add(speaker)
         if rng.random() < 0.7:  # Otherwise no transcript came.
-            whose[f"u{said}"] = {speaker}
-            talk.record("user", f"u{said}", speakers=[speaker], now=now)
-            told.add(f"u{said}")
+            whose[f"u{call}"] = {speaker}
+            talk.record("user", f"u{call}", speakers=[speaker], now=now)
         if rng.random() < 0.8:
-            whose[f"a{said}"] = set(knows)
-            talk.record("assistant", f"a{said}", now=now + 1)
-            told.add(f"a{said}")
-        said += 1
-        name = f"sess_{call}"
-        copies[name] = (knows, epoch, told)
-        settle(talk, now=now + 2, epoch=epoch, session_id=name)
-        late += len(texts(talk))
-    assert forks > 10 and late
+            whose[f"a{call}"] = set(knows)
+            talk.record("assistant", f"a{call}", now=now + 1)
+        settle(talk, now=now + 2)
 
 
 # --------------------------------------------------------------- forgetting
@@ -343,7 +227,7 @@ def test_nobody_can_write_into_a_forgotten_conversation():
     assert memory.forget() and not memory.forget()
     old.record("assistant", "late", now=1)  # Its connection still closes.
     settle(old)
-    assert not old and old.session_id is None
+    assert not old and not old.begin({ALICE})
     assert memory.current is not old and not memory.current
 
 

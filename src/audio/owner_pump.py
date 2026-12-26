@@ -26,7 +26,7 @@ class OwnerChunk:
 
 # After a release, packets that arrived in time may still be in the decoder's queue.
 _FINISH_MIN_TICKS = 3
-_FINISH_MAX_TICKS = 10
+_FINISH_MAX_TICKS = 50  # One second: enough to drain a full 32-frame burst.
 _MIN_SPEECH_WINDOWS = 3  # 90 ms; one 30 ms hit is often just noise.
 
 
@@ -168,6 +168,9 @@ class OwnerStreamPump(CaptureClock):
         if stream.half:
             self._push_chunk(stream, stream.half + self._silence)
         speech = stream.speech_windows >= _MIN_SPEECH_WINDOWS
-        self.chunks.push(UtteranceEnd(stream.identity, speech))
+        # Late RTP frames are ordinary gaps, not a truncated recording.
         self.ingress.close_owner(stream.queue)
+        complete = not (stream.queue.dropped or stream.jitter.frames)
+        end = replace(stream.identity, seq=self._next_seq)
+        self.chunks.push(UtteranceEnd(end, speech, complete))
         self._stream = None

@@ -17,7 +17,6 @@ from src.ai_services.events import (
     ToolBatchRequestedEvent,
     ToolCall,
     WindowHealthEvent,
-    WindowStartedEvent,
 )
 from tests.support.ingress import write
 from tests.support.shared_call import ALICE, BOB, CAROL, CallHarness
@@ -246,7 +245,7 @@ async def test_a_vendor_that_listens_no_more_lets_nobody_believe_they_are_in():
 
 
 async def test_clearing_makes_an_ordinary_end_a_hard_one():
-    async with call(stored=True) as h:
+    async with call() as h:
         session = await h.joined(ALICE)
         h.vendor.may_close.clear()
         h.call.leave(ALICE)
@@ -333,7 +332,7 @@ async def test_nothing_begins_once_it_shuts_down():
 
 
 async def test_a_call_that_ends_too_slowly_writes_nothing_afterwards():
-    async with call(stored=True, close_timeout_s=-4.95) as h:  # Plus the 5 s.
+    async with call(close_timeout_s=-4.95) as h:  # Plus the 5 s.
         session = await h.joined(ALICE)
         await h.talk(ALICE)
         h.vendor.may_close.clear()
@@ -370,17 +369,13 @@ async def test_a_listener_that_fails_changes_nothing_about_the_call():
         assert [p.user_id for p in h.statuses[-1].people] == [BOB]
 
 
-async def test_the_status_says_how_somebody_joined_and_what_is_really_stored():
-    async with call(stored=True) as h:
-        session = await h.joined(ALICE, way="word")
+async def test_the_status_says_how_somebody_joined():
+    async with call() as h:
+        await h.joined(ALICE, way="word")
+        assert h.statuses[-1].people[0].way == "word"
         h.join(ALICE, "button")
         await h.settle()
-        assert h.statuses[-1].people[0].way == "button" and h.statuses[-1].stored
-        session.events(
-            WindowStartedEvent(session.window_epoch, 1, "s", None, False, "m")
-        )
-        await h.settle()
-        assert not h.statuses[-1].stored
+        assert h.statuses[-1].people[0].way == "button"
 
 
 async def test_every_request_for_a_tool_is_answered_once():
@@ -476,7 +471,7 @@ async def test_without_the_voice_channel_there_is_no_call(how):
 # ------------------------------------------------------------- conversation
 @pytest.mark.parametrize("state", ["opening", "active", "closing"])
 async def test_clearing_starts_over_and_nobody_has_to_join_again(state):
-    async with call(stored=True) as h:
+    async with call() as h:
         h.memory.current.record("user", "earlier", speakers=[ALICE], now=h.clock.now)
         if state == "opening":
             h.vendor.may_open.clear()
@@ -501,7 +496,7 @@ async def test_clearing_starts_over_and_nobody_has_to_join_again(state):
         h.vendor.may_close.set()
         await h.settle()
         assert h.call.state is S.ACTIVE and not h.memory.current
-        assert h.session.plan.mode == "fresh"
+        assert not h.session.history
         # Nothing said before comes out later, not even a packet that was late.
         write(h.ingress, h.seq + 1, uid=ALICE, ssrc=ALICE, sound=VOICE[0], at=before)
         h.speak(frames=40)
@@ -544,7 +539,7 @@ async def test_a_word_said_before_clearing_calls_nobody():
         h.speak(ALICE)
         h.join(ALICE, "word", word=WakeWord(ear.token, scan.serial - 2))
         await h.settle()
-        assert h.people == {ALICE} and h.session.plan.mode == "fresh"
+        assert h.people == {ALICE} and not h.session.history
 
 
 async def test_a_withdrawal_from_another_thread_is_an_error_not_a_delay():
@@ -565,7 +560,7 @@ async def test_a_withdrawal_from_another_thread_is_an_error_not_a_delay():
 @pytest.mark.parametrize("seed", SEEDS)
 async def test_whatever_happens_the_call_stays_consistent(seed):
     rng = random.Random(seed)
-    async with call(stored=seed % 2 == 0) as h:
+    async with call() as h:
         joins = []
         for _ in range(150):
             uid = rng.choice((ALICE, BOB, CAROL))
@@ -614,19 +609,11 @@ async def test_whatever_happens_the_call_stays_consistent(seed):
         assert h.vendor.sessions
 
 
-async def test_a_silence_that_everybody_shares_is_told_once_until_somebody_speaks():
+async def test_speaking_again_does_not_restart_the_cost_reminder():
     async with call() as h:
-
-        def told():
-            return sum(isinstance(notice, CallQuiet) for notice in h.notices)
-
-        await h.joined(ALICE, BOB)
-        await h.let(100)
-        await h.talk(BOB)
-        await h.let(100)
-        assert not told()  # Alice was silent all the time, but Bob was not.
-        await h.let(200)
-        assert told() == 1
+        await h.joined(ALICE)
+        await h.let(605)
         await h.talk(ALICE)
-        await h.let(130)
-        assert told() == 2
+        await h.let(605)
+        assert h.people == {ALICE}
+        assert [n for n in h.notices if isinstance(n, CallQuiet)] == [CallQuiet(600)]

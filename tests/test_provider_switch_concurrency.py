@@ -11,7 +11,6 @@ import pytest
 from src.ai_services.interface import LiveProvider
 from src.audio import wakeword
 from src.bot.session import live_controller, session_ui_manager
-from src.bot.session.context import GLOBAL_DETECTORS
 from src.bot.session.live_policy import LiveWindowState
 from src.bot.session.live_window import LiveHealthNotice, LiveWindowStatus
 from src.config.config import Config
@@ -44,9 +43,6 @@ class FakeLive(LiveProvider):
 
     def validate_ready(self):
         pass
-
-    def config_fingerprint(self):
-        return "fp"
 
     async def aclose(self):
         await self.closing()
@@ -322,7 +318,6 @@ async def test_cross_vendor_switch_rebuilds_card_and_releases_detector():
     await session.handle_consent_reaction(1, True)
     first_token = grant_token(session, 1)
     assert first_token is not None and pool.has_user(1)
-    assert 1 in session.budget.resident
     memory = session.conversation_memory
     memory.current.record("user", "private", speakers=[1])
     ctx = _ctx()
@@ -336,12 +331,11 @@ async def test_cross_vendor_switch_rebuilds_card_and_releases_detector():
     new = session.ui_manager.standby_message
     assert new is not old and "audio goes to Google Gemini" in new.content
     assert session.live.wake_pool is not pool and not pool.has_user(1)
-    assert not session.budget.resident and (session.guild.id, 1) not in GLOBAL_DETECTORS
 
     await session.handle_consent_reaction(1, True)
     token = grant_token(session, 1)
     assert token is not None and token != first_token
-    assert session.live.wake_pool.has_user(1) and 1 in session.budget.resident
+    assert session.live.wake_pool.has_user(1)
     await session.cleanup()
 
 
@@ -379,8 +373,6 @@ async def test_late_loader_failure_cannot_evict_its_replacement(monkeypatch, cha
             await asyncio.to_thread(old.join, 2)
         await asyncio.sleep(0.02)
         assert session.live.wake_pool.has_user(1)
-        assert session.budget.resident == {1}
-        assert (session.guild.id, 1) in GLOBAL_DETECTORS
         session.notices.send_notice.assert_not_awaited()
     finally:
         release.set()
@@ -457,7 +449,7 @@ async def test_cancel_after_live_promotion_finishes_capture_and_disclosure(
 
 
 @pytest.mark.asyncio
-async def test_live_worker_load_failure_releases_budget_and_allows_retry(monkeypatch):
+async def test_live_worker_load_failure_notifies_and_allows_retry(monkeypatch):
     session = await make_session()
     model = MagicMock(side_effect=[RuntimeError("load failed"), MagicMock()])
     monkeypatch.setattr(wakeword, "WakeWordModel", model)
@@ -467,12 +459,11 @@ async def test_live_worker_load_failure_releases_budget_and_allows_retry(monkeyp
         await session.handle_consent_reaction(1, True)
         await wait_until(lambda: session.notices.send_notice.await_count == 1)
         assert not pool.has_user(1)
-        assert 1 not in session.budget.resident
-        assert (session.guild.id, 1) not in GLOBAL_DETECTORS
+        text = session.notices.send_notice.await_args.args[0]
+        assert "can't listen for the wake word" in text
         session.live.ensure_detector(1)
         await wait_until(lambda: model.call_count == 2)
-        assert pool.has_user(1) and 1 in session.budget.resident
-        assert (session.guild.id, 1) in GLOBAL_DETECTORS
+        assert pool.has_user(1)
     finally:
         await session.cleanup()
         await asyncio.to_thread(pool.join, 1)
@@ -493,7 +484,6 @@ async def test_new_live_runtime_cues_and_reports_failures_again(monkeypatch):
         session_id="s1",
         usage_seconds=None,
         pending_delegations=0,
-        stored=False,
         disclosure_version="live.v1",
         stale_ptt_hint=False,
         window_epoch=1,
@@ -509,7 +499,11 @@ async def test_new_live_runtime_cues_and_reports_failures_again(monkeypatch):
             await session.wait_quiescent()
             output.overlay_cue.assert_called_once_with("live_start")
             for state in (LiveWindowState.CLOSING, LiveWindowState.STANDBY):
-                await session.live.on_status_change(replace(active, state=state))
+                await session.live.on_status_change(
+                    replace(
+                        active, state=state, owner_user_id=None, owner_user_name=None
+                    )
+                )
             assert [c.args for c in output.overlay_cue.call_args_list] == [
                 ("live_start",),
                 ("live_end",),
@@ -526,6 +520,18 @@ async def test_new_live_runtime_cues_and_reports_failures_again(monkeypatch):
                 replace(active, state=LiveWindowState.OPENING, window_epoch=4)
             )
             assert output.overlay_cue.call_count == 3
+            # A takeover already has its speaker before the old socket closes.
+            await session.live.on_status_change(replace(active, window_epoch=4))
+            await session.live.on_status_change(
+                replace(
+                    active,
+                    state=LiveWindowState.CLOSING,
+                    window_epoch=4,
+                    owner_user_id=2,
+                    owner_user_name="Bob",
+                )
+            )
+            assert output.overlay_cue.call_count == 4
             assert session.notices.send_notice.await_count == runtime
             await session.live.teardown_live_mode()
     finally:

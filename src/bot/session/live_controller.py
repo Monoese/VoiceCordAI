@@ -23,15 +23,13 @@ from src.audio.wakeword import WakeWordPool
 from src.bot.session.call_desk import CallButtons, CallDesk, cannot_join, deliver
 from src.bot.session.call_errors import call_error, open_error
 from src.bot.session.context import (
-    DetectorBudget,
     SessionDeps,
     SessionFlags,
     connection_issue,
     in_voice_channel,
 )
-from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.live_policy import BusyNotice, LiveWindowState
 from src.bot.session.live_window import (
-    BusyNotice,
     LiveHealthNotice,
     LiveWindowRuntime,
     LiveWindowStatus,
@@ -62,15 +60,9 @@ class LiveModeController:
     one call that everybody shares (`desk`), which has no local tasks (`gateway`).
     """
 
-    def __init__(
-        self,
-        deps: SessionDeps,
-        flags: SessionFlags,
-        budget: DetectorBudget,
-    ) -> None:
+    def __init__(self, deps: SessionDeps, flags: SessionFlags) -> None:
         self._deps = deps
         self._flags = flags
-        self.budget = budget
         self.ingress: VoiceIngress | None = None
         self.pump: OwnerStreamPump | None = None
         self.mixer: CallMixer | None = None
@@ -102,7 +94,6 @@ class LiveModeController:
                 LiveWindowState.OPENING: BotStateEnum.LIVE_OPENING,
                 LiveWindowState.ACTIVE: BotStateEnum.LIVE_ACTIVE,
                 LiveWindowState.CLOSING: BotStateEnum.LIVE_CLOSING,
-                LiveWindowState.QUARANTINE_CLOSE: BotStateEnum.LIVE_CLOSING,
             }
             target = target_map[status.state]
             try:
@@ -164,8 +155,8 @@ class LiveModeController:
             cue = "live_start"
         elif self._open_cue_epoch:
             self._open_cue_epoch = 0
-            if status.state is LiveWindowState.OPENING:
-                return  # The next call is already starting.
+            if status.owner_user_id is not None:
+                return  # Somebody is speaking already.
             cue = "live_end"
         else:
             return
@@ -183,7 +174,20 @@ class LiveModeController:
     async def on_health(self, notice: LiveHealthNotice) -> None:
         if self._flags.closed or self._flags.control_lost:
             return
-        if notice.kind in ("unknown_event", "preroll_dropped"):
+        if notice.kind == "replaced":
+            who = self._deps.notices.member_name(notice.user_id)
+            self._deps.notices.spawn_notice(
+                f"{who}: someone else took over before your answer. "
+                "Please ask again if you still need it."
+            )
+            return
+        if notice.kind == "incomplete":
+            who = self._deps.notices.member_name(notice.user_id)
+            self._deps.notices.spawn_notice(
+                f"{who}: I missed part of your question. Please ask again."
+            )
+            return
+        if notice.kind == "unknown_event":
             return
         if notice.window_epoch in self._health_noticed_epochs:
             return
@@ -235,16 +239,7 @@ class LiveModeController:
         requester = self._deps.notices.member_name(notice.user_id)
         holder = self._deps.notices.member_name(notice.active_owner_user_id)
         again = retry("word" if notice.source == "wake_word" else "ptt")
-        end = f"({holder} can end it with `{Config.COMMAND_PREFIX}hangup`.)"
-        text = {
-            "call": f"{holder} is in a call, and there is no queue. After the answer and "
-            f"~{int(Config.LIVE_HANDOFF_IDLE_S)}s of quiet, {again}. {end}",
-            "question": f"{holder} is asking a question, and there is no queue. "
-            f"When its answer is over, {again}. {end}",
-            "queued": f"{holder} is next, and there is no longer queue. "
-            f"When they are done, {again}.",
-            "ending": f"the last call is still ending. In a moment, {again}.",
-        }[notice.reason]
+        text = f"{holder} is speaking. When they finish, {again}."
         self._deps.notices.throttled_notice(
             ("busy", notice.user_id, notice.active_owner_user_id),
             f"{requester}: {text}",
@@ -277,21 +272,11 @@ class LiveModeController:
         if self.desk is not None:
             self.desk.said_wake_word(user_id, grant_token, serial)
         elif self.turns is not None:
-            self._start_turn_by_word(self.turns, user_id, grant_token, serial)
-
-    def _start_turn_by_word(
-        self, turns: LiveWindowRuntime, user_id: int, grant_token: int, serial: int
-    ) -> None:
-        name = member_display_name(self._deps.guild, user_id)
-        admission = turns.on_wake_word_detected(
-            user_id, grant_token, user_name=name, after_seq=serial
-        )
-        if admission == "already_owner" and turns.answers(user_id):
-            self._deps.notices.throttled_notice(
-                ("wake_answer", user_id),
-                f"{escape_inline(name)}: I'm still on your last question. "
-                f"Add {Config.REACTION_TRIGGER_PTT} to ask something else.",
-                20.0,
+            self.turns.on_wake_word_detected(
+                user_id,
+                grant_token,
+                user_name=member_display_name(self._deps.guild, user_id),
+                after_seq=serial,
             )
 
     def suspend_wake(self) -> None:
@@ -339,7 +324,6 @@ class LiveModeController:
                     exc=exc,
                     level=logging.ERROR,
                 )
-        self.budget.release_all(self._deps.guild.id)
 
     def _start_live_capture(self) -> bool:
         """Attach VoiceIngress, WakeWordPool and a pump or mixer; sync (no `await`), so
@@ -361,11 +345,10 @@ class LiveModeController:
                 self.wake_pool is not wake_pool
                 or grant is None
                 or grant.token != token
-                or user_id not in self.budget.resident
+                or not in_voice_channel(self._deps.voice, user_id)
                 or wake_pool.has_user(user_id)
             ):
                 return
-            self.budget.release(self._deps.guild.id, user_id)
             self._deps.notices.no_detector(user_id, shared=self.desk is not None)
 
         if self._flags.control_link_down:
@@ -577,7 +560,7 @@ class LiveModeController:
                 if self.desk is not None
                 else "Done. I ended the call and forgot the conversation."
             )
-        text += " Posted cards stay, and so does any copy a provider stored."
+        text += " Posted cards stay."
         if self.has_pending_tasks:
             text += " A running task goes on."
         await ctx.send(text)
@@ -592,38 +575,19 @@ class LiveModeController:
         self.revoke_tasks_sync(user_id, "member_left")
         if self.runtime is not None:
             self.runtime.on_member_left(user_id)
+        if self.wake_pool is not None:
+            self.wake_pool.remove_user(user_id)
 
     def ensure_detector(self, user_id: int) -> None:
-        if self.wake_pool is None:
-            return
-
-        pool = self.wake_pool
         grant = self._deps.consent.snapshot.grants.get(user_id)
         if (
-            self._flags.closed
-            or self._flags.control_lost
-            or grant is None
-            or user_id in self.budget.resident
-            or not in_voice_channel(self._deps.voice, user_id)
+            self.wake_pool is not None
+            and not self._flags.closed
+            and not self._flags.control_lost
+            and grant is not None
+            and in_voice_channel(self._deps.voice, user_id)
         ):
-            return
-        if not self.budget.reserve(self._deps.guild.id, user_id):
-            logger.warning(
-                "Wake-word detector budget reached in guild %s; user %s can still use push-to-talk.",
-                self._deps.guild.id,
-                user_id,
-            )
-            self._deps.notices.no_detector(user_id, shared=self.desk is not None)
-            return
-        if not pool.add_user(user_id, grant.token):
-            self.budget.release(self._deps.guild.id, user_id)
-
-    def evict_detector(self, user_id: int) -> None:
-        if self.wake_pool is not None:
-            try:
-                self.wake_pool.remove_user(user_id)
-            finally:
-                self.budget.release(self._deps.guild.id, user_id)
+            self.wake_pool.add_user(user_id, grant.token)
 
     def handle_pushtotalk_reaction(
         self,
@@ -681,12 +645,6 @@ class LiveModeController:
         if self.turns is not None:
             self.turns.on_ptt_removed(user_id)
         self._deps.consent.revoke_ptt_permit_sync(user_id)
-
-    def revoke_access(self, user_id: int) -> None:
-        """This person may not use the bot any more. Their 👂 is not handled here."""
-        self.abort_push_to_talk(user_id)
-        if self.desk is not None:
-            self.desk.call.leave(user_id, "consent_revoked")
 
     def restore_capture_locked(self) -> bool:
         """Reattach a surviving clock or restart the reader after reconnect."""

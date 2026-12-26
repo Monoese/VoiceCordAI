@@ -31,13 +31,10 @@ from src.bot.session.live_policy import (
     DelegationExpiredAction,
     LiveWindowPolicy,
     OpenWindowAction,
-    RejectAction,
+    BusyNotice,
 )
 from src.bot.session.conversation_memory import ConversationMemory
-from src.bot.session.live_window import (
-    BusyNotice,
-    LiveHealthNotice,
-)
+from src.bot.session.live_window import LiveHealthNotice
 from src.bot.session.open_errors import classify_open_error
 from src.exceptions import ConfigurationError
 from tests.support.live_harness import (
@@ -58,9 +55,9 @@ from tests.support.live_harness import (
 def test_policy_full_lifecycle_and_monotonic_epoch():
     p = LiveWindowPolicy(SETTINGS)
     assert p.state is S.STANDBY and p.window_epoch == 0
-    decision = p.request_open(owner(), 0.0, after_seq=5)
+    decision = p.request_open(owner(), 0.0)
     assert decision.admission == "opened"
-    assert decision.actions == (OpenWindowAction(1, owner(), 5),)
+    assert decision.actions == (OpenWindowAction(1, owner()),)
     assert p.state is S.OPENING
     assert p.on_open_succeeded(1, 1.0, session_id="sess") == (True, ())
     assert p.state is S.ACTIVE and p.session_id == "sess"
@@ -97,62 +94,22 @@ def test_policy_discards_stale_epoch_and_standby_events():
     assert p.on_open_failed(1, 3.0) == (False, ())
 
 
-def test_policy_rejects_second_user_in_every_busy_state():
+def test_only_speech_protects_the_floor_even_during_open_or_close():
     p = LiveWindowPolicy(SETTINGS)
+    bob = owner(BOB, token=12)
     p.request_open(owner(), 0.0)
-    bob = owner(BOB, token=12)
-    assert p.request_open(bob, 0.1).actions == (
-        RejectAction(BOB, ALICE, "call", "wake_word"),
-    )
-    p.on_open_succeeded(1, 0.2)
-    decision = p.request_open(bob, 0.3)  # ACTIVE but not idle long enough.
-    assert decision.admission == "busy"
-    p.request_close("user_hangup", 0.4)
-    assert p.request_open(bob, 100.0).admission == "busy"  # CLOSING.
-    assert p.owner is not None and p.owner.user_id == ALICE
-    # Own window still closing: the reopen is queued until it settles.
-    d = p.request_open(owner(), 100.0)
-    assert d.admission == "handoff" and d.actions == ()
-    assert p.pending_handoff == (owner(), None)
-    accepted, actions = p.on_window_closed(1, closed_result("user_hangup"), 101.0)
-    assert accepted
-    assert actions == (OpenWindowAction(2, owner(), None),)
-
-
-def test_policy_same_owner_ptt_does_not_open_second_window():
-    p = active_policy()
-    decision = p.request_open(owner(source="ptt", token=99), 5.0)
-    assert decision.admission == "already_owner" and decision.actions == ()
-    assert p.window_epoch == 1
-    assert p.ptt_released(ALICE, 6.0) == ()  # Wake-owned window survives.
-    assert p.state is S.ACTIVE
-
-
-def test_policy_soft_handoff_only_when_quiet_and_idle():
-    p = active_policy()
-    bob = owner(BOB, token=12)
-    assert not p.can_handoff(7.9)
-    assert p.can_handoff(8.0)
-    p.on_event(DelegationStartedEvent(1, 1, "d1", "r1", "search", None), 8.0)
-    assert not p.can_handoff(100.0)
-    p.on_event(DelegationFinishedEvent(1, 1, None, "r1", "completed"), 9.0)
-    assert p.pending_delegations == {}
-    p.observe_output("playing", False, 9.0)
-    assert not p.can_handoff(100.0)
-    p.observe_output("idle", False, 9.0)
-    p.on_owner_vad(identity_for(owner()), True, 9.0)
-    assert not p.can_handoff(100.0)
-    p.on_owner_vad(identity_for(owner()), False, 10.0)
-    assert p.request_open(bob, 17.9).admission == "busy"
-    decision = p.request_open(bob, 18.0)
-    assert decision.admission == "handoff"
-    assert decision.actions == (CloseWindowAction(1, "handoff", False),)
-    assert p.request_open(bob, 18.1).admission == "handoff"  # Already queued.
-    assert p.request_open(owner(3, token=13), 18.2).admission == "busy"
-    accepted, actions = p.on_window_closed(1, closed_result("handoff"), 19.0)
-    assert accepted
-    assert actions == (OpenWindowAction(2, bob, None),)
-    assert p.state is S.OPENING and p.owner == bob
+    assert p.request_open(bob, 1.99).actions == (BusyNotice(BOB, ALICE, "wake_word"),)
+    assert p.request_open(bob, 2).actions == (CloseWindowAction(1, "handoff", False),)
+    assert p.request_open(owner(), 3.99).admission == "busy"
+    p.on_owner_vad(identity_for(bob), True, 3.99)
+    assert p.request_open(owner(), 10).admission == "busy"
+    p.on_owner_vad(identity_for(bob), False, 10)
+    assert p.on_open_failed(1, 11) == (True, (OpenWindowAction(2, bob),))
+    p.on_open_succeeded(2, 11.5)
+    p.on_event(DelegationStartedEvent(2, 1, "d", "r", "search", None), 11.7)
+    p.observe_output("playing", False, 11.8)
+    assert p.request_open(owner(), 11.99).admission == "busy"
+    assert p.request_open(owner(), 12).admission == "handoff"
 
 
 def test_policy_idle_gating_requires_all_three_quiet():
@@ -204,14 +161,14 @@ def test_policy_hard_window_cap_overrides_activity():
 
 def test_policy_server_expiry_safe_point_and_forced_close():
     p = active_policy()
-    p.on_event(WindowStartedEvent(1, 1, "s", 100.0, False, "m"), 0.0)
+    p.on_event(WindowStartedEvent(1, 1, "s", 100.0, "m"), 0.0)
     p.on_owner_vad(identity_for(owner()), True, 80.0)
     assert p.tick(85.0) == ()  # Inside the margin but speaking: not a safe point.
     assert p.tick(99.9) == ()
     assert p.tick(100.0) == (CloseWindowAction(1, "expired", False),)
 
     q = active_policy()
-    q.on_event(WindowStartedEvent(1, 1, "s", 100.0, False, "m"), 0.0)
+    q.on_event(WindowStartedEvent(1, 1, "s", 100.0, "m"), 0.0)
     q.observe_output("playing", False, 80.0)
     assert q.tick(84.9) == ()  # Outside the 15 s margin.
     q.observe_output("idle", False, 85.0)
@@ -251,7 +208,7 @@ def test_policy_quarantine_upgrades_in_flight_close():
     p.request_close("idle", 1.0)
     actions = p.request_close("consent_revoked", 1.5, quarantine=True)
     assert actions == (CloseWindowAction(1, "consent_revoked", True),)
-    assert p.state is S.QUARANTINE_CLOSE
+    assert p.state is S.CLOSING and p.close_quarantine
     assert p.request_close("consent_revoked", 1.6, quarantine=True) == ()
 
 
@@ -264,95 +221,20 @@ def test_policy_open_success_after_cancel_returns_close():
     activated, actions = p.on_open_succeeded(1, 1.0, session_id="late")
     assert not activated
     assert actions == (CloseWindowAction(1, "consent_revoked", True),)
-    assert p.state is S.QUARANTINE_CLOSE
+    assert p.state is S.CLOSING and p.close_quarantine
 
 
-def test_policy_same_owner_reopen_during_closing_queues_and_reopens():
+def test_a_new_grant_does_not_inherit_quarantine_of_the_old_connection():
     p = active_policy(o=owner(source="ptt", token=21))
-    assert p.ptt_released(ALICE, 1.0) == (CloseWindowAction(1, "ptt_released", False),)
-    assert p.state is S.CLOSING
+    p.request_close("consent_revoked", 1, quarantine=True)
     again = owner(source="ptt", token=22)
-    d = p.request_open(again, 1.5)
-    assert d.admission == "handoff" and d.actions == ()
-    assert p.pending_handoff == (again, None)
-    # A repeat while still queued is an idempotent no-op.
-    assert p.request_open(again, 1.6) == d
-    accepted, actions = p.on_window_closed(1, closed_result("ptt_released"), 2.0)
-    assert accepted
-    assert actions == (OpenWindowAction(2, again, None),)
+    assert p.request_open(again, 1.5).admission == "handoff"
+    assert p.request_open(again, 1.6).admission == "already_owner"
+    assert p.on_window_closed(1, closed_result(quarantined=True), 2) == (
+        True,
+        (OpenWindowAction(2, again),),
+    )
     assert p.state is S.OPENING and p.owner == again
-    assert p.stale_ptt_user_id is None
-
-
-def test_policy_same_owner_reopen_dropped_on_release_and_quarantine():
-    # (a) Releasing the re-added reaction while the old window drains drops it.
-    p = active_policy(o=owner(source="ptt", token=21))
-    p.ptt_released(ALICE, 1.0)
-    assert p.request_open(owner(source="ptt", token=22), 1.5).admission == "handoff"
-    assert p.ptt_released(ALICE, 1.6) == ()
-    assert p.pending_handoff is None
-    assert p.on_window_closed(1, closed_result("ptt_released"), 2.0) == (True, ())
-    assert p.state is S.STANDBY and p.window_epoch == 1
-
-    # (b) A quarantine upgrade of the draining close drops the queued reopen.
-    p = active_policy()
-    p.request_close("user_hangup", 1.0)
-    assert p.request_open(owner(), 1.5).admission == "handoff"
-    assert p.request_close("consent_revoked", 1.6, quarantine=True) == (
-        CloseWindowAction(1, "consent_revoked", True),
-    )
-    assert p.pending_handoff is None and p.state is S.QUARANTINE_CLOSE
-    assert p.on_window_closed(1, closed_result("consent_revoked"), 2.0) == (True, ())
-    assert p.state is S.STANDBY
-
-
-def test_policy_same_owner_during_quarantine_is_busy_and_marks_stale_ptt():
-    for source, stale in (("ptt", ALICE), ("wake_word", None)):
-        p = active_policy()
-        p.request_close("consent_revoked", 1.0, quarantine=True)
-        assert p.state is S.QUARANTINE_CLOSE
-        d = p.request_open(owner(source=source, token=31), 1.5)
-        assert d.admission == "busy"
-        assert d.actions == (RejectAction(ALICE, ALICE, "ending", source),)
-        assert p.pending_handoff is None
-        assert p.stale_ptt_user_id == stale
-        p.on_window_closed(1, closed_result("consent_revoked"), 2.0)
-        assert p.state is S.STANDBY and p.stale_ptt_user_id == stale
-
-
-def test_policy_same_owner_does_not_override_other_users_handoff():
-    p = active_policy()
-    bob = owner(BOB, token=12)
-    d = p.request_open(bob, 8.0)
-    assert d.admission == "handoff" and p.state is S.CLOSING
-    d = p.request_open(owner(), 8.5)
-    assert d.admission == "busy"
-    assert d.actions == (RejectAction(ALICE, BOB, "queued", "wake_word"),)
-    assert p.pending_handoff == (bob, None)
-    accepted, actions = p.on_window_closed(1, closed_result("handoff"), 9.0)
-    assert accepted and actions == (OpenWindowAction(2, bob, None),)
-
-
-def test_policy_quarantined_settlement_drops_same_owner_reopen():
-    p = active_policy(o=owner(source="ptt", token=21))
-    p.ptt_released(ALICE, 1.0)
-    assert p.request_open(owner(source="ptt", token=22), 1.5).admission == "handoff"
-    accepted, actions = p.on_window_closed(
-        1, closed_result("ptt_released", quarantined=True), 2.0
-    )
-    assert accepted and actions == ()
-    assert p.state is S.STANDBY and p.pending_handoff is None and p.window_epoch == 1
-    assert p.stale_ptt_user_id == ALICE
-
-
-def test_policy_quarantined_settlement_keeps_other_users_handoff():
-    p = active_policy()
-    bob = owner(BOB, token=12)
-    assert p.request_open(bob, 8.0).admission == "handoff"
-    accepted, actions = p.on_window_closed(
-        1, closed_result("handoff", quarantined=True), 9.0
-    )
-    assert accepted and actions == (OpenWindowAction(2, bob, None),)
 
 
 def test_policy_settle_records_last_close_reason_and_opened():
@@ -498,7 +380,7 @@ async def test_wake_open_buffers_preroll_then_flushes_in_order_and_streams():
         h.pump.feed(chunk(i))
     await h.settle()
     assert session.pushes == [chunk(i) for i in range(8)]
-    assert h.provider.calls[-1]["continuity"].mode == "fresh"
+    assert not h.provider.calls[-1]["history"]
     assert h.provider.calls[-1]["owner"].grant_token == grant.token
     assert h.provider.calls[-1]["on_ready_check"]() is True
 
@@ -515,14 +397,13 @@ async def test_wake_open_buffers_preroll_then_flushes_in_order_and_streams():
     # Memory survives a hangup and feeds the next window as input.
     h.rt.on_wake_word_detected(ALICE, grant.token)
     await h.settle()
-    plan = h.provider.calls[-1]["continuity"]
-    assert plan.mode == "input"
-    assert [m.text for m in plan.initial_input] == ["hi there", "hello!"]
+    history = h.provider.calls[-1]["history"]
+    assert [m.text for m in history] == ["hi there", "hello!"]
     await h.rt.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_preroll_is_bounded_by_max_ms():
+async def test_a_wake_question_too_long_to_buffer_fails_instead_of_losing_the_start():
     h = await make_harness(settings=dataclasses.replace(SETTINGS, preroll_max_ms=200))
     grant = h.consent.grant(ALICE)
     h.rt.on_wake_word_detected(ALICE, grant.token)
@@ -532,9 +413,9 @@ async def test_preroll_is_bounded_by_max_ms():
     await h.settle()
     h.provider.resolve_all()
     await h.settle()
-    assert h.provider.sessions[-1].pushes == [
-        chunk(i) for i in range(7, 12)
-    ]  # 5 x 40 ms.
+    assert not h.provider.sessions
+    assert h.rt.state is S.STANDBY
+    assert [notice.kind for notice in h.health] == ["incomplete"]
     await h.rt.shutdown()
 
 
@@ -614,7 +495,7 @@ async def test_revoke_during_opening_when_provider_still_returns_session():
 
 @pytest.mark.asyncio
 async def test_consent_revoke_during_active_fences_session_and_keeps_what_was_said():
-    h = await make_harness(disclosure="live_stored.v1", store=True)
+    h = await make_harness()
     session = await h.open_active(ALICE)
     for i in range(3):
         h.pump.feed(chunk(i))
@@ -639,7 +520,7 @@ async def test_consent_revoke_during_active_fences_session_and_keeps_what_was_sa
     grant = h.consent.grant(ALICE)
     h.rt.on_wake_word_detected(ALICE, grant.token)
     await h.settle()
-    said = h.provider.calls[-1]["continuity"].initial_input
+    said = h.provider.calls[-1]["history"]
     assert [message.text for message in said] == ["private"]
     assert h.provider.violations == []
     await h.rt.shutdown()
@@ -653,7 +534,7 @@ async def test_everybody_goes_on_with_the_same_conversation():
     h.rt.hangup()
     await h.settle()
     await h.open_active(BOB)
-    told = h.provider.calls[-1]["continuity"].initial_input
+    told = h.provider.calls[-1]["history"]
     assert [message.text for message in told] == ["Alice"]
     h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "Bob", None, None))
     h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "assistant", "Hi", None, None))
@@ -672,7 +553,7 @@ async def test_everybody_goes_on_with_the_same_conversation():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["opening", "active", "closing", "standby"])
 async def test_clearing_ends_a_call_and_nothing_comes_back(state):
-    h = await make_harness(disclosure="live_stored.v1", store=True)
+    h = await make_harness()
     h.memory.current.record("user", "earlier", speakers=[ALICE], now=h.clock.now)
     grant = h.consent.grant(ALICE)
     if state == "opening":
@@ -699,7 +580,7 @@ async def test_clearing_ends_a_call_and_nothing_comes_back(state):
     assert h.rt.state is S.STANDBY and not h.memory.current
     assert ALICE in h.consent.snapshot.grants
     await h.open_active(ALICE)
-    assert h.provider.calls[-1]["continuity"].mode == "fresh"
+    assert not h.provider.calls[-1]["history"]
     await h.rt.shutdown()
 
 
@@ -707,7 +588,7 @@ async def test_clearing_ends_a_call_and_nothing_comes_back(state):
 async def test_clearing_drops_the_call_that_waits_for_its_turn():
     h = await make_harness()
     await h.open_active(ALICE)
-    h.clock.advance(SETTINGS.handoff_idle_s)
+    h.clock.advance(2.0)
     h.provider.may_close.clear()
     bob = h.consent.grant(BOB)
     assert h.rt.on_wake_word_detected(BOB, bob.token, after_seq=1) == "handoff"
@@ -754,11 +635,11 @@ async def test_a_caller_who_leaves_ends_only_their_own_call():
     h.output.active_handle = tail
     h.emit(WindowClosedEvent(h.rt.window_epoch, 1, closed_result("expired")))
     await h.settle()
-    await h.open_active(BOB)  # Alice's answer still plays.
+    await h.open_active(BOB)
+    assert h.output.flushed == [tail]  # The new caller interrupted the tail.
     h.rt.on_member_left(BOB)
     await h.settle()
     assert h.rt.status.last_close_reason == "member_left"
-    assert not h.output.flushed
     await h.rt.shutdown()
 
 
@@ -792,33 +673,6 @@ async def test_a_long_pause_ends_the_conversation_but_a_call_keeps_it():
 
 
 @pytest.mark.asyncio
-async def test_stored_session_forks_after_clean_close():
-    h = await make_harness(disclosure="live_stored.v1", store=True)
-    session = await h.open_active(ALICE)
-    h.emit(
-        TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "remember 42", None, None)
-    )
-    h.rt.hangup()
-    await h.settle()
-    grant = h.consent.snapshot.grants[ALICE]
-    h.rt.on_wake_word_detected(ALICE, grant.token)
-    await h.settle()
-    plan = h.provider.calls[-1]["continuity"]
-    assert plan.mode == "fork"
-    assert plan.fork_session_id == session.session_id
-    assert [m.text for m in plan.initial_input] == ["remember 42"]
-    await h.rt.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_store_requires_stored_disclosure():
-    h = await make_harness(disclosure="live.v1", store=True)
-    await h.open_active(ALICE)
-    assert h.provider.calls[-1]["continuity"].store is False
-    await h.rt.shutdown()
-
-
-@pytest.mark.asyncio
 async def test_ptt_add_open_release_and_stale_release_noop():
     h = await make_harness()
     session = await h.open_active(ALICE, via="ptt")
@@ -832,7 +686,7 @@ async def test_ptt_add_open_release_and_stale_release_noop():
 
     # Second press: the call reaches its limit while the reaction is still held.
     session2 = await h.open_active(ALICE, via="ptt")
-    assert h.provider.calls[-1]["continuity"].mode == "input"
+    assert [m.text for m in h.provider.calls[-1]["history"]] == ["ptt words"]
     h.clock.advance(SETTINGS.max_window_s)
     h.rt.tick()
     await h.settle()
@@ -948,12 +802,8 @@ async def test_streamed_silence_blocks_neither_idle_close_nor_handoff():
     await h.open_active(ALICE)
     bob = h.consent.grant(BOB)
     h.output.audible = True
-    h.clock.advance(20.0)
+    h.clock.advance(2.0)
     h.rt.tick()
-    assert h.rt.on_wake_word_detected(BOB, bob.token) == "busy"
-    h.output.audible = False
-    h.rt.tick()
-    h.clock.advance(8.0)
     assert h.rt.on_wake_word_detected(BOB, bob.token) == "handoff"
     await h.rt.shutdown()
 
@@ -993,7 +843,6 @@ async def test_window_cap_and_server_expiry_at_runtime():
             1,
             session2.session_id or "",
             h.clock.now + 60.0,
-            False,
             "m",
         )
     )
@@ -1005,15 +854,15 @@ async def test_window_cap_and_server_expiry_at_runtime():
 
 
 @pytest.mark.asyncio
-async def test_busy_rejection_and_soft_handoff_at_runtime():
+async def test_busy_rejection_and_handoff_at_runtime():
     h = await make_harness()
     alice_session = await h.open_active(ALICE)
     bob = h.consent.grant(BOB)
     assert h.rt.on_wake_word_detected(BOB, bob.token) == "busy"
     await h.settle()
-    assert h.busy == [BusyNotice(BOB, ALICE, "call", "wake_word")]
+    assert h.busy == [BusyNotice(BOB, ALICE, "wake_word")]
     assert h.rt.status.owner_user_id == ALICE
-    h.clock.advance(SETTINGS.handoff_idle_s)
+    h.clock.advance(2.0)
     h.rt.tick()
     assert h.rt.on_wake_word_detected(BOB, bob.token, after_seq=4) == "handoff"
     await h.settle()
@@ -1035,16 +884,17 @@ async def test_departed_handoff_requester_never_opens_even_if_leave_event_lags(n
     h = await make_harness(is_member_present=present.__contains__)
     await h.open_active(ALICE)
     bob = h.consent.grant(BOB)
-    h.clock.advance(SETTINGS.handoff_idle_s)
+    h.clock.advance(2.0)
     h.rt.tick()
     assert h.rt.on_wake_word_detected(BOB, bob.token) == "handoff"
     present.remove(BOB)
     if notify:
         h.rt.on_member_left(BOB)
-        assert h.rt.policy.pending_handoff is None
+        assert h.rt.policy.owner is None
     await h.settle()
     assert h.rt.state is S.STANDBY
-    assert len(h.provider.calls) == len(h.pump.activations) == 1
+    assert len(h.provider.calls) == 1
+    assert len(h.pump.activations) == 2 and h.pump.identity is None
     await h.rt.shutdown()
 
 
@@ -1069,7 +919,7 @@ async def test_stale_epoch_events_from_old_window_are_discarded():
 
 @pytest.mark.asyncio
 async def test_server_initiated_close_settles_and_content_wipes():
-    h = await make_harness(disclosure="live_stored.v1", store=True)
+    h = await make_harness()
     session = await h.open_active(ALICE)
     h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "bad", None, None))
     h.emit(
@@ -1080,7 +930,6 @@ async def test_server_initiated_close_settles_and_content_wipes():
                 "content",
                 session_id=session.session_id,
                 server_reason="content",
-                stored=True,
             ),
         )
     )
@@ -1155,28 +1004,27 @@ async def test_voice_lost_keeps_memory_but_channel_move_and_disconnect_clear():
         )
         assert h.rt.on_wake_word_detected(ALICE, grant.token) == "opened"
         await h.settle()
-        expected = "input" if keeps else "fresh"
-        assert h.provider.calls[-1]["continuity"].mode == expected, hook
+        assert bool(h.provider.calls[-1]["history"]) is keeps, hook
         await h.rt.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_a_new_disclosure_ends_the_call_and_keeps_the_words_for_later():
-    h = await make_harness(store=True)
+    h = await make_harness()
     session = await h.open_active(ALICE)
     h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "earlier", None, None))
-    h.consent.advance_disclosure_epoch("live_stored.v1")
+    h.consent.advance_disclosure_epoch("live_local.v1")
     assert session.gate_calls == [True]
     await h.settle()
     assert session.close_calls == [("consent_revoked", True)]
-    assert h.rt.status.disclosure_version == "live_stored.v1"
+    assert h.rt.status.disclosure_version == "live_local.v1"
     # Bob agreed to the new terms, Alice did not yet.
     await h.open_active(BOB)
-    assert h.provider.calls[-1]["continuity"].mode == "fresh"
+    assert not h.provider.calls[-1]["history"]
     h.rt.hangup()
     await h.settle()
     await h.open_active(ALICE)
-    told = h.provider.calls[-1]["continuity"].initial_input
+    told = h.provider.calls[-1]["history"]
     assert [message.text for message in told] == ["earlier"]
     await h.rt.shutdown()
 
@@ -1207,20 +1055,21 @@ async def test_status_snapshots_and_callback():
 
 
 @pytest.mark.asyncio
-async def test_open_failure_invalidates_fork_and_returns_to_standby():
-    h = await make_harness(disclosure="live_stored.v1", store=True)
+async def test_open_failure_returns_to_standby_without_losing_the_text():
+    h = await make_harness()
     await h.open_active(ALICE)
+    h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "hello", None, None))
     h.rt.hangup()
     await h.settle()
     grant = h.consent.snapshot.grants[ALICE]
     h.rt.on_wake_word_detected(ALICE, grant.token)
     await h.settle()
-    assert h.provider.calls[-1]["continuity"].mode == "fork"
     h.provider.fail_all()
     await h.settle()
     assert h.rt.state is S.STANDBY
     assert h.pump.identity is None
-    assert h.memory.current.session_id is None
+    await h.open_active(ALICE)
+    assert [m.text for m in h.provider.calls[-1]["history"]] == ["hello"]
     await h.rt.shutdown()
 
 
@@ -1319,7 +1168,7 @@ async def test_same_owner_ptt_readd_during_close_reopens_at_runtime():
 
 
 @pytest.mark.asyncio
-async def test_quarantined_server_close_drops_same_owner_ptt_reopen_at_runtime():
+async def test_a_fresh_press_survives_a_quarantined_server_close():
     h = await make_harness()
     first = await h.open_active(ALICE, via="ptt")
     assert h.rt.on_ptt_removed(ALICE) is True
@@ -1340,10 +1189,9 @@ async def test_quarantined_server_close_drops_same_owner_ptt_reopen_at_runtime()
         )
     )
     await h.settle()
-    assert len(h.provider.calls) == 1  # The queued reopen was dropped.
-    assert h.rt.state is S.STANDBY and h.rt.window_epoch == 1
-    assert h.rt.status.stale_ptt_hint is True
-    assert h.rt.status.stale_ptt_user_id == ALICE
+    assert len(h.provider.calls) == 2
+    assert h.rt.state is S.OPENING and h.rt.window_epoch == 2
+    assert not h.rt.status.stale_ptt_hint
     assert h.provider.violations == []
     await h.rt.shutdown()
 
@@ -1469,13 +1317,10 @@ OPS: dict[str, int] = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stored", [True, False])
 @pytest.mark.parametrize("seed", [1, 7, 42, 1337])
-async def test_seeded_state_machine_invariants(seed, stored):
+async def test_seeded_state_machine_invariants(seed):
     rng = random.Random(seed)
-    h = await make_harness(
-        disclosure="live_stored.v1" if stored else "live.v1", store=stored
-    )
+    h = await make_harness()
     op_names = list(OPS)
     op_weights = list(OPS.values())
     users = (ALICE, BOB)
@@ -1511,7 +1356,6 @@ async def test_seeded_state_machine_invariants(seed, stored):
             case "clear":
                 h.rt.forget()
                 cleared = step
-                h.provider.tainted.update(x.session_id for x in h.provider.sessions)
             case "vad":
                 h.pump.vad(rng.random() < 0.5, h.clock.now)
             case "chunk":
@@ -1556,12 +1400,9 @@ async def test_seeded_state_machine_invariants(seed, stored):
                     "expired" if reason == "expired" else "error",
                     session_id=h.rt.session.session_id,
                     server_reason=reason,
-                    stored=True,
                     finalized=rng.random() < 0.7,
                     quarantined=quarantined,
                 )
-                if reason == "content" or quarantined or not result.finalized:
-                    h.provider.tainted.add(result.session_id)
                 sink(WindowClosedEvent(epoch, 1, result))
             case "tick":
                 h.clock.advance(rng.choice([0.5, 5.0, 10.0, 31.0, 130.0]))
@@ -1602,19 +1443,15 @@ async def test_seeded_state_machine_invariants(seed, stored):
         if status.state is S.STANDBY:
             assert status.owner_user_id is None
             assert h.rt.session is None
-        else:
+        elif status.state is not S.CLOSING or status.owner_user_id is not None:
             assert status.owner_user_id in users
         if live:
             assert live[0].owner.user_id == status.owner_user_id, (seed, step, op)
-        # Cleared, quarantined, content-closed or unfinalized sessions never fork.
+        # No conversation before the last clear reaches the next call.
         for call in h.provider.calls[seen_calls:]:
             if call["cancel_signal"].cancelled:
                 continue  # Nothing is sent.
-            plan = call["continuity"]
-            if plan.mode == "fork":
-                assert plan.fork_session_id not in h.provider.tainted, (seed, step, op)
-                assert plan.initial_input is not None
-            said = " ".join(message.text for message in plan.initial_input)
+            said = " ".join(message.text for message in call["history"])
             told = [int(word[1:]) for word in said.split()]
             assert all(at > cleared for at in told), (seed, step, op)
         seen_calls = len(h.provider.calls)
@@ -1625,11 +1462,9 @@ async def test_seeded_state_machine_invariants(seed, stored):
     assert [t for t in asyncio.all_tasks() if t is not current and not t.done()] == []
     assert h.provider.violations == []
     # The walk must actually exercise the interesting paths.
-    modes = {call["continuity"].mode for call in h.provider.calls}
     assert len(h.provider.sessions) >= 3
     assert sum(len(x.pushes) for x in h.provider.sessions) > 0
-    # A stored disclosure reaches fork. An unstored one never forks.
-    assert ("fork" in modes) is stored
+    assert any(call["history"] for call in h.provider.calls)
 
 
 @pytest.mark.asyncio
@@ -1658,8 +1493,7 @@ async def test_unknown_health_events_only_log_at_debug(caplog):
         ("bystander", False),
         ("disclosure", True),
         ("extra_press", False),
-        ("silent_call", True),
-        ("silent_bystander", False),
+        ("next_speaker", True),
         ("left", True),
         ("hangup", True),
         ("clear", True),
@@ -1690,16 +1524,11 @@ async def test_reply_after_a_server_close_stays_revocable(trigger, stops):
         case "bystander":
             h.consent.revoke_sync(BOB)
         case "disclosure":
-            h.consent.advance_disclosure_epoch("live_stored.v1")
+            h.consent.advance_disclosure_epoch("live_local.v1")
         case "extra_press":  # The wake word started this call, not the press.
             h.consent.revoke_ptt_permit_sync(ALICE)
-        case "silent_call":  # Bob's call ends before it says anything.
+        case "next_speaker":
             await h.open_active(BOB)
-            await server_closes()
-            h.rt.on_member_left(ALICE)
-        case "silent_bystander":  # Bob withdraws before his own call says anything.
-            await h.open_active(BOB)
-            h.consent.revoke_sync(BOB)
         case "left":
             h.rt.on_member_left(BOB)
             assert not h.output.flushed

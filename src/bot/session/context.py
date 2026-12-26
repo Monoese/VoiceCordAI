@@ -58,41 +58,6 @@ class TaskRegistry:
             task.add_done_callback(self.control.discard)
 
 
-# (guild_id, user_id) pairs holding or loading a detector across sessions.
-GLOBAL_DETECTORS: set[tuple[int, int]] = set()
-
-
-class DetectorBudget:
-    """Session-local residency with a process-wide limit. Mutated on the loop."""
-
-    def __init__(self) -> None:
-        self.resident: set[int] = set()
-
-    def reserve(self, guild_id: int, user_id: int) -> bool:
-        if (
-            user_id in self.resident
-            or len(self.resident) >= Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD
-            or len(GLOBAL_DETECTORS) >= Config.MAX_WAKE_WORD_DETECTORS_GLOBAL
-        ):
-            return False
-        self.resident.add(user_id)
-        GLOBAL_DETECTORS.add((guild_id, user_id))
-        return True
-
-    def release(self, guild_id: int, user_id: int) -> None:
-        self.resident.discard(user_id)
-        GLOBAL_DETECTORS.discard((guild_id, user_id))
-
-    def release_all(self, guild_id: int) -> None:
-        for user_id in tuple(self.resident):
-            self.release(guild_id, user_id)
-
-    @staticmethod
-    def clear() -> None:
-        """Reset process-wide reservations between tests."""
-        GLOBAL_DETECTORS.clear()
-
-
 @dataclass(frozen=True)
 class SessionDeps:
     guild: discord.Guild

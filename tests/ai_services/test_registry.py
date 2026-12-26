@@ -16,7 +16,6 @@ from src.ai_services.registry import (
     OPENAI,
     OPENAI_LIVE,
     PROVIDERS,
-    catalog_groups,
     load_usable_providers,
     usable_provider_names,
     validate_selected_provider,
@@ -27,7 +26,7 @@ from tests.support.providers import spec, specs
 
 
 @pytest.mark.parametrize(
-    "provider, name, vendor, key_env, model_env, factory, catalog_vendor",
+    "provider, name, vendor, key_env, model_env, factory",
     [
         (
             OPENAI,
@@ -36,7 +35,6 @@ from tests.support.providers import spec, specs
             "OPENAI_API_KEY",
             "OPENAI_REALTIME_MODEL_NAME",
             OpenAIRealtimeProvider,
-            "OpenAI",
         ),
         (
             OPENAI_LIVE,
@@ -45,7 +43,6 @@ from tests.support.providers import spec, specs
             "OPENAI_API_KEY",
             "LIVE_MODEL",
             OpenAILiveProvider,
-            "OpenAI",
         ),
         (
             GEMINI,
@@ -54,7 +51,6 @@ from tests.support.providers import spec, specs
             "GEMINI_API_KEY",
             "GEMINI_REALTIME_MODEL_NAME",
             GeminiLiveProvider,
-            "Gemini",
         ),
         (
             GEMINI_LIVE,
@@ -63,7 +59,6 @@ from tests.support.providers import spec, specs
             "GEMINI_API_KEY",
             "GEMINI_LIVE_MODEL",
             GeminiLiveProvider,
-            "Gemini",
         ),
     ],
 )
@@ -75,7 +70,6 @@ def test_spec_metadata(
     key_env,
     model_env,
     factory,
-    catalog_vendor,
 ):
     assert provider.name == name and PROVIDERS[name] is provider
     assert provider.vendor_label == vendor
@@ -84,16 +78,6 @@ def test_spec_metadata(
     assert provider.load() is factory
     monkeypatch.setattr(Config, key_env, "a-key")
     assert isinstance(provider.create(), factory)
-    assert (
-        provider.catalog is not None and provider.catalog.vendor_label == catalog_vendor
-    )
-    if name == "openai-live":
-        assert (
-            provider.stored_retention_notice
-            and vendor in provider.stored_retention_notice
-        )
-    else:
-        assert provider.stored_retention_notice is None
 
 
 def test_only_providers_with_a_key_are_loaded_at_startup():
@@ -199,11 +183,10 @@ def test_real_specs_build_distinct_settings_per_call(provider):
 
 @pytest.mark.parametrize("provider", list(PROVIDERS.values()), ids=list(PROVIDERS))
 def test_card_and_provider_agree(monkeypatch, provider):
-    """The card speaks before a provider exists, so the spec repeats two facts."""
+    """The card speaks before a provider exists, so the spec repeats the mode."""
     monkeypatch.setattr(Config, provider.key_env, "a-key")
     capabilities = provider.create().capabilities
     assert capabilities.manual_turns == provider.manual_turns
-    assert (capabilities.continuity != "none") == bool(provider.stored_retention_notice)
 
 
 def test_live_settings_follow_config_changes(monkeypatch):
@@ -214,26 +197,3 @@ def test_live_settings_follow_config_changes(monkeypatch):
     custom.create()
     assert captured["service_config"].api_key == "new-key"
     assert captured["service_config"].model == "gpt-live-9"
-
-
-def test_catalog_groups_one_call_per_vendor_with_usable_keys(monkeypatch):
-    monkeypatch.setattr(Config, "OPENAI_API_KEY", "o-key")
-    monkeypatch.setattr(Config, "GEMINI_API_KEY", None)
-    monkeypatch.setattr(Config, "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-x")
-    monkeypatch.setattr(Config, "LIVE_MODEL", "gpt-live-x")
-    monkeypatch.setattr(Config, "LIVE_BACKEND_MODEL", "gpt-realtime-x")
-    (group,) = catalog_groups()
-    endpoint, key, models = group
-    assert endpoint.vendor_label == "OpenAI" and key == "o-key"
-    assert models == ("gpt-realtime-x", "gpt-live-x")  # de-duplicated, order kept
-    assert endpoint.auth_headers(key) == {"Authorization": "Bearer o-key"}
-
-    monkeypatch.setattr(Config, "GEMINI_API_KEY", "g-key")
-    groups = {endpoint.vendor_label: (k, m) for endpoint, k, m in catalog_groups()}
-    assert set(groups) == {"OpenAI", "Gemini"}
-    assert groups["Gemini"][0] == "g-key"
-    assert registry.GEMINI_CATALOG.auth_headers("g-key") == {"x-goog-api-key": "g-key"}
-
-    only_live = specs(spec("gemini-live"))
-    ((endpoint, _key, models),) = catalog_groups(only_live)
-    assert endpoint.vendor_label == "Gemini" and models == (Config.GEMINI_LIVE_MODEL,)

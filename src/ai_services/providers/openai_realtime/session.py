@@ -20,7 +20,7 @@ from websockets.exceptions import ConnectionClosed
 from src.ai_services.events import (
     AttemptCancelSignal,
     CloseReason,
-    ContinuityPlan,
+    History,
     ControlEvent,
     ControlEventSink,
     ReplyFinishedEvent,
@@ -132,6 +132,8 @@ class OpenAIRealtimeWindowSession:
         self._config = config
         self._loop = asyncio.get_running_loop()
         self._uplink = GatedPcmUplink(self._loop, preroll_max_ms=config.preroll_max_ms)
+        if manual:
+            self._uplink.hold_question(lambda: self._request_close("incomplete"))
         self._conn: AsyncRealtimeConnection | None = None
         self._expires: float | None = None
         self._workers: list[asyncio.Task[None]] = []
@@ -168,7 +170,7 @@ class OpenAIRealtimeWindowSession:
         return code or category or fallback
 
     async def start(
-        self, client: AsyncOpenAI, plan: ContinuityPlan, signal: AttemptCancelSignal
+        self, client: AsyncOpenAI, history: History, signal: AttemptCancelSignal
     ) -> None:
         options = cast(WebSocketConnectionOptions, {"close_timeout": 1})
         began = self._loop.time()
@@ -207,7 +209,7 @@ class OpenAIRealtimeWindowSession:
                     raise AIConnectionError("Missing Realtime session ID.")
                 break
 
-        for message in plan.initial_input:
+        for message in history:
             payload = json.dumps(create_message(message))
             if signal.cancelled:
                 return
@@ -230,7 +232,7 @@ class OpenAIRealtimeWindowSession:
         ]
         self._events(
             WindowStartedEvent(
-                *self._epochs, self.session_id, self._expires, False, self._config.model
+                *self._epochs, self.session_id, self._expires, self._config.model
             )
         )
 
@@ -770,7 +772,6 @@ class OpenAIRealtimeWindowSession:
             local_reason=reason,
             server_reason=None,
             finalized=error is None,
-            stored=False,
             quarantined=self._uplink.quarantined,
             usage_seconds=None,
             error=error,

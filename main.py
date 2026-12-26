@@ -29,7 +29,6 @@ except ConfigurationError as error:
     raise SystemExit(EXIT_CONFIG) from None
 
 from src.ai_services import registry
-from src.ai_services.model_catalog import check_configured_models
 from src.ai_services.registry import PROVIDERS
 from src.bot.cogs.voice_cog import MenuContext, VoiceCog
 from src.audio.opus import verify_opus_available
@@ -147,11 +146,6 @@ async def main() -> None:
         logger.warning(warning)
     registry.load_usable_providers()
     logger.info("AI providers registered: %s", list(provider_specs))
-    if Config.ALLOWED_ROLE_IDS and not intents.members:
-        logger.info(
-            "ALLOWED_ROLE_IDS is set without the Server Members intent: a role removed "
-            "mid-session blocks new grants, but existing ones last until removed or the session ends."
-        )
     voice_preflight_error = _voice_preflight()
 
     loop = asyncio.get_running_loop()
@@ -176,13 +170,9 @@ async def main() -> None:
             assert Config.DISCORD_TOKEN is not None  # Checked by Config.validate().
             running = asyncio.create_task(bot.start(Config.DISCORD_TOKEN))
             stopping = asyncio.create_task(stop_requested.wait())
-            tasks = [running, stopping]
-            if Config.CHECK_LATEST_MODELS:
-                tasks.append(asyncio.create_task(check_configured_models()))
+            tasks = (running, stopping)
             try:
-                await asyncio.wait(
-                    (running, stopping), return_when=asyncio.FIRST_COMPLETED
-                )
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 if stop_requested.is_set():
                     # Close before cancelling `running`: it reads the gateway, where
                     # Discord confirms that we left voice. Without that confirmation
