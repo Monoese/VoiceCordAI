@@ -156,6 +156,7 @@ class SessionUIManager:
                 f"- **Local tasks**: Pi can execute commands on the host {approval}. "
                 "Anyone's words can influence a task. "
                 f"Requests and results appear in {destination}. Pi and its services get the request. "
+                "Later models may see the summary. "
                 f"Tasks continue after you leave. Use Cancel or `{Config.COMMAND_PREFIX}cancel` to stop them.\n"
             )
         return lines

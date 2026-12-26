@@ -18,6 +18,7 @@ from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 APPROVAL_MINUTES = 15
+_RESULT_NOTICE = "Later models may see the summary."
 # Only start at a token boundary. A long word must never be scanned once per
 # suffix. Possessive quoted values also redact unterminated/truncated strings.
 _SECRET = re.compile(
@@ -76,7 +77,7 @@ class BoardCard(discord.ui.View):
     ):
         super().__init__(timeout=None)
         self.number = number
-        self.request = f"\n```\n{text}\n```"
+        self.request = f"\n{_RESULT_NOTICE}\n```\n{text}\n```"
         self.owner_id = owner_id
         self.act = act
         self.message: discord.Message | None = None
@@ -88,7 +89,7 @@ class BoardCard(discord.ui.View):
         mentions = discord.AllowedMentions.none()
         status = "Accepted"
         if self.owner_id:
-            status = f"Waiting for owner approval · <@{self.owner_id}> · {APPROVAL_MINUTES} min"
+            status = f"<@{self.owner_id}> Approve? {APPROVAL_MINUTES} min"
             mentions.users = [discord.Object(id=self.owner_id)]
         content = f"Task {self.number} · {status}{self.request}"
         async with asyncio.timeout(15):
@@ -117,7 +118,7 @@ class BoardCard(discord.ui.View):
     async def finish(self, first_line: str, result: str) -> bool:
         if not self.message:
             return False
-        header = f"Task {self.number}\n```\n{first_line}\n```\n"
+        header = f"Task {self.number} · {_RESULT_NOTICE}\n```\n{first_line}\n```\n"
         body = (await asyncio.to_thread(_escaped, result)).encode("utf-16-le")
         room = 4000 - len(header.encode("utf-16-le"))
         long = len(body) > room

@@ -17,6 +17,8 @@ from tests.support.call_only_provider import FunctionCall
 from tests.support.commands import Menu, command_bot, text_command
 from tests.support.fake_runner import TaskHarness
 from tests.support.sessions import wait_until
+from tests.support.providers import spec
+from tests.support.live_harness import MANUAL_CAPS, FakeProvider
 
 pytestmark = pytest.mark.asyncio
 
@@ -121,6 +123,51 @@ async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
         await coord.shutdown()
         await h.close()
         await other.close()
+
+
+async def test_result_after_switch_waits_for_everyones_new_agreement():
+    h = TaskHarness()
+    s = h.session
+    other = FakeProvider(h.consent)
+    other.capabilities = MANUAL_CAPS
+    s.ai_coordinator.provider_specs = {
+        "openai": spec("openai"),
+        "gemini": spec("gemini", factory=lambda **kwargs: other),
+    }
+    s.ai_coordinator.active_ai_service_manager = h.provider
+    s.ai_coordinator.preferences = SessionPreferences("openai", "local")
+    await s.bot_state.set_active_ai_provider_name("openai")
+    await s.bot_state.set_state(BotStateEnum.STANDBY)
+    s.voice_connection.is_connected = lambda: True
+    s.live.start_live_mode = AsyncMock(return_value=True)
+    s.ui_manager.standby_message.delete = AsyncMock()
+    s.ui_manager.finish_disclosure_rebuild = AsyncMock(return_value=True)
+    try:
+        h.consent.grant(43)
+        talk = s.conversation_memory.current
+        talk.record("user", "the list", speakers=[43], now=h.clock())
+        window = await h.ask()
+        window.request(FunctionCall("a", "run_task", {"text": "List changes"}))
+        job = await h.runner.started()
+        h.rt.hangup()
+        await s.wait_quiescent()
+        await s.switcher.set_provider(context(h), "gemini", "cloud")
+        assert s.ai_coordinator.active_ai_service_manager is other
+        assert not h.consent.snapshot.agreed and not job.abort
+        job.finish()
+        await h.board.wait_settled()
+        assert not other.calls
+        assert s.conversation_memory.current is talk
+        h.consent.grant(42)
+        assert not talk.begin(h.consent.snapshot.agreed)
+        h.consent.grant(43)
+        assert [m.text for m in talk.begin(h.consent.snapshot.agreed)] == [
+            "the list",
+            "Result of task 1: Done",
+        ]
+    finally:
+        await s.ai_coordinator.shutdown()
+        await h.close()
 
 
 @pytest.mark.parametrize("menu", [True, False])

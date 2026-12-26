@@ -48,7 +48,9 @@ class Room:
 
     async def post(self, content, *, view, allowed_mentions, suppress_embeds):
         assert not allowed_mentions.everyone
-        if "Waiting for owner approval" in content:
+        assert "Later models may see the summary." in content
+        assert len(content.encode("utf-16-le")) <= 4000
+        if "Approve?" in content:
             assert [user.id for user in allowed_mentions.users] == [OWNER.id]
             assert f"<@{OWNER.id}>" in content
         else:
@@ -220,6 +222,14 @@ async def test_one_decision_before_discord_answers(room, approval, first, second
     assert len(room.runner.jobs) == int(first == "Run")
     assert initial.is_finished() and msg.view is None
     assert ("Rejected" if first == "Reject" else "Done") in msg.content
+
+
+async def test_longest_request_fits_with_the_owner_and_history_notice(room, approval):
+    text = "🎯" * 950
+    assert "approval" in room.submit(text)
+    msg = await room.card()
+    assert text in msg.content
+    await Click(OWNER).press(msg, "Reject")
 
 
 async def test_only_owner_can_decide(room, approval):

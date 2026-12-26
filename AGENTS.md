@@ -99,6 +99,8 @@ Fence a stop before awaiting a menu acknowledgement.
 - Require a user or role list. Pi runs unsandboxed with host privileges. Send
   only the request on the card, after posting and any required owner approval.
   Allowlist the environment; never log task content, bot credentials or raw RPC.
+- Bind `conversation.task_result_sink()` at admission. Only the scrubbed first
+  paragraph joins history, with the original dependencies. Never announce it.
 - Anyone with access can cancel. A task outlives a call, withdrawal, a lost link
   and a provider or mode change. Never retry work Pi may have received.
 - Fence the board at session end and join `board.aclose()` in owned cleanup.

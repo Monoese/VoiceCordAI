@@ -5,6 +5,7 @@ import os
 import random
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -304,6 +305,46 @@ async def test_new_answer_needs_new_speech_but_a_refusal_does_not_consume_it():
         await speak()
         assert "Accepted" in await request("second")
         assert len(h.board.jobs()) == 2
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clear", [False, True])
+async def test_a_late_result_goes_to_the_card_and_only_the_original_conversation(
+    clear, monkeypatch
+):
+    h = TaskHarness()
+    try:
+        monkeypatch.setattr(Config, "OPENAI_API_KEY", "private-value")
+        talk = h.session.conversation_memory.current
+        talk.record("user", "notes", speakers=(43,), now=h.clock())
+        h.consent.grant(43)
+        window = await h.ask()
+        window.request(FunctionCall("a", "run_task", {"text": "count changes"}))
+        job = await h.runner.started()
+        await h.session.wait_quiescent()
+        if clear:
+            await h.session.live.clear_history(SimpleNamespace(send=AsyncMock()))
+        else:
+            h.rt.hangup()
+        await h.session.wait_quiescent()
+        job.result = TaskResult(
+            job.job_id, "completed", "Two changes. private-value\n\nFull list."
+        )
+        job.finish()
+        await h.board.wait_settled()
+        card = h.cards[0].edit.await_args.kwargs["content"]
+        assert "Full list." in card and "private-value" not in card
+        assert len(window.responses) == len(h.provider.calls) == 1
+        assert "Two changes" not in repr(window.responses)
+        await h.open(43, wake=True)
+        replay = [line.text for line in h.provider.calls[-1]["history"]]
+        if clear:
+            assert talk.forgotten and not talk and not replay
+        else:
+            assert replay == ["notes", "Result of task 1: Two changes. [redacted]"]
+            assert talk.lines[-1].people == {42, 43}
     finally:
         await h.close()
 

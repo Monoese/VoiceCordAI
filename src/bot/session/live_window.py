@@ -1205,7 +1205,9 @@ class LiveWindowRuntime:
             reply = NOT_AVAILABLE
             if self._board and available:
                 accepted, reply = self._board.submit_tool(
-                    call, fresh_speech=speech > ctx.answered_speech
+                    call,
+                    fresh_speech=speech > ctx.answered_speech,
+                    on_result=ctx.conversation.task_result_sink(),
                 )
                 if accepted:
                     ctx.task_speech = speech
