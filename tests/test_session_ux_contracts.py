@@ -55,7 +55,7 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
         await session.set_provider(ctx, "gemini-live")
         reply = ctx.send.call_args[0][0]
         assert "GEMINI-LIVE" in reply
-        assert "stopped listening" in reply and "Privacy terms changed" in reply
+        assert "permissions were cleared" in reply and "Privacy terms changed" in reply
         assert "only after the people who said it add" in reply
         assert "https://discord.com/channels/" in reply
     finally:

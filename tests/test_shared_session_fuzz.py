@@ -119,6 +119,13 @@ class History:
     async def close_later(self, uid):
         self.room.vendor.may_close.clear()
 
+    async def discord_later(self, uid):
+        self.room.discord.clear()
+
+    async def discord_answers(self, uid):
+        self.room.discord.set()
+        await self.room.settle()
+
     async def vendor_answers(self, uid):
         self.room.vendor.may_open.set()
         self.room.vendor.may_close.set()
@@ -157,6 +164,7 @@ class History:
     async def settled(self) -> None:
         """Given time and a vendor that answers, nothing hangs."""
         await self.vendor_answers(0)
+        await self.discord_answers(0)
         await asyncio.wait_for(self.room.session.wait_quiescent(), 2)
         await self.room.settle()
         self.check()

@@ -205,8 +205,8 @@ class OpenAILiveWindowSession:
                         )
                     )
                     return
-            elif kind == "error" and self._report_error(event):
-                raise AIConnectionError("Live session.start rejected")
+            elif kind == "error" and (code := self._error_code(event)):
+                raise AIConnectionError("Live session.start rejected", code=code)
             self._unknown(kind)
 
     def activate(self) -> None:
@@ -362,12 +362,13 @@ class OpenAILiveWindowSession:
         )
         self._events(WindowHealthEvent(*self._epochs, "unknown_event", detail))
 
-    def _report_error(self, event: Any) -> bool:
+    def _error_code(self, event: Any) -> str | None:
+        """Log an error. None if it is not one that we understand."""
         error = getattr(event, "error", None)
         message = getattr(error, "message", None)
         fields = [getattr(error, name, None) for name in ("code", "type", "param")]
         if not any(map(_identifier, (*fields, message))):
-            return False
+            return None
         # Identifiers only. The message may quote the conversation.
         code, category, param = (
             value
@@ -386,8 +387,7 @@ class OpenAILiveWindowSession:
         )
         if self._log_content:
             logger.debug("OpenAI Live server error message: %s", message)
-        self._events(WindowHealthEvent(*self._epochs, "error", safe_detail))
-        return True
+        return safe_detail
 
     async def _read(self) -> None:
         try:
@@ -497,7 +497,8 @@ class OpenAILiveWindowSession:
                 if self._response(event):
                     return
             case "error":
-                if self._report_error(event):
+                if code := self._error_code(event):
+                    self._events(WindowHealthEvent(*self._epochs, "error", code))
                     return
             case (
                 "session.instructions.appended"

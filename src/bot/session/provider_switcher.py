@@ -286,11 +286,14 @@ class ProviderSwitcher:
             )
             if disclosure_changed:
                 url = self._deps.ui.status_jump_url()
+                again = f"add {Config.REACTION_GRANT_CONSENT}"
+                if not spec.manual_turns:
+                    again += " or press **Join**"
                 where = f": {url}\n" if url else ". "
                 await ctx.send(
-                    f"Switched to '{provider_name.upper()}'. Privacy terms changed, so I stopped "
-                    f"listening; re-add {Config.REACTION_GRANT_CONSENT} on the new status "
-                    f"message{where}What was said before goes to the new provider only after "
+                    f"Switched to '{provider_name.upper()}'. Privacy terms changed, so all "
+                    f"earlier permissions were cleared. If you haven't yet, {again} on the new status message"
+                    f"{where}What was said before goes to the new provider only after "
                     f"the people who said it add {Config.REACTION_GRANT_CONSENT} or "
                     f"{agree} there.{notice}"
                 )

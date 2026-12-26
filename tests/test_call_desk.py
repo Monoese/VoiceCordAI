@@ -19,6 +19,7 @@ from src.bot.session.live_policy import LiveWindowState
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
+from src.exceptions import AIConnectionError
 from src.core.consent import ConsentRegistry, live_disclosure, shared_disclosure
 from tests.support.live_harness import MANUAL_CAPS, FakeProvider
 from tests.support.live_sessions import Card
@@ -78,6 +79,13 @@ async def test_a_call_that_cannot_open_says_why_and_takes_nobody_in(room):
     assert "Last call" not in room.card
 
 
+async def test_a_refusal_to_open_is_named(room):
+    room.vendor.error = AIConnectionError("rejected", code="insufficient_quota")
+    await room.click(ALICE)
+    await room.settle()
+    assert "Couldn't start the call" in room.told[0] and "out of quota" in room.told[0]
+
+
 async def test_a_lost_answer_leaves_the_person_in_and_is_said_in_the_channel(room):
     room.vendor.may_open.clear()
     click = await room.click(ALICE)
@@ -87,7 +95,7 @@ async def test_a_lost_answer_leaves_the_person_in_and_is_said_in_the_channel(roo
     await room.settle()
     assert room.inside == {ALICE}
     (text,) = room.told
-    assert text == "Alice: you are in the call, and I hear you."
+    assert "Alice: I couldn't answer your click" in text and "card shows" in text
 
 
 @pytest.mark.parametrize(
@@ -353,7 +361,7 @@ async def test_the_card_of_a_shared_call_is_plain_and_fits(name):
 async def test_the_buttons_reach_the_call_that_there_is_now(room):
     """After a restart with the same terms the card stays, but the call is a new one."""
     session, card = room.session, room.cards[-1]
-    session._on_reader_stopped()
+    session.deps.on_reader_stopped()
     await room.settle()
     assert "stopped receiving audio" in room.card
     await room.command(ALICE, lambda c: session.set_provider(c, "openai-live"))
@@ -362,8 +370,9 @@ async def test_the_buttons_reach_the_call_that_there_is_now(room):
     await room.say_alexa(ALICE)
     assert room.inside == {ALICE}
     assert "You left" in (await room.click(ALICE, "Leave")).answer
+    room.vendor.sessions[-1].sent.clear()
     await room.talk(ALICE)
-    assert not room.inside and not room.vendor.sessions[-1].voices - {ALICE}
+    assert not room.inside and not room.vendor.sessions[-1].voices
     assert "You're in" in (await room.click(BOB)).answer
     assert room.inside == {BOB}
 
@@ -385,25 +394,38 @@ async def test_a_click_on_an_old_card_takes_nobody_in_but_always_out(room):
     assert "You left" in click.answer and not room.inside
 
 
-@pytest.mark.parametrize("back", [False, True])
-async def test_a_late_answer_tells_how_it_is_now(room, back):
-    late = Click(room.people[ALICE])
-    release = asyncio.Event()
-
-    async def defer(**_):
-        await release.wait()
-
-    late.response.defer = defer
-    task = asyncio.create_task(late.press(room.cards[-1], "Join"))
-    await room.settle()
-    assert room.inside == {ALICE}
-    await room.click(ALICE, "Leave")
-    if back:
+@pytest.mark.parametrize("then", ["out", "back", "by word", "new call", "new model"])
+async def test_a_late_answer_never_speaks_for_another_stay_in_the_call(room, then):
+    session = room.session
+    room.discord.clear()
+    late = await room.click(ALICE)
+    assert room.inside == {ALICE} and not late.task.done()
+    if then == "new call":
+        session.deps.on_reader_stopped()
+        await room.settle()
+        await room.command(BOB, lambda c: session.set_provider(c, "openai-live"))
+    else:
+        await room.click(ALICE, "Leave")
+        await room.settle()
+    if then == "new model":
+        await room.command(BOB, lambda c: session.set_provider(c, "gemini-live"))
+    if then == "by word":
+        await room.ear(ALICE)
+        await room.say_alexa(ALICE)
+    elif then != "out":
         await room.click(ALICE)
-    release.set()
-    await task
-    assert ("I hear you" in late.answer) is back
-    assert ("out of the call again" in late.answer) is not back
+    assert room.inside == (set() if then == "out" else {ALICE})
+    room.discord.set()
+    await late.task
+    assert "earlier click" in late.answer
+
+
+async def test_a_late_answer_still_counts_for_the_same_stay(room):
+    room.discord.clear()
+    late = await room.click(ALICE)
+    room.discord.set()
+    await late.task
+    assert "You're in" in late.answer
 
 
 async def test_an_answer_that_discord_lost_never_says_what_is_no_longer_true(room):
@@ -423,7 +445,8 @@ async def test_an_answer_that_discord_lost_never_says_what_is_no_longer_true(roo
     release.set()
     await task
     await room.settle()
-    assert room.told == ["Alice: you are in the call, and I hear you."]
+    (text,) = room.told
+    assert "couldn't answer" in text and "not in the call" not in text
 
 
 async def test_the_card_does_not_call_anybody_heard_while_it_connects_again(room):
@@ -540,13 +563,13 @@ async def test_a_new_card_catches_up_with_what_happened_while_it_was_posted(room
     async def slow(content, *, view=None):
         posting.set()
         await release.wait()
-        return await room._post(content, view=view)
+        return await room.post(content, view=view)
 
     room.text.send.side_effect = slow
     ctx = SimpleNamespace(send=AsyncMock(), channel=room.text, author=None)
     switch = asyncio.create_task(room.session.set_provider(ctx, "gemini-live"))
     await posting.wait()
-    room.session._on_reader_stopped()
+    room.session.deps.on_reader_stopped()
     await room.settle()
     release.set()
     await switch
@@ -565,6 +588,53 @@ async def test_the_card_says_that_the_bot_is_deaf_until_it_is_not(room):
     await room.settle()
     assert "server-deafened" not in room.card
     assert "You're in" in (await room.click(ALICE)).answer
+
+
+async def test_deafened_before_the_call_is_ready_gives_no_all_clear(room):
+    room.vendor.may_open.clear()
+    click = await room.click(ALICE)
+    deaf = SimpleNamespace(mute=False, deaf=True)
+    room.session.notices.server_restricted(deaf)
+    room.vendor.may_open.set()
+    await click.task
+    assert "can't hear you" in click.answer
+
+
+async def test_a_word_from_before_the_bot_was_deafened_opens_nothing(room):
+    await room.ear(ALICE)
+    deaf = SimpleNamespace(mute=False, deaf=True)
+    room.session.notices.server_restricted(deaf)
+    await room.say_alexa(ALICE)
+    assert not room.inside and not room.vendor.sessions and not room.cues
+    assert "server-deafened" in room.told[-1] and "'Alexa'" in room.told[-1]
+
+
+async def test_every_error_of_a_call_is_told_even_if_it_keeps_coming(room):
+    await room.click(ALICE)
+    session = room.vendor.sessions[-1]
+
+    async def report(code):
+        epoch = session.window_epoch
+        session.events(WindowHealthEvent(epoch, 1, "error", code))
+        await room.let(0.5)
+
+    for _ in range(8):
+        await report("server_error")
+    await report("insufficient_quota")
+    await room.let(3)
+    first, second = room.told
+    assert "server problem" in first and "out of quota" in second
+
+
+async def test_every_call_has_a_reminder_of_its_own_after_a_switch(room):
+    await room.click(ALICE)
+    await room.let(130)
+    await room.click(ALICE, "Leave")
+    await room.settle()
+    await room.command(ALICE, lambda c: room.session.set_provider(c, "gemini-live"))
+    await room.click(ALICE)
+    await room.let(130)
+    assert ["OpenAI" in t for t in room.told] == [True, False]
 
 
 async def test_whoever_is_in_the_call_may_hang_up_without_access(room, monkeypatch):
@@ -602,7 +672,7 @@ async def test_a_click_counts_before_the_new_card_is_complete(room, works):
             raise TimeoutError
 
     async def post(content, *, view=None):
-        card = await room._post(content, view=view)
+        card = await room.post(content, view=view)
         card.add_reaction = add_reaction
         return card
 
@@ -613,6 +683,8 @@ async def test_a_click_counts_before_the_new_card_is_complete(room, works):
     assert room.inside == {ALICE}
     release.set()
     await switch
+    if works:
+        assert "If you haven't yet" in room.ctx.send.await_args.args[0]
     await room.settle()
     # Without its reactions the card cannot be used, so the session ends.
     assert room.inside == ({ALICE} if works else set())
