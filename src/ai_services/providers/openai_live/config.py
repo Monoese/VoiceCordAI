@@ -88,7 +88,7 @@ class OpenAILiveSettings:
 
 
 LOCAL_MODE_INSTRUCTIONS = (
-    "Delegate requests for local files, programs or lengthy work to the backend. "
+    "Delegate {search}requests for local files, programs or lengthy work to the backend. "
     "Acknowledge its reply briefly and keep chatting. Never invent a result. "
     "Task results in history are background only. When new task result commentary "
     "arrives, announce it once in one or two sentences in the user's language. "
@@ -96,6 +96,8 @@ LOCAL_MODE_INSTRUCTIONS = (
 )
 
 TASK_INSTRUCTIONS = (
+    "The transcript has several people who also talk to each other, and it can contain "
+    "mistakes. Only do what somebody asked the assistant to do. "
     "Use run_task for requests to use local files or programs or do lengthy work. "
     "Write a self-contained request in text, including all necessary details: "
     "the agent cannot hear the conversation. Call once per task, only on a new "
@@ -105,7 +107,10 @@ TASK_INSTRUCTIONS = (
 
 def effective_instructions(settings: OpenAILiveSettings) -> str:
     if settings.delegation_mode == "local":
-        return settings.instructions + "\n" + LOCAL_MODE_INSTRUCTIONS
+        search = "web searches and " if settings.enable_web_search else ""
+        return (
+            settings.instructions + "\n" + LOCAL_MODE_INSTRUCTIONS.format(search=search)
+        )
     return settings.instructions
 
 
