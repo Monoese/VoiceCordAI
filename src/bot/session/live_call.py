@@ -62,7 +62,7 @@ from src.utils.safe_log import log_unexpected, safe_code
 logger = get_logger(__name__)
 
 CHUNK_MS = 40
-QUIET_HINT_S = 120.0
+QUIET_HINT_S = 600.0
 TROUBLE_AFTER_S = 1.0  # An error that ends the call does so sooner than this.
 BLAME_WITHIN_S = 10.0  # A later end has another cause.
 
@@ -494,6 +494,7 @@ class LiveCall:
         if conn is not None and conn.session is not None:
             conn.session.drop_voice_sync(token)
         if not self._roster:
+            self._quiet_told = False
             self._forget_speech()
             self._close(reason)
             if self._capture is not None:
@@ -866,7 +867,9 @@ class LiveCall:
         )
         for person in self._roster.tick(now, paused=paused):
             self.leave(person.user_id, "idle")
-        self._note_quiet()
+        if not self._quiet_told and self._roster.quiet_s >= QUIET_HINT_S:
+            self._quiet_told = True
+            self._notify(CallQuiet(QUIET_HINT_S))
 
     def _note_trouble(self, conn: _Connection, now: float) -> None:
         """An error that did not end the call may still have cost an answer."""
@@ -876,13 +879,6 @@ class LiveCall:
             if since is not None and now - since >= TROUBLE_AFTER_S:
                 conn.troubles[code] = None
                 self._notify(CallTrouble(code))
-
-    def _note_quiet(self) -> None:
-        """Once per silence that everybody shares."""
-        quiet = self._roster.quiet_s >= QUIET_HINT_S
-        if quiet and not self._quiet_told:
-            self._notify(CallQuiet(QUIET_HINT_S))
-        self._quiet_told = quiet
 
     # ============================================================= plumbing
     def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> None:
