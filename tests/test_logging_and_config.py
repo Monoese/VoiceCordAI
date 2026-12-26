@@ -685,7 +685,7 @@ def test_third_party_loggers_clamped_even_when_file_setup_fails(log_file, monkey
     assert logging.getLogger("openai").level == logging.INFO
 
 
-def test_voice_recv_chatter_suppressed_while_errors_preserved(
+def test_voice_recv_chatter_suppressed_but_packet_loss_and_errors_reported(
     log_file, monkeypatch, capsys
 ):
     monkeypatch.setattr(Config, "LOG_LEVEL", "INFO")
@@ -700,7 +700,11 @@ def test_voice_recv_chatter_suppressed_while_errors_preserved(
         "WS payload has extra keys: {'seq': 1}"
     )
     logging.getLogger("discord.ext.voice_recv.opus").warning(
-        "1 packets were lost being flushed in decoder-123"
+        "%s packets were lost being flushed in decoder-%s\n --> (last=%s) %s",
+        2,
+        123,
+        1,
+        [3, 4, 5],
     )
     logging.getLogger("discord.ext.voice_recv.reader").error(
         "CryptoError decoding packet data"
@@ -710,6 +714,7 @@ def test_voice_recv_chatter_suppressed_while_errors_preserved(
     for output in (capsys.readouterr().err, log_file.read_text()):
         assert "Received unexpected rtcp packet" not in output
         assert "WS payload has extra keys" not in output
-        assert "packets were lost being flushed" not in output
+        assert "2 packets were lost being flushed" in output
+        assert "[3, 4, 5]" not in output
         assert "CryptoError decoding packet data" in output
         assert "Opus decode failed" in output

@@ -50,6 +50,13 @@ class _SafeFormatter(logging.Formatter):
     """
 
     def format(self, record: logging.LogRecord) -> str:
+        if record.name == "discord.ext.voice_recv.opus" and (
+            "packets were lost being flushed" in str(record.msg)
+        ):
+            # Report the library's actual discard count, not its packet list.
+            record = copy.copy(record)
+            record.msg = record.getMessage().partition("\n")[0]
+            record.args = ()
         if Config.LOG_PROVIDER_CONTENT:
             return super().format(record)
         if record.name == "asyncio" and isinstance(record.args, tuple):
@@ -73,20 +80,6 @@ class _DebugFilter(logging.Filter):
             or record.name in {"src", "main", "__main__"}
             or record.name.startswith("src.")
         )
-
-
-class _VoiceRecvNoiseFilter(logging.Filter):
-    """Suppress repetitive UDP/DTX opus flush warnings unless third-party debug is opted in."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if Config.LOG_THIRD_PARTY_DEBUG:
-            return True
-        if (
-            record.name == "discord.ext.voice_recv.opus"
-            and record.levelno == logging.WARNING
-        ):
-            return "packets were lost being flushed" not in record.getMessage()
-        return True
 
 
 def _clamp_third_party_loggers(root_level: int) -> None:
@@ -140,7 +133,6 @@ def _configure_handlers(root: logging.Logger) -> None:
         console.set_name(f"{_HANDLER_PREFIX}console")
         console.setFormatter(formatter)
         console.addFilter(_DebugFilter())
-        console.addFilter(_VoiceRecvNoiseFilter())
         root.addHandler(console)
     console.setLevel(console_level)
     root.setLevel(console_level)
@@ -183,7 +175,6 @@ def _configure_handlers(root: logging.Logger) -> None:
         file_handler.set_name(f"{_HANDLER_PREFIX}file")
         file_handler.setFormatter(formatter)
         file_handler.addFilter(_DebugFilter())
-        file_handler.addFilter(_VoiceRecvNoiseFilter())
         root.addHandler(file_handler)
     file_handler.setLevel(file_level)
     root.setLevel(min(file_level, console_level))
