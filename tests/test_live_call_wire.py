@@ -124,6 +124,18 @@ async def test_gemini_that_wants_a_new_connection_takes_nobody_in_on_the_old_one
         assert await joining == "joined" and len(server.connections) == 2
 
 
+@pytest.mark.parametrize(
+    ("status", "category"),
+    [(401, "auth"), (403, "auth"), (404, "not_found"), (429, "rate_limited")],
+)
+async def test_gemini_refuses_the_websocket_upgrade(status, category):
+    async with wire(GeminiLive) as (h, server):
+        server.fail_upgrade_status = status
+        assert await h.join(ALICE) == "failed"
+        await h.settle()
+        assert h.notices == [CallFailed(category, False)]
+
+
 async def test_openai_says_why_it_refuses_to_start():
     async with wire(OpenAILive) as (h, server):
         server.allow_started.clear()
