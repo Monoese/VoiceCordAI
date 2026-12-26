@@ -482,6 +482,8 @@ def incoming(recv_client, encoded_tone):
         ([1, 2, 5, 4, 6], [1, 2, 4, 5, 6]),  # Reorder within lookahead.
         ([1, 2, 4, 5, 3, 6], [1, 2, 4, 5, 6]),  # 3 is now too late.
         ([65533, 65534, 65536, 65537], [65533, 65534, 0, 1]),
+        # Zero arrives ahead of 65535. Only 65534 is missing.
+        ([65532, 65533, 65536, 65535, 65537], [65532, 65533, 65535, 0, 1]),
     ],
 )
 def test_router_loses_only_missing_or_late_speech(incoming, arrivals, expected):
