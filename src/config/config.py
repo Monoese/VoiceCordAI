@@ -239,11 +239,11 @@ class Config:
         for key in os.getenv("PI_ENV_ALLOWLIST", _DEFAULT_ALLOWLIST).split(",")
     )
     PI_MAX_JOBS_PER_GUILD = _local_setting(
-        lambda: parse_int_range_env("PI_MAX_JOBS_PER_GUILD", 1, lo=1, hi=4), 1
+        lambda: parse_int_range_env("PI_MAX_JOBS_PER_GUILD", 3, lo=1, hi=4), 3
     )
     PI_JOB_TIMEOUT_S = _local_setting(
-        lambda: parse_positive_float_env("PI_JOB_TIMEOUT_S", "300", max_value=1800),
-        300.0,
+        lambda: parse_positive_float_env("PI_JOB_TIMEOUT_S", "1800", max_value=1800),
+        1800.0,
     )
     TASK_CARD_CHANNEL = _card_channel()
 
@@ -379,8 +379,10 @@ class Config:
 
     @classmethod
     def validate_local_tasks(cls) -> None:
-        if not cls.ALLOWED_USER_IDS:
-            raise ConfigurationError("Local tasks require explicit ALLOWED_USER_IDS.")
+        if not (cls.ALLOWED_USER_IDS or cls.ALLOWED_ROLE_IDS):
+            raise ConfigurationError(
+                "Local tasks require ALLOWED_USER_IDS or ALLOWED_ROLE_IDS."
+            )
         cls._validate_pi()
 
     @classmethod

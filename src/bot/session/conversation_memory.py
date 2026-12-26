@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterable, Set
+from collections.abc import Callable, Iterable, Set
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -152,10 +152,30 @@ class Conversation:
             if not self._forgotten:
                 self._known.update(people)
 
-    def knows_others(self, user_id: int) -> bool:
-        """True if the connected model may repeat or follow words of somebody else."""
+    def task_result_sink(self) -> Callable[[int, str], None]:
+        """Bind a board callback to this conversation and what the model knows now."""
         with self._lock:
-            return bool(self._known - {user_id})
+            people = frozenset(self._known)
+
+        def finish(number: int, scrubbed: str) -> None:
+            paragraph = []
+            for line in scrubbed.strip().splitlines():
+                if not line.strip():
+                    break
+                paragraph.extend(line.split())
+            summary = " ".join(paragraph)
+            if len(summary) > 400:
+                summary = summary[:399].rstrip() + "…"
+            result = Line("assistant", f"Result of task {number}: {summary}", people)
+            with self._lock:
+                if self._forgotten:
+                    return
+                # Not speech: neither change what the current connection knows
+                # nor restart the conversation's idle clock.
+                self._seal()
+                self._lines = bound_lines([*self._lines, result])
+
+        return finish
 
     def record(
         self,

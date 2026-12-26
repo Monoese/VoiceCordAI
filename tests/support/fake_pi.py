@@ -16,6 +16,10 @@ assert sys.argv[3:] == [
     "--no-session",
     "--offline",
     "--no-approve",
+    "--append-system-prompt",
+    "In the language of the request, write a plain-text result with one or two short "
+    "sentences suitable for reading aloud in the first paragraph, followed by details; "
+    "never reveal credentials.",
     "--model",
     "vendor/model",
 ]
@@ -59,7 +63,6 @@ def finish():
 if scenario == "stubborn":
     signal.signal(signal.SIGTERM, lambda *_: record("TERM"))
 
-saved = None
 for line in sys.stdin.buffer:
     cmd = json.loads(line)
     kind = cmd["type"]
@@ -72,7 +75,7 @@ for line in sys.stdin.buffer:
             assert cmd["message"] == "Count the files\n*literally*"
             scenario = scenario.removeprefix("board_")
         else:
-            assert "request" in cmd["message"] and "context" in cmd["message"]
+            assert cmd["message"] == "do it"
             assert Path.cwd().name == "testjob"
         assert Path.cwd().stat().st_mode & 0o777 == 0o700
         assert not any(
@@ -121,19 +124,6 @@ for line in sys.stdin.buffer:
             finish()
     elif kind == "extension_ui_response":
         assert cmd["cancelled"] and cmd["id"] == "ui"
-        finish()
-    elif kind in ("steer", "follow_up"):
-        if scenario == "parallel" and not saved:
-            saved = cmd
-            continue
-        ack(cmd, "queued")
-        if saved:
-            ack(saved, "queued")
-        if scenario != "stale":
-            for task in [saved, cmd] if saved else [cmd]:
-                emit(
-                    "message_end", message={"role": "user", "content": task["message"]}
-                )
         finish()
     elif kind == "abort" and scenario != "stubborn":
         sys.exit(0)

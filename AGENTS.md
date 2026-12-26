@@ -12,7 +12,7 @@ Fence a stop before awaiting a menu acknowledgement.
 ## Where things live
 
 - `src/core/`: shared domain types including `ConsentRegistry` (sole consent
-  ledger), `AccessPolicy`, task and tool-policy types.
+  ledger), `AccessPolicy`, task types.
 - Only `src/config/` reads the environment.
 - `src/audio/`: capture, wake word, playback. Keep inbound DAVE decryption and
   patches to `voice_recv` internals in `dave_adapter.py`.
@@ -26,7 +26,7 @@ Fence a stop before awaiting a menu acknowledgement.
   (`live_window.py`, `live_policy.py`) for one person, `CallDesk` + `LiveCall`
   (`call_desk.py`, `live_call.py`, `call_roster.py`) for a shared call. `runtime.py`
   is what both offer. Also `ProviderSwitcher`, `SessionNotices`,
-  `TaskGateway` / `TaskCards`, `LinkRecovery`, `SessionFence` (fail closed).
+  `TaskBoard` / `BoardCard`, `LinkRecovery`, `SessionFence` (fail closed).
 
 ## Consent and privacy
 
@@ -94,25 +94,17 @@ Fence a stop before awaiting a menu acknowledgement.
 
 ## Local tasks
 
-- Only manual models have them (`resolve_preferences`): a mixed voice cannot prove who
-  asks. A shared call has no `TaskGateway` and answers a tool call with `NO_RESULT`.
-  A task is refused if the model was told other people's words (`knows_others`).
-- Each delegation or tool call gets one output or, if none will come,
-  `finish_client_delegation`. A manual answer finishes only after the reply
-  to that output.
-- A job can outlive its call. Hangup, idle close or handoff ends
-  voice delivery, not the job; only the original call may hear results. Recheck
-  access before execution and each publication. Cards are channel-visible.
-- Invite retries only if the prompt never reached Pi; otherwise Pi may have acted.
-- Withdrawal, the requester leaving voice, voice loss or session end cancels
-  affected jobs synchronously, even after hangup. Only the owner may `/cancel`,
-  even after losing access. Local tasks require `ALLOWED_USER_IDS`; roles never
-  grant local execution.
-- Pi runs unsandboxed with host privileges. Allowlist its environment, exclude
-  bot credentials and never log task content or raw RPC.
-- `TaskGateway` owns long jobs, settle timers and Pi reapers. Join them with
-  `gateway.wait_settled()`, or shielded `aclose()` on shutdown. In `TaskGateway`, use
-  `track_control` only for bounded deliveries and deletes.
+- One `TaskBoard` per session. A call answers each tool request immediately,
+  with one fresh-speech check per utterance. No connection waits for a job.
+- Require a user or role list. Pi runs unsandboxed with host privileges. Send
+  only the request on the card, after posting and any required owner approval.
+  Allowlist the environment; never log task content, bot credentials or raw RPC.
+- Bind `conversation.task_result_sink()` at admission. Only the scrubbed first
+  paragraph joins history, with the original dependencies. Never announce it.
+- Anyone with access can cancel. A task outlives a call, withdrawal, a lost link
+  and a provider or mode change. Never retry work Pi may have received.
+- Fence the board at session end and join `board.aclose()` in owned cleanup.
+  Use `board.wait_settled()` in tests, not the session's short-work queue.
 
 ## Engineering boundaries
 

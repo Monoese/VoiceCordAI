@@ -457,9 +457,7 @@ async def make_harness(
         on_health=on_health,
         is_member_present=is_member_present,
     )
-    h.rt.attach_capture(
-        pump, guild_session_id=7, voice_epoch=1, reader_epoch=1, channel_id=CHANNEL
-    )
+    h.rt.attach_capture(pump, guild_session_id=7, voice_epoch=1, reader_epoch=1)
     return h
 
 

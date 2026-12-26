@@ -15,7 +15,6 @@ from src.ai_services.events import (
     WindowCloseResult,
 )
 from src.audio.contracts import CallChunk, OutputPort
-from src.core.tasks import TaskRequest, TaskResult, TaskUpdate, CancelCause
 
 
 @runtime_checkable
@@ -98,42 +97,6 @@ class TaskWindowSession(LiveWindowSession, Protocol):
         A tool call that still has no output is then over without a result.
         """
         ...
-
-
-@runtime_checkable
-class ClientDelegationSession(TaskWindowSession, Protocol):
-    """Its model delegates to us without calling a tool."""
-
-    async def append_commentary(
-        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
-    ) -> bool: ...
-    async def append_thinking(
-        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
-    ) -> bool: ...
-
-
-class LocalTaskHandle(Protocol):
-    @property
-    def job_id(self) -> str: ...
-    @property
-    def streaming(self) -> bool: ...
-    async def wait_streaming(self) -> bool: ...
-    async def run(self) -> TaskResult: ...
-    async def amend(self, request: TaskRequest) -> bool: ...
-    def abort_sync(self, cause: CancelCause) -> None: ...
-    async def aclose(self) -> None: ...
-
-
-class LocalTaskRunner(Protocol):
-    def reserve(
-        self,
-        request: TaskRequest,
-        *,
-        on_update: Callable[[TaskUpdate], None],
-        can_send: PublishCheck,
-        can_prompt: PublishCheck,
-    ) -> LocalTaskHandle: ...
-    async def aclose(self) -> None: ...
 
 
 @runtime_checkable

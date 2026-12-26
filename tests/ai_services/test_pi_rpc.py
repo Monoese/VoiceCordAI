@@ -6,19 +6,13 @@ import shutil
 import sys
 import time
 import threading
-from dataclasses import replace
 
 import pytest
 
 from src.ai_services.harness import PiLaunch, PiSupervisor, pi_rpc
 from src.ai_services.harness.pi_rpc import _frame
-from src.core.tasks import (
-    NOT_STARTED,
-    OUTCOME_UNKNOWN,
-    Principal,
-    TaskRequest,
-    TranscriptLine,
-)
+from src.ai_services.harness.pi_rpc import PiJob
+from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN
 from tests.support.sessions import wait_until
 
 pytestmark = pytest.mark.asyncio
@@ -39,56 +33,27 @@ def build(tmp_path, scenario, timeout=10):
         timeout,
     )
     runner = PiSupervisor(launch)
-    req = TaskRequest(
-        "testjob",
-        Principal(1, 2, 3, "ptt", 4, 5, "local", frozenset()),
-        1,
-        1,
-        1,
-        1,
-        "d",
-        "do it",
-        (TranscriptLine("user", "hello", 10),),
-    )
-    updates = []
-    ready = asyncio.Event()
-
-    def progress(update):
-        updates.append(update)
-        ready.set()
-
-    job = runner.reserve(req, on_update=progress, can_send=lambda: True)
-    return runner, job, req, updates, log, ready
+    req = PiJob("testjob", "do it")
+    job = runner.reserve(req, can_send=lambda: True)
+    return runner, job, req, log
 
 
-@pytest.mark.parametrize(
-    "scenario", ["normal", "frames", "handled", "crash", "stale", "steer", "parallel"]
-)
+@pytest.mark.parametrize("scenario", ["normal", "frames", "handled", "crash"])
 async def test_rpc(tmp_path, scenario, caplog):
-    runner, job, req, updates, log, ready = build(tmp_path, scenario)
+    runner, job, req, log = build(tmp_path, scenario)
     try:
-        run = asyncio.create_task(job.run())
-        assert not await job.amend(replace(req, action="steer"))
-        if scenario in {"steer", "stale", "parallel"}:
-            await asyncio.wait_for(ready.wait(), 3)
-            amendments = [job.amend(replace(req, action="steer"))]
-            if scenario == "parallel":
-                amendments.append(job.amend(replace(req, action="follow_up")))
-            assert all(await asyncio.gather(*amendments))
-        result = await asyncio.wait_for(run, 4)
-        if scenario in {"handled", "crash", "stale"}:
-            # Pi took the prompt, so repeating it blindly could act twice.
+        result = await asyncio.wait_for(job.run(), 4)
+        if scenario in {"handled", "crash"}:
             assert result.status == "failed" and result.detail == OUTCOME_UNKNOWN
             assert "Check before repeating" in result.card_md
             assert "Please retry" not in result.card_md
         else:
             assert result.status == "completed"
-            assert result.spoken == "好了。"
+            assert result.card_md.startswith("好了。")
             assert result.card_md.endswith("A\u2028B\u2029C")
-            assert updates[1].completed_tools == 1
         await job.aclose()
         assert not runner.jobs and not (tmp_path / "jobs" / "testjob").exists()
-        assert "MARKER" not in caplog.text + repr(updates) + repr(result)
+        assert "MARKER" not in caplog.text + repr(req) + repr(result)
         if result.status == "completed":
             assert log.read_text().endswith("EOF\n")
     finally:
@@ -97,7 +62,7 @@ async def test_rpc(tmp_path, scenario, caplog):
 
 @pytest.mark.parametrize("error", [None, ProcessLookupError, PermissionError])
 async def test_abort_ladder(tmp_path, error, monkeypatch):
-    runner, job, _, _, log, ready = build(tmp_path, "stubborn")
+    runner, job, _, log = build(tmp_path, "stubborn")
     if error:
 
         def fail(*args):
@@ -106,9 +71,9 @@ async def test_abort_ladder(tmp_path, error, monkeypatch):
         monkeypatch.setattr(os, "killpg", fail)
     try:
         task = asyncio.create_task(job.run())
-        await asyncio.wait_for(ready.wait(), 3)
+        assert await asyncio.wait_for(job.wait_streaming(), 3)
         start = time.monotonic()
-        await asyncio.to_thread(job.abort_sync, "consent_revoked")
+        await asyncio.to_thread(job.abort_sync, "user_cancel")
         assert not job.streaming
         await job.aclose()
         assert time.monotonic() - start < 1
@@ -180,20 +145,19 @@ async def test_real_pi(tmp_path):
             await child.communicate()
 
 
-@pytest.mark.parametrize("kind", ["prompt", "steer", "follow_up"])
-async def test_abort_while_encoding_prevents_write(tmp_path, monkeypatch, kind):
-    runner, job, req, _, log, ready = build(tmp_path, "steer")
+async def test_abort_while_encoding_prevents_write(tmp_path, monkeypatch):
+    runner, job, _, log = build(tmp_path, "normal")
     entered, revoked = threading.Event(), threading.Event()
 
     def frame(data):
-        if data["type"] == kind:
+        if data["type"] == "prompt":
             entered.set()
             assert revoked.wait(2)
         return _frame(data)
 
     def abort():
         if entered.wait(3):
-            job.abort_sync("consent_revoked")
+            job.abort_sync("user_cancel")
             revoked.set()
 
     monkeypatch.setattr(pi_rpc, "_frame", frame)
@@ -201,24 +165,21 @@ async def test_abort_while_encoding_prevents_write(tmp_path, monkeypatch, kind):
     thread.start()
     try:
         task = asyncio.create_task(job.run())
-        if kind != "prompt":
-            await asyncio.wait_for(ready.wait(), 2)
-            assert not await job.amend(replace(req, action=kind))
         assert (await task).status != "completed"
         await job.aclose()
         assert revoked.is_set()
         writes = log.read_text().splitlines()
-        assert kind not in writes and "abort" in writes
+        assert "prompt" not in writes and "abort" in writes
     finally:
         await runner.aclose()
         thread.join()
 
 
 async def test_inherited_pipe_does_not_hold_reaper(tmp_path):
-    runner, job, _, _, log, ready = build(tmp_path, "inherited")
+    runner, job, _, log = build(tmp_path, "inherited")
     task = asyncio.create_task(job.run())
     try:
-        await asyncio.wait_for(ready.wait(), 2)
+        assert await asyncio.wait_for(job.wait_streaming(), 2)
         pid = int(log.read_text().split("pid:")[1].splitlines()[0])
         job.abort_sync("user_cancel")
         await asyncio.wait_for(job.aclose(), 1)
@@ -248,7 +209,7 @@ async def test_readonly_job_tree(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("abort", [False, True])
 async def test_eof_grace_and_abort_preemption(tmp_path, abort):
-    runner, job, _, _, log, _ = build(tmp_path, "slow_eof")
+    runner, job, _, log = build(tmp_path, "slow_eof")
     try:
         assert (await job.run()).status == "completed"
         closing = asyncio.create_task(job.aclose())
@@ -281,7 +242,6 @@ async def test_only_a_prompt_that_never_left_invites_a_retry(tmp_path, case):
         await job.aclose()
         job = runner.reserve(
             req,
-            on_update=lambda _: None,
             can_send=lambda: True,
             can_prompt=lambda: False,
         )

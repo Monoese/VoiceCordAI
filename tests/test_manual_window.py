@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 
 from src.ai_services.events import (
-    DelegationStartedEvent,
     ReplyFinishedEvent,
     TranscriptDeltaEvent,
     WindowClosedEvent,
@@ -31,7 +30,6 @@ from tests.support.ingress import tick, write
 from tests.support.live_harness import (
     ALICE,
     BOB,
-    CHANNEL,
     MANUAL_CAPS,
     SETTINGS,
     FakeClock,
@@ -681,8 +679,8 @@ async def test_repeating_the_wake_word_during_ones_own_reply_keeps_the_call():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answered", ["reply", "transcript", "playback", "task"])
-async def test_no_missed_answer_notice_after_the_answer_or_task_started(answered):
+@pytest.mark.parametrize("answered", ["reply", "transcript", "playback"])
+async def test_no_missed_answer_notice_after_the_answer_started(answered):
     h = await make_harness()
     await press(h)
     await speak(h)
@@ -697,8 +695,6 @@ async def test_no_missed_answer_notice_after_the_answer_or_task_started(answered
             h.output.state = "playing"
             h.rt.tick()
             h.output.state = "idle"
-        case "task":
-            h.emit(DelegationStartedEvent(epoch, 1, "task", None, "tool", None, True))
     assert await press(h, BOB) == "handoff"
     assert not h.health
     await h.rt.shutdown()
@@ -854,7 +850,6 @@ async def test_a_reader_replaced_during_the_close_ends_the_waiting_press():
         guild_session_id=7,
         voice_epoch=1,
         reader_epoch=2,
-        channel_id=CHANNEL,
     )
     h.provider.may_close.set()
     await h.settle()

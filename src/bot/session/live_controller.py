@@ -12,10 +12,7 @@ import discord
 from discord.ext import commands
 
 from src.ai_services.harness import PiSupervisor
-from src.ai_services.interface import (
-    LocalTaskRunner,
-    LiveProvider,
-)
+from src.ai_services.interface import LiveProvider
 from src.audio.call_mixer import CallMixer
 from src.audio.ingress import VoiceIngress
 from src.audio.owner_pump import OwnerStreamPump
@@ -27,6 +24,7 @@ from src.bot.session.context import (
     SessionFlags,
     connection_issue,
     in_voice_channel,
+    may_interact,
 )
 from src.bot.session.live_policy import BusyNotice, LiveWindowState
 from src.bot.session.live_window import (
@@ -41,11 +39,10 @@ from src.bot.session.notices import (
     retry,
 )
 from src.bot.session.runtime import CallRuntime
-from src.bot.session.task_gateway import TaskGateway
+from src.bot.session.task_board import TaskBoard
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from src.core.consent import is_local_disclosure
-from src.core.tasks import CancelCause
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -56,10 +53,12 @@ class LiveModeController:
     """Own the capture and whatever answers it.
 
     A model with manual turns answers one person at a time (`turns`). Any other holds
-    one call that everybody shares (`desk`), which has no local tasks (`gateway`).
+    one call that everybody shares (`desk`).
     """
 
-    def __init__(self, deps: SessionDeps, flags: SessionFlags) -> None:
+    def __init__(
+        self, deps: SessionDeps, flags: SessionFlags, board: TaskBoard
+    ) -> None:
         self._deps = deps
         self._flags = flags
         self.ingress: VoiceIngress | None = None
@@ -68,7 +67,7 @@ class LiveModeController:
         self.wake_pool: WakeWordPool | None = None
         self.turns: LiveWindowRuntime | None = None
         self.desk: CallDesk | None = None
-        self.gateway: TaskGateway | None = None
+        self._board = board
         self._health_noticed_epochs: deque[int] = deque(maxlen=32)
         self.cued_epoch: int = 0
         self._open_cue_epoch: int = 0  # The call whose end cue is still due.
@@ -230,8 +229,6 @@ class LiveModeController:
             text = f"{who}: I didn't hear anything, so nothing was asked."
         elif notice.kind == "no_answer":
             text = "The model did not answer in time."
-        elif notice.kind == "delegation_timeout":
-            text = "A web search took too long and was dropped."
 
         if text is None:
             return
@@ -402,31 +399,14 @@ class LiveModeController:
                 reader_epoch=self._flags.reader_epoch,
             )
         elif self.turns is not None and self.pump is not None:
-            channel = self._deps.voice.current_channel()
             self.turns.attach_capture(
                 self.pump,
                 guild_session_id=self._deps.guild.id,
                 voice_epoch=self._flags.voice_epoch,
                 reader_epoch=self._flags.reader_epoch,
-                channel_id=getattr(channel, "id", None),
             )
 
-    @property
-    def has_pending_tasks(self) -> bool:
-        return bool(self.gateway and self.gateway.jobs)
-
-    def revoke_tasks_sync(
-        self, user_id: int | None = None, cause: CancelCause = "consent_revoked"
-    ) -> None:
-        if self.gateway:
-            self.gateway.revoke_tasks_sync(user_id, cause)
-
-    def cancel_task(self, user_id: int) -> bool:
-        return self.gateway is not None and self.gateway.cancel_task(user_id)
-
-    async def start_live_mode(
-        self, provider: LiveProvider, runner: LocalTaskRunner | None = None
-    ) -> bool:
+    async def start_live_mode(self, provider: LiveProvider) -> bool:
         """Activate Live capture without `_action_lock`: only from connect (no status card
         yet) or switch phase 2 (`flags.switching_provider` blocks grants and PTT)."""
         if self._flags.closed:
@@ -434,8 +414,10 @@ class LiveModeController:
         self._deps.voice.audio_playback_manager.start()
         for cue in ("live_start", "live_end"):
             self._deps.voice.audio_playback_manager.prewarm_cue(cue)
+        launch = self._deps.coordinator.active_pi_launch
+        self._board.runner = PiSupervisor(launch) if launch else None
         if provider.capabilities.manual_turns:
-            self._start_turns(provider, runner)
+            self._start_turns(provider)
         else:
             self.desk = CallDesk(
                 self._deps, self._flags, provider, self._on_capture_lost
@@ -447,17 +429,9 @@ class LiveModeController:
             return False
         return True
 
-    def _start_turns(
-        self, provider: LiveProvider, runner: LocalTaskRunner | None
-    ) -> None:
-        launch = self._deps.coordinator.active_pi_launch
-        if launch is not None and runner is None:
-            runner = PiSupervisor(launch)
-        self.gateway = TaskGateway(self._deps, self._flags, runner)
+    def _start_turns(self, provider: LiveProvider) -> None:
         self.turns = LiveWindowRuntime(
-            on_task_start=self.gateway.on_task_start,
-            on_task_event=self.gateway.on_task_event,
-            on_task_end=self.gateway.on_task_end,
+            board=self._board,
             guild_id=self._deps.guild.id,
             provider=provider,
             output=self._deps.voice.audio_playback_manager,
@@ -466,7 +440,10 @@ class LiveModeController:
             on_status_change=self.on_status_change,
             on_busy=self.on_busy,
             on_health=self.on_health,
-            is_member_present=lambda uid: in_voice_channel(self._deps.voice, uid),
+            is_member_present=lambda uid: (
+                in_voice_channel(self._deps.voice, uid)
+                and may_interact(self._deps.guild, uid)
+            ),
             on_capture_lost=self._on_capture_lost,
         )
         # Window epochs restart with every runtime, so neither the dedup keys nor
@@ -512,9 +489,6 @@ class LiveModeController:
         rt, self.turns, self.desk = self.runtime, None, None
         self._stop_live_capture_sync()
         self._deps.ui.live_status = self._deps.ui.call_card = None
-        gateway, self.gateway = self.gateway, None
-        if gateway:
-            await gateway.aclose()
         if rt is not None:
             await rt.shutdown()
             self._deps.ui.call_card = None  # Its last word is not about the next one.
@@ -536,8 +510,8 @@ class LiveModeController:
             return
         await ctx.defer(ephemeral=True)  # Stop first; closing can take seconds.
         pending = (
-            f" Tasks continue on their cards; use {Config.COMMAND_PREFIX}cancel to stop yours."
-            if self.has_pending_tasks
+            f" Tasks continue on their cards; use {Config.COMMAND_PREFIX}cancel to stop them."
+            if self._board.jobs()
             else ""
         )
         await rt.wait_idle()
@@ -564,18 +538,16 @@ class LiveModeController:
                 else "Done. I ended the call and forgot the conversation."
             )
         text += " Posted cards stay."
-        if self.has_pending_tasks:
+        if self._board.jobs():
             text += " A running task goes on."
         await ctx.send(text)
 
     def on_capture_lost(self) -> None:
         """The voice reader died: a call nobody can be heard in must not stay open."""
         if self.runtime is not None:
-            self.revoke_tasks_sync(cause="voice_lost")
             self.runtime.on_voice_lost()
 
     def on_member_left(self, user_id: int) -> None:
-        self.revoke_tasks_sync(user_id, "member_left")
         if self.runtime is not None:
             self.runtime.on_member_left(user_id)
         if self.wake_pool is not None:

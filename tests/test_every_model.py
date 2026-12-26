@@ -151,9 +151,12 @@ async def test_a_conversation_from_another_model_is_told_in_order(
         start = time.monotonic()
         for role, text in said:
             talk.record(role, text, speakers=[USER], now=start)
+        talk.task_result_sink()(3, "Ready.\n\nDetails.")
+        said.append(("assistant", "Result of task 3: Ready."))
         # Bob has not agreed to this vendor's terms. The answer repeats his words.
         talk.record("user", "Bob's secret", speakers=[USER + 1], now=start)
         talk.record("assistant", "Bob said a secret", now=start)
+        talk.task_result_sink()(4, "Another secret.")
         await bot.open()
         told = bot.model.told.replace("\\\\", "\\")
         for role, text in said:

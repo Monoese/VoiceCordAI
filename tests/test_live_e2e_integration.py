@@ -85,7 +85,7 @@ async def test_a_shared_call_offers_no_local_tasks_whatever_is_configured(monkey
             assert "Delegate" not in started["instructions"]
             await server.delegate("d1", "查天气", 100, late=True)
             await session.wait_quiescent()
-            assert session.live.gateway is None and not session.live.has_pending_tasks
+            assert not session.board.jobs() and session.board.runner is None
         finally:
             await session.cleanup()
 

@@ -148,7 +148,6 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     for kind, expected in (
         ("eof_without_closed", "dropped unexpectedly"),
         ("no_answer", "did not answer in time"),
-        ("delegation_timeout", "web search took too long"),
     ):
         epoch += 1
         session.notices.notice_at.clear()
@@ -174,7 +173,6 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
         consent_source="wake_word",
         session_id="s1",
         usage_seconds=1.0,
-        pending_delegations=0,
         disclosure_version="live.v1",
         stale_ptt_hint=False,
     )
@@ -300,7 +298,6 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             consent_source="wake_word",
             session_id="s1",
             usage_seconds=5.0,
-            pending_delegations=0,
             disclosure_version="live.v1",
             stale_ptt_hint=True,
             stale_ptt_user_id=member.id,
@@ -321,7 +318,6 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             consent_source=None,
             session_id=None,
             usage_seconds=None,
-            pending_delegations=0,
             disclosure_version="live.v1",
             stale_ptt_hint=True,
             stale_ptt_user_id=member.id,

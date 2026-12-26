@@ -41,8 +41,7 @@ from src.ai_services.events import (
     CloseReason,
     History,
     ControlEvent,
-    DelegationFinishedEvent,
-    DelegationStartedEvent,
+    ToolOutput,
     ToolBatchRequestedEvent,
     TranscriptDeltaEvent,
     WindowClosedEvent,
@@ -56,6 +55,8 @@ from src.ai_services.interface import (
     ManualTurnSession,
     TaskWindowSession,
 )
+from src.ai_services.local_tools import NOT_AVAILABLE
+from src.bot.session.task_board import TaskBoard
 from src.audio.contracts import (
     CaptureIdentity,
     OutputPort,
@@ -68,12 +69,10 @@ from src.bot.session.live_policy import (
     Actions,
     Admission,
     CloseWindowAction,
-    DelegationExpiredAction,
     LiveWindowPolicy,
     LiveWindowSettings,
     LiveWindowState,
     OpenWindowAction,
-    OwnerSpeech,
     BusyNotice,
 )
 from src.bot.session.open_errors import classify_open_error
@@ -103,7 +102,6 @@ class LiveWindowStatus:
     consent_source: ConsentSource | None
     session_id: str | None
     usage_seconds: float | None
-    pending_delegations: int
     disclosure_version: str
     stale_ptt_hint: bool
     window_epoch: int = 0
@@ -156,43 +154,7 @@ class _CaptureBinding:
     guild_session_id: int
     voice_epoch: int
     reader_epoch: int
-    channel_id: int | None
     tasks: list[asyncio.Task[None]] = field(default_factory=list)
-
-
-@dataclass(slots=True, eq=False, weakref_slot=True)
-class TaskAdmission:
-    """One owner's revocable task generation, including the opening buffer."""
-
-    owner: WindowOwner
-    revoked: bool = False
-    early: list[ControlEvent] = field(default_factory=list)
-
-
-@dataclass(frozen=True, slots=True, eq=False)
-class TaskWindow:
-    admission: TaskAdmission
-    session: TaskWindowSession
-    channel_id: int
-    window_epoch: int
-    socket_epoch: int
-    current: Callable[[], bool]
-    apply: Callable[[ControlEvent], None]
-    one_question: bool = False  # A manual press: no user input follows.
-    speech: Callable[[], OwnerSpeech] = lambda: OwnerSpeech(0, False)
-    knows_others: bool = False  # The model was told what other people said.
-
-    @property
-    def owner(self) -> WindowOwner:
-        return self.admission.owner
-
-
-_TASK_EVENTS = (
-    TranscriptDeltaEvent,
-    DelegationStartedEvent,
-    DelegationFinishedEvent,
-    ToolBatchRequestedEvent,
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,7 +171,6 @@ class _Recording:
 
     owner: WindowOwner
     capture: _CaptureBinding
-    admission: TaskAdmission
     preroll: deque[bytes] = field(default_factory=deque)
     end: UtteranceEnd | None = None
 
@@ -232,7 +193,9 @@ class _WindowContext:
     health_errors: int = 0
     gate_level: bool | None = None  # None: not gated; else quarantine flag applied.
     session_gate_level: bool | None = None
-    tasks: TaskWindow | None = None
+    early: list[ControlEvent] = field(default_factory=list)
+    task_speech: int = 0
+    answered_speech: int = 0
     early_size: int = 0
 
     @property
@@ -275,9 +238,7 @@ class LiveWindowRuntime:
         on_status_change: StatusCallback | None = None,
         on_busy: BusyCallback | None = None,
         on_health: HealthCallback | None = None,
-        on_task_start: Callable[[TaskAdmission], None] | None = None,
-        on_task_event: Callable[[TaskWindow, ControlEvent], None] | None = None,
-        on_task_end: Callable[[TaskWindow, CloseReason, bool], None] | None = None,
+        board: TaskBoard | None = None,
         is_member_present: Callable[[int], bool] | None = None,
         on_capture_lost: Callable[[int], None] | None = None,
     ) -> None:
@@ -294,9 +255,7 @@ class LiveWindowRuntime:
         self._on_status_change = on_status_change
         self._on_busy = on_busy
         self._on_health = on_health
-        self._on_task_start = on_task_start
-        self._on_task_event = on_task_event
-        self._on_task_end = on_task_end
+        self._board = board
         self._is_member_present = is_member_present
         self._on_capture_lost = on_capture_lost  # Gets the reader's epoch.
 
@@ -363,7 +322,6 @@ class LiveWindowRuntime:
                 consent_source=owner.consent_source if owner else None,
                 session_id=p.session_id,
                 usage_seconds=p.usage_seconds,
-                pending_delegations=len(p.pending_delegations),
                 disclosure_version=snap.disclosure_version,
                 stale_ptt_hint=stale_hint,
                 window_epoch=p.window_epoch,
@@ -382,7 +340,6 @@ class LiveWindowRuntime:
         guild_session_id: int,
         voice_epoch: int,
         reader_epoch: int,
-        channel_id: int | None = None,
     ) -> None:
         """Bind the current reader's owner pump and start its consumers.
 
@@ -392,9 +349,7 @@ class LiveWindowRuntime:
         self.detach_capture()
         if self._closed:
             return
-        binding = _CaptureBinding(
-            pump, guild_session_id, voice_epoch, reader_epoch, channel_id
-        )
+        binding = _CaptureBinding(pump, guild_session_id, voice_epoch, reader_epoch)
         binding.tasks = [
             self._loop.create_task(
                 self._consume_chunks(binding), name=f"live-chunks-{self.guild_id}"
@@ -669,7 +624,6 @@ class LiveWindowRuntime:
                 self._flush_tail()
                 self._drop_old_recording()
                 capture = self._capture
-                admission = TaskAdmission(owner)
                 try:
                     self._activate(capture, owner, after_seq)
                 except (ValueError, RuntimeError):
@@ -681,9 +635,7 @@ class LiveWindowRuntime:
                     if decision.admission == "handoff":
                         self._request_close("error")
                 else:
-                    self._recording = _Recording(owner, capture, admission)
-                    if self._on_task_start:
-                        self._on_task_start(admission)
+                    self._recording = _Recording(owner, capture)
             self._dispatch(decision.actions)
         return decision.admission
 
@@ -857,44 +809,6 @@ class LiveWindowRuntime:
                 case BusyNotice():
                     if self._on_busy is not None:
                         self._spawn(self._on_busy(action), "live-busy")
-                case DelegationExpiredAction():
-                    if action.background:
-                        ctx = self._ctx
-                        if (
-                            ctx
-                            and ctx.epoch == action.window_epoch
-                            and ctx.tasks
-                            and self._on_task_event
-                        ):
-                            self._on_task_event(
-                                ctx.tasks,
-                                DelegationFinishedEvent(
-                                    ctx.epoch,
-                                    ctx.tasks.socket_epoch,
-                                    action.delegation_id,
-                                    None,
-                                    "expired",
-                                ),
-                            )
-                        continue
-                    logger.warning(
-                        "Guild %s: Live delegation expired after %.1fs; cleared.",
-                        self.guild_id,
-                        action.waited_s,
-                    )
-                    ctx = self._ctx
-                    self._notify_health(
-                        LiveHealthNotice(
-                            action.window_epoch,
-                            "delegation_timeout",
-                            f"waited {action.waited_s:.1f}s",
-                            user_id=(
-                                ctx.owner.user_id
-                                if ctx is not None and ctx.epoch == action.window_epoch
-                                else None
-                            ),
-                        )
-                    )
         self._emit_status()
 
     def _spawn(
@@ -1060,30 +974,7 @@ class LiveWindowRuntime:
             )
             return
         with self._consent.publication_lock:
-            if (
-                not ctx.closing
-                and not ctx.fenced
-                and isinstance(session, TaskWindowSession)
-                and ctx.recording.capture.channel_id is not None
-            ):
-                ctx.tasks = TaskWindow(
-                    ctx.recording.admission,
-                    session,
-                    ctx.recording.capture.channel_id,
-                    ctx.epoch,
-                    session.socket_epoch,
-                    lambda: (
-                        self._ready_check(ctx)
-                        and not ctx.closing
-                        and ctx.session is session
-                        and self.state is LiveWindowState.ACTIVE
-                    ),
-                    self._event_sink,
-                    self._policy.manual,
-                    lambda: self._policy.speech(self._clock()),
-                    ctx.conversation.knows_others(ctx.owner.user_id),
-                )
-            early, ctx.recording.admission.early = ctx.recording.admission.early, []
+            early, ctx.early = ctx.early, []
             for event in early:
                 self._handle_event(event)
         # Flush pre-roll in capture order inside this synchronous step, so no
@@ -1175,9 +1066,7 @@ class LiveWindowRuntime:
         if _covers(ctx.gate_level, quarantine):
             return
         ctx.gate_level = quarantine
-        ctx.recording.admission.early.clear()
-        if ctx.tasks and self._on_task_end:
-            self._on_task_end(ctx.tasks, reason, quarantine)
+        ctx.early.clear()
         if session is None:
             # AttemptCancelSignal.cancel is thread-safe and sets flags under its
             # own lock immediately before waking the event loop.
@@ -1240,7 +1129,7 @@ class LiveWindowRuntime:
     def _teardown_publication_fenced(self, ctx: _WindowContext) -> None:
         """Caller holds `ConsentRegistry.publication_lock` (not `_action_lock`)."""
         ctx.closing = True
-        ctx.recording.admission.early.clear()
+        ctx.early.clear()
         if self._ctx is ctx:
             self._ctx = None
 
@@ -1288,6 +1177,56 @@ class LiveWindowRuntime:
         else:
             self._loop.call_soon_threadsafe(self._handle_event, event)
 
+    def _tools(
+        self, ctx: _WindowContext, batch: ToolBatchRequestedEvent, speech: int
+    ) -> None:
+        """Admit on this exact grant, then deliver just the acknowledgement."""
+        session = ctx.session
+        if not isinstance(session, TaskWindowSession):
+            return
+
+        def current() -> bool:
+            return (
+                self._ready_check(ctx)
+                and not ctx.closing
+                and ctx.session is session
+                and session.socket_epoch == batch.socket_epoch
+                and self.state is LiveWindowState.ACTIVE
+            )
+
+        if not current():
+            return
+        available = self._is_member_present is None or self._is_member_present(
+            ctx.owner.user_id
+        )
+        outputs = []
+        # Gemini may deliver several calls for one utterance separately.
+        for call in batch.calls:
+            reply = NOT_AVAILABLE
+            if self._board and available:
+                accepted, reply = self._board.submit_tool(
+                    call,
+                    fresh_speech=speech > ctx.answered_speech,
+                    on_result=ctx.conversation.task_result_sink(),
+                )
+                if accepted:
+                    ctx.task_speech = speech
+            outputs.append(ToolOutput(call.call_id, reply))
+
+        async def respond() -> None:
+            delivered = False
+            try:
+                async with asyncio.timeout(3):
+                    delivered = await session.submit_tool_outputs(
+                        batch.batch_id, tuple(outputs), can_publish=current
+                    )
+            finally:
+                if not delivered:
+                    for call in batch.calls:
+                        session.finish_client_delegation(call.call_id)
+
+        self._spawn(respond(), "task-reply")
+
     def _handle_event(self, event: ControlEvent) -> None:
         ctx = self._ctx
         if ctx is None or ctx.epoch != event.window_epoch:
@@ -1297,43 +1236,44 @@ class LiveWindowRuntime:
             if ctx.closing and not isinstance(event, WindowClosedEvent):
                 self._record_late_words(ctx, event, now)
                 return
-            if isinstance(event, _TASK_EVENTS):
+            if isinstance(event, (TranscriptDeltaEvent, ToolBatchRequestedEvent)):
                 if not self._ready_check(ctx):
                     self._record_late_words(ctx, event, now)
                     return
                 session = ctx.session
                 if session is None:
-                    if ctx.recording.admission.revoked:
-                        return
                     ctx.early_size += len(str(event).encode(errors="replace"))
                     if isinstance(event, ToolBatchRequestedEvent):
                         ctx.early_size += sum(
                             len(c.arguments_json.encode(errors="replace"))
                             for c in event.calls
                         )
-                    if (
-                        len(ctx.recording.admission.early) >= 64
-                        or ctx.early_size > 32768
-                    ):
+                    if len(ctx.early) >= 64 or ctx.early_size > 32768:
                         self._revoke_window_sync(ctx, "error", True)
                     else:
-                        ctx.recording.admission.early.append(event)
+                        ctx.early.append(event)
                     return
                 if (
                     session.socket_epoch != event.socket_epoch
                     or session.window_epoch != event.window_epoch
-                    or (ctx.tasks and ctx.tasks.session is not session)
                 ):
                     return
             with self._lock:
                 accepted = self._policy.on_event(event, now)
-            if (
-                accepted
-                and ctx.tasks
-                and self._on_task_event
-                and isinstance(event, _TASK_EVENTS)
-            ):
-                self._on_task_event(ctx.tasks, event)
+                if accepted and isinstance(event, ToolBatchRequestedEvent):
+                    speech = (
+                        int(ctx.recording.end is not None)
+                        if ctx.owner.manual
+                        else self._policy.utterance(now)
+                    )
+                    self._tools(ctx, event, speech)
+                elif (
+                    accepted
+                    and isinstance(event, TranscriptDeltaEvent)
+                    and event.role == "assistant"
+                    and not ctx.owner.manual
+                ):
+                    ctx.answered_speech = ctx.task_speech
         if not accepted or ctx is None or ctx.epoch != event.window_epoch:
             return  # Stale window epoch: silently discarded.
         match event:

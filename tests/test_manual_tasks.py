@@ -1,22 +1,18 @@
-"""A press whose answer is a background task: the window waits, then it speaks."""
+"""A question hands off tasks and gets an acknowledgement, never a spoken result."""
 
 import asyncio
 import os
 import random
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-from src.ai_services.events import (
-    DelegationFinishedEvent,
-    DelegationStartedEvent,
-    ReplyFinishedEvent,
-)
+from src.ai_services.events import ReplyFinishedEvent, TranscriptDeltaEvent
 from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
 from src.ai_services.providers.openai_realtime.provider import OpenAIRealtimeProvider
 from src.ai_services.local_tools import RUN_LOCAL_TASK
-from src.bot.session.live_policy import LiveWindowPolicy
 from src.bot.session.live_policy import LiveWindowState as S
 from src.config.config import Config
 from src.core.tasks import TaskResult
@@ -24,7 +20,7 @@ from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
 from tests.ai_services.fake_openai_realtime_server import RealtimeServer
 from tests.support.call_only_provider import CallOnlyProvider, FunctionCall
 from tests.support.fake_runner import TaskHarness
-from tests.support.live_harness import MANUAL_CAPS, chunk, owner
+from tests.support.live_harness import MANUAL_CAPS, chunk
 from tests.support.providers import gemini_settings, openai_realtime_settings
 from tests.support.realtime_windows import COMMIT, CREATE
 from tests.support.sessions import wait_until
@@ -135,83 +131,54 @@ def closed(h):
 
 @pytest.mark.asyncio
 @both
-async def test_the_window_waits_for_the_task_and_speaks_its_result(peer):
-    async with asked(peer, "tidy up") as (h, server):
-        job = await h.runner.started()
-        assert job.request.text == "tidy up" and not job.request.context
-        h.clock.advance(60)  # Longer than an answer or a silence may take.
-        h.rt.tick()
-        assert h.rt.state is S.ACTIVE and not server.outputs
-        job.finish()
-        await wait_until(lambda: server.outputs == ["Done"])
-        h.clock.advance(20)  # The model gets its time from now on.
-        h.rt.tick()
-        assert h.rt.state is S.ACTIVE
+async def test_three_tasks_share_one_question_and_the_answer_does_not_wait(peer):
+    async with asked(peer, "one", "two", "three") as (h, server):
+        await wait_until(lambda: len(server.outputs) == 3)
+        assert all("Accepted" in text for text in server.outputs)
+        await wait_until(lambda: len(h.runner.jobs) == 3)
+        assert [j.request.text for j in h.runner.jobs] == ["one", "two", "three"]
         await server.speak_result()
         await wait_until(lambda: closed(h))
-        assert h.rt.status.last_close_reason == "answered"
-        h.cards[0].edit.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_a_refused_task_is_said_in_the_same_window():
-    async with asked(OpenAIPeer, "one", "two") as (h, server):
-        await wait_until(lambda: len(server.outputs) == 2)
-        await server.speak_result()
-        await wait_until(lambda: closed(h))
-        assert not h.runner.jobs and not h.cards
-        assert h.rt.status.last_close_reason == "answered"
+        assert (
+            h.rt.status.last_close_reason == "answered" and h.board.running_count == 3
+        )
+        for job in h.runner.jobs:
+            assert not job.abort
+            job.finish()
+        await h.board.wait_settled()
+        assert len(server.outputs) == 3
+        assert all("Done" in c.edit.await_args.kwargs["content"] for c in h.cards)
 
 
 @pytest.mark.asyncio
 @both
-@pytest.mark.parametrize("known", ["others", "own", "withdrawn"])
-async def test_a_task_comes_from_the_words_of_one_person_only(peer, known):
+async def test_each_refusal_gets_its_own_answer(peer):
+    async with asked(peer, "/skill:move", "one", "ONE") as (h, server):
+        await wait_until(lambda: len(server.outputs) == 3)
+        assert "Pi command" in server.outputs[0] and "Accepted" in server.outputs[1]
+        assert "still running" in server.outputs[2]
+        (await h.runner.started()).finish()
+        await server.speak_result()
+        await wait_until(lambda: closed(h))
+        assert len(h.runner.jobs) == 1
+
+
+@pytest.mark.asyncio
+@both
+async def test_a_task_can_follow_somebody_elses_words(peer):
     async with peer() as server:
         h = TaskHarness(provider=server.provider())
         try:
-            said = h.session.deps.memory.current
-            speaker = 42 if known == "own" else 43
-            if known != "withdrawn":  # Otherwise the model is not told.
-                h.consent.grant(speaker)
-            said.record("user", "delete the old photos", speakers=(speaker,), now=0)
-            said.record("assistant", "Which ones?", now=0)
+            h.consent.grant(43)
+            h.session.deps.memory.current.record(
+                "user", "the notes", speakers=(43,), now=0
+            )
             await press_and_ask(h, server, "tidy up")
-            if known in ("own", "withdrawn"):
-                assert (await h.runner.started()).request.text == "tidy up"
-                return
-            await wait_until(lambda: server.outputs)
-            assert "/clear" in server.outputs[0]
-            await server.speak_result()
-            await wait_until(lambda: closed(h))
-            assert not h.runner.jobs and not h.cards
+            job = await h.runner.started()
+            assert job.request.text == "tidy up"
+            job.finish()
         finally:
             await h.close()
-
-
-@pytest.mark.asyncio
-@both
-async def test_cancelling_the_task_ends_the_window(peer):
-    async with asked(peer, "tidy up") as (h, server):
-        job = await h.runner.started()
-        assert h.session.live.cancel_task(42)
-        await wait_until(lambda: closed(h))
-        assert job.abort == "user_cancel" and not server.outputs
-        assert h.rt.status.last_close_reason == "answered"
-
-
-@pytest.mark.asyncio
-@both
-async def test_a_task_longer_than_the_hold_reports_on_its_card(peer):
-    async with asked(peer, "tidy up") as (h, server):
-        job = await h.runner.started()
-        h.clock.advance(Config.LIVE_DELEGATION_MAX_WAIT_S)
-        await wait_until(lambda: closed(h))
-        assert h.rt.status.last_close_reason == "answered" and not job.abort
-        job.finish()
-        await h.gateway.wait_settled()
-        h.cards[0].edit.assert_awaited_once()
-        assert not server.outputs
 
 
 @pytest.mark.asyncio
@@ -232,9 +199,9 @@ async def test_a_new_speaker_leaves_the_task_running(peer, trigger):
         await wait_until(lambda: h.rt.state is S.ACTIVE)
         assert not job.abort
         job.finish()
-        await h.gateway.wait_settled()
-        h.cards[0].edit.assert_awaited_once()
-        assert not server.outputs
+        await h.board.wait_settled()
+        assert "Done" in h.cards[0].edit.await_args.kwargs["content"]
+        assert all("Done" not in reply for reply in server.outputs)
 
 
 @pytest.mark.asyncio
@@ -249,7 +216,7 @@ async def test_a_tool_request_from_the_closing_connection_cannot_start_a_task():
         h.consent.issue_ptt_permit(43)
         assert h.rt.on_ptt_added(43) == "handoff"
         window.request(FunctionCall("late", "run_task", {"text": "tidy up"}))
-        await h.gateway.wait_settled()
+        await h.board.wait_settled()
         assert not h.runner.jobs and not window.responses
     finally:
         provider.may_close.set()
@@ -257,82 +224,129 @@ async def test_a_tool_request_from_the_closing_connection_cannot_start_a_task():
 
 
 @pytest.mark.asyncio
-async def test_one_press_never_runs_a_task_twice():
-    provider = CallOnlyProvider(None)
-    provider.capabilities = MANUAL_CAPS
-    h = TaskHarness(provider=provider)
-    provider.consent = h.consent
+@pytest.mark.parametrize(
+    "event", ["hangup", "leave", "withdraw", "voice", "gateway", "reader"]
+)
+async def test_an_accepted_task_outlives_the_call(event, monkeypatch):
+    h = TaskHarness()
     try:
-        window = await h.open()
-        for call in ("a", "b"):  # The same task again, after its result.
-            window.request(FunctionCall(call, "run_task", {"text": "tidy up"}))
-            if call == "a":
-                (await h.runner.started()).finish()
-            await h.gateway.wait_settled()
-        (first,), (second,) = window.responses
-        assert first.output == "Done" and "no new task" in second.output
-        assert len(h.runner.jobs) == 1
+        h.consent.grant(42)
+        window = await h.ask()
+        window.request(FunctionCall("a", "run_task", {"text": "tidy up"}))
+        job = await h.runner.started()
+        if event == "hangup":
+            h.rt.hangup()
+        elif event == "leave":
+            await h.session.handle_member_voice_update(
+                h.member, h.member.voice, SimpleNamespace(channel=None)
+            )
+        elif event == "withdraw":
+            await h.session.handle_consent_reaction(42, False)
+        elif event == "voice":
+            await h.session.handle_voice_connection_update(h.voice.id, None)
+        elif event == "gateway":
+            monkeypatch.setattr("src.bot.session.link_recovery.GATEWAY_GRACE_S", 0)
+            h.session.links.gateway_lost()
+            await wait_until(lambda: h.session.flags.control_link_down)
+        else:
+            h.session.live.on_capture_lost()
+        await h.session.wait_quiescent()
+        assert not job.abort and h.board.running_count == 1
+        job.finish()
+        await h.board.wait_settled()
+        assert "Done" in h.cards[0].edit.await_args.kwargs["content"]
     finally:
         await h.close()
 
 
 @pytest.mark.asyncio
-@both
-@pytest.mark.parametrize("stop", ["ear", "leave"])
-async def test_a_withdrawal_during_the_wait_says_nothing(peer, stop):
-    async with asked(peer, "tidy up") as (h, server):
-        job = await h.runner.started()
-        if stop == "ear":
-            await h.session.handle_consent_reaction(42, False)
-        else:
-            await h.session.handle_member_voice_update(
-                h.member, h.member.voice, SimpleNamespace(channel=None)
+async def test_no_work_before_release_or_after_withdrawal_even_after_regrant():
+    h = TaskHarness()
+    try:
+        window = await h.open()
+        window.request(FunctionCall("early", "run_task", {"text": "too early"}))
+        await wait_until(lambda: window.responses)
+        assert "speech" in window.responses[0][0].output
+        h.consent.revoke_sync(42)
+        h.consent.issue_ptt_permit(42)
+        window.request(FunctionCall("late", "run_task", {"text": "too late"}))
+        assert not h.board.jobs() and not h.runner.jobs
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+async def test_new_answer_needs_new_speech_but_a_refusal_does_not_consume_it():
+    h = TaskHarness()
+    try:
+        window = await h.open(wake=True)
+
+        async def speak():
+            assert h.pump.vad(True, h.clock())
+            await wait_until(lambda: h.rt.policy.owner_speaking)
+            h.clock.advance(1)
+            assert h.pump.vad(False, h.clock())
+            await wait_until(lambda: not h.rt.policy.owner_speaking)
+
+        async def request(text):
+            window.request(FunctionCall(text, "run_task", {"text": text}))
+            await h.session.wait_quiescent()
+            window.emit(
+                TranscriptDeltaEvent(
+                    window.window_epoch, 1, "assistant", "OK", None, None
+                )
             )
-        assert job.abort
+            return window.responses[-1][0].output
+
+        await speak()
+        assert "Pi command" in await request("/skill:move")
+        assert "Accepted" in await request("first")
+        assert "speech" in await request("no question")
+        await speak()
+        assert "Accepted" in await request("second")
+        assert len(h.board.jobs()) == 2
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clear", [False, True])
+async def test_a_late_result_goes_to_the_card_and_only_the_original_conversation(
+    clear, monkeypatch
+):
+    h = TaskHarness()
+    try:
+        monkeypatch.setattr(Config, "OPENAI_API_KEY", "private-value")
+        talk = h.session.conversation_memory.current
+        talk.record("user", "notes", speakers=(43,), now=h.clock())
+        h.consent.grant(43)
+        window = await h.ask()
+        window.request(FunctionCall("a", "run_task", {"text": "count changes"}))
+        job = await h.runner.started()
+        await h.session.wait_quiescent()
+        if clear:
+            await h.session.live.clear_history(SimpleNamespace(send=AsyncMock()))
+        else:
+            h.rt.hangup()
+        await h.session.wait_quiescent()
+        job.result = TaskResult(
+            job.job_id, "completed", "Two changes. private-value\n\nFull list."
+        )
         job.finish()
-        await h.gateway.wait_settled()
-        assert not server.outputs
-        h.cards[0].delete.assert_awaited_once()
-
-
-def manual_policy(*, background=True):
-    """A released press that waits for one delegation since second 0."""
-    policy = LiveWindowPolicy()
-    policy.request_open(owner(source="ptt"), 0)
-    policy.on_open_succeeded(1, 0)
-    policy.release_manual(owner().user_id, 0)
-    policy.answer_requested(0)
-    policy.on_event(
-        DelegationStartedEvent(1, 1, "d", None, "tool", None, background), 0
-    )
-    return policy
-
-
-@pytest.mark.parametrize("background", [True, False])
-def test_the_question_can_be_replaced_even_during_a_task(background):
-    policy = manual_policy(background=background)
-    policy.observe_output("playing", False, 0)
-    assert policy.request_open(owner(2, token=22), 0).admission == "handoff"
-
-
-def test_a_result_gives_the_model_new_time_to_answer():
-    policy = manual_policy()
-    assert not policy.tick(100)
-    policy.on_event(DelegationFinishedEvent(1, 1, "d", None, "completed"), 100)
-    assert not policy.tick(129.9)
-    (close,) = policy.tick(130)
-    assert close.reason == "no_answer"
-    policy = manual_policy()
-    policy.on_event(DelegationFinishedEvent(1, 1, "d", None, "completed"), 100)
-    policy.on_event(ReplyFinishedEvent(1, 1), 101)
-    assert policy.tick(101)[0].reason == "answered"
-
-
-def test_only_a_background_expiry_counts_as_the_answer():
-    expired, close = manual_policy().tick(120)
-    assert expired.background and close.reason == "answered"
-    expired, close = manual_policy(background=False).tick(120)
-    assert not expired.background and close.reason == "no_answer"
+        await h.board.wait_settled()
+        card = h.cards[0].edit.await_args.kwargs["content"]
+        assert "Full list." in card and "private-value" not in card
+        assert len(window.responses) == len(h.provider.calls) == 1
+        assert "Two changes" not in repr(window.responses)
+        await h.open(43, wake=True)
+        replay = [line.text for line in h.provider.calls[-1]["history"]]
+        if clear:
+            assert talk.forgotten and not talk and not replay
+        else:
+            assert replay == ["notes", "Result of task 1: Two changes. [redacted]"]
+            assert talk.lines[-1].people == {42, 43}
+    finally:
+        await h.close()
 
 
 async def _seed(seed):
@@ -341,7 +355,6 @@ async def _seed(seed):
     provider.capabilities = MANUAL_CAPS
     h = TaskHarness(provider=provider)
     provider.consent = h.consent
-    asked_by = {}  # Task text -> the window that asked for it.
     silenced = {}  # Windows whose owner withdrew -> outputs until then.
 
     def said(window):
@@ -353,15 +366,16 @@ async def _seed(seed):
             assert not window.invalid_calls
             if window in silenced:
                 assert len(window.responses) == silenced[window], (seed, step)
-            for text in said(window):
-                assert asked_by.get(text, window) is window, (seed, step, text)
-        for job in h.runner.jobs:
-            if job.abort:
-                assert all(job.request.text not in said(w) for w in provider.sessions)
+            assert all(not text.startswith("task ") for text in said(window))
+        assert len(h.board.jobs()) <= Config.PI_MAX_JOBS_PER_GUILD
+        assert all(not j.abort or j.abort == "user_cancel" for j in h.runner.jobs)
 
     async def withdraw(uid):
         for window in provider.sessions:
-            if window.owner.user_id == uid:
+            if (
+                window.owner.user_id == uid
+                and window.owner.consent_source == "wake_word"
+            ):
                 silenced.setdefault(window, len(window.responses))
         await h.session.handle_consent_reaction(uid, False)
 
@@ -387,12 +401,11 @@ async def _seed(seed):
                     h.pump.end(speech=True)
                 case 3 | 4 if window and window.ended_after is not None:
                     text = f"task {seed} {step}"
-                    asked_by[text] = window
                     window.request(FunctionCall(text, "run_task", {"text": text}))
                 case 5 | 6 if running:
                     job = rng.choice(running)
                     text = job.request.text
-                    job.result = TaskResult(job.job_id, "completed", text, text)
+                    job.result = TaskResult(job.job_id, "completed", text)
                     job.finish()
                 case 7 if window and window.ended_after is not None:
                     if not window.batches:
@@ -401,7 +414,8 @@ async def _seed(seed):
                     h.clock.advance(rng.choice([1, 9, 31, 121]))
                     h.rt.tick()
                 case 9:
-                    h.session.live.cancel_task(uid)
+                    if jobs := h.board.jobs():
+                        h.board.cancel(rng.choice(jobs)[0], h.member)
                 case 10 if rng.random() < 0.4:
                     await withdraw(uid)
                 case 11:
@@ -416,17 +430,18 @@ async def _seed(seed):
         h.runner.configure = lambda job: job.finish()  # Admitted, not yet started.
         for job in h.runner.jobs:
             job.finish()
-        await h.gateway.wait_settled()
+        await h.board.wait_settled()
+        await h.session.wait_quiescent()
         check("end")
-        assert not h.gateway.jobs
-        for window in provider.sessions:  # The gateway settles every call.
+        assert not h.board.jobs()
+        for window in provider.sessions:
             assert window.gated or not window.batches, seed
     finally:
         await h.close()
 
 
 @pytest.mark.asyncio
-async def test_random_interleavings_speak_results_only_where_they_were_asked_for():
+async def test_random_interleavings_never_speak_results_or_drop_an_accepted_job():
     start = int(os.getenv("VCAI_FUZZ_START", "0"))
     for seed in range(start, start + int(os.getenv("VCAI_FUZZ_SEEDS", "60"))):
         await _seed(seed)

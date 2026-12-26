@@ -725,13 +725,12 @@ async def test_a_broken_revocation_listener_ends_the_session(ending):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("step", ["revoke_tasks_sync", "suspend_wake"])
-async def test_a_broken_step_never_leaves_a_suspended_call_open(short_grace, step):
+async def test_a_broken_step_never_leaves_a_suspended_call_open(short_grace):
     session, provider = await live_session()
     ended = []
     session.on_session_lost = ended.append
     call = await open_call(session, provider)
-    setattr(session.live, step, MagicMock(side_effect=RuntimeError))
+    session.live.suspend_wake = MagicMock(side_effect=RuntimeError)
     session.links.gateway_lost()
     await wait_until(lambda: session.flags.control_link_down)
     assert call.gated and session.flags.control_lost and len(ended) == 1

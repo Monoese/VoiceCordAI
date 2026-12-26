@@ -48,7 +48,9 @@ class Room:
 
     async def post(self, content, *, view, allowed_mentions, suppress_embeds):
         assert not allowed_mentions.everyone
-        if "Waiting for owner approval" in content:
+        assert "Later models may see the summary." in content
+        assert len(content.encode("utf-16-le")) <= 4000
+        if "Approve?" in content:
             assert [user.id for user in allowed_mentions.users] == [OWNER.id]
             assert f"<@{OWNER.id}>" in content
         else:
@@ -112,7 +114,7 @@ async def test_open_role_only_posts_before_running_and_reports_once(room):
     assert "Task 1" in msg.content and "Task 1" in reply
     assert "Working" in msg.content and job.job_id not in msg.content + reply
     assert [b.label for b in msg.view.children] == ["Cancel"]
-    job.result = TaskResult(job.job_id, "completed", None, "Count: 2. token=private")
+    job.result = TaskResult(job.job_id, "completed", "Count: 2. token=private")
     job.finish()
     await room.board.wait_settled()
     assert job.closed and msg.view is None
@@ -220,6 +222,14 @@ async def test_one_decision_before_discord_answers(room, approval, first, second
     assert len(room.runner.jobs) == int(first == "Run")
     assert initial.is_finished() and msg.view is None
     assert ("Rejected" if first == "Reject" else "Done") in msg.content
+
+
+async def test_longest_request_fits_with_the_owner_and_history_notice(room, approval):
+    text = "🎯" * 950
+    assert "approval" in room.submit(text)
+    msg = await room.card()
+    assert text in msg.content
+    await Click(OWNER).press(msg, "Reject")
 
 
 async def test_only_owner_can_decide(room, approval):
@@ -408,7 +418,7 @@ async def test_uncertain_work_takes_fresh_speech_after_a_minute(
     if case != "error":
         job = await room.runner.started()
         job.result = TaskResult(
-            job.job_id, "timed_out", None, "May have run", OUTCOME_UNKNOWN
+            job.job_id, "timed_out", "May have run", OUTCOME_UNKNOWN
         )
         if case == "cancel":
             assert room.board.cancel(1, FRIEND)
@@ -441,7 +451,7 @@ async def test_unapproved_text_can_be_requested_again(room, approval, action):
 async def test_pi_never_received_the_prompt(room):
     room.submit()
     job = await room.runner.started()
-    job.result = TaskResult(job.job_id, "failed", None, "Please retry", NOT_STARTED)
+    job.result = TaskResult(job.job_id, "failed", "Please retry", NOT_STARTED)
     job.finish()
     await room.board.wait_settled()
     assert "Accepted" in room.submit(call_id="b")
@@ -500,7 +510,7 @@ async def test_long_result_attaches_scrubbed_text_or_marks_the_cut(room, fail):
 
     msg.edit.side_effect = upload
     result = "Report: token=private\n" + "😀" * 3000 + " end"
-    job.result = TaskResult(job.job_id, "completed", None, result)
+    job.result = TaskResult(job.job_id, "completed", result)
     job.finish()
     await room.board.wait_settled()
     assert files == [result.replace("token=private", "[redacted]")]

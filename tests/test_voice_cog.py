@@ -29,6 +29,8 @@ def session_mock():
     mock.start_cleanup = MagicMock()
     mock.voice_ok = False
     mock.notices = MagicMock()
+    mock.board = MagicMock(running_count=0, idle_since=0, wait_idle=AsyncMock())
+    mock.board.jobs.return_value = ()
     mock.voice_connection = MagicMock()
     return mock
 
@@ -72,14 +74,14 @@ async def test_settings_mention_pi_only_when_it_is_used(mode):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cap, shown", [(None, "120s"), (15.0, "15s")])
-async def test_settings_show_how_long_this_model_waits_for_a_task(cap, shown):
+async def test_settings_show_approval_and_job_limit(monkeypatch):
     cog, session, ctx = _in_session("local")
-    manager = session.ai_coordinator.active_ai_service_manager
-    manager.capabilities.tool_wait_s = cap
+    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    session.board.owner_known = False
     await cog.settings_command.callback(cog, ctx)
-    assert f"Waits up to {shown} to speak" in ctx.send.await_args.args[0]
     assert "Auto-release after 30s of silence" in ctx.send.await_args.args[0]
+    text = ctx.send.await_args.args[0]
+    assert "approval: owner" in text and "limit 3" in text and "Pi: unavailable" in text
 
 
 @pytest.mark.asyncio
@@ -310,6 +312,7 @@ class TestVoiceCogSessionManagement:
             guild=mock_guild,
             bot=voice_cog.bot,
             provider_specs=voice_cog.provider_specs,
+            task_owner_id=None,
         )
 
 

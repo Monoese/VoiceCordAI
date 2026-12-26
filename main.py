@@ -45,6 +45,15 @@ provider_specs = PROVIDERS
 
 class VoiceBot(commands.Bot):
     async def setup_hook(self) -> None:
+        cog = self.get_cog("VoiceCog")
+        if isinstance(cog, VoiceCog) and Config.TASK_APPROVAL == "owner":
+            try:
+                app = await self.application_info()
+                cog.task_owner_id = app.team.owner_id if app.team else app.owner.id
+            except Exception as exc:
+                log_unexpected(
+                    logger, "Task owner unavailable; local tasks disabled", exc=exc
+                )
         # Once after login, before the gateway supplies guilds. One global
         # registration covers current and future servers without duplicates.
         try:

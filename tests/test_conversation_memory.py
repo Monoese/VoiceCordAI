@@ -132,6 +132,37 @@ def test_an_answer_depends_on_everybody_the_model_heard():
     ]
 
 
+def test_a_result_is_separate_from_speech_and_keeps_the_original_dependencies():
+    talk = Conversation()
+    talk.record("user", "ideas", speakers=[ALICE], now=0)
+    talk.heard([BOB])  # No transcript yet.
+    finish = talk.task_result_sink()
+    settle(talk)
+    talk.begin({CAROL})
+    talk.heard([CAROL])
+    talk.record("assistant", "Before.", now=101)
+    finish(3, "  Ready.\r\nTwo changes.\r\n \r\nDetails only on the card.")
+    talk.record("assistant", "After.", now=101.1)
+    summary = "Result of task 3: Ready. Two changes."
+    assert talk.lines[-2] == Line("assistant", summary, frozenset({ALICE, BOB}))
+    assert sent(talk, {CAROL}) == ["Before.", "After."]
+    assert sent(talk, {ALICE}) == ["ideas"]
+    assert sent(talk, {BOB}) == []
+    assert sent(talk, {ALICE, BOB}) == ["ideas", summary]
+
+
+def test_a_long_result_is_bounded_and_does_not_extend_the_conversation():
+    talk = Conversation()
+    talk.heard([ALICE])
+    finish = talk.task_result_sink()
+    settle(talk, now=1)
+    finish(41, "好" * 12000)
+    (line,) = talk.lines
+    assert line.text.startswith("Result of task 41: 好") and line.text.endswith("…")
+    assert len(line.text) <= 420
+    assert talk.expired(2 + TTL, TTL)
+
+
 def test_a_line_goes_to_a_vendor_only_with_the_consent_of_all_it_depends_on():
     talk = Conversation()
     talk.record("user", "from alice", speakers=[ALICE], now=0)
