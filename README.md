@@ -115,7 +115,7 @@ yet or registration failed, the text commands still work.
 | `/connect` | Joins your voice channel and posts the status card in standby (`$0` while idle). |
 | `/disconnect` | Leaves the voice channel and ends the session. |
 | `/set <provider> [cloud\|local]` | Switches between `openai-live`, `gemini-live`, `gemini`, `openai` while idle. Calling `/set <current>` reconnects an unhealthy provider. |
-| `/hangup` | `openai-live`, `gemini-live`: takes only you out of the shared call. `openai`, `gemini`: ends the current call. The bot stays in the channel. |
+| `/hangup` | `openai-live`, `gemini-live`: takes only you out of the shared call. `openai`, `gemini`: stops only your own turn, including a waiting question or an "Alexa" still being recognized. Works even if you lost access. The bot stays in the channel. |
 | `/clear` | Forgets the shared conversation. In a shared call everybody stays and the bot connects again, because the old connection knows the conversation. In `openai` and `gemini` a running call ends, and a question that waits for its turn is dropped. Consent, running tasks and posted cards stay. |
 | `/brain [cloud\|local]` | Inspect or switch background tasks for this session. |
 | `/cancel` | Stop your own task, including after hangup (also available on its card). |
@@ -145,9 +145,10 @@ yet or registration failed, the text commands still work.
 **Good to know:**
 - **The shared call** (`openai-live`, `gemini-live`): only the microphones of the people the card lists are sent, mixed into one stream. Everybody in the voice channel hears the answers. The first person opens the connection and the last one closes it. Staying connected can cost money even in silence. The bot reminds you once per call, after 10 minutes without anyone speaking. If the connection breaks, the call ends for everybody and the bot says why.
 - **One speaker at a time** (`openai`, `gemini`): hold 🎙️ while you speak. After "Alexa", pauses of up to two seconds are fine. Otherwise anyone can take over with 🎙️ or "Alexa", even during an answer. If you take over before an answer starts, the previous question won't get a separate answer.
+- **Forgot to release 🎙️?** After 30 s without speech, the bot releases it for you. If you spoke, it asks your question. Otherwise it tells you it heard nothing and ends the turn. The lit 🎙️ no longer records you. Remove it and add it again to speak.
 - If the bot loses part of a 🎙️ question while recording or uploading it, it asks you to repeat it rather than asking the model to answer part of it.
 - **If Join, 🎙️, 👂 or `"Alexa"` could not be used**, the bot says why in the channel, but not again for every repeat. Stage channels are refused.
-- **Standby costs `$0`:** connections open on demand. In `openai` and `gemini` a call lasts at most `LIVE_WINDOW_MAX_SECONDS` (default 15 min).
+- **Standby costs `$0`:** connections open on demand. The bot sets no limit on how long you can speak. If the provider ends a turn at its limit, start another to continue.
 
 ---
 
@@ -156,7 +157,7 @@ yet or registration failed, the text commands still work.
 - **Opt-in consent (👂):** wake-word listening is off per user until they add 👂. Removing 👂 immediately stops the listening and ends a call that person started or joined with the wake word. Whoever pressed Join or 🎙️ goes on.
 - **One shared conversation:** everyone in the voice channel shares it, whichever model answers, and each call starts with its text. What somebody said with consent stays in it after they stop, until `/clear`, 30 minutes without a call (`LIVE_CONTEXT_TTL_S`), or the end of the session. It is kept in RAM only.
 - **Changing the vendor:** a switch between OpenAI and Gemini, between a shared call and a model for one person, or one that turns local tasks on or off, revokes consent and posts a fresh status card (re-add 👂 on the new card). The earlier conversation comes along line by line: a line is sent only after everybody it depends on has added 👂 or 🎙️, or pressed Join, on the new card. From then on it may be part of anybody's call.
-- **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — others get a private refusal in the menu, no reply to text commands and one short notice for reactions. You can still remove your reactions, leave a shared call and cancel your own task.
+- **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — others get a private refusal in the menu, no reply to text commands and one short notice for reactions. You can still remove your reactions, use `/hangup` for yourself and cancel your own task.
 - **Removing a role** counts from the next command, reaction or button press. It doesn't stop an open mic. Remove the person's 👂 or 🎙️ reaction to stop that input immediately. Join is separate: that person can press Leave or use `/hangup`. `/disconnect` stops everyone immediately.
 - **Fail-closed boundaries:** clearing status reactions revokes consent/PTT (Join is no reaction, use Leave); deleting the status message or moving the bot to another voice channel ends the session immediately.
 
@@ -179,7 +180,7 @@ Common settings in `.env` (boolean flags accept `1/0`, `true/false`, `yes/no`, `
 <summary><strong>Advanced Configuration (budgets, wake word, privacy)</strong></summary>
 
 See [`.env.example`](.env.example) for the complete annotated list, including:
-- **Live budgets & cues:** `LIVE_WINDOW_IDLE_SECONDS=30`, `LIVE_BUTTON_IDLE_SECONDS=900`, `LIVE_WINDOW_MAX_SECONDS=900`, `LIVE_READY_CUE=1`, `LIVE_START_TIMEOUT_S=5`, `LIVE_PREROLL_MAX_MS=10000`
+- **Live budgets & cues:** `LIVE_WINDOW_IDLE_SECONDS=30`, `LIVE_BUTTON_IDLE_SECONDS=900`, `LIVE_READY_CUE=1`, `LIVE_START_TIMEOUT_S=5`, `LIVE_PREROLL_MAX_MS=10000`
 - **Wake word:** `WAKE_WORD_MODEL_PATH` (custom openWakeWord `.onnx`, relative to repo root)
 - **`openai` and `gemini`:** `OPENAI_REALTIME_MODEL_NAME`, `GEMINI_REALTIME_MODEL_NAME`, `GEMINI_ENABLE_GOOGLE_SEARCH`, `OPENAI_REQUEST_TIMEOUT=10`
 

@@ -814,7 +814,7 @@ async def test_remote_expiry_and_close_timeout(window):
     window.server.allow_closed.clear()
     second = await window.open()
     assert second.socket_epoch == 2
-    result = await asyncio.wait_for(second.close("window_cap"), 2)
+    result = await asyncio.wait_for(second.close("expired"), 2)
     assert not result.finalized and result.error == "TimeoutError"
     assert window.types == ["session.start", "session.start", "session.close"]
 

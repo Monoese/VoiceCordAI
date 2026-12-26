@@ -107,16 +107,6 @@ class SessionUIManager:
 
     @staticmethod
     def _close_phrase(reason: str | None, opened: bool) -> str:
-        if reason == "idle":
-            return f"ended after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s of silence"
-        if reason == "user_hangup":
-            return f"was ended with {Config.COMMAND_PREFIX}hangup"
-        if reason == "cleared":
-            return f"was ended with {Config.COMMAND_PREFIX}clear"
-        if reason == "member_left":
-            return "ended because the caller left the voice channel"
-        if reason == "window_cap":
-            return "hit the session time limit"
         if reason == "voice_lost":
             return "ended when the connection to Discord dropped"
         if reason == "error":
@@ -270,7 +260,6 @@ class SessionUIManager:
                 "error",
                 "open_cancelled",
                 "expired",
-                "window_cap",
                 "voice_lost",
                 "content",
             }:

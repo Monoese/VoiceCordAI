@@ -35,6 +35,7 @@ _REMOVED = (
     "LIVE_FORK_TIMEOUT_MS",
     "LIVE_HANDOFF_IDLE_S",
     "LIVE_STORE_SESSIONS",
+    "LIVE_WINDOW_MAX_SECONDS",
     "MAX_RECORDING_SECONDS",
     "OPENAI_SESSION_SETUP_TIMEOUT",
     "VAD_GRACE_PERIOD_MS",
@@ -320,9 +321,6 @@ class Config:
     )
     LIVE_BUTTON_IDLE_SECONDS: float = parse_positive_float_env(
         "LIVE_BUTTON_IDLE_SECONDS", "900", max_value=7200.0
-    )
-    LIVE_WINDOW_MAX_SECONDS: float = parse_positive_float_env(
-        "LIVE_WINDOW_MAX_SECONDS", "900", max_value=3600.0
     )
     LIVE_DELEGATION_MAX_WAIT_S: float = parse_positive_float_env(
         "LIVE_DELEGATION_MAX_WAIT_S", "120", max_value=600.0

@@ -164,6 +164,8 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     # Wake-opened Live call + PTT add explains /hangup
     fake_rt = MagicMock()
     fake_rt.wait_idle = AsyncMock()
+    fake_rt.mic_timed_out.return_value = False
+    fake_rt.answers.return_value = False
     fake_rt.on_ptt_added = MagicMock(return_value="already_owner")
     fake_rt.status = LiveWindowStatus(
         state=LiveWindowState.ACTIVE,

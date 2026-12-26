@@ -457,8 +457,12 @@ def test_removed_settings_are_named_at_startup(monkeypatch):
     monkeypatch.setenv("AUDIO_OUTPUT_BACKEND", "ffmpeg")
     monkeypatch.setenv("MAX_RECORDING_SECONDS", "60")
     monkeypatch.setenv("LIVE_HANDOFF_IDLE_S", "8")
+    monkeypatch.setenv("LIVE_WINDOW_MAX_SECONDS", "unused")
     (warning,) = Config.startup_warnings()
-    assert "AUDIO_OUTPUT_BACKEND, LIVE_HANDOFF_IDLE_S, MAX_RECORDING_SECONDS" in warning
+    assert (
+        "AUDIO_OUTPUT_BACKEND, LIVE_HANDOFF_IDLE_S, LIVE_WINDOW_MAX_SECONDS, MAX_RECORDING_SECONDS"
+        in warning
+    )
     assert "ffmpeg" not in warning  # Names only, never values.
 
 

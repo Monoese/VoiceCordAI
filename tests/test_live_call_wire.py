@@ -137,6 +137,8 @@ async def test_gemini_restart_on_the_turn_card(monkeypatch, trigger, line):
         await bot.model.server.send({"event_type": "interaction.requires_reconnection"})
         await wait_until(lambda: bot.standby)
         assert line in bot.session.ui_manager.get_message_content()
+        await bot.session.wait_quiescent()
+        assert any("provider" in n and "limit" in n for n in bot.notices)
 
 
 @pytest.mark.parametrize(

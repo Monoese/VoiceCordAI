@@ -47,7 +47,6 @@ CHUNK_BYTES = 1920  # 40 ms of 24 kHz mono s16.
 
 SETTINGS = LiveWindowSettings(
     idle_timeout_s=30.0,
-    max_window_s=900.0,
     delegation_max_wait_s=120.0,
     preroll_max_ms=4000,
     expiry_margin_s=15.0,
