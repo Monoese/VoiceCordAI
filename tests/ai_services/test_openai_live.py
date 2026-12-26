@@ -30,6 +30,7 @@ from src.ai_services.events import (
     WindowStartedEvent,
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession
+from src.ai_services.local_tools import RUN_LOCAL_TASK
 from src.ai_services.providers.openai_live.provider import (
     OpenAILiveProvider,
 )
@@ -106,42 +107,70 @@ async def test_omitted_store_preserves_requested_off(window):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("history", [(), HISTORY])
-async def test_local_wire_and_privacy(window, history, caplog):
+@pytest.mark.parametrize("search", [False, True])
+async def test_local_wire_and_privacy(window, search, caplog):
+    caplog.set_level("DEBUG", logger="src")
     window.config = replace(
         window.config,
         delegation_mode="local",
-        backend_model="",
+        enable_web_search=search,
         log_provider_content=True,
     )
-    session = await window.open(history)
-    params = window.server.frames[0]["session"]
+    session = await window.open(HISTORY)
+    server = window.server
+    params = server.frames[0]["session"]
     assert params["store"] is False
-    assert params["delegation"] == {
-        "type": "client",
-        "acknowledgement_delay_ms": 123,
-    }
-    await window.server.send({"type": "session.thinking.appended"})
-    await window.server.send(
+    assert params["delegation"]["type"] == "responses"
+    backend = params["delegation"]["responses"]
+    assert backend["tools"] == [RUN_LOCAL_TASK] + (
+        [{"type": "web_search"}] if search else []
+    )
+    assert backend["parallel_tool_calls"]
+    assert "run_task" in backend["instructions"]
+    assert "self-contained" in backend["instructions"]
+    assert "commentary" in params["instructions"]
+    await server.send(
         {
             "type": "session.delegation.created",
-            "offset_ms": 200,
-            "delegation": {"id": "client1", "target": "client"},
+            "delegation": {"id": "d", "target": "responses", "response_id": "r"},
         }
     )
-    assert (await window.wait_for(DelegationStartedEvent)).background
-    assert await session.append_thinking(
-        "查找中", delegation_id="client1", can_publish=lambda: True
+    for index in (2, 0, 1):
+        await server.send(
+            {
+                "type": "response.event",
+                "delegation_id": "d",
+                "event": {
+                    "type": "response.output_item.done",
+                    "output_index": index,
+                    "item": {
+                        "type": "function_call",
+                        "name": "run_task",
+                        "call_id": str(index),
+                        "arguments": f'{{"text":"SECRETMARKER {index}"}}',
+                    },
+                },
+            }
+        )
+    await server.send(
+        {
+            "type": "response.event",
+            "delegation_id": "d",
+            "event": {
+                "type": "response.completed",
+                "response": {"id": "r", "output": []},
+            },
+        }
     )
-    assert await session.append_commentary(
-        "好了。" + "你" * 500, delegation_id="client1", can_publish=lambda: True
+    batch = await window.wait_for(ToolBatchRequestedEvent)
+    assert [call.call_id for call in batch.calls] == ["0", "1", "2"]
+    outputs = tuple(ToolOutput(c.call_id, "Accepted") for c in batch.calls)
+    assert await session.submit_tool_outputs(
+        batch.batch_id, outputs, can_publish=lambda: True
     )
-    session.finish_client_delegation("client1")
-    assert not await session.append_commentary(
-        "no", delegation_id="client1", can_publish=lambda: True
-    )
-    await window.server.wait_frames(3)
-    assert window.server.frames[-1]["content"] == "好了。"
+    await server.wait_frames(5)
+    assert window.types[1:] == ["response.item.create"] * 3 + ["response.create"]
+    assert [f["item"]["call_id"] for f in server.frames[1:4]] == ["0", "1", "2"]
     assert not window.of_type(WindowHealthEvent)
     await window.server.send(
         {"type": "error", "error": {"code": "bad", "message": "SECRETMARKER"}}
@@ -205,12 +234,62 @@ async def test_parallel_steps(window, stop):
     await send(type="response.completed", response={"id": "next", "output": []})
     assert (await window.wait_for(DelegationFinishedEvent)).response_id == "next"
     assert len(window.of_type(ToolBatchRequestedEvent)) == 1
-    assert await session.append_commentary(
-        "查" * 500, delegation_id="d", can_publish=lambda: True
+
+
+@pytest.mark.asyncio
+async def test_expired_delegation_cannot_start_a_late_task(window):
+    session = await window.open()
+    server = window.server
+    await server.send(
+        {
+            "type": "session.delegation.created",
+            "delegation": {"id": "d", "target": "responses", "response_id": "r"},
+        }
     )
-    await server.wait_frames(6)
-    assert server.frames[-1]["delegation_id"] is None
-    assert len(server.frames[-1]["content"].encode()) == 480
+    await window.wait_for(DelegationStartedEvent)
+    session.finish_client_delegation("d")
+    assert (await window.wait_for(DelegationFinishedEvent)).status == "expired"
+    await server.parallel_cards(1)
+    await server.send({"type": "session.usage.updated", "usage": {"seconds": 1}})
+    await window.wait_for(UsageUpdatedEvent)
+    assert not window.of_type(ToolBatchRequestedEvent)
+
+
+@pytest.mark.asyncio
+async def test_announcement_is_independent_and_preserves_links_and_punctuation(window):
+    session = await window.open()
+    content = "结果: https://a.test/b?q=3&n=1 — 4/5 + $7 = #1 ✅"
+    assert await session.announce(content, can_publish=lambda: True)
+    assert await session.announce("查" * 500, can_publish=lambda: True)
+    assert not await session.announce("no", can_publish=lambda: False)
+    session.gate_close_sync()
+    assert not await session.announce("late", can_publish=lambda: True)
+    await session.close("idle")
+    assert window.types == [
+        "session.start",
+        "session.commentary.append",
+        "session.commentary.append",
+        "session.close",
+    ]
+    assert window.server.frames[1] == {
+        "type": "session.commentary.append",
+        "content": content,
+        "delegation_id": None,
+    }
+    assert window.server.frames[2]["content"] == "查" * 160
+
+
+@pytest.mark.parametrize("search", [True, False])
+def test_local_mode_requires_backend_with_or_without_search(search):
+    from tests.support.providers import openai_live_settings
+
+    settings = openai_live_settings(
+        delegation_mode="local", backend_model="", enable_web_search=search
+    )
+    with pytest.raises(ConfigurationError, match="LIVE_BACKEND_MODEL"):
+        settings.validate()
+    with pytest.raises(ConfigurationError, match="LIVE_BACKEND_MODEL"):
+        OpenAILiveProvider(settings).validate_ready()
 
 
 def test_sdk_drift_guard():
@@ -674,14 +753,6 @@ async def test_client_request_is_refused_once_and_bound_only_without_responses(
     await server.send({"type": "session.usage.updated", "usage": {"seconds": 1}})
     await window.wait_for(UsageUpdatedEvent)
     assert not window.of_type(DelegationStartedEvent)
-    if not search:
-        assert not await session.append_commentary(
-            "result", delegation_id="d", can_publish=lambda: True
-        )
-        assert not await session.append_thinking(
-            "thinking", delegation_id="d", can_publish=lambda: True
-        )
-
     session.gate_close_sync()
     await server.delegate("late", "question", 400)
     await server.send({"type": "session.usage.updated", "usage": {"seconds": 2}})
@@ -727,7 +798,7 @@ async def test_refusal_waiting_for_a_send_rechecks_the_gate(window, monkeypatch)
 
     async def hold(connection, event):
         await send(connection, event)
-        if event["type"] == "session.thinking.append":
+        if event["type"] == "session.commentary.append":
             sending.set()
             await resume.wait()
 
@@ -740,9 +811,7 @@ async def test_refusal_waiting_for_a_send_rechecks_the_gate(window, monkeypatch)
     monkeypatch.setattr(AsyncLiveConnection, "send", hold)
     monkeypatch.setattr(AsyncLiveConnection, "recv", receive)
     session = await window.open()
-    first = asyncio.create_task(
-        session.append_thinking("busy", delegation_id=None, can_publish=lambda: True)
-    )
+    first = asyncio.create_task(session.announce("busy", can_publish=lambda: True))
     try:
         await asyncio.wait_for(sending.wait(), 3)
         await window.server.delegate("d", "question", 200)
@@ -753,7 +822,11 @@ async def test_refusal_waiting_for_a_send_rechecks_the_gate(window, monkeypatch)
         await first
     await window.wait_for(WindowHealthEvent)  # Client requested on a Responses socket.
     await session.close("idle")
-    assert window.types == ["session.start", "session.thinking.append", "session.close"]
+    assert window.types == [
+        "session.start",
+        "session.commentary.append",
+        "session.close",
+    ]
 
 
 @pytest.mark.asyncio

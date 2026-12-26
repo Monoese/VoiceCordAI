@@ -8,7 +8,7 @@ import math
 import re
 import time
 from collections.abc import Callable
-from typing import Any, TypeGuard, cast, Literal
+from typing import Any, TypeGuard, cast
 
 from openai.resources.live.live import AsyncLiveConnection, AsyncLiveConnectionManager
 from openai.types.live import SessionConfigParam
@@ -68,7 +68,6 @@ class OpenAILiveWindowSession:
         events: ControlEventSink,
         on_settled: Callable[[OpenAILiveWindowSession], None],
         config: OpenAILiveSettings,
-        routing_mode: Literal["client", "responses", "refuse"],
     ) -> None:
         self.window_epoch = window_epoch
         self.socket_epoch = socket_epoch
@@ -80,10 +79,9 @@ class OpenAILiveWindowSession:
         self._output_handle: PlaybackStreamHandle | None = None
         self._close_timeout = config.close_timeout_s
         self._model = config.model
-        self._routing = routing_mode
+        self._responses = config.uses_responses
         self._steps = ResponseSteps(self._epochs, events)
-        self._client_ids: set[str] = set()
-        self._seen_clients: set[str] = set()
+        self._refused: set[str] = set()
         self._submit = asyncio.Lock()
         self._conn: AsyncLiveConnection | None = None
         self._reader: asyncio.Task[None] | None = None
@@ -101,7 +99,9 @@ class OpenAILiveWindowSession:
         self._first_audio_sent = False
         self._first_audio_recv = False
         # Local task content is never logged, not even when the operator opted in.
-        self._log_content = config.log_provider_content and routing_mode != "client"
+        self._log_content = (
+            config.log_provider_content and config.delegation_mode != "local"
+        )
 
     async def start(
         self,
@@ -285,59 +285,29 @@ class OpenAILiveWindowSession:
                 return False
 
     def finish_client_delegation(self, delegation_id: str) -> None:
-        self._client_ids.discard(delegation_id)
+        self._steps.expire(delegation_id)
 
-    async def append_commentary(
-        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
-    ) -> bool:
-        return await self._append(content, delegation_id, can_publish, thinking=False)
+    async def announce(self, text: str, *, can_publish: PublishCheck) -> bool:
+        """Invite speech, independently of any earlier tool call.
 
-    async def append_thinking(
-        self, content: str, *, delegation_id: str | None, can_publish: PublishCheck
-    ) -> bool:
-        return await self._append(content, delegation_id, can_publish, thinking=True)
+        One token per byte is an upper bound; leave room under the 500-token
+        limit without stripping punctuation, paths or links.
+        """
+        text = text.encode()[:480].decode(errors="ignore")
+        return await self._commentary(text, None, can_publish)
 
-    async def _append(
-        self,
-        content: str,
-        key: str | None,
-        can_publish: PublishCheck,
-        *,
-        thinking: bool,
-    ) -> bool:
-        if self._routing == "refuse":
-            return False
-        text = " ".join(re.sub(r"[^\w\s.,!?。！？、，：;:'%-]", " ", content).split())
-        if len(text.encode()) > 480:
-            text = text.encode()[:480].decode(errors="ignore")
-            ends = list(re.finditer(r"[.!?。！？]", text))
-            if ends:
-                text = text[: ends[-1].end()]
-        return await self._send_append(text, key, can_publish, thinking=thinking)
-
-    async def _send_append(
-        self,
-        text: str,
-        key: str | None,
-        can_publish: PublishCheck,
-        *,
-        thinking: bool,
+    async def _commentary(
+        self, text: str, key: str | None, can_publish: PublishCheck
     ) -> bool:
         async with self._submit:
-            if self._routing == "responses":
-                key = None
-            elif self._routing == "client" and key not in self._client_ids:
-                return False
             if (
-                not text
+                not text.strip()
                 or self._conn is None
-                or not can_publish()
                 or not self._uplink.is_open
+                or not can_publish()
             ):
                 return False
-            session = self._conn.session
-            resource = session.thinking if thinking else session.commentary
-            await resource.append(content=text, delegation_id=key)
+            await self._conn.session.commentary.append(content=text, delegation_id=key)
             return True
 
     async def _receive(self) -> Any:
@@ -518,27 +488,20 @@ class OpenAILiveWindowSession:
         ):
             return False
         if target == "client":
-            if identifier in self._seen_clients:
+            # With delegation off the server can still ask us. Only a fixed
+            # refusal goes back, bound to the request when allowed.
+            if identifier in self._refused:
                 return False
-            if self._routing == "client" and (
-                len(self._seen_clients) >= 512 or len(self._client_ids) >= 16
-            ):
-                return False
-            self._seen_clients.add(identifier)
-            if self._routing != "client":
-                # Null delegation leaves the client responsible. Refuse without
-                # registering a task. Responses only accepts unbound commentary.
-                await self._send_append(
-                    "Web search and external tools are unavailable in this mode.",
-                    identifier,
-                    lambda: True,
-                    thinking=False,
-                )
-                return self._routing == "refuse"
-            self._client_ids.add(identifier)
-        elif (
+            self._refused.add(identifier)
+            await self._commentary(
+                "Web search and external tools are unavailable in this mode.",
+                None if self._responses else identifier,
+                lambda: True,
+            )
+            return not self._responses
+        if (
             target != "responses"
-            or self._routing != "responses"
+            or not self._responses
             or not self._steps.start(identifier, response)
         ):
             return False
@@ -555,7 +518,6 @@ class OpenAILiveWindowSession:
                 response,
                 target,
                 offset,
-                background=target == "client",
             )
         )
         return True

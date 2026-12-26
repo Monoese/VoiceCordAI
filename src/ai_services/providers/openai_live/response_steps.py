@@ -72,6 +72,10 @@ class ResponseSteps:
         self._retire(key)
         self.emit(DelegationFinishedEvent(*self.epochs, key, response, status))
 
+    def expire(self, key: str) -> None:
+        if key in self.active:
+            self._finish(key, "expired")
+
     def _add(self, step: _Step, item: Any, index: Any) -> bool:
         if not isinstance(item, dict) or not isinstance(item.get("type"), str):
             return False
