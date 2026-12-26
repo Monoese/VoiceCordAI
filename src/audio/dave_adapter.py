@@ -4,7 +4,8 @@ In-repo Discord DAVE (E2EE) inbound audio adapter for `discord-ext-voice-recv`.
 Installs a narrow, idempotent wrapper around `PacketRouter.feed_rtp` so inbound
 RTP payloads are validated for RFC 3550 padding and decrypted with the live
 `discord.py` DAVE session immediately after transport decryption and before
-routing / Opus decoding.
+routing / Opus decoding. It keeps the jitter buffer's one-packet lookahead even
+when the next sequence number is missing.
 
 It also corrects reader lifecycle bugs in the pinned library (an exiting router
 stopped whichever reader was current, the UDP keepalive span whenever a send
@@ -419,6 +420,31 @@ def _remove_ssrc(self: VoiceRecvClient, *, user_id: int) -> None:
         _forget_stream(self, ssrc)
 
 
+def _update_has_item(self: voice_recv_buffer.HeapJitterBuffer) -> None:
+    """After prefill, let pop take exactly what peek offers, even after a gap.
+
+    Otherwise the router schedules a zero-timeout pop that fails. The decoder
+    then flushes the heap, discarding every packet after the first.
+    """
+    if self._prefill == 0 and self.peek() is not None:
+        self._has_item.set()
+    else:
+        self._has_item.clear()
+
+
+def _flag_ready_state(self: voice_recv_opus.PacketDecoder) -> None:
+    """Schedule a ready decoder once, not once per packet in a burst.
+
+    The waiter is a list. Duplicate entries keep calling pop after the buffer
+    is no longer ready, consuming even the lookahead packet.
+    """
+    waiter = self.router.waiter
+    if not self._buffer._has_item.is_set():
+        waiter.unregister(self)
+    elif self not in waiter.items:
+        waiter.register(self)
+
+
 def _wrap_buffer_push(original: Any) -> Any:
     """Report a speaker whose packets are all rejected as old.
 
@@ -523,7 +549,9 @@ def install_dave_receive_adapter() -> None:
         reader_cls.callback = _wrap_reader_callback(reader_cls.callback)
         decoder_cls = voice_recv_opus.PacketDecoder
         decoder_cls._decode_packet = _wrap_decode_packet(decoder_cls._decode_packet)
+        decoder_cls._flag_ready_state = _flag_ready_state
         buffer_cls = voice_recv_buffer.HeapJitterBuffer
+        buffer_cls._update_has_item = _update_has_item
         buffer_cls.push = _wrap_buffer_push(buffer_cls.push)
     VoiceRecvClient._add_ssrc = _add_ssrc
     VoiceRecvClient._remove_ssrc = _remove_ssrc
