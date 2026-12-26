@@ -64,7 +64,7 @@ class SharedCallSession(LiveWindowSession, Protocol):
     """A window opened for a `SharedCall`: several people, each with a voice of their own.
 
     It sends a `WindowClosingEvent` in the moment it stops listening. `close()` returns
-    only when the connection is really gone, which the provider bounds in time.
+    or raises only when the connection is really gone, which the provider bounds in time.
     """
 
     def push(self, pcm: bytes | CallChunk) -> bool: ...

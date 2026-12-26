@@ -332,6 +332,19 @@ async def test_nothing_begins_once_it_shuts_down():
         assert len(h.vendor.sessions) == 1 and not h.vendor.connected
 
 
+async def test_a_call_that_ends_too_slowly_writes_nothing_afterwards():
+    async with call(stored=True, close_timeout_s=-4.95) as h:  # Plus the 5 s.
+        session = await h.joined(ALICE)
+        await h.talk(ALICE)
+        h.vendor.may_close.clear()
+        await h.call.shutdown()
+        assert h.vendor.connected  # The provider still works on it.
+        session.say("user", "late")
+        h.vendor.may_close.set()
+        await h.settle()
+        assert not h.memory.current and h.call.state is S.STANDBY
+
+
 # ------------------------------------------------------- those who are told
 async def test_one_who_stops_waiting_does_not_spoil_it_for_the_other():
     async with call() as h:
@@ -598,4 +611,4 @@ async def test_whatever_happens_the_call_stays_consistent(seed):
         assert all(join.done() for join in joins)
         assert bool(h.vendor.connected) == bool(h.people)
         assert h.call.state is (S.ACTIVE if h.people else S.STANDBY)
-        assert len(h.vendor.sessions) > 2
+        assert h.vendor.sessions

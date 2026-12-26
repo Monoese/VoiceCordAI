@@ -213,6 +213,8 @@ class ConsentRegistry:
         with self.publication_lock:
             snap = self._snapshot
             ear = snap.grants.get(user_id)
+            if called and ear_token is None:
+                return None  # Only somebody's 👂 can have heard the word.
             if ear_token is not None and (ear is None or ear.token != ear_token):
                 return None
             if (current := snap.calls.get(user_id)) is not None:
