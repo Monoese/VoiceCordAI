@@ -78,7 +78,14 @@ class Room:
         output = session.voice_connection.audio_playback_manager
         output.start = output.prewarm_cue = lambda *_: None
         room.cues = []
-        output.overlay_cue = room.cues.append
+        room.cue_plays = True
+
+        def overlay_cue(name) -> bool:
+            if room.cue_plays:
+                room.cues.append(name)
+            return room.cue_plays
+
+        output.overlay_cue = overlay_cue
         room.text = MagicMock(id=8, parent_id=None)
         room.cards = []
         room.text.send = AsyncMock(side_effect=room._post)
@@ -87,6 +94,7 @@ class Room:
         room.seq = 0
         await session.switcher.initialize_capture(room.ctx)  # type: ignore[arg-type]
         assert await session.ui_manager.create(room.text)
+        session.ui_manager.start()
         return room
 
     def vendor_of(self, **_) -> Vendor:
@@ -97,7 +105,12 @@ class Room:
     async def _post(self, content, *, view=None):
         card = MagicMock(id=100 + len(self.cards), content=content, view=view)
         card.channel = self.text
-        card.edit = card.delete = AsyncMock()
+
+        async def edit(*, content):
+            card.content = content
+
+        card.edit = AsyncMock(side_effect=edit)
+        card.delete = AsyncMock()
         card.reactions = []
         card.add_reaction = AsyncMock(side_effect=card.reactions.append)
         self.cards.append(card)
@@ -117,7 +130,14 @@ class Room:
 
     @property
     def card(self) -> str:
-        return self.session.ui_manager.get_message_content()
+        """What Discord shows now: the last text that was posted or edited."""
+        return self.cards[-1].content
+
+    @property
+    def listed(self) -> str:
+        """The line of the card that says who is in the call."""
+        (line,) = (line for line in self.card.splitlines() if "**In the call**" in line)
+        return line
 
     @property
     def told(self) -> list[str]:

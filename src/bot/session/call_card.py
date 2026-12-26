@@ -18,7 +18,7 @@ PEOPLE_BUDGET = 300
 @dataclass(frozen=True, slots=True)
 class CallCard:
     status: CallStatus | None = None
-    since: int | None = None  # Unix time. The vendor charges from here on.
+    since: int | None = None  # When the open connection began, in Unix time.
     last: str = ""  # Why the last call broke off, if nobody ended it.
 
 
@@ -55,18 +55,19 @@ def how_to_lines() -> str:
         f"- **Hands-free**: Add {ear} once, then say {word} to join. "
         f"**{LEAVE}**, `{Config.COMMAND_PREFIX}hangup` or "
         f"{duration(Config.LIVE_WINDOW_IDLE_SECONDS)} of silence takes you out. "
-        f"Remove {ear} and I stop listening for you.\n"
+        f"Remove {ear} and I stop listening for {word}. That also ends a call you "
+        f"joined by {word}, but not after **{JOIN}**: then press **{LEAVE}**.\n"
     )
 
 
 def status_lines(card: CallCard, *, waiting: bool) -> str:
-    """Who is heard, and whether it costs money. `waiting`: the bot is in the channel."""
+    """Who is in, and whether it costs money. `waiting`: the bot is in the channel."""
     status = card.status
     people = status.people if status else ()
     lines = ""
     if people:
         names = join_names(map(_name, people), PEOPLE_BUDGET)
-        lines += f"- **In the call, and heard by the AI**: {names}\n"
+        lines += f"- **In the call**: {names}\n"
     else:
         lines += "- **In the call**: nobody, so no audio is sent\n"
         if card.last:
@@ -78,11 +79,11 @@ def status_lines(card: CallCard, *, waiting: bool) -> str:
         text = "🟢 Connected"
         if card.since is not None:
             text += f" <t:{card.since}:R>"
-        text += ". Every connected minute is charged, silence too"
-    elif state is LiveWindowState.OPENING:
-        text = "🟡 Connecting. You can speak now, it is sent as soon as I'm connected"
+        text += ". Connected time costs money, silence too"
+    elif people:
+        text = "🟡 Connecting. You can speak now, but wait for 🟢 before you say much"
     elif state is LiveWindowState.STANDBY:
-        text = "⚪ Not connected, nothing is charged"
+        text = "⚪ Not connected, so it costs nothing"
     else:
         text = "🟠 Ending the connection..."
     return f"{lines}- **AI**: {text}\n"

@@ -546,8 +546,6 @@ class Config:
         """
         if cls.DELEGATION_MODE not in DELEGATION_MODES:
             raise ConfigurationError("DELEGATION_MODE must be cloud or local.")
-        if cls.DELEGATION_MODE == "local":
-            cls.validate_local_tasks()
         if not cls.DISCORD_TOKEN:
             raise ConfigurationError(
                 "DISCORD_TOKEN environment variable not set or empty."
@@ -555,6 +553,8 @@ class Config:
 
         if not cls.COMMAND_PREFIX.strip():
             raise ConfigurationError("COMMAND_PREFIX must not be blank.")
+        if len(cls.COMMAND_PREFIX) > 32:  # It is all over the status card.
+            raise ConfigurationError("COMMAND_PREFIX must have at most 32 characters.")
         if cls.REACTION_GRANT_CONSENT.replace(
             "\ufe0f", ""
         ) == cls.REACTION_TRIGGER_PTT.replace("\ufe0f", ""):
@@ -567,8 +567,8 @@ class Config:
                 "LIVE_SPEECH_EAGERNESS must be empty, low, medium or high."
             )
 
-        # AI_SERVICE_PROVIDER is validated by src.ai_services.registry
-        # (validate_selected_provider), which main.py runs at import time.
+        # AI_SERVICE_PROVIDER, and what local tasks need if it can have them, are
+        # validated by src.ai_services.registry (validate_selected_provider) at startup.
 
         # Validate logging configuration
         parse_log_level("LOG_LEVEL", cls.LOG_LEVEL)

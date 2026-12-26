@@ -10,7 +10,6 @@ from typing import Any, Self
 
 from src.ai_services.events import ProviderCapabilities
 from src.ai_services.group_prompt import with_group_rules
-from src.ai_services.local_tools import POST_CARD
 from src.config.config import Config
 from src.core.tasks import DelegationMode
 from src.core.preferences import SessionPreferences
@@ -62,9 +61,6 @@ class OpenAILiveSettings:
     def from_config(cls, preferences: SessionPreferences | None = None) -> Self:
         mode = preferences.delegation_mode if preferences else "cloud"
         return cls(
-            tools=(POST_CARD,)
-            if mode == "cloud" and Config.LIVE_BACKEND_MODEL.strip()
-            else (),
             delegation_mode=mode,
             api_key=Config.OPENAI_API_KEY,
             model=Config.LIVE_MODEL,

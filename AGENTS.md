@@ -57,7 +57,9 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
 - Shared call: a person is in it exactly as long as the ledger holds their "call"
   permit, which "Alexa" binds to 👂 and Join does not. Join is recorded before the
   first await. Say or sound "joined" only once their voice reaches a connected call.
-  Everybody leaves for themselves; a connection without people closes, and there is
+  Buttons act on
+  the call that exists when they are pressed, and an answer says how it is when it is
+  sent. Everybody leaves for themselves, also without access; a connection without people closes, and there is
   never a second one. `LiveCall` runs on the event loop only, its callbacks are
   synchronous, and the card reads `CallStatus`, not `BotState`.
 - Each manual press gets one window and replaces the previous answer. Release

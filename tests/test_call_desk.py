@@ -2,14 +2,16 @@
 
 import asyncio
 import re
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
 
 from src.ai_services.events import WindowHealthEvent
 from src.ai_services.registry import PROVIDERS
+from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session import link_recovery
 from src.bot.session.call_card import CallCard
 from src.bot.session.live_call import CallStatus, Participant
@@ -17,10 +19,11 @@ from src.bot.session.live_policy import LiveWindowState
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
-from src.core.consent import ConsentRegistry, shared_disclosure
+from src.core.consent import ConsentRegistry, live_disclosure, shared_disclosure
 from tests.support.live_harness import MANUAL_CAPS, FakeProvider
 from tests.support.live_sessions import Card
 from tests.support.providers import spec
+from tests.support.sessions import Click
 from tests.support.shared_call import ALICE, BOB, CAROL
 from tests.support.shared_room import Room
 
@@ -38,8 +41,8 @@ async def test_join_answers_in_private_without_a_sound_and_the_card_shows_it(roo
     assert "nobody" in room.card and "Not connected" in room.card
     assert "You're in" in (await room.click(ALICE)).answer
     assert "You're in" in (await room.click(BOB)).answer
-    assert "heard by the AI**: Alice, Bob" in room.card
-    assert re.search(r"🟢 Connected <t:\d+:R>\. Every connected minute", room.card)
+    assert room.listed.endswith(": Alice, Bob")
+    assert re.search(r"🟢 Connected <t:\d+:R>\. Connected time costs", room.card)
     assert "already in the call" in (await room.click(ALICE)).answer
     await room.talk(ALICE, BOB, CAROL)
     assert room.vendor.sessions[-1].voices == {ALICE, BOB}
@@ -84,7 +87,7 @@ async def test_a_lost_answer_leaves_the_person_in_and_is_said_in_the_channel(roo
     await room.settle()
     assert room.inside == {ALICE}
     (text,) = room.told
-    assert text.startswith("Alice: You're in")
+    assert text == "Alice: you are in the call, and I hear you."
 
 
 @pytest.mark.parametrize(
@@ -92,7 +95,8 @@ async def test_a_lost_answer_leaves_the_person_in_and_is_said_in_the_channel(roo
     [
         ("switching_provider", "switching to another model"),
         ("control_link_down", "reconnecting to Discord"),
-        ("deaf", "stopped receiving audio"),
+        ("reader", "stopped receiving audio"),
+        ("deafened", "server-deafened"),
         ("elsewhere", "not in my voice channel"),
         ("stranger", "not on the list"),
         ("closed", "session is over"),
@@ -102,7 +106,7 @@ async def test_join_says_in_private_why_it_does_nothing(
     room, monkeypatch, trouble, why
 ):
     flags = room.session.flags
-    if trouble == "deaf":
+    if trouble == "reader":
         flags.reader_ok = False
     elif trouble == "elsewhere":
         del room.channel.voice_states[ALICE]
@@ -224,7 +228,7 @@ async def test_a_long_silence_is_mentioned_once_and_ends_with_a_word(room):
     assert not room.told
     await room.let(300)
     (hint,) = room.told
-    assert "2 min" in hint and "OpenAI still charges" in hint
+    assert "2 min" in hint and "connected to OpenAI" in hint
     await room.let(500)
     assert not room.inside
     assert "said nothing for 15 min" in room.told[-1] and len(room.told) == 2
@@ -242,11 +246,15 @@ async def test_a_call_by_word_ends_quietly_after_30_s(room):
     [
         ("expired", None, "time limit"),
         ("error", "insufficient_quota", "out of quota"),
+        ("disconnect", "insufficient_quota", "out of quota"),  # As the readers end.
+        ("disconnect", None, "the connection broke"),
         ("error", None, "gave no error code"),
         ("error", "secret words!", "gave no error code"),
     ],
 )
-async def test_a_call_that_breaks_off_is_over_for_everybody(room, reason, code, text):
+async def test_a_call_that_breaks_off_is_over_for_everybody(
+    room, caplog, reason, code, text
+):
     await room.click(ALICE)
     await room.click(BOB)
     session = room.vendor.sessions[-1]
@@ -257,6 +265,7 @@ async def test_a_call_that_breaks_off_is_over_for_everybody(room, reason, code, 
     (told,) = room.told
     assert "ended for everybody" in told and text in told and "secret" not in told
     assert not room.inside and text in room.card
+    assert "secret" not in caplog.text + room.card
     assert "You're in" in (await room.click(ALICE)).answer
 
 
@@ -268,9 +277,12 @@ async def test_a_lost_gateway_ends_the_call_and_says_how_to_go_on(room, monkeypa
     await room.settle()
     assert not room.inside and not room.vendor.connected
     assert "reconnecting to Discord" in (await room.click(ALICE)).answer
+    message = room.session.ui_manager.standby_message
     Card(room.session)
+    room.session.ui_manager.standby_message = message
     assert await room.session.reconcile_after_gateway_reset()
     assert "Press **Join**" in room.told[-1]
+    await room.settle()
     assert "connection to Discord dropped" in room.card
 
 
@@ -336,3 +348,290 @@ async def test_the_card_of_a_shared_call_is_plain_and_fits(name):
     assert "what you said here earlier" in card
     assert "Pi" not in card and Config.REACTION_TRIGGER_PTT not in card.split("---")[1]
     assert ui.disclosure_version not in card
+
+
+async def test_the_buttons_reach_the_call_that_there_is_now(room):
+    """After a restart with the same terms the card stays, but the call is a new one."""
+    session, card = room.session, room.cards[-1]
+    session._on_reader_stopped()
+    await room.settle()
+    assert "stopped receiving audio" in room.card
+    await room.command(ALICE, lambda c: session.set_provider(c, "openai-live"))
+    assert room.cards[-1] is card and "nobody" in room.listed
+    await room.ear(ALICE)
+    await room.say_alexa(ALICE)
+    assert room.inside == {ALICE}
+    assert "You left" in (await room.click(ALICE, "Leave")).answer
+    await room.talk(ALICE)
+    assert not room.inside and not room.vendor.sessions[-1].voices - {ALICE}
+    assert "You're in" in (await room.click(BOB)).answer
+    assert room.inside == {BOB}
+
+
+async def test_a_click_on_an_old_card_takes_nobody_in_but_always_out(room):
+    old = room.cards[-1]
+    await room.command(ALICE, lambda c: room.session.set_provider(c, "gemini-live"))
+    clicks = []
+    for button, label in zip(old.view.children, ("Join", "Leave"), strict=True):
+        assert button.label == label
+        click = Click(room.people[ALICE])
+        await button.callback(click)  # It was on its way when the card was replaced.
+        clicks.append(click.answer)
+    assert "out of date" in clicks[0] and "not in the call" in clicks[1]
+    assert not room.inside
+    await room.click(ALICE)
+    click = Click(room.people[ALICE])
+    await old.view.children[1].callback(click)
+    assert "You left" in click.answer and not room.inside
+
+
+@pytest.mark.parametrize("back", [False, True])
+async def test_a_late_answer_tells_how_it_is_now(room, back):
+    late = Click(room.people[ALICE])
+    release = asyncio.Event()
+
+    async def defer(**_):
+        await release.wait()
+
+    late.response.defer = defer
+    task = asyncio.create_task(late.press(room.cards[-1], "Join"))
+    await room.settle()
+    assert room.inside == {ALICE}
+    await room.click(ALICE, "Leave")
+    if back:
+        await room.click(ALICE)
+    release.set()
+    await task
+    assert ("I hear you" in late.answer) is back
+    assert ("out of the call again" in late.answer) is not back
+
+
+async def test_an_answer_that_discord_lost_never_says_what_is_no_longer_true(room):
+    await room.click(ALICE)
+    lost = Click(room.people[ALICE])
+    release = asyncio.Event()
+
+    async def send_message(*_, **__):
+        await release.wait()
+        raise TimeoutError
+
+    lost.response.send_message = send_message
+    task = asyncio.create_task(lost.press(room.cards[-1], "Leave"))
+    await room.settle()
+    assert not room.inside
+    await room.click(ALICE)
+    release.set()
+    await task
+    await room.settle()
+    assert room.told == ["Alice: you are in the call, and I hear you."]
+
+
+async def test_the_card_does_not_call_anybody_heard_while_it_connects_again(room):
+    await room.click(ALICE)
+    room.vendor.may_open.clear()
+    said = await room.command(ALICE, room.session.live.clear_history)
+    assert "connecting again" in said
+    assert "Alice (connecting)" in room.listed and "🟡" in room.card
+    assert "<t:" not in room.card
+    room.vendor.may_open.set()
+    await room.settle()
+    assert room.listed.endswith(": Alice") and "🟢 Connected <t:" in room.card
+
+
+async def test_a_missing_cue_is_replaced_by_words(room):
+    room.cue_plays = False
+    await room.ear(ALICE)
+    await room.say_alexa(ALICE)
+    assert room.told == ["Alice: you're in the call, and I hear you."]
+
+
+async def test_a_stuck_end_is_named_to_whoever_wants_in(room):
+    await room.click(ALICE)
+    room.vendor.may_close.clear()
+    room.call.settings = replace(room.call.settings, close_timeout_s=0)
+    await room.click(ALICE, "Leave")
+    await asyncio.sleep(0.01)
+    assert "still ending" in (await room.click(BOB)).answer
+    await room.ear(CAROL)
+    await room.say_alexa(CAROL)
+    assert "still ending" in room.told[-1] and "say 'Alexa' again" in room.told[-1]
+    room.vendor.may_close.set()
+    await room.settle()
+    assert "You're in" in (await room.click(BOB)).answer
+
+
+async def test_an_error_that_does_not_end_the_call_is_told_once(room):
+    await room.click(ALICE)
+    session = room.vendor.sessions[-1]
+    error = WindowHealthEvent(session.window_epoch, 1, "error", "server_error")
+    session.events(error)
+    await room.let(0.5)
+    assert not room.told  # It may still end the call, which says it too.
+    await room.let(2)
+    session.events(error)
+    await room.let(20)
+    (told,) = room.told
+    assert "call goes on" in told and "server problem" in told
+    session.hang_up("disconnect")  # Much later, so for another reason.
+    await room.settle()
+    assert "the connection broke" in room.told[-1]
+
+
+async def test_the_reminder_counts_the_silence_of_the_call(room):
+    await room.click(ALICE)
+    await room.let(100)
+    await room.click(BOB)  # A silent arrival, or a second click, is no speech.
+    await room.click(ALICE)
+    await room.let(30)
+    assert len(room.told) == 1
+    await room.talk(BOB)
+    await room.let(119)
+    await room.talk(BOB)
+    await room.click(BOB, "Leave")
+    await room.let(10)
+    assert len(room.told) == 1  # Bob is gone, but he did speak just now.
+    await room.click(ALICE, "Leave")
+    await room.settle()
+    await room.click(CAROL)
+    await room.let(125)
+    assert len(room.told) == 2  # Another call has a reminder of its own.
+
+
+@pytest.mark.parametrize("opted_in", [False, True])
+async def test_a_failed_check_of_the_reactions_tells_the_truth_about_the_call(
+    room, opted_in
+):
+    await room.click(ALICE)
+    await room.ear(BOB)
+    await room.ear(CAROL)
+    if opted_in:
+        await room.say_alexa(CAROL)
+    room.session.links.gateway_lost()
+    room.session.ui_manager.fetch_status_message = AsyncMock(side_effect=OSError())
+    assert await room.session.reconcile_after_gateway_reset()
+    assert room.inside == {ALICE}
+    (told,) = room.told
+    assert "goes on" in told and "ended" not in told and "Re-add" in told
+
+
+async def test_a_failed_check_says_when_it_took_the_last_ones_out(room):
+    await room.ear(ALICE)
+    await room.say_alexa(ALICE)
+    room.session.links.gateway_lost()
+    room.session.ui_manager.fetch_status_message = AsyncMock(side_effect=OSError())
+    assert await room.session.reconcile_after_gateway_reset()
+    assert not room.inside and "The call has ended" in room.told[-1]
+
+
+async def test_a_clock_that_stops_counts_as_a_stopped_reader(room):
+    await room.click(ALICE)
+    room.session.live.mixer.close()
+    await room.settle()
+    assert not room.inside and not room.vendor.connected
+    assert "stopped receiving audio" in room.card
+    assert "stopped receiving audio" in (await room.click(ALICE)).answer
+    await room.command(ALICE, lambda c: room.session.set_provider(c, "openai-live"))
+    assert "You're in" in (await room.click(ALICE)).answer
+
+
+async def test_a_new_card_catches_up_with_what_happened_while_it_was_posted(room):
+    posting, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(content, *, view=None):
+        posting.set()
+        await release.wait()
+        return await room._post(content, view=view)
+
+    room.text.send.side_effect = slow
+    ctx = SimpleNamespace(send=AsyncMock(), channel=room.text, author=None)
+    switch = asyncio.create_task(room.session.set_provider(ctx, "gemini-live"))
+    await posting.wait()
+    room.session._on_reader_stopped()
+    await room.settle()
+    release.set()
+    await switch
+    await room.settle()
+    assert "stopped receiving audio" in room.card
+    assert "failed to restart" in ctx.send.await_args.args[0]
+
+
+async def test_the_card_says_that_the_bot_is_deaf_until_it_is_not(room):
+    notices = room.session.notices
+    notices.server_restricted(SimpleNamespace(mute=False, deaf=True))
+    await room.settle()
+    assert "server-deafened" in room.card and "server-deafened" in room.told[-1]
+    assert "server-deafened" in (await room.click(ALICE)).answer
+    notices.server_restricted(SimpleNamespace(mute=False, deaf=False))
+    await room.settle()
+    assert "server-deafened" not in room.card
+    assert "You're in" in (await room.click(ALICE)).answer
+
+
+async def test_whoever_is_in_the_call_may_hang_up_without_access(room, monkeypatch):
+    for uid in (ALICE, BOB):
+        await room.click(uid)
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {CAROL})
+    cog = VoiceCog(MagicMock(), {})
+    cog._sessions[room.session.guild.id] = room.session
+
+    async def hangup(uid):
+        ctx = SimpleNamespace(
+            send=AsyncMock(),
+            author=room.people[uid],
+            guild=room.session.guild,
+            command=cog.hangup_command,
+        )
+        if not await cog.cog_check(ctx):
+            return None
+        await cog.hangup_command.callback(cog, ctx)
+        return ctx.send.await_args.args[0]
+
+    assert "You left" in await hangup(ALICE)
+    assert room.inside == {BOB}
+    assert await hangup(ALICE) is None  # Not in it any more: no access, no answer.
+
+
+@pytest.mark.parametrize("works", [True, False])
+async def test_a_click_counts_before_the_new_card_is_complete(room, works):
+    reacting, release = asyncio.Event(), asyncio.Event()
+
+    async def add_reaction(_):
+        reacting.set()
+        await release.wait()
+        if not works:
+            raise TimeoutError
+
+    async def post(content, *, view=None):
+        card = await room._post(content, view=view)
+        card.add_reaction = add_reaction
+        return card
+
+    room.text.send.side_effect = post
+    switch = asyncio.create_task(room.session.set_provider(room.ctx, "gemini-live"))
+    await reacting.wait()
+    assert "You're in" in (await room.click(ALICE)).answer
+    assert room.inside == {ALICE}
+    release.set()
+    await switch
+    await room.settle()
+    # Without its reactions the card cannot be used, so the session ends.
+    assert room.inside == ({ALICE} if works else set())
+    assert bool(room.vendor.connected) is works
+
+
+@pytest.mark.parametrize("issue", ["control", "voice", "reader"])
+@pytest.mark.parametrize("name", list(PROVIDERS))
+async def test_the_card_of_a_broken_link_fits(monkeypatch, name, issue):
+    monkeypatch.setattr(Config, "COMMAND_PREFIX", "p" * 32)
+    state = BotState(ConsentRegistry())
+    await state.set_state(BotStateEnum.STANDBY)
+    await state.enter_connection_error_state()
+    model = PROVIDERS[name]
+    ui = SessionUIManager(SimpleNamespace(id=1), state, spec_lookup=lambda: model)
+    ui.disclosure_version = (
+        live_disclosure(stored=False, local=True)
+        if model.manual_turns
+        else shared_disclosure(stored=bool(model.stored_retention_notice))
+    )
+    ui.connection_issue = issue
+    assert len(ui.get_message_content()) <= 2000

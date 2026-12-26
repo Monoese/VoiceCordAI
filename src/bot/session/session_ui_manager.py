@@ -69,8 +69,10 @@ class SessionUIManager:
         self.live_status: LiveWindowStatus | None = None
         self.call_card: CallCard | None = None  # Of a call that everybody shares.
         self.connection_issue: ConnectionIssue | None = None
+        self.deafened = False  # By a moderator.
         self.make_buttons: Callable[[], discord.ui.View] | None = None
         self._buttons: discord.ui.View | None = None
+        self._posted = ""  # What the last card said when it was sent.
         self._dirty = asyncio.Event()
         self.on_control_lost: Callable[[], None] | None = None
         self.channel_id: int | None = None
@@ -345,6 +347,11 @@ class SessionUIManager:
             f"Use `{Config.COMMAND_PREFIX}set <name>`{examples} to switch."
         )
 
+        if self.deafened:
+            shared_content = (
+                "- **⚠️ I'm server-deafened**: I can't hear anyone until somebody "
+                f"undeafens me.\n{shared_content}"
+            )
         budget = 2000 - len(status_content) - len(shared_content) - 1
         users = self._get_consented_user_list(budget)
         return f"{status_content}{users}\n{shared_content}"[:2000]
@@ -443,6 +450,8 @@ class SessionUIManager:
                     message = await self._post(channel)
                 self.standby_message = message
                 posted = True
+                if self.get_message_content() != self._posted:
+                    self.schedule_update()  # Nobody could edit it until now.
                 if on_posted is not None:
                     on_posted()
                 for emoji in self._reactions():
@@ -463,10 +472,11 @@ class SessionUIManager:
 
     async def _post(self, channel: discord.abc.MessageableChannel) -> discord.Message:
         self._stop_buttons()
+        self._posted = content = self.get_message_content()
         if self.make_buttons is None:
-            return await channel.send(self.get_message_content())
+            return await channel.send(content)
         self._buttons = buttons = self.make_buttons()
-        return await channel.send(self.get_message_content(), view=buttons)
+        return await channel.send(content, view=buttons)
 
     def _stop_buttons(self) -> None:
         """A card that is no longer the current one must not do anything."""

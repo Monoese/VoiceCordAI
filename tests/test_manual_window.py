@@ -647,3 +647,13 @@ async def test_a_provider_that_stores_nothing_is_never_labelled_stored(
     version = session.consent_registry.disclosure_version
     assert is_stored_disclosure(version) is (continuity == "fork")
     await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_clock_that_stops_by_itself_counts_as_a_stopped_reader():
+    session, _provider = await manual_session()
+    session.live.pump.close()
+    await wait_until(lambda: not session.flags.reader_ok)
+    await session.wait_quiescent()
+    assert "stopped receiving" in session.ui_manager.get_message_content()
+    await session.cleanup()

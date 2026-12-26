@@ -36,6 +36,7 @@ class SessionFlags:
     reader_epoch: int = 0
     voice_ok: bool = True
     reader_ok: bool = True
+    deafened: bool = False  # By a moderator: Discord sends us nobody's voice.
 
 
 class TaskRegistry:

@@ -1,12 +1,22 @@
 """The one sanctioned way to log an unexpected exception."""
 
 import logging
+import re
 import secrets
 import traceback
 from collections.abc import Callable
 from pathlib import Path
 
 from src.config.config import Config
+
+
+SAFE_CODE = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
+
+
+def safe_code(value: object, default: str) -> str:
+    """A vendor's error code, unless it is anything but a code: that may be content."""
+    is_code = isinstance(value, str) and SAFE_CODE.fullmatch(value)
+    return str(value) if is_code else default
 
 
 def describe_error(exc: BaseException) -> str:

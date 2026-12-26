@@ -725,8 +725,19 @@ class VoiceCog(commands.Cog):
     # --- Commands ---
 
     async def cog_check(self, ctx: commands.Context) -> bool:
-        """Only allow-listed roles or users may control the bot."""
-        return ctx.command is self.cancel_command or self._may_control(ctx)
+        """Only allow-listed roles or users may control the bot.
+
+        Anybody may take back what they started: their task, or being in a call.
+        """
+        if ctx.command is self.cancel_command:
+            return True
+        leaves = ctx.command is self.hangup_command and self._in_shared_call(ctx)
+        return leaves or self._may_control(ctx)
+
+    def _in_shared_call(self, ctx: commands.Context) -> bool:
+        session = self.session_for(ctx)
+        desk = session.live.desk if session is not None else None
+        return desk is not None and ctx.author.id in desk.call
 
     @staticmethod
     def _may_control(ctx: commands.Context) -> bool:
@@ -860,8 +871,10 @@ class VoiceCog(commands.Cog):
             await session.switcher.set_brain(ctx, mode)
             return
         prefs = session.ai_coordinator.preferences
+        spec = session.ai_coordinator.active_spec
+        modes = DELEGATION_MODES if spec.manual_turns else ("cloud",)
         await ctx.send(
-            f"Background tasks: {prefs.delegation_mode}. Available: {', '.join(DELEGATION_MODES)}."
+            f"Background tasks: {prefs.delegation_mode}. Available: {', '.join(modes)}."
         )
 
     @commands.command(name="settings", ignore_extra=False)
@@ -939,7 +952,8 @@ class VoiceCog(commands.Cog):
                 f"Use `{Config.COMMAND_PREFIX}connect` first."
             )
             return
-        await session.live.hangup_live_window(ctx)
+        if self._in_shared_call(ctx) or self._may_control(ctx):
+            await session.live.hangup_live_window(ctx)
 
     @commands.command(name="clear", ignore_extra=False)
     @commands.guild_only()
