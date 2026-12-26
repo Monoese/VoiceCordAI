@@ -210,14 +210,14 @@ async def test_the_ear_ends_a_call_by_word_but_not_one_by_button(room, cleared):
     assert room.vendor.sessions[-1].voices == {BOB, CAROL}
 
 
-async def test_leaving_never_needs_access_and_losing_it_ends_the_call(
-    room, monkeypatch
-):
-    for uid in (ALICE, BOB):
-        await room.click(uid)
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {CAROL})
+async def test_losing_a_role_blocks_join_but_not_leave(room, monkeypatch):
+    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {42})
+    room.people[ALICE].roles = [SimpleNamespace(id=42)]
+    await room.click(ALICE)
+    room.people[ALICE].roles.clear()
+    assert "not on the list" in (await room.click(ALICE)).answer
+    assert room.inside == {ALICE}
     assert "You left" in (await room.click(ALICE, "Leave")).answer
-    room.session.live.revoke_access(BOB)
     assert not room.inside
 
 
