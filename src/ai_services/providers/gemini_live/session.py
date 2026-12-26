@@ -253,7 +253,8 @@ class GeminiLiveWindowSession:
         try:
             while (pcm := await self._uplink.next_chunk()) is not None:
                 for frame in self._frames(pcm):
-                    await self._send_if_open(frame)
+                    if not await self._send_if_open(frame):
+                        return
                 if not self._first_audio_sent:
                     self._first_audio_sent = True
                     logger.debug(
@@ -279,7 +280,11 @@ class GeminiLiveWindowSession:
             if not self._uplink.is_open or self._conn is None:
                 return False
             conn = self._conn
-        await conn.send(event)
+        try:
+            await conn.send(event)
+        except APIWebSocketError:
+            self._on_stream_end()  # Either the reader or the writer can notice first.
+            return False
         return True
 
     async def submit_tool_outputs(

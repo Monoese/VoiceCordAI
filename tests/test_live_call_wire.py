@@ -8,6 +8,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from google.genai.interactions import APIWebSocketError, InteractionWebSocketConnection
 
 from src.ai_services.registry import PROVIDERS
 from src.bot.session.live_call import CallFailed
@@ -118,6 +119,49 @@ async def test_openai_never_has_two_connections_even_if_one_does_not_close():
         await h.call.wait_idle()  # The adapter gave up and dropped the socket.
         assert await h.join(BOB) == "joined"
         assert [c.state.name for c in server.connections] == ["CLOSED", "OPEN"]
+
+
+@pytest.mark.parametrize("kind", ["input.audio.append", "function_result"])
+async def test_gemini_drops_while_the_writer_is_waiting(monkeypatch, caplog, kind):
+    async with wire(GeminiLive) as (h, server):
+        # Break the real socket on a write. Let the writer report the loss first.
+        dropped, written = asyncio.Event(), asyncio.Event()
+        send = InteractionWebSocketConnection.send
+        receive = InteractionWebSocketConnection.receive
+
+        async def interrupted(conn, frame):
+            if frame["event_type"] == kind and not dropped.is_set():
+                await server.drop()
+                await dropped.wait()
+                try:
+                    return await send(conn, frame)
+                finally:
+                    written.set()
+            return await send(conn, frame)
+
+        async def read_later(conn):
+            try:
+                async for event in receive(conn):
+                    yield event
+            except APIWebSocketError:
+                dropped.set()
+                await written.wait()
+                raise
+
+        monkeypatch.setattr(InteractionWebSocketConnection, "send", interrupted)
+        monkeypatch.setattr(InteractionWebSocketConnection, "receive", read_later)
+        assert await h.join(ALICE) == "joined"
+        if kind == "input.audio.append":
+            h.speak(ALICE)
+        else:
+            call = {"call_id": "c", "name": "run_task", "arguments": {}}
+            await server.send({"event_type": "function_call"} | call)
+        await wait_until(written.is_set)
+        await h.call.wait_idle()
+        assert h.people == {ALICE} and "APIWebSocketError" not in caplog.text
+        await h.let(1)
+        await wait_until(lambda: h.call.state is S.ACTIVE)
+        assert len(server.connections) == 2
 
 
 @pytest.mark.parametrize("leave", [False, True])

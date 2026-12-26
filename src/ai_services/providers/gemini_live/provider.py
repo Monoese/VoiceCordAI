@@ -34,7 +34,7 @@ from .turn_session import GeminiTurnSession
 
 logger = get_logger(__name__)
 
-REAP_TIMEOUT_S = 60.0  # The SDK itself never gives up on a request.
+REAP_TIMEOUT_S = 15.0  # The SDK itself never gives up on a request.
 
 
 class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
