@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 
 from src.ai_services.events import (
@@ -119,7 +120,7 @@ class Session:
         ids = self.window_epoch, self.socket_epoch
         if not batch:
             self.events(DelegationStartedEvent(*ids, key, key, "responses", 0))
-        calls = tuple(ToolCall(t, "run_task", "{}") for t in tasks)
+        calls = tuple(ToolCall(t, "run_task", json.dumps({"text": t})) for t in tasks)
         self.events(ToolBatchRequestedEvent(*ids, batch or key, key, key, calls))
 
     def answered(self, key):

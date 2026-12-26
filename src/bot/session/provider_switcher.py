@@ -14,7 +14,7 @@ from src.bot.session.context import SessionDeps, SessionFlags
 from src.bot.session.live_controller import LiveModeController
 from src.bot.state import BotStateEnum
 from src.config.config import Config
-from src.core.consent import DISCLOSURE_SHARED, live_disclosure
+from src.core.consent import live_disclosure
 from src.core.preferences import SessionPreferences
 from src.core.tasks import DELEGATION_MODES
 from src.ai_services.registry import NO_LOCAL_TASKS, resolve_preferences
@@ -59,9 +59,10 @@ class ProviderSwitcher:
     def _target_disclosure_version(
         provider: LiveProvider, preferences: SessionPreferences
     ) -> str:
-        if not provider.capabilities.manual_turns:
-            return DISCLOSURE_SHARED
-        return live_disclosure(local=preferences.delegation_mode == "local")
+        return live_disclosure(
+            local=preferences.delegation_mode == "local",
+            shared=not provider.capabilities.manual_turns,
+        )
 
     async def initialize_capture(self, ctx: commands.Context) -> bool:
         """Apply the initial disclosure and activate capture after voice connects."""
@@ -145,7 +146,7 @@ class ProviderSwitcher:
                 asked = mode or coord.preferences.requested_mode
                 if asked.strip().lower() != "local":
                     text = f"Background tasks run in one of: {', '.join(DELEGATION_MODES)}."
-                elif not spec.manual_turns:
+                elif not spec.local_tasks:
                     text = NO_LOCAL_TASKS
                 else:
                     text = "Local tasks unavailable. Check ALLOWED_USER_IDS or ALLOWED_ROLE_IDS and Pi configuration on the host."

@@ -6,6 +6,7 @@ import random
 import threading
 import time
 from contextlib import asynccontextmanager
+from functools import partial
 
 import pytest
 
@@ -392,7 +393,7 @@ class Tasks:
             return False, "Ask again by voice"
         if call.call_id in self.done:
             return False, "Already running"
-        self.done[call.call_id] = on_result
+        self.done[call.call_id] = partial(on_result, len(self.done) + 1)
         return True, "Accepted"
 
 
@@ -447,8 +448,8 @@ async def test_results_wait_for_speech_an_owed_answer_and_playback_then_take_tur
         session.request("one", "a", "b")
         h.consent.revoke_sync(ALICE)
         assert h.people == {BOB}
-        tasks.done["a"](1, "Notes at /a/b.\r\nSee card.\r\n  \r\nLong details.")
-        tasks.done["b"](2, "Done.")
+        tasks.done["a"]("Notes at /a/b.\r\nSee card.\r\n  \r\nLong details.")
+        tasks.done["b"]("Done.")
         await h.let(5)
         assert not session.announcements  # The acknowledgement is still owed.
         session.answered("one")
@@ -479,7 +480,7 @@ async def test_speech_while_the_announcement_waits_to_write_postpones_it():
         session.request("one", "a")
         session.answered("one")
         session.may_announce.clear()
-        tasks.done["a"](1, "Ready")
+        tasks.done["a"]("Ready")
         await h.let(5)
         h.speak(ALICE, frames=20)
         await h.settle()
@@ -493,17 +494,16 @@ async def test_speech_while_the_announcement_waits_to_write_postpones_it():
 
 async def test_a_forgotten_conversation_does_not_announce_on_its_replacement():
     tasks = Tasks()
-    async with call(submit_tool=tasks.submit, context_ttl_s=1) as h:
+    async with call(submit_tool=tasks.submit) as h:
         first = await h.joined(ALICE)
         await h.talk(ALICE)
         first.say("user", "question")
         first.request("one", "a")
-        tasks.done["a"](1, "Ready")
+        tasks.done["a"]("Ready")
         first.hang_up("disconnect")
         await h.settle()
-        h.clock.advance(2)
-        h.call.tick()
-        await h.settle()
+        h.memory.forget()
+        await h.let(2)
         assert h.session is not first and not h.session.history
         await h.let(5)
         assert not h.session.announcements
@@ -520,11 +520,11 @@ async def test_results_cross_a_reconnect_once_and_history_is_not_fresh_speech(wh
         if when != "waiting":
             if when == "sending":
                 first.may_announce.clear()
-            tasks.done["a"](1, "Finished.")
+            tasks.done["a"]("Finished.")
             await h.let(5)
         first.hang_up("disconnect")
         if when == "waiting":
-            tasks.done["a"](1, "Finished.")
+            tasks.done["a"]("Finished.")
         first.may_announce.set()
         await h.let(2)
         await h.let(5)
@@ -547,7 +547,7 @@ async def test_results_queued_and_late_never_follow_a_clear_or_an_empty_call(end
         first.request("one", "a", "b")
         first.answered("one")
         first.may_announce.clear()
-        tasks.done["a"](1, "Queued")
+        tasks.done["a"]("Queued")
         await h.let(5)
         if end == "clear":
             h.call.forget()
@@ -558,7 +558,7 @@ async def test_results_queued_and_late_never_follow_a_clear_or_an_empty_call(end
         if end == "leave":
             assert not h.vendor.connected and len(h.vendor.sessions) == 1
             await h.joined(BOB)
-        tasks.done["b"](2, "Late")
+        tasks.done["b"]("Late")
         await h.let(5)
         assert not first.announcements and not h.session.announcements
 

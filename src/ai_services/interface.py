@@ -77,6 +77,15 @@ type PublishCheck = Callable[[], bool]
 
 
 @runtime_checkable
+class AnnouncingSession(Protocol):
+    """A model we can invite to speak without a pending tool call."""
+
+    async def announce(self, text: str, *, can_publish: PublishCheck) -> bool:
+        """Check just before writing. False means nothing was sent."""
+        ...
+
+
+@runtime_checkable
 class TaskWindowSession(LiveWindowSession, Protocol):
     async def submit_tool_outputs(
         self,

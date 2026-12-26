@@ -38,6 +38,16 @@ NOTICE_TIMEOUT_S = 10.0
 MODE_CHOICES = [app_commands.Choice(name=m, value=m) for m in DELEGATION_MODES]
 
 
+def _task_hint(spec: ProviderSpec) -> str:
+    if not spec.local_tasks:
+        return "no local tasks"
+    return (
+        "local tasks: results on cards"
+        if spec.manual_turns
+        else "local tasks: results aloud and on cards"
+    )
+
+
 class MenuContext(commands.Context):
     """Track the answer separately from Discord's initial acknowledgement."""
 
@@ -952,7 +962,7 @@ class VoiceCog(commands.Cog):
             return
         prefs = session.ai_coordinator.preferences
         spec = session.ai_coordinator.active_spec
-        modes = DELEGATION_MODES if spec.manual_turns else ("cloud",)
+        modes = DELEGATION_MODES if spec.local_tasks else ("cloud",)
         await ctx.send(
             f"Background tasks: {prefs.delegation_mode}. Available: {', '.join(modes)}."
         )
@@ -967,7 +977,11 @@ class VoiceCog(commands.Cog):
             return
         coord = session.ai_coordinator
         pi = ""
-        if coord.preferences.delegation_mode == "local":
+        mode = coord.preferences.delegation_mode
+        hint = _task_hint(spec)
+        if mode == "cloud" and spec.local_tasks:
+            hint = f"enable local tasks with `{Config.COMMAND_PREFIX}brain local`"
+        if mode == "local":
             ready = coord.active_pi_launch and (
                 Config.TASK_APPROVAL == "off" or session.board.owner_known
             )
@@ -984,7 +998,7 @@ class VoiceCog(commands.Cog):
         )
         await ctx.send(
             f"**{spec.name}** · {spec.vendor_label}\n"
-            f"Background tasks: {coord.preferences.delegation_mode}\n"
+            f"Background tasks: {mode} · {hint}\n"
             f"{timers}\n"
             f"{pi}Tasks: {session.board.running_count} running, {len(session.board.jobs()) - session.board.running_count} waiting"
             f" · limit {Config.PI_MAX_JOBS_PER_GUILD} · {Config.PI_JOB_TIMEOUT_S:g}s each"
@@ -1003,6 +1017,7 @@ class VoiceCog(commands.Cog):
                 if s.manual_turns
                 else "one call for everybody, press Join on the card"
             )
+            + f" · {_task_hint(s)}"
             for s in self.provider_specs.values()
         )
         await ctx.send(
@@ -1011,6 +1026,7 @@ class VoiceCog(commands.Cog):
             f"{providers}\n"
             f"After {PTT_SILENCE_S}s of silence I release {ptt} for you and ask only if you spoke. "
             "If still lit, remove it and add it again to speak. Anyone can interrupt an answer.\n"
+            "With local tasks, Pi can run commands on the host. "
             f"Tasks continue after hangup. Use `{p}cancel [number]` or Cancel on a card. Disconnect stops them all."
         )
 

@@ -17,7 +17,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
-from typing import Any, Literal, NamedTuple, Protocol, runtime_checkable
+from typing import Any, Literal, NamedTuple, Protocol
 
 from src.ai_services.events import (
     AttemptCancelSignal,
@@ -38,9 +38,9 @@ from src.ai_services.events import (
     WindowStartedEvent,
 )
 from src.ai_services.interface import (
+    AnnouncingSession,
     LiveProvider,
     PendingCreates,
-    PublishCheck,
     SharedCallSession,
     TaskWindowSession,
 )
@@ -53,9 +53,10 @@ from src.audio.contracts import (
     OwnerVadChanged,
 )
 from src.bot.session.call_roster import CallRoster, Person, Way
-from src.bot.session.conversation_memory import Conversation, ConversationMemory
+from src.bot.session.conversation_memory import Conversation, ConversationMemory, Line
 from src.bot.session.live_policy import LiveWindowSettings, LiveWindowState
 from src.bot.session.open_errors import classify_open_error
+from src.bot.session.task_board import ResultCallback
 from src.core.consent import ConsentGrant, ConsentRegistry
 from src.exceptions import AIConnectionError, ConfigurationError
 from src.utils.logger import get_logger
@@ -69,6 +70,8 @@ TROUBLE_AFTER_S = 1.0  # An error that ends the call does so sooner than this.
 BLAME_WITHIN_S = 10.0  # A later end has another cause.
 RETRY_DELAYS_S = (1.0, 2.0, 4.0)
 STABLE_S = 30.0
+WAIT_FOR_QUIET_S = 15.0
+ANSWER_GAP_S = 3.0
 RENEW_BY_S = 2.0  # Stop waiting for quiet this far ahead of a known expiry.
 
 # A known refusal ends the call. Unknown codes get the same three tries as a drop.
@@ -173,15 +176,14 @@ class SubmitTool(Protocol):
         call: ToolCall,
         *,
         fresh_speech: bool,
-        on_result: Callable[[int, str], None],
+        on_result: ResultCallback,
     ) -> tuple[bool, str]: ...
 
 
-@runtime_checkable
-class AnnouncingSession(Protocol):
-    async def announce(self, text: str, *, can_publish: PublishCheck) -> bool:
-        """Check just before writing. False means nothing was sent."""
-        ...
+class _Announcement(NamedTuple):
+    conversation: Conversation
+    line: Line
+    ready_at: float
 
 
 class _Delegation(NamedTuple):
@@ -220,6 +222,7 @@ class _Connection:
     speech: int = 0
     used_speech: int = 0
     last_activity: float = 0.0
+    next_announcement: float = 0.0
 
     def recent_error(self, now: float) -> str | None:
         if self.error and now - self.error[1] <= BLAME_WITHIN_S:
@@ -292,7 +295,7 @@ class LiveCall:
         self._on_notice = on_notice
         self._on_capture_lost = on_capture_lost  # Gets the reader's epoch.
         self._submit_tool = submit_tool
-        self._results: deque[tuple[Conversation, str]] = deque()
+        self._results: deque[_Announcement] = deque()
         self._announcing = False
         self._last_status: CallStatus | None = None
         self._roster = CallRoster(
@@ -958,22 +961,11 @@ class LiveCall:
 
         self._spawn(respond(), "call-tools")
 
-    def _result_sink(self, conversation: Conversation) -> Callable[[int, str], None]:
-        queue = self._results
-
-        def finish(number: int, result: str) -> None:
-            if conversation.forgotten:
-                return
-            paragraph = []
-            for line in result.strip().splitlines():
-                if not line.strip():
-                    break
-                paragraph.extend(line.split())
-            queue.append(
-                (conversation, f"Result of task {number}: {' '.join(paragraph)}")
-            )
-
-        return finish
+    def _result_sink(self, conversation: Conversation) -> ResultCallback:
+        queue, clock = self._results, self._clock
+        return conversation.task_result_sink(
+            lambda line: queue.append(_Announcement(conversation, line, clock()))
+        )
 
     def _announce(self, conn: _Connection) -> None:
         session = conn.session
@@ -981,23 +973,45 @@ class LiveCall:
             self._results.clear()
             return
         queue = self._results
-        conversation, text = queue[0]
-        if conversation is not conn.conversation or conversation.forgotten:
+        conversation, line, ready_at = queue[0]
+        if (
+            conversation is not conn.conversation
+            or conversation.forgotten
+            or not line.people <= self._consent.snapshot.agreed
+        ):
             queue.popleft()
             return
 
+        def quiet() -> bool:
+            return (
+                not self._anybody_speaks
+                and self._clock() - conn.last_activity >= ANSWER_GAP_S
+            )
+
         def ready() -> bool:
+            now = self._clock()
             return (
                 self._conn is conn
                 and not conn.closing
                 and queue is self._results
-                and not conn.conversation.forgotten
-                and not self._anybody_speaks
+                and not conversation.forgotten
+                and line.people <= self._consent.snapshot.agreed
+                and now >= conn.next_announcement
+                and (quiet() or now - ready_at >= WAIT_FOR_QUIET_S)
                 and not conn.waits
-                and self._clock() - conn.last_activity >= 3.0
                 and self._output.snapshot().speech_state == "idle"
                 and self._check_listeners()
             )
+
+        def before_write() -> bool:
+            if not ready():
+                return False
+            # Don't let commentary borrow earlier conversation, but a late
+            # announcement during a new question must not consume its speech.
+            if quiet():
+                conn.used_speech = conn.speech
+            conversation.heard(line.people)
+            return True
 
         async def send() -> None:
             # Only a definite non-send can be retried. A dropped socket
@@ -1005,16 +1019,14 @@ class LiveCall:
             sent = True
             try:
                 async with asyncio.timeout(3):
-                    sent = await session.announce(text, can_publish=ready)
+                    sent = await session.announce(line.text, can_publish=before_write)
             finally:
                 if sent:
                     queue.popleft()
-                    conn.last_activity = self._clock()
+                    conn.next_announcement = self._clock() + ANSWER_GAP_S
                 self._announcing = False
 
         if ready():
-            # Commentary must not let a tool borrow earlier conversation.
-            conn.used_speech = conn.speech
             self._announcing = True
             self._spawn(send(), "call-announce")
 

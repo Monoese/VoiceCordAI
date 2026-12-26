@@ -48,8 +48,9 @@ class ProviderSpec:
         [SessionPreferences | None], None
     ]  # raises ConfigurationError; offline
     # Push-to-talk asks one question. Without it the model holds one call that
-    # everybody shares. Only turn-based models have the task tool for now.
+    # everybody shares. Either may have a local task tool.
     manual_turns: bool = False
+    local_tasks: bool = False
 
     def create(self, preferences: SessionPreferences | None = None) -> LiveProvider:
         """Build a new manager with settings read from `Config` now."""
@@ -103,6 +104,7 @@ OPENAI = ProviderSpec(
         preferences
     ).validate(),
     manual_turns=True,
+    local_tasks=True,
 )
 
 OPENAI_LIVE = ProviderSpec(
@@ -117,6 +119,7 @@ OPENAI_LIVE = ProviderSpec(
     validate=lambda preferences=None: OpenAILiveSettings.from_config(
         preferences
     ).validate(),
+    local_tasks=True,
 )
 
 GEMINI = ProviderSpec(
@@ -132,6 +135,7 @@ GEMINI = ProviderSpec(
         preferences
     ).validate(),
     manual_turns=True,
+    local_tasks=True,
 )
 
 GEMINI_LIVE = ProviderSpec(
@@ -154,7 +158,7 @@ PROVIDERS: Mapping[str, ProviderSpec] = MappingProxyType(
 )
 
 
-NO_LOCAL_TASKS = "Local tasks don't work in a call that everybody shares."
+NO_LOCAL_TASKS = "This model does not support local tasks."
 
 
 def usable_provider_names(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> list[str]:
@@ -198,7 +202,7 @@ def resolve_preferences(
         if requested_mode is not None
         else current.requested_mode
     )
-    if mode == "local" and not spec.manual_turns:
+    if mode == "local" and not spec.local_tasks:
         if requested_mode is not None:
             raise ConfigurationError(NO_LOCAL_TASKS)
         return SessionPreferences(spec.name, mode, local_supported=False)
@@ -221,7 +225,7 @@ def startup_warnings(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> list[str]
         )
     if (
         spec is not None
-        and not spec.manual_turns
+        and not spec.local_tasks
         and parse_delegation_mode(Config.DELEGATION_MODE) == "local"
     ):
         warnings.append(

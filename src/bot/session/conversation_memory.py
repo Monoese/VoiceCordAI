@@ -152,7 +152,9 @@ class Conversation:
             if not self._forgotten:
                 self._known.update(people)
 
-    def task_result_sink(self) -> Callable[[int, str], None]:
+    def task_result_sink(
+        self, on_line: Callable[[Line], None] | None = None
+    ) -> Callable[[int, str], None]:
         """Bind a board callback to this conversation and what the model knows now."""
         with self._lock:
             people = frozenset(self._known)
@@ -174,6 +176,8 @@ class Conversation:
                 # nor restart the conversation's idle clock.
                 self._seal()
                 self._lines = bound_lines([*self._lines, result])
+            if on_line is not None:
+                on_line(result)
 
         return finish
 

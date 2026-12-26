@@ -12,7 +12,6 @@ import numpy as np
 import pytest
 from google.genai.interactions import APIWebSocketError, InteractionWebSocketConnection
 
-from src.ai_services.local_tools import parse_task
 from src.ai_services.registry import PROVIDERS
 from src.bot.session.task_board import TaskBoard
 from src.config.config import Config
@@ -129,11 +128,8 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
     runner = FakeRunner()
     board = TaskBoard(deps, runner, owner_id=ALICE)
 
-    def submit(call, **checks):
-        return board.submit(call.call_id, parse_task(call.arguments_json), **checks)
-
     try:
-        async with wire(OpenAILive, submit_tool=submit) as (h, server):
+        async with wire(OpenAILive, submit_tool=board.submit_tool) as (h, server):
             assert await h.join(ALICE, "word") == "joined"
             assert await h.join(BOB) == "joined"
             await h.talk(ALICE)
@@ -181,7 +177,8 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
                 f["content"]
                 for f in server.frames
                 if f["type"] == "session.commentary.append"
-            ] == ["Result of task 1: Done"]
+            ] == [line.text for line in h.memory.current.lines]
+            assert "Done" in h.memory.current.lines[0].text
     finally:
         await board.aclose()
 
