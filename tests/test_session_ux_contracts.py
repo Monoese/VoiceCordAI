@@ -6,6 +6,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import numpy as np
 import pytest
 
@@ -26,7 +27,6 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
 ):
     """#21: a cross-vendor switch reply says that listening stopped and links the new status card."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
 
     guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
     bot = MagicMock()
@@ -173,7 +173,6 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
         session_id="s1",
         usage_seconds=1.0,
         pending_delegations=0,
-        stored=False,
         disclosure_version="live.v1",
         stale_ptt_hint=False,
     )
@@ -188,15 +187,21 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_initialize_session_permission_preflight_and_create_failure():
+@pytest.mark.parametrize("thread", [True, False])
+async def test_initialize_session_permission_preflight_and_create_failure(thread):
     """#29: missing permissions fail before AI connect; ui_manager.create failure posts clear hint."""
     guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
     guild.me = SimpleNamespace(id=9999)
-    text_channel.permissions_for = MagicMock(
-        return_value=SimpleNamespace(
-            send_messages=True, add_reactions=False, read_message_history=True
-        )
+    if thread:
+        text_channel = MagicMock(spec=discord.Thread)
+    posting = "Send Messages in Threads" if thread else "Send Messages"
+    permissions = discord.Permissions(
+        send_messages=thread,
+        send_messages_in_threads=not thread,
+        add_reactions=False,
+        read_message_history=True,
     )
+    text_channel.permissions_for.return_value = permissions
     voice_channel.permissions_for = MagicMock(
         return_value=SimpleNamespace(connect=True, speak=True)
     )
@@ -207,21 +212,23 @@ async def test_initialize_session_permission_preflight_and_create_failure():
 
     assert await session.initialize_session(ctx) is False
     session.ai_coordinator.ensure_ready.assert_not_awaited()
-    assert "Add Reactions" in ctx.send.call_args[0][0]
+    assert f"{posting}, Add Reactions" in ctx.send.call_args[0][0]
+    permissions.add_reactions = True
+    assert await session.initialize_session(ctx) is False
+    session.ai_coordinator.ensure_ready.assert_not_awaited()
+    assert posting in ctx.send.call_args[0][0]
 
     # Now permissions pass, but ui_manager.create fails -> posts clear permission hint.
-    text_channel.permissions_for = MagicMock(
-        return_value=SimpleNamespace(
-            send_messages=True, add_reactions=True, read_message_history=True
-        )
-    )
+    permissions.update(send_messages=not thread, send_messages_in_threads=thread)
+    session.switcher.initialize_capture = AsyncMock(return_value=True)
     session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
     session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
     session.voice_connection.start_listening = MagicMock(return_value=True)
     session.ui_manager.create = AsyncMock(return_value=False)
 
     assert await session.initialize_session(ctx) is False
-    assert "Add Reactions" in ctx.send.call_args[0][0]
+    session.ui_manager.create.assert_awaited_once_with(text_channel)
+    assert f"{posting}, Add Reactions" in ctx.send.call_args[0][0]
     await session.cleanup()
 
 
@@ -231,7 +238,6 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
 ):
     """#30, #31, #32: capture starts before card create; ready cue plays once on ACTIVE if idle; card shows trigger & truthful close reason."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
     monkeypatch.setattr(Config, "LIVE_READY_CUE", True)
 
     guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
@@ -256,7 +262,13 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
         np.ones(48000 * 2 * 40 // 1000, dtype=np.int16) * 1000
     ).tobytes()
 
-    ctx = MagicMock(guild=guild, channel=text_channel, author=member, send=AsyncMock())
+    ctx = MagicMock(
+        guild=guild,
+        channel=text_channel,
+        author=member,
+        send=AsyncMock(),
+        defer=AsyncMock(),
+    )
     try:
         assert await session.initialize_session(ctx) is True
         assert create_observed["wake_pool"] is not None
@@ -264,7 +276,6 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
 
         # Early consent loads detector cleanly.
         await session.handle_consent_reaction(member.id, True)
-        assert member.id in session.budget.resident
         assert session.live.wake_pool.has_user(member.id)
 
         # PTT open plays cached ready cue once and renders PTT Live trigger copy.
@@ -288,7 +299,6 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             session_id="s1",
             usage_seconds=5.0,
             pending_delegations=0,
-            stored=False,
             disclosure_version="live.v1",
             stale_ptt_hint=True,
             stale_ptt_user_id=member.id,
@@ -310,7 +320,6 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             session_id=None,
             usage_seconds=None,
             pending_delegations=0,
-            stored=False,
             disclosure_version="live.v1",
             stale_ptt_hint=True,
             stale_ptt_user_id=member.id,
@@ -338,14 +347,8 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
 
 
 @pytest.mark.asyncio
-async def test_clearing_all_reactions_while_a_call_closes_keeps_what_was_said(
-    monkeypatch,
-):
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", True)
-    session = await make_session()
-    provider = session.ai_coordinator.active_ai_service_manager
-    session.consent_registry.advance_disclosure_epoch("live_stored.v1")
-    await session.live.start_live_mode(provider)
+async def test_clearing_all_reactions_while_a_call_closes_keeps_what_was_said():
+    session, provider = await live_session()
     await open_call(session, provider)
     session.conversation_memory.current.record("user", "earlier", speakers=[1])
     provider.may_close.clear()
@@ -355,7 +358,7 @@ async def test_clearing_all_reactions_while_a_call_closes_keeps_what_was_said(
     provider.may_close.set()
     await session.live.runtime.wait_idle()
     await open_call(session, provider)
-    told = provider.calls[-1]["continuity"].initial_input
+    told = provider.calls[-1]["history"]
     assert [message.text for message in told] == ["earlier"]
     await session.cleanup()
 
@@ -373,7 +376,7 @@ async def test_anybody_may_clear_the_shared_conversation():
     await session.live.clear_history(ctx)
     assert "Done." in ctx.send.await_args.args[0]
     await open_call(session, provider, 2)
-    assert provider.calls[-1]["continuity"].mode == "fresh"
+    assert not provider.calls[-1]["history"]
     await session.cleanup()
 
 

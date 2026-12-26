@@ -41,6 +41,7 @@ class GeminiTurnSession(GeminiLiveWindowSession):
             self._uplink.hold_question(
                 lambda: self._request_close("incomplete", quarantine=True)
             )
+        self._interrupted_stream: str | None = None
         self._loop = asyncio.get_running_loop()
         self._speaking = False
         self._asked_at: float | None = None

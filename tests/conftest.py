@@ -1,4 +1,4 @@
-"""Suite-wide determinism: no .env, no Config bleed, fresh global detector budget."""
+"""Suite-wide determinism: no .env, no Config bleed."""
 
 import os
 import re
@@ -14,7 +14,6 @@ os.environ["DISCORD_TOKEN"] = "test"
 
 import pytest  # noqa: E402
 
-from src.bot.session.context import DetectorBudget  # noqa: E402
 from src.config.config import Config  # noqa: E402
 
 _MISSING = object()
@@ -30,10 +29,3 @@ def _restore_config():
     for key, value in _CONFIG_SNAPSHOT.items():
         if vars(Config).get(key, _MISSING) is not value:
             setattr(Config, key, value)
-
-
-@pytest.fixture(autouse=True)
-def _fresh_detector_budget():
-    DetectorBudget.clear()
-    yield
-    DetectorBudget.clear()

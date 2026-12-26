@@ -36,6 +36,7 @@ class FakeGeminiLiveServer:
         self.connections: list[web.WebSocketResponse] = []
         self.invalid_frames: list[str] = []
         self.fail_create_status: int | None = None
+        self.fail_upgrade_status: int | None = None
         self.reject_connect: dict[str, Any] | Literal["eof"] | None = None
         self.connected_event = "interaction.connected"
         self.final_seconds = 7
@@ -96,6 +97,8 @@ class FakeGeminiLiveServer:
         return web.json_response({"id": identifier, "status": "cancelled"})
 
     async def _live(self, request):
+        if self.fail_upgrade_status is not None:
+            return web.Response(status=self.fail_upgrade_status)
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         self.connections.append(ws)

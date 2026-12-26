@@ -15,7 +15,7 @@ from src.ai_services.providers.window_provider import (
 from src.ai_services.events import (
     AttemptCancelSignal,
     Caller,
-    ContinuityPlan,
+    History,
     ControlEventSink,
     ProviderCapabilities,
 )
@@ -27,7 +27,6 @@ from .config import (
     PCM_24KHZ,
     build_delegation_param,
     effective_instructions,
-    compute_config_fingerprint,
     compute_safety_identifier,
     OpenAILiveSettings,
 )
@@ -63,35 +62,24 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
                 "LIVE_BACKEND_MODEL is required for Responses delegation."
             )
 
-    def config_fingerprint(self) -> str:
-        return compute_config_fingerprint(self._config)
-
-    def _start_params(
-        self, owner: Caller, plan: ContinuityPlan, fork: bool
-    ) -> dict[str, Any]:
+    def _start_params(self, owner: Caller, history: History) -> dict[str, Any]:
         config = self._config
-        params: dict[str, Any] = {"audio": {"format": PCM_24KHZ}, "store": plan.store}
-        delegation = build_delegation_param(config)
-        if delegation and not (fork and config.delegation_mode == "local"):
-            params["delegation"] = delegation
-        if fork:
-            return params
-
-        if eagerness := config.speech_eagerness:
-            params["speech_eagerness"] = eagerness
         secret = config.safety_hmac_key or _EPHEMERAL_SAFETY_HMAC_KEY
         if isinstance(secret, str):
             secret = secret.encode()
-        params.update(
-            model=config.model,
-            instructions=effective_instructions(config),
-            safety_identifier=compute_safety_identifier(
+        params: dict[str, Any] = {
+            "model": config.model,
+            "instructions": effective_instructions(config),
+            "audio": {"format": PCM_24KHZ, "output": {"voice": config.voice}},
+            "store": False,
+            "safety_identifier": compute_safety_identifier(
                 owner.guild_id, owner.subject, secret
             ),
-            delegation=delegation,
-        )
-        params["audio"]["output"] = {"voice": config.voice}
-        if plan.initial_input:
+            "delegation": build_delegation_param(config),
+        }
+        if eagerness := config.speech_eagerness:
+            params["speech_eagerness"] = eagerness
+        if history:
             params["input"] = [
                 {
                     "type": "message",
@@ -105,7 +93,7 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
                         }
                     ],
                 }
-                for message in plan.initial_input
+                for message in history
             ]
         return params
 
@@ -113,7 +101,7 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
         self,
         *,
         window_epoch: int,
-        continuity: ContinuityPlan,
+        history: History,
         output: OutputPort,
         events: ControlEventSink,
         owner: Caller,
@@ -132,7 +120,7 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
         return await self._open_shielded(
             self._open(
                 window_epoch,
-                continuity,
+                history,
                 output,
                 self._unless_suppressed(events),
                 owner,
@@ -145,7 +133,7 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
     async def _open(
         self,
         window_epoch: int,
-        plan: ContinuityPlan,
+        history: History,
         output: OutputPort,
         events: ControlEventSink,
         owner: Caller,
@@ -157,70 +145,52 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
         options = cast(
             WebSocketConnectionOptions, dict(self._config.websocket_connection_options)
         )
-        fork_id = plan.fork_session_id if plan.mode == "fork" else None
-        while True:
-            params = self._start_params(owner, plan, bool(fork_id))
-            session = OpenAILiveWindowSession(
-                window_epoch=window_epoch,
-                socket_epoch=next(self._socket_epoch),
-                output=output,
-                events=events,
-                on_settled=self._sessions.discard,
-                config=self._config,
-                stored=plan.store,
-                routing_mode="client"
-                if self._config.delegation_mode == "local"
-                else "responses"
-                if params.get("delegation")
-                else "disabled",
-            )
-            timeout = self._config.start_timeout_s
-            if fork_id:
-                timeout = self._config.fork_timeout_ms / 1000
-            try:
-                async with asyncio.timeout(timeout):
-                    if not signal.cancelled:
-                        manager = (
-                            live.forks.connect(
-                                session_id=fork_id,
-                                on_reconnecting=None,
-                                websocket_connection_options=options,
-                            )
-                            if fork_id
-                            else live.connect(
-                                on_reconnecting=None,
-                                websocket_connection_options=options,
-                            )
-                        )
-                        await session.start(manager, params, signal)
-            except Exception:
-                if session.session_id is not None:
-                    # A callback failed after startup. Never fall back from an
-                    # already billable session to a second socket.
-                    await session.close("error", quarantine=True)
-                    raise
-                await session.discard_transport()
+        params = self._start_params(owner, history)
+        session = OpenAILiveWindowSession(
+            window_epoch=window_epoch,
+            socket_epoch=next(self._socket_epoch),
+            output=output,
+            events=events,
+            on_settled=self._sessions.discard,
+            config=self._config,
+            routing_mode="client"
+            if self._config.delegation_mode == "local"
+            else "responses"
+            if params.get("delegation")
+            else "refuse",
+        )
+        try:
+            async with asyncio.timeout(self._config.start_timeout_s):
                 if not signal.cancelled:
-                    if not fork_id:
-                        raise
-                    fork_id = None
-                    continue
+                    manager = live.connect(
+                        on_reconnecting=None,
+                        websocket_connection_options=options,
+                    )
+                    await session.start(manager, params, signal)
+        except Exception:
+            if session.session_id is not None:
+                # A remote session exists even if activation failed. Settle it.
+                await session.close("error", quarantine=True)
+                raise
+            await session.discard_transport()
+            if not signal.cancelled:
+                raise
 
-            if not signal.cancelled and ready is not None:
-                try:
-                    if not ready():
-                        signal.cancel()
-                except Exception:
-                    await session.close("error", quarantine=True)
-                    raise
-            if signal.cancelled:
-                result = await session.close(
-                    signal.reason or "open_cancelled", quarantine=signal.quarantine
-                )
-                raise WindowOpenCancelledError(result)
+        if not signal.cancelled and ready is not None:
+            try:
+                if not ready():
+                    signal.cancel()
+            except Exception:
+                await session.close("error", quarantine=True)
+                raise
+        if signal.cancelled:
+            result = await session.close(
+                signal.reason or "open_cancelled", quarantine=signal.quarantine
+            )
+            raise WindowOpenCancelledError(result)
 
-            self._sessions.add(session)
-            return session
+        self._sessions.add(session)
+        return session
 
     async def aclose(self) -> None:
         try:

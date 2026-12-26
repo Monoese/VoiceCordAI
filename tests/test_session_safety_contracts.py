@@ -14,7 +14,6 @@ from src.ai_services.registry import PROVIDERS
 from src.audio import wakeword
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session import session_ui_manager
-from src.bot.session.context import GLOBAL_DETECTORS
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.notices import escape_inline
 from src.bot.session.session_ui_manager import SessionUIManager
@@ -212,48 +211,35 @@ async def test_out_of_channel_grants_load_no_detectors(wake_models):
     await session.handle_member_voice_update(
         member, SimpleNamespace(channel=channel), SimpleNamespace(channel=None)
     )
-    assert not pool.has_user(1) and not GLOBAL_DETECTORS
+    assert not pool.has_user(1)
     await session.handle_member_voice_update(
         member, SimpleNamespace(channel=None), SimpleNamespace(channel=channel)
     )
     assert pool.has_user(1)
     await session.handle_consent_reaction(1, False)
-    assert pool.detector_count() == 0 and not session.budget.resident
+    assert pool.detector_count() == 0
     await session.cleanup()
 
 
 @pytest.mark.asyncio
-async def test_detector_budgets(monkeypatch, wake_models):
-    monkeypatch.setattr(Config, "MAX_WAKE_WORD_DETECTORS_PER_GUILD", 2)
-    monkeypatch.setattr(Config, "MAX_WAKE_WORD_DETECTORS_GLOBAL", 3)
-    users = {uid: None for uid in range(1, 6)}
+async def test_every_present_listener_gets_a_detector_across_servers(wake_models):
     sessions = []
-    for guild_id in (1, 2):
-        session, _provider = await live_session()
-        session.guild.id = guild_id
-        session.voice_connection.current_channel.return_value = SimpleNamespace(
-            id=7, voice_states=users
-        )
-        session.notices.send_notice = AsyncMock()
-        sessions.append(session)
-    first, second = sessions
-    for uid in (1, 2, 3):
-        await first.handle_consent_reaction(uid, True)
-    assert first.budget.resident == {1, 2}  # Per-guild cap of 2.
-    await first.wait_quiescent()
-    (notice,) = first.notices.send_notice.await_args_list  # Only the third is told.
-    assert "User 3: I can't listen" in notice.args[0]
-    for uid in (3, 4):
-        await second.handle_consent_reaction(uid, True)
-    assert second.budget.resident == {3}  # Global cap of 3.
-    assert len(GLOBAL_DETECTORS) == 3
-    await first.handle_consent_reaction(1, False)
-    await first.handle_consent_reaction(3, True)
-    assert first.budget.resident == {2, 3}
-    await first.cleanup()
-    assert GLOBAL_DETECTORS == {(2, 3)}
-    await second.cleanup()
-    assert not GLOBAL_DETECTORS
+    try:
+        for guild_id in (1, 2):
+            session, _ = await live_session()
+            sessions.append(session)
+            session.guild.id = guild_id
+            users = range(1, 14)
+            channel = session.voice_connection.current_channel()
+            channel.voice_states = dict.fromkeys(users)
+            for uid in users:
+                await session.handle_consent_reaction(uid, True)
+            await session.wait_quiescent()
+            assert session.live.wake_pool.detector_count() == len(users)
+            session.notices.send_notice.assert_not_awaited()
+    finally:
+        for session in sessions:
+            await session.cleanup()
 
 
 @pytest.mark.asyncio
@@ -391,12 +377,11 @@ async def test_status_message_bounded_and_escaped():
 async def test_the_card_explains_every_model_in_plain_words(name):
     model = PROVIDERS[name]
     ui = SessionUIManager(SimpleNamespace(id=1), BotState(), spec_lookup=lambda: model)
-    stores = model.stored_retention_notice
-    ui.disclosure_version = live_disclosure(stored=bool(stores), local=True)
+    ui.disclosure_version = live_disclosure(local=True)
     card = ui.get_message_content()
     assert "**Memory**" in card and len(card) <= 2000
     assert f"audio goes to {model.vendor_label} only during a call" in card
-    assert (stores or "storage there is off") in card
+    assert "one conversation in RAM" in card
     assert "Pi can execute commands on the host" in card
     # The wake word needs the consent reaction, so that is named first.
     assert card.index(Config.REACTION_GRANT_CONSENT) < card.index("then say")
@@ -435,7 +420,6 @@ def fake_bot(monkeypatch):
     bot.__aexit__ = AsyncMock(return_value=False)
     bot.add_cog = AsyncMock()
     monkeypatch.setattr(main_module, "bot", bot)
-    monkeypatch.setattr(main_module, "check_configured_models", AsyncMock())
     monkeypatch.setattr(main_module, "configure_logging", MagicMock())
     monkeypatch.setattr(main_module, "verify_opus_available", MagicMock())
     monkeypatch.setattr(main_module, "verify_dave_receive_environment", MagicMock())
@@ -541,7 +525,7 @@ async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_messag
     session.voice_connection.current_channel().voice_states[2] = object()
     await session.handle_consent_reaction(1, True)
     await session.handle_consent_reaction(2, True)
-    assert session.budget.resident == {1, 2}
+    assert session.live.wake_pool.detector_count() == 2
 
     async def _users(ids):
         for uid in ids:
@@ -568,7 +552,7 @@ async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_messag
 
     await cog.on_ready()
     assert session.bot_state.get_consented_user_ids() == {1}
-    assert 2 not in session.budget.resident
+    assert not session.live.wake_pool.has_user(2)
     assert session.guild.id in cog._sessions
 
     # Now status message was deleted during outage -> NotFound fails closed and ends session.

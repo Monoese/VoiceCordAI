@@ -6,10 +6,10 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 
-from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.live_policy import LiveWindowState
 from src.config.config import Config
 from src.core.consent import live_disclosure
+from tests.support.commands import command_bot, text_command
 from tests.support.live_harness import MANUAL_CAPS
 from tests.support.live_sessions import EAR, MIC, Card, ask, live_session, open_call
 from tests.support.sessions import wait_until
@@ -179,7 +179,7 @@ async def test_the_wake_word_during_ones_own_answer_starts_a_call():
 async def test_every_broken_card_keeps_the_privacy_text(local):
     session, _ = await room()
     ui = session.ui_manager
-    ui.disclosure_version = live_disclosure(stored=False, local=local)
+    ui.disclosure_version = live_disclosure(local=local)
 
     async def card():
         async with session.deps.lock:
@@ -220,15 +220,14 @@ async def test_a_stage_channel_is_refused_before_anything_starts():
 @pytest.mark.parametrize("connected", [True, False])
 async def test_cancel_without_a_task_says_so(connected, monkeypatch):
     session, _ = await room()
-    cog = VoiceCog(MagicMock(), {})
-    cog.session_for = lambda ctx: session if connected else None
-    ctx = MagicMock(author=SimpleNamespace(id=ALICE), send=AsyncMock())
-    await cog.cancel_command.callback(cog, ctx)
-    ctx.send.assert_awaited_once_with("You have no running Pi task.")
+    bot = await command_bot(session=session if connected else None)
+    alice = SimpleNamespace(id=ALICE)
+    sent = await text_command(bot, session.guild, alice, "cancel")
+    sent.assert_awaited_once_with("You have no running Pi task.")
     # The prefix may belong to another bot, so outsiders get no reply.
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
-    await cog.cancel_command.callback(cog, ctx)
-    ctx.send.assert_awaited_once()
+    sent = await text_command(bot, session.guild, alice, "cancel")
+    sent.assert_not_awaited()
     await session.cleanup()
 
 

@@ -26,7 +26,6 @@ from discord.voice_state import ConnectionFlowState, VoiceConnectionState
 from nacl.secret import Aead
 
 from src.audio import dave_adapter
-from src.audio.contracts import CaptureIdentity
 from src.audio.dave_adapter import (
     EXPECTED_DAVE_PACKAGE_VERSIONS,
     OPUS_SILENCE_FRAME,
@@ -39,7 +38,7 @@ from src.audio.dave_adapter import (
 from src.audio.ingress import VoiceIngress
 from src.audio.opus import verify_opus_available
 from src.core.consent import ConsentRegistry
-from tests.support.ingress import rtp
+from tests.support.ingress import identity, rtp
 
 
 def make_packet(
@@ -434,21 +433,125 @@ def test_reader_threads_exit_after_stop(recv_client):
 
 
 def _wire(seq: int, opus: bytes) -> bytes:
-    header = struct.pack("!BBHII", 0x80, 0x78, seq, seq * 960, 99)
+    header = struct.pack("!BBHII", 0x80, 0x78, seq & 0xFFFF, seq * 960, 99)
     nonce = seq.to_bytes(4, "big")
     key = FakeVoiceConnection.secret_key
     sealed = Aead(key).encrypt(opus, header, nonce + bytes(20)).ciphertext
     return header + sealed + nonce
 
 
-@pytest.mark.parametrize("late_decrypt", [False, True])
-def test_audio_from_before_a_permit_never_reaches_the_owner_queue(
-    recv_client, late_decrypt
-):
-    """Neither a packet delayed in decryption nor the Opus tail may cross the grant."""
+@pytest.fixture
+def encoded_tone():
     verify_opus_available()
     tone = (np.sin(np.arange(960) / 9) * 12000).astype("<i2").repeat(2).tobytes()
-    loud = _wire(1, discord.opus.Encoder().encode(tone, 960))
+    return discord.opus.Encoder().encode(tone, 960)
+
+
+@pytest.fixture
+def incoming(recv_client, encoded_tone):
+    """Pace the socket by actual router writes, not sleeps."""
+    sink = VoiceIngress(ConsentRegistry(), reader_epoch=1)
+    delivered = threading.Event()
+    write = sink.write
+
+    def record(user, data):
+        write(user, data)
+        delivered.set()
+
+    sink.write = record
+    recv_client.guild.get_member.return_value = SimpleNamespace(id=7)
+    recv_client.listen(sink)
+    recv_client.map_speaker(7, 99)
+    receive = recv_client.fake_connection.callbacks[0]
+
+    def send(seq, opus=encoded_tone, *, expect_write=True):
+        delivered.clear()
+        receive(_wire(seq, opus))
+        if expect_write:
+            assert delivered.wait(1), f"Router stalled after packet {seq}"
+
+    return sink, send
+
+
+@pytest.mark.parametrize(
+    "arrivals, expected",
+    [
+        ([1, 2, 4, 5], [1, 2, 4, 5]),  # 5 is the last word, not expendable.
+        ([1, 2, 4, 5, 6, 8, 9], [1, 2, 4, 5, 6, 8, 9]),
+        ([1, 2, 6, 7, 8], [1, 2, 6, 7, 8]),
+        ([1, 2, 5, 4, 6], [1, 2, 4, 5, 6]),  # Reorder within lookahead.
+        ([1, 2, 4, 5, 3, 6], [1, 2, 4, 5, 6]),  # 3 is now too late.
+        ([65533, 65534, 65536, 65537], [65533, 65534, 0, 1]),
+        # Zero arrives ahead of 65535. Only 65534 is missing.
+        ([65532, 65533, 65536, 65535, 65537], [65532, 65533, 65535, 0, 1]),
+    ],
+)
+def test_router_loses_only_missing_or_late_speech(incoming, arrivals, expected):
+    sink, send = incoming
+    owner = sink.open_owner(identity(sink, sink.registry.issue_ptt_permit(7)))
+    for seq in arrivals:
+        send(seq, expect_write=seq != arrivals[0] and (seq & 0xFFFF) in expected)
+    for seq in range(arrivals[-1] + 1, arrivals[-1] + 6):
+        send(seq, OPUS_SILENCE_FRAME)
+
+    tail = [(arrivals[-1] + n) & 0xFFFF for n in range(1, 5)]
+    assert [p.seq for p in owner.pending] == expected + tail
+    assert (
+        np.abs(np.frombuffer(owner.pending[len(expected) - 1].pcm, "<i2")).max() > 1000
+    )
+
+
+def test_late_decode_cannot_refill_a_stopped_reader(incoming, recv_client):
+    sink, send = incoming
+    owner = sink.open_owner(identity(sink, sink.registry.issue_ptt_permit(7)))
+    send(1, expect_write=False)
+    send(2)
+    send(4)
+
+    router = recv_client.router()
+    decoder = router.get_decoder(99)
+    pop = decoder.pop_data
+    decoded, closed = threading.Event(), threading.Event()
+    sink.on_close(closed.set)
+
+    def delayed_pop():
+        data = pop()
+        decoded.set()
+        assert closed.wait(2)
+        return data
+
+    decoder.pop_data = delayed_pop
+    send(5, expect_write=False)
+    assert decoded.wait(1)
+    recv_client.stop_listening()
+    router.join(2)
+    assert not router.is_alive() and router.reader.error is None
+    assert sink.closed and not owner.pending
+
+
+def test_grant_changes_while_speech_is_waiting_after_a_gap(incoming):
+    sink, send = incoming
+    old = sink.open_owner(identity(sink, sink.registry.issue_ptt_permit(7)))
+    send(1, expect_write=False)
+    send(2)
+    send(4)
+    assert [p.seq for p in old.pending] == [1, 2]
+
+    sink.registry.revoke_ptt_permit_sync(7)
+    new = sink.open_owner(identity(sink, sink.registry.issue_ptt_permit(7)))
+    send(5, OPUS_SILENCE_FRAME)  # 4 is decoded now, under a different grant.
+    send(6, OPUS_SILENCE_FRAME)
+    assert not old.pending
+    assert [p.seq for p in new.pending] == [5]
+    assert not any(new.pending[0].pcm)  # No Opus tail from 4.
+
+
+@pytest.mark.parametrize("late_decrypt", [False, True])
+def test_audio_from_before_a_permit_never_reaches_the_owner_queue(
+    recv_client, late_decrypt, encoded_tone
+):
+    """Neither a packet delayed in decryption nor the Opus tail may cross the grant."""
+    loud = _wire(1, encoded_tone)
 
     registry = ConsentRegistry("live.v1")
     sink = VoiceIngress(registry, reader_epoch=1)
@@ -460,10 +563,7 @@ def test_audio_from_before_a_permit_never_reaches_the_owner_queue(
 
     def open_owner():
         permit = registry.issue_ptt_permit(7)
-        identity = CaptureIdentity(
-            1, 1, 1, 7, "ptt", permit.token, permit.disclosure_epoch, 0.0, 0
-        )
-        return sink.open_owner(identity)
+        return sink.open_owner(identity(sink, permit))
 
     if late_decrypt:
         decryptor = receive.__self__.decryptor
@@ -491,25 +591,12 @@ def test_audio_from_before_a_permit_never_reaches_the_owner_queue(
     assert max(peaks) == 0
 
 
-class _Ready:
-    """The router's waiter: tells when a decoder has a packet to hand out."""
-
-    def __init__(self):
-        self.ready = False
-
-    def register(self, _decoder):
-        self.ready = True
-
-    def unregister(self, _decoder):
-        self.ready = False
-
-
 def _peaks(decoder, packets):
     """Feed packets the way the router does and return each decoded peak."""
     peaks = {}
     for packet in packets:
         decoder.push_packet(packet)
-        while decoder.router.waiter.ready:
+        while decoder.router.waiter.is_ready():
             data = decoder.pop_data()
             pcm = np.abs(np.frombuffer(data.pcm, "<i2").astype(int))
             peaks[data.packet.sequence] = int(pcm.max())
@@ -517,9 +604,8 @@ def _peaks(decoder, packets):
 
 
 @pytest.fixture
-def opus_stream(monkeypatch):
+def opus_stream(monkeypatch, encoded_tone):
     """A real decoder for one speaker whose authorization begins at time 10."""
-    verify_opus_available()
     install_dave_receive_adapter()
     made = []
     real = discord.opus.Decoder
@@ -531,18 +617,15 @@ def opus_stream(monkeypatch):
 
     sink = VoiceIngress(ConsentRegistry("live.v1"), reader_epoch=1)
     sink.arrivals = dave_adapter.PacketArrivals(1, authorized_since=lambda _uid: 10.0)
-    router = SimpleNamespace(sink=sink, waiter=_Ready())
+    router = voice_recv_router.PacketRouter(sink, MagicMock())
     decoder = PacketDecoder(router, 99)
     decoder.set_user_id(7)
     monkeypatch.setattr(discord.opus, "Decoder", Counted)
     monkeypatch.setattr(sink, "_voice_client", MagicMock(), raising=False)
-    tone = (np.sin(np.arange(960) / 9) * 12000).astype("<i2").repeat(2).tobytes()
-    encoder = discord.opus.Encoder()
-    loud, quiet = encoder.encode(tone, 960), OPUS_SILENCE_FRAME
 
     def packet(seq, *, at, speech=False):
         made_packet = rtp(seq)
-        made_packet.decrypted_data = loud if speech else quiet
+        made_packet.decrypted_data = encoded_tone if speech else OPUS_SILENCE_FRAME
         sink.arrivals.record(made_packet, 7, at)
         return made_packet
 
@@ -559,12 +642,42 @@ def test_a_reordered_early_packet_leaves_no_trace_in_authorized_audio(opus_strea
     assert peaks[1] == peaks[3] == peaks[4] == 0
 
 
+def test_next_packet_wakes_router_after_a_missed_signal(opus_stream, monkeypatch):
+    decoder, packet, _made = opus_stream
+    waiter = decoder.router.waiter
+    decoder.push_packet(packet(1, at=11.0))
+    signal = threading.Event()
+    monkeypatch.setattr(waiter, "_ready", signal)
+    clear = signal.clear
+
+    def late_clear():
+        signal.clear = clear
+        decoder.push_packet(packet(2, at=11.0))  # After the empty check, before clear.
+        clear()
+
+    signal.clear = late_clear
+    assert not waiter.wait(0)
+    decoder.push_packet(packet(3, at=11.0))
+    assert waiter.is_ready() and waiter.items == [decoder]
+
+
+def test_router_schedules_a_backlog_once_and_waits_on_the_last_packet(opus_stream):
+    decoder, packet, _made = opus_stream
+    waiter = decoder.router.waiter
+    for seq in (1, 2, 4, 5, 6):
+        decoder.push_packet(packet(seq, at=11.0))
+    for seq in (1, 2, 4, 5):
+        assert waiter.items == [decoder]
+        assert decoder.pop_data().packet.sequence == seq
+    assert not waiter.is_ready() and not waiter.items
+
+
 def test_packet_loss_does_not_reset_the_decoder(opus_stream):
     """A reset in the middle of speech is audible."""
     decoder, packet, made = opus_stream
     received = [packet(seq, at=11.0, speech=True) for seq in (1, 2, 4, 5, 6, 7)]
     peaks = _peaks(decoder, received)
-    assert 3 not in peaks and 4 in peaks
+    assert list(peaks) == [1, 2, 4, 5, 6]
     assert len(made) == 1
 
 

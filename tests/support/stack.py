@@ -308,7 +308,11 @@ class Stack:
         self.played = 0  # Frames of an answer that the channel has heard.
         self.notices = []
         self.ctx = SimpleNamespace(
-            guild=self.guild, channel=self.text, author=self.member, send=AsyncMock()
+            guild=self.guild,
+            channel=self.text,
+            author=self.member,
+            send=AsyncMock(),
+            defer=AsyncMock(),
         )
         bot = MagicMock()
         bot.user = SimpleNamespace(id=9999)
@@ -429,7 +433,6 @@ async def stack(model_class, trigger, monkeypatch, **config):
     settings = {
         "AI_SERVICE_PROVIDER": model_class.name,
         "LIVE_READY_CUE": False,
-        "CHECK_LATEST_MODELS": False,
         **config,
     }
     for name, value in settings.items():

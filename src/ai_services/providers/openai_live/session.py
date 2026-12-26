@@ -10,12 +10,8 @@ import time
 from collections.abc import Callable
 from typing import Any, TypeGuard, cast, Literal
 
-from openai.resources.live.forks import (
-    AsyncForksConnection,
-    AsyncForksConnectionManager,
-)
 from openai.resources.live.live import AsyncLiveConnection, AsyncLiveConnectionManager
-from openai.types.live import ForkSessionConfigParam, SessionConfigParam
+from openai.types.live import SessionConfigParam
 from websockets.exceptions import ConnectionClosed
 
 from src.ai_services.events import (
@@ -72,8 +68,7 @@ class OpenAILiveWindowSession:
         events: ControlEventSink,
         on_settled: Callable[[OpenAILiveWindowSession], None],
         config: OpenAILiveSettings,
-        stored: bool,
-        routing_mode: Literal["client", "responses", "disabled"],
+        routing_mode: Literal["client", "responses", "refuse"],
     ) -> None:
         self.window_epoch = window_epoch
         self.socket_epoch = socket_epoch
@@ -85,13 +80,12 @@ class OpenAILiveWindowSession:
         self._output_handle: PlaybackStreamHandle | None = None
         self._close_timeout = config.close_timeout_s
         self._model = config.model
-        self._stored = stored
         self._routing = routing_mode
         self._steps = ResponseSteps(self._epochs, events)
         self._client_ids: set[str] = set()
         self._seen_clients: set[str] = set()
         self._submit = asyncio.Lock()
-        self._conn: AsyncLiveConnection | AsyncForksConnection | None = None
+        self._conn: AsyncLiveConnection | None = None
         self._reader: asyncio.Task[None] | None = None
         self._writer: asyncio.Task[None] | None = None
         self._settlement: asyncio.Task[WindowCloseResult] | None = None
@@ -100,7 +94,6 @@ class OpenAILiveWindowSession:
         except RuntimeError:
             loop = None
         self._uplink = GatedPcmUplink(loop, preroll_max_ms=config.preroll_max_ms)
-        self._started = False
         self._server_reason: str | None = None
         self._seconds: float | None = None
         self._error: str | None = None
@@ -112,7 +105,7 @@ class OpenAILiveWindowSession:
 
     async def start(
         self,
-        manager: AsyncLiveConnectionManager | AsyncForksConnectionManager,
+        manager: AsyncLiveConnectionManager,
         params: dict[str, Any],
         signal: AttemptCancelSignal,
     ) -> None:
@@ -143,12 +136,8 @@ class OpenAILiveWindowSession:
             self.socket_epoch,
             (connected - began) * 1000,
         )
-        # The provider builds the matching payload when it selects the socket.
-        if isinstance(self._conn, AsyncForksConnection):
-            await self._conn.session.start(session=cast(ForkSessionConfigParam, params))
-        else:
-            await self._conn.session.start(session=cast(SessionConfigParam, params))
-        while not self._started:
+        await self._conn.session.start(session=cast(SessionConfigParam, params))
+        while True:
             event = await self._receive()
             kind = getattr(event, "type", None)
             if kind == "session.started":
@@ -163,7 +152,7 @@ class OpenAILiveWindowSession:
                 ):
                     self.session_id = session_id
                     stored = getattr(session, "store", None)
-                    if stored is True and not self._stored:
+                    if stored is True:
                         # A remote id is enough to settle billing, never to activate.
                         logger.warning(
                             "OpenAI Live contradicted storage OFF; refusing activation."
@@ -174,20 +163,16 @@ class OpenAILiveWindowSession:
                             WindowHealthEvent(*self._epochs, "open_failed", "storage")
                         )
                         raise AIConnectionError("Live storage setting contradicted")
-                    if isinstance(stored, bool):
-                        self._stored = stored
-                    else:
+                    if stored is None:
                         logger.info(
                             "OpenAI Live omitted store; using requested setting."
                         )
-                    self._started = True
                     self._uplink.mark_started()
                     self._started_at = time.monotonic()
                     logger.info(
-                        "OpenAI Live window=%s.%s started store=%s start_ms=%d.",
+                        "OpenAI Live window=%s.%s started start_ms=%d.",
                         self.window_epoch,
                         self.socket_epoch,
-                        self._stored,
                         (self._started_at - connected) * 1000,
                     )
                     expires_mono = (
@@ -200,7 +185,6 @@ class OpenAILiveWindowSession:
                             *self._epochs,
                             session_id,
                             expires_mono,
-                            self._stored,
                             model or self._model,
                         )
                     )
@@ -321,16 +305,28 @@ class OpenAILiveWindowSession:
         *,
         thinking: bool,
     ) -> bool:
+        if self._routing == "refuse":
+            return False
         text = " ".join(re.sub(r"[^\w\s.,!?。！？、，：;:'%-]", " ", content).split())
         if len(text.encode()) > 480:
             text = text.encode()[:480].decode(errors="ignore")
             ends = list(re.finditer(r"[.!?。！？]", text))
             if ends:
                 text = text[: ends[-1].end()]
+        return await self._send_append(text, key, can_publish, thinking=thinking)
+
+    async def _send_append(
+        self,
+        text: str,
+        key: str | None,
+        can_publish: PublishCheck,
+        *,
+        thinking: bool,
+    ) -> bool:
         async with self._submit:
             if self._routing == "responses":
                 key = None
-            elif self._routing != "client" or key not in self._client_ids:
+            elif self._routing == "client" and key not in self._client_ids:
                 return False
             if (
                 not text
@@ -521,27 +517,29 @@ class OpenAILiveWindowSession:
             or (offset is not None and type(offset) is not int)
         ):
             return False
-        if target != self._routing:
-            # A Responses socket can only issue unbound commentary. Never
-            # register a mismatched client id, even for a refusal.
-            if target == "client" and self._routing == "responses":
-                await self.append_commentary(
-                    "Web search and external tools are unavailable in this mode.",
-                    delegation_id=None,
-                    can_publish=lambda: True,
-                )
-            return False
         if target == "client":
-            if (
-                identifier in self._seen_clients
-                or len(self._seen_clients) >= 512
-                or len(self._client_ids) >= 16
+            if identifier in self._seen_clients:
+                return False
+            if self._routing == "client" and (
+                len(self._seen_clients) >= 512 or len(self._client_ids) >= 16
             ):
                 return False
             self._seen_clients.add(identifier)
+            if self._routing != "client":
+                # Null delegation leaves the client responsible. Refuse without
+                # registering a task. Responses only accepts unbound commentary.
+                await self._send_append(
+                    "Web search and external tools are unavailable in this mode.",
+                    identifier,
+                    lambda: True,
+                    thinking=False,
+                )
+                return self._routing == "refuse"
             self._client_ids.add(identifier)
-        elif self._routing != "responses" or not self._steps.start(
-            identifier, response
+        elif (
+            target != "responses"
+            or self._routing != "responses"
+            or not self._steps.start(identifier, response)
         ):
             return False
         logger.info(
@@ -557,7 +555,7 @@ class OpenAILiveWindowSession:
                 response,
                 target,
                 offset,
-                background=target == "client" and self._routing == "client",
+                background=target == "client",
             )
         )
         return True
@@ -624,7 +622,6 @@ class OpenAILiveWindowSession:
             local_reason=reason,
             server_reason=self._server_reason,
             finalized=self._server_reason is not None,
-            stored=self._started and self._stored,
             quarantined=self._uplink.quarantined,
             usage_seconds=self._seconds,
             error=self._error,

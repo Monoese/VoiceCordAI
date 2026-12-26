@@ -6,12 +6,11 @@ import asyncio
 import dataclasses
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any
 
 from src.ai_services.interface import LiveProvider
 from src.ai_services.events import (
     AttemptCancelSignal,
-    ContinuityPlan,
     ProviderCapabilities,
     WindowCloseResult,
     WindowOwner,
@@ -192,14 +191,12 @@ class FakeSession:
         window_epoch: int,
         session_id: str,
         owner: WindowOwner,
-        stored: bool,
     ) -> None:
         self.provider = provider
         self.window_epoch = window_epoch
         self.socket_epoch = 1
         self.session_id: str | None = session_id
         self.owner = owner
-        self.stored = stored
         self.pushes: list[bytes] = []
         self.ended_after: int | None = None  # Pushes before the end was requested.
         self.gated = False
@@ -236,22 +233,17 @@ class FakeSession:
     def gate_close_sync(self, *, quarantine: bool = False) -> None:
         self.gated = True
         self.gate_calls.append(quarantine)
-        if quarantine:
-            self.provider.tainted.add(self.session_id)
 
     async def close(self, reason, *, quarantine: bool = False) -> WindowCloseResult:
         self.close_calls.append((reason, quarantine))
         self.gated = True
         await asyncio.sleep(0)
         await self.provider.may_close.wait()
-        if quarantine:
-            self.provider.tainted.add(self.session_id)
         return WindowCloseResult(
             session_id=self.session_id,
             local_reason=reason,
             server_reason="close_requested",
             finalized=True,
-            stored=self.stored,
             quarantined=quarantine,
             usage_seconds=5.0,
         )
@@ -267,15 +259,12 @@ class _PendingOpen:
     kwargs: dict[str, Any]
 
 
-def capabilities(
-    *, manual_turns: bool = False, continuity: Literal["fork", "none"] = "fork"
-) -> ProviderCapabilities:
+def capabilities(*, manual_turns: bool = False) -> ProviderCapabilities:
     return ProviderCapabilities(
         input_format=(24000, 1),
         output_format=(24000, 1),
         turn_boundaries=False,
         interruption_signal="none",
-        continuity=continuity,
         manual_turns=manual_turns,
     )
 
@@ -293,11 +282,9 @@ class FakeProvider(LiveProvider):
         self.pending: list[_PendingOpen] = []
         self.sessions: list[FakeSession] = []
         self.return_despite_cancel = False
-        self.fp = "fp-v1"
         self.may_close = asyncio.Event()  # Cleared by tests of a slow close.
         self.may_close.set()
         self.violations: list[str] = []
-        self.tainted: set[str | None] = set()
         self._ids = 0
 
     @property
@@ -307,9 +294,6 @@ class FakeProvider(LiveProvider):
     @property
     def response_audio_format(self) -> tuple[int, int]:
         return (24000, 1)
-
-    def config_fingerprint(self) -> str:
-        return self.fp
 
     def validate_ready(self) -> None:
         pass
@@ -331,13 +315,11 @@ class FakeProvider(LiveProvider):
         if future.done() and future.exception() is not None:
             raise future.exception()  # type: ignore[misc]
         self._ids += 1
-        plan: ContinuityPlan = kwargs["continuity"]
         session = FakeSession(
             self,
             window_epoch=kwargs["window_epoch"],
             session_id=f"sess_{self._ids}",
             owner=kwargs["owner"],
-            stored=plan.store,
         )
         self.sessions.append(session)
         return session
@@ -415,7 +397,6 @@ class Harness:
                 socket_epoch=1,
                 session_id=session.session_id or "",
                 expires_at_mono=None,
-                stored=session.stored,
                 model="gpt-live",
             )
         )
@@ -425,7 +406,6 @@ class Harness:
 async def make_harness(
     *,
     disclosure: str = "live.v1",
-    store: bool = False,
     settings: LiveWindowSettings = SETTINGS,
     status_hook: Callable[[LiveWindowStatus], Awaitable[None]] | None = None,
     health_hook: Callable[[LiveHealthNotice], Awaitable[None]] | None = None,
@@ -471,7 +451,6 @@ async def make_harness(
         consent=consent,
         memory=memory,
         settings=settings,
-        store_sessions=store,
         clock=clock,
         tick_interval_s=tick_interval_s,
         on_status_change=on_status,
@@ -515,7 +494,6 @@ def closed_result(reason="user_hangup", **kw) -> WindowCloseResult:
         local_reason=reason,
         server_reason="close_requested",
         finalized=True,
-        stored=False,
         quarantined=False,
         usage_seconds=1.0,
     )

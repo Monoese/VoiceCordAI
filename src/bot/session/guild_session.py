@@ -44,7 +44,6 @@ class GuildSession:
         self._action_lock = asyncio.Lock()
         self.flags = context.SessionFlags()
         self.task_registry = context.TaskRegistry()
-        self.budget = context.DetectorBudget()
         self.consent_registry = ConsentRegistry()
         self.conversation_memory = ConversationMemory()
         self._cleanup_task: asyncio.Task | None = None
@@ -89,7 +88,7 @@ class GuildSession:
             ensure_detector=self._ensure_detector,
             on_ui_control_lost=self._on_ui_control_lost,
         )
-        self.live = LiveModeController(self.deps, self.flags, self.budget)
+        self.live = LiveModeController(self.deps, self.flags)
         self.fence = SessionFence(
             self.deps,
             self.flags,
@@ -108,7 +107,6 @@ class GuildSession:
             self.live,
             self.fence,
             revoke_sync=self._revoke_sync,
-            evict_detectors=self._evict_detectors,
             read_reactions=self.interaction_handler.read_reactions,
             on_status_deleted=self.handle_status_message_deleted,
             on_voice_restored=lambda: self.on_voice_restored(),
@@ -309,19 +307,16 @@ class GuildSession:
 
     def _revoke_sync(
         self, user_id: int | None = None, *, wake_only: bool = False
-    ) -> set[int]:
+    ) -> None:
         """Fence grants, calls and tasks before waiting behind any session action."""
         if user_id is None:
-            users = self.bot_state.get_consented_user_ids()
             if wake_only:
                 self.consent_registry.revoke_all_grants_sync()
             else:
                 self.consent_registry.revoke_all_sync()
         else:
-            users = {user_id}
             self.consent_registry.revoke_sync(user_id)
         self.fence.require(lambda: self.live.revoke_tasks_sync(user_id))
-        return users
 
     async def handle_consent_reaction(
         self, user_id: int, added: bool, member: discord.Member | None = None
@@ -342,7 +337,7 @@ class GuildSession:
             self.links.reaction_seen(user_id, "wake_word")
             self._ensure_detector(user_id)
         else:
-            self._evict_detectors(self._revoke_sync(user_id))
+            self._revoke_sync(user_id)
         self.ui_manager.schedule_update()
 
     async def handle_reactions_cleared(self, kind: str | None) -> None:
@@ -350,7 +345,7 @@ class GuildSession:
             return
         # Whoever pressed Join stays in the call: that is no reaction.
         if kind in (None, "consent"):
-            self._evict_detectors(self._revoke_sync(wake_only=True))
+            self._revoke_sync(wake_only=True)
         if kind in (None, "ptt"):
             for user_id in tuple(self.consent_registry.snapshot.permits):
                 self.live.abort_push_to_talk(user_id)
@@ -373,10 +368,6 @@ class GuildSession:
 
     def _ensure_detector(self, user_id: int) -> None:
         self.live.ensure_detector(user_id)
-
-    def _evict_detectors(self, users: set[int]) -> None:
-        for user_id in users:
-            self.live.evict_detector(user_id)
 
     async def handle_pushtotalk_reaction(
         self,
@@ -407,7 +398,6 @@ class GuildSession:
         if before.channel is None or before.channel.id != self.origin_channel_id:
             return
         self.live.on_member_left(member.id)
-        self._evict_detectors({member.id})
 
     async def initialize_session(self, ctx: commands.Context) -> bool:
         """Recheck the channel after the provider check. The caller cleans up partial resources."""
@@ -435,10 +425,11 @@ class GuildSession:
         await self.bot_state.set_state(BotStateEnum.STANDBY)
         if not await self.ui_manager.create(ctx.channel):
             self.fence.close_sync()  # The card may be up; it must not start anything.
+            _, posting = self.notices.posting_permission(ctx.channel)
             await self.notices.safe_ctx_send(
                 ctx,
                 "I couldn't set up the control message here. "
-                "I need Send Messages, Add Reactions and Read Message History in this channel.",
+                f"I need {posting}, Add Reactions and Read Message History in this channel.",
             )
             return False
         if self.flags.closed:

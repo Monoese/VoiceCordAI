@@ -11,14 +11,12 @@ import pytest
 from src.ai_services.providers.window_provider import WindowOpenCancelledError
 from src.ai_services.providers.openai_live.response_steps import ResponseSteps
 import pytest_asyncio
-from openai.resources.live.forks import AsyncForks, AsyncForksConnection
 from openai.resources.live.live import AsyncLive, AsyncLiveConnection
 from openai.types import live
 from pydantic import TypeAdapter
 
 from src.ai_services.events import (
     ContinuityMessage,
-    ContinuityPlan,
     DelegationFinishedEvent,
     DelegationStartedEvent,
     ToolBatchRequestedEvent,
@@ -37,27 +35,20 @@ from src.ai_services.providers.openai_live.provider import (
 )
 from src.ai_services.providers.openai_live.config import (
     build_delegation_param,
-    compute_config_fingerprint,
     compute_safety_identifier,
 )
 from src.audio.contracts import OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError, ConfigurationError
 from tests.ai_services.fake_live_server import FakeLiveWSServer
-from tests.support.live_windows import FRESH_PLAN, OWNER, Window
+from tests.support.live_windows import OWNER, Window
 from dataclasses import replace
 
 
 FRESH = "/v1/live/sessions"
-FORK = FRESH + "/prior/fork"
-FORK_PLAN = ContinuityPlan(
-    "fork",
-    fork_session_id="prior",
-    store=True,
-    initial_input=(
-        ContinuityMessage("developer", "be brief"),
-        ContinuityMessage("user", "hello"),
-        ContinuityMessage("assistant", "hi"),
-    ),
+HISTORY = (
+    ContinuityMessage("developer", "be brief"),
+    ContinuityMessage("user", "hello"),
+    ContinuityMessage("assistant", "hi"),
 )
 AUDIO_FORMAT = {"type": "audio/pcm", "rate": 24000}
 DELEGATION = {
@@ -105,33 +96,31 @@ async def test_storage_contradiction_quarantines_before_activation(window):
 async def test_omitted_store_preserves_requested_off(window):
     window.server.echo_store = None
     session = await window.open()
-    (started,) = window.of_type(WindowStartedEvent)
-    assert not started.stored
+    assert window.server.frames[0]["session"]["store"] is False
+    assert window.of_type(WindowStartedEvent)
     assert session.push(bytes(960))
     await window.server.wait_frames(2)
     assert window.types[-1] == "session.input_audio.append"
     result = await session.close("idle")
-    assert result.finalized and not result.stored
+    assert result.finalized
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("plan", [FRESH_PLAN, FORK_PLAN])
-async def test_local_wire_and_privacy(window, plan, caplog):
+@pytest.mark.parametrize("history", [(), HISTORY])
+async def test_local_wire_and_privacy(window, history, caplog):
     window.config = replace(
         window.config,
         delegation_mode="local",
         backend_model="",
         log_provider_content=True,
     )
-    session = await window.open(plan)
+    session = await window.open(history)
     params = window.server.frames[0]["session"]
-    if plan.mode == "fork":
-        assert set(params) == {"audio", "store"}
-    else:
-        assert params["delegation"] == {
-            "type": "client",
-            "acknowledgement_delay_ms": 123,
-        }
+    assert params["store"] is False
+    assert params["delegation"] == {
+        "type": "client",
+        "acknowledgement_delay_ms": 123,
+    }
     await window.server.send({"type": "session.thinking.appended"})
     await window.server.send(
         {
@@ -241,28 +230,19 @@ def test_sdk_drift_guard():
         assert get_args(cls.model_fields["type"].annotation) == (literal,)
     assert "delta" in live.OutputAudioDeltaEvent.model_fields
     assert "input" in live.SessionConfigParam.__annotations__
-    assert "input" not in live.ForkSessionConfigParam.__annotations__
-    # The SDK serializes unchecked dictionaries, so matching frames alone
-    # wouldn't catch an invalid audio format or a silently ignored voice.
-    for schema, params in (
-        (
-            live.SessionConfigParam,
-            {
-                "model": "gpt-live-1.1",
-                "audio": {"format": AUDIO_FORMAT, "output": {"voice": "marin"}},
-            },
-        ),
-        (live.ForkSessionConfigParam, {"audio": {"format": AUDIO_FORMAT}}),
-    ):
-        assert TypeAdapter(schema).validate_python(params) == params
-    for resource, connection in (
-        (AsyncLive, AsyncLiveConnection),
-        (AsyncForks, AsyncForksConnection),
-    ):
-        assert {"on_reconnecting", "websocket_connection_options"} <= set(
-            inspect.signature(resource.connect).parameters
-        )
-        assert callable(connection.recv) and callable(connection.parse_event)
+    # The SDK serializes unchecked dictionaries: validate the request schema too.
+    params = {
+        "model": "gpt-live-1.1",
+        "audio": {"format": AUDIO_FORMAT, "output": {"voice": "marin"}},
+        "store": False,
+    }
+    assert TypeAdapter(live.SessionConfigParam).validate_python(params) == params
+    assert {"on_reconnecting", "websocket_connection_options"} <= set(
+        inspect.signature(AsyncLive.connect).parameters
+    )
+    assert callable(AsyncLiveConnection.recv) and callable(
+        AsyncLiveConnection.parse_event
+    )
 
 
 @pytest.mark.asyncio
@@ -338,7 +318,7 @@ async def test_fresh_audio_transcript_usage_and_concurrent_close(window):
     )
     assert first is second is await session.close("idle")
     assert first.finalized and first.server_reason == "close_requested"
-    assert first.usage_seconds == 7.25 and not first.stored
+    assert first.usage_seconds == 7.25
     assert window.types == [
         "session.start",
         "session.input_audio.append",
@@ -496,69 +476,32 @@ async def test_cancel_in_flight_finishes_billing_before_return(window, mode):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [None, 400, 404, "error", "timeout"])
-async def test_fork_and_single_fallback_without_reconnect(window, failure, monkeypatch):
+async def test_history_is_text_on_one_new_connection(window, monkeypatch):
+    connect = AsyncLive.connect
+
+    def connect_once(self, **kwargs):
+        assert kwargs["on_reconnecting"] is None
+        return connect(self, **kwargs)
+
+    monkeypatch.setattr(AsyncLive, "connect", connect_once)
+    session = await window.open(HISTORY)
     server = window.server
-    server.fork_failure = failure
-    if failure == "timeout":
-        window.config = replace(window.config, fork_timeout_ms=150)
-    calls = []
-
-    def record_connect(original):
-        def connect(self, **kwargs):
-            calls.append(kwargs)
-            return original(self, **kwargs)
-
-        return connect
-
-    for resource in (AsyncLive, AsyncForks):
-        monkeypatch.setattr(resource, "connect", record_connect(resource.connect))
-    session = await window.open(FORK_PLAN)
-    assert server.paths == ([FORK, FRESH] if failure else [FORK])
-    assert len(calls) == len(server.paths)
-    assert calls[0]["session_id"] == "prior"
-    assert all(call["on_reconnecting"] is None for call in calls)
-    if failure not in (400, 404):
-        assert server.frames[0] == {
-            "type": "session.start",
-            "session": {
-                "audio": {"format": AUDIO_FORMAT},
-                "delegation": DELEGATION,
-                "store": True,
-            },
+    assert server.paths == [FRESH]
+    params = server.frames[0]["session"]
+    assert params["store"] is False
+    assert params["input"] == [
+        {
+            "role": role,
+            "type": "message",
+            "content": [{"type": kind, "text": value}],
         }
-    if failure:
-        assert server.frames[-1]["session"]["input"] == [
-            {
-                "role": role,
-                "type": "message",
-                "content": [{"type": kind, "text": value}],
-            }
-            for role, kind, value in (
-                ("developer", "input_text", "be brief"),
-                ("user", "input_text", "hello"),
-                ("assistant", "output_text", "hi"),
-            )
-        ]
-    assert session.socket_epoch == (2 if failure else 1)
-    assert not window.of_type(WindowClosedEvent)
-    result = await session.close("idle")
-    assert result.stored and result.finalized
-
-
-@pytest.mark.asyncio
-async def test_cancelled_fork_cannot_fall_back(window):
-    server = window.server
-    server.fork_failure = "timeout"
-    opening = asyncio.create_task(window.open(FORK_PLAN))
-    await asyncio.wait_for(server.start_received.wait(), 3)
-    window.signal.cancel("user_hangup")
-    await server.send(
-        {"type": "error", "error": {"message": "rejected", "code": "bad"}}
-    )
-    with pytest.raises(WindowOpenCancelledError) as caught:
-        await opening
-    assert not caught.value.result.finalized and server.paths == [FORK]
+        for role, kind, value in (
+            ("developer", "input_text", "be brief"),
+            ("user", "input_text", "hello"),
+            ("assistant", "output_text", "hi"),
+        )
+    ]
+    assert (await session.close("idle")).finalized
 
 
 @pytest.mark.asyncio
@@ -715,30 +658,102 @@ async def test_delegation_tool_and_instructions(window):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("disabled", [True, False])
-async def test_mismatched_client_target_never_binds_id(window, disabled):
-    if disabled:
+@pytest.mark.parametrize("search", [False, True])
+async def test_client_request_is_refused_once_and_bound_only_without_responses(
+    window, search
+):
+    if not search:
         window.config = replace(
             window.config, enable_web_search=False, backend_model=""
         )
-    await window.open()
+    session = await window.open()
     server = window.server
-    assert (server.frames[0]["session"]["delegation"] is None) == disabled
-    await server.send(
-        {
-            "type": "session.delegation.created",
-            "offset_ms": 20,
-            "delegation": {"id": "d", "target": "client", "type": "delegation"},
-        }
-    )
-    await window.wait_for(WindowHealthEvent)
+    assert (server.frames[0]["session"]["delegation"] is not None) == search
+    for key in (" ", "d", "d"):
+        await server.delegate(key, "question", 200)
+    await server.send({"type": "session.usage.updated", "usage": {"seconds": 1}})
+    await window.wait_for(UsageUpdatedEvent)
     assert not window.of_type(DelegationStartedEvent)
-    if disabled:
-        assert len(server.frames) == 1
-    else:
-        await server.wait_frames(2)
-        assert server.frames[1]["type"] == "session.commentary.append"
-        assert server.frames[1]["delegation_id"] is None
+    if not search:
+        assert not await session.append_commentary(
+            "result", delegation_id="d", can_publish=lambda: True
+        )
+        assert not await session.append_thinking(
+            "thinking", delegation_id="d", can_publish=lambda: True
+        )
+
+    session.gate_close_sync()
+    await server.delegate("late", "question", 400)
+    await server.send({"type": "session.usage.updated", "usage": {"seconds": 2}})
+    await window.wait_for(UsageUpdatedEvent, 2)
+    await session.close("idle")
+    assert window.types == [
+        "session.start",
+        "session.commentary.append",
+        "session.close",
+    ]
+    refusal = server.frames[1]
+    assert refusal["delegation_id"] == (None if search else "d")
+    assert (
+        refusal["content"]
+        == "Web search and external tools are unavailable in this mode."
+    )
+
+
+@pytest.mark.asyncio
+async def test_refusals_outlive_the_task_limit_but_do_not_repeat(window):
+    window.config = replace(window.config, enable_web_search=False, backend_model="")
+    session = await window.open()
+    server = window.server
+    ids = [f"d{i}" for i in range(513)]
+    for key in [*ids, ids[0], ids[-1]]:
+        await server.send(
+            {
+                "type": "session.delegation.created",
+                "delegation": {"id": key, "target": "client", "type": "delegation"},
+            }
+        )
+    await server.send({"type": "session.usage.updated", "usage": {"seconds": 1}})
+    await window.wait_for(UsageUpdatedEvent)
+    await session.close("idle")
+    assert not window.of_type(DelegationStartedEvent)
+    assert [frame["delegation_id"] for frame in server.frames[1:-1]] == ids
+
+
+@pytest.mark.asyncio
+async def test_refusal_waiting_for_a_send_rechecks_the_gate(window, monkeypatch):
+    sending, resume, requested = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    send, recv = AsyncLiveConnection.send, AsyncLiveConnection.recv
+
+    async def hold(connection, event):
+        await send(connection, event)
+        if event["type"] == "session.thinking.append":
+            sending.set()
+            await resume.wait()
+
+    async def receive(connection):
+        event = await recv(connection)
+        if event.type == "session.delegation.created":
+            requested.set()  # The reader now runs until the refusal needs the lock.
+        return event
+
+    monkeypatch.setattr(AsyncLiveConnection, "send", hold)
+    monkeypatch.setattr(AsyncLiveConnection, "recv", receive)
+    session = await window.open()
+    first = asyncio.create_task(
+        session.append_thinking("busy", delegation_id=None, can_publish=lambda: True)
+    )
+    try:
+        await asyncio.wait_for(sending.wait(), 3)
+        await window.server.delegate("d", "question", 200)
+        await asyncio.wait_for(requested.wait(), 3)
+        session.gate_close_sync()
+    finally:
+        resume.set()
+        await first
+    await window.wait_for(WindowHealthEvent)  # Client requested on a Responses socket.
+    await session.close("idle")
+    assert window.types == ["session.start", "session.thinking.append", "session.close"]
 
 
 @pytest.mark.asyncio
@@ -805,16 +820,13 @@ async def test_remote_expiry_and_close_timeout(window):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("plan", [FRESH_PLAN, FORK_PLAN])
-async def test_speech_eagerness_only_sent_for_fresh_sessions(window, plan):
+@pytest.mark.parametrize("history", [(), HISTORY])
+async def test_speech_eagerness_sent_with_or_without_history(window, history):
     window.config = replace(window.config, model="gpt-live-1.2", speech_eagerness="low")
-    session = await window.open(plan)
+    session = await window.open(history)
     params = window.server.frames[0]["session"]
-    if plan.mode == "fresh":
-        assert params["model"] == "gpt-live-1.2"
-        assert params["speech_eagerness"] == "low"
-    else:
-        assert "speech_eagerness" not in params
+    assert params["model"] == "gpt-live-1.2"
+    assert params["speech_eagerness"] == "low"
     await session.close("idle")
 
 
@@ -823,25 +835,6 @@ async def test_settings_and_validation(window):
     config = window.config
     provider = OpenAILiveProvider(config)
     provider.validate_ready()
-    fingerprint = provider.config_fingerprint()
-    assert len(fingerprint) == 64 and fingerprint == compute_config_fingerprint(config)
-    assert fingerprint == compute_config_fingerprint(
-        replace(config, api_key="rotated", safety_hmac_key=b"rotated")
-    )
-    for key, value in (
-        ("model", "other"),
-        ("voice", "cedar"),
-        ("instructions", "other"),
-        ("speech_eagerness", "high"),
-        ("backend_model", "other"),
-        ("backend_reasoning_effort", "high"),
-        ("enable_web_search", False),
-        ("tools", ({"type": "file_search"},)),
-        ("safety_key_version", 2),
-    ):
-        assert fingerprint != compute_config_fingerprint(
-            replace(config, **{key: value})
-        )
     for key, expected in (
         ("api_key", "OPENAI_API_KEY"),
         ("backend_model", "LIVE_BACKEND_MODEL"),

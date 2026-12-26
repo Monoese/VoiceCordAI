@@ -32,7 +32,9 @@ _REMOVED = (
     "AUDIO_OUTPUT_BACKEND",
     "GEMINI_REQUEST_TIMEOUT",
     "GEMINI_SESSION_SETUP_TIMEOUT",
+    "LIVE_FORK_TIMEOUT_MS",
     "LIVE_HANDOFF_IDLE_S",
+    "LIVE_STORE_SESSIONS",
     "MAX_RECORDING_SECONDS",
     "OPENAI_SESSION_SETUP_TIMEOUT",
     "VAD_GRACE_PERIOD_MS",
@@ -221,7 +223,6 @@ class Config:
     DISCORD_TOKEN: str | None = os.getenv("DISCORD_TOKEN")
     COMMAND_PREFIX: str = os.getenv("COMMAND_PREFIX", "/")  # Prefix for bot commands
     AI_SERVICE_PROVIDER: str = os.getenv("AI_SERVICE_PROVIDER", "openai-live").lower()
-    CHECK_LATEST_MODELS: bool = parse_bool_env("CHECK_LATEST_MODELS", True)
 
     DELEGATION_MODE = os.getenv("DELEGATION_MODE", "cloud").strip().lower()
     PI_COMMAND = os.getenv("PI_COMMAND", "pi")
@@ -328,10 +329,6 @@ class Config:
     LIVE_PREROLL_MAX_MS: int = parse_positive_int_env(
         "LIVE_PREROLL_MAX_MS", "10000", max_value=10000
     )
-    LIVE_FORK_TIMEOUT_MS: int = parse_positive_int_env(
-        "LIVE_FORK_TIMEOUT_MS", "1500", max_value=15000
-    )
-    LIVE_STORE_SESSIONS: bool = parse_bool_env("LIVE_STORE_SESSIONS", False)
     LIVE_CONTEXT_TTL_S: float = parse_positive_float_env(
         "LIVE_CONTEXT_TTL_S", "1800", max_value=86400.0
     )
@@ -363,14 +360,6 @@ class Config:
     GEMINI_LIVE_VOICE: str = os.getenv("GEMINI_LIVE_VOICE", "Kore").strip()
     GEMINI_LIVE_ENABLE_GOOGLE_SEARCH: bool = parse_bool_env(
         "GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", False
-    )
-
-    # Each user listened to costs about 5 MB and 1-2 % of one core.
-    MAX_WAKE_WORD_DETECTORS_PER_GUILD: int = parse_positive_int_env(
-        "MAX_WAKE_WORD_DETECTORS_PER_GUILD", "10", max_value=1000
-    )
-    MAX_WAKE_WORD_DETECTORS_GLOBAL: int = parse_positive_int_env(
-        "MAX_WAKE_WORD_DETECTORS_GLOBAL", "25", max_value=1000
     )
 
     # --- Logging Configuration ---
@@ -515,14 +504,10 @@ class Config:
         if unused := [name for name in _REMOVED if os.getenv(name)]:
             warnings.append(f"No longer used, please remove: {', '.join(unused)}.")
         budget_ms = cls.LIVE_START_TIMEOUT_S * 1000
-        timeout_settings = "LIVE_START_TIMEOUT_S"
-        if cls.LIVE_STORE_SESSIONS:
-            budget_ms += cls.LIVE_FORK_TIMEOUT_MS
-            timeout_settings += " plus LIVE_FORK_TIMEOUT_MS"
         if cls.LIVE_PREROLL_MAX_MS < budget_ms:
             warnings.append(
                 f"LIVE_PREROLL_MAX_MS={cls.LIVE_PREROLL_MAX_MS} is shorter than the "
-                f"Live startup budget ({budget_ms:g} ms from {timeout_settings}). "
+                f"Live startup budget ({budget_ms:g} ms from LIVE_START_TIMEOUT_S). "
                 "On a slow start, you may need to ask again."
             )
         return warnings
@@ -570,12 +555,6 @@ class Config:
         # Validate logging configuration
         parse_log_level("LOG_LEVEL", cls.LOG_LEVEL)
         parse_log_level("LOG_CONSOLE_LEVEL", cls.LOG_CONSOLE_LEVEL)
-
-        if cls.MAX_WAKE_WORD_DETECTORS_PER_GUILD > cls.MAX_WAKE_WORD_DETECTORS_GLOBAL:
-            raise ConfigurationError(
-                "MAX_WAKE_WORD_DETECTORS_PER_GUILD must not exceed "
-                "MAX_WAKE_WORD_DETECTORS_GLOBAL."
-            )
 
 
 Config.validate()  # Validate configuration on import

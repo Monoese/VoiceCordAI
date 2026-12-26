@@ -50,10 +50,8 @@ type Press = Callable[[discord.Interaction, Literal["join", "leave"]], Awaitable
 
 _ENDED = {
     "disconnect": "the connection broke",
-    "expired": "the provider's time limit was reached",
-    "window_cap": "the provider's time limit was reached",
+    "expired": "the provider ended the connection",
     "content": "the provider ended it",
-    "requires_reconnection": "the provider ended it",
     "stalled": "the connection was too slow for your voices",
 }
 
@@ -120,7 +118,6 @@ class CallDesk:
         self._flags = flags
         self._since: int | None = None
         self._since_epoch = 0  # Which connection that was.
-        self._reminded = 0, 0.0  # Of the silence: in which connection, and when.
         self._last = ""
         channel = deps.voice.current_channel()
         self.call = LiveCall(
@@ -327,14 +324,10 @@ class CallDesk:
                     f" Press **{JOIN}** or say '{wake_word_name()}' to start again.",
                 )
             case CallQuiet(seconds):
-                epoch, now = self.call.status.window_epoch, time.monotonic()
-                if epoch == self._reminded[0] and now - self._reminded[1] < 600:
-                    return  # A quiet evening needs no reminder every two minutes.
-                self._reminded = epoch, now
                 notices.spawn_notice(
-                    f"Nobody has said anything for {duration(seconds)}. I'm still "
-                    f"connected to {vendor_name(spec)}, and that costs money in silence "
-                    f"too. Press **{LEAVE}** if you are done."
+                    f"Nobody has spoken for {duration(seconds)}. I'm still connected to "
+                    f"{vendor_name(spec)}. Even silence can cost money. "
+                    f"Press **{LEAVE}** if you're done."
                 )
             case CallTrouble(code):
                 notices.spawn_notice(

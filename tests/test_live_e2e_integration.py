@@ -115,7 +115,6 @@ async def test_voice_cog_hangup_command_routes_to_session():
 async def test_b1_a_switch_and_back_stops_the_existing_voice_reader(monkeypatch):
     """B1 regression: a switch uses real VoiceConnectionManager.stop_listening + start_listening."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
 
     guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
     bot = MagicMock()
@@ -158,7 +157,6 @@ async def test_b1_a_switch_and_back_stops_the_existing_voice_reader(monkeypatch)
 async def test_b3_consent_reaction_during_disclosure_switch_gap_rejected(monkeypatch):
     """B3 regression: consent reaction during unlocked set_provider teardown cannot become a live.v1 grant."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
 
     guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
     bot = MagicMock()
@@ -248,7 +246,7 @@ async def test_codex_b2_b4_b5_regressions_with_real_sdk():
 
     # 3. B2: Foreign-thread revoke cancels the opening synchronously, and keeps what was said.
     async with FakeLiveWSServer() as server:
-        h = await make_harness(disclosure="live.v1", store=False)
+        h = await make_harness()
         h.rt._provider = OpenAILiveProvider(LiveTestWindow(server).config)
         server.allow_started.clear()
         try:
@@ -274,8 +272,6 @@ async def test_codex_b2_b4_b5_regressions_with_real_sdk():
         async with FakeLiveWSServer() as server:
             cfg = replace(LiveTestWindow(server).config, preroll_max_ms=preroll_ms)
             h = await make_harness(
-                disclosure="live.v1",
-                store=False,
                 settings=LiveWindowSettings(preroll_max_ms=preroll_ms),
             )
             h.rt._provider = OpenAILiveProvider(cfg)
@@ -316,7 +312,7 @@ async def test_codex_b2_b4_b5_regressions_with_real_sdk():
 
     # Hangup during the handoff cancels the waiting speaker.
     async with FakeLiveWSServer() as server:
-        h = await make_harness(disclosure="live.v1", store=False)
+        h = await make_harness()
         h.clock.now = time.monotonic()
         h.rt._provider = OpenAILiveProvider(LiveTestWindow(server).config)
         try:
@@ -348,7 +344,6 @@ async def test_cross_vendor_live_switch_resets_consent_and_keeps_the_conversatio
 ):
     """Switching openai-live <-> gemini-live resets consent, rebuilds the card and retargets the capture. What was said goes along once its speaker agrees there."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
 
     guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
     bot = MagicMock()
@@ -365,7 +360,6 @@ async def test_cross_vendor_live_switch_resets_consent_and_keeps_the_conversatio
             backend_model="gpt-6-luna",
             backend_reasoning_effort="low",
             enable_web_search=False,
-            fork_timeout_ms=1500,
             instructions="",
             log_provider_content=False,
             websocket_base_url=openai_server.base_url,
@@ -467,7 +461,6 @@ async def test_degraded_live_vendor_switch_still_revokes_consent_and_advances_ep
 ):
     """N1 regression: switching openai-live -> gemini-live when _live_runtime is None still revokes prior consent."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
 
     guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
     bot = MagicMock()

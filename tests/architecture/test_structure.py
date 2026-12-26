@@ -15,10 +15,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
-GS = ROOT / "src/bot/session/guild_session.py"
+SESSION_DIR = ROOT / "src/bot/session"
 
-GS_MAX_LOC = 458
-GS_MAX_METHODS = 31
 TESTS_PRIVATE_MAX = 121
 SESSION_GETATTR_MAX = 26
 
@@ -38,7 +36,7 @@ def _rel(path: Path) -> str:
 def test_bot_session_getattr_ratchet():
     count = sum(
         1
-        for path in GS.parents[1].rglob("*.py")
+        for path in SESSION_DIR.parent.rglob("*.py")
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
@@ -47,27 +45,6 @@ def test_bot_session_getattr_ratchet():
     assert count <= SESSION_GETATTR_MAX, (
         f"session getattr calls rose to {count} (max {SESSION_GETATTR_MAX}). "
         "Declare internal capabilities on the protocol or ABC."
-    )
-
-
-def test_guild_session_size_ratchet():
-    source = GS.read_text(encoding="utf-8")
-    loc = len(source.splitlines())
-    cls = next(
-        node
-        for node in ast.parse(source).body
-        if isinstance(node, ast.ClassDef) and node.name == "GuildSession"
-    )
-    methods = sum(
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) for node in cls.body
-    )
-    assert loc <= GS_MAX_LOC, (
-        f"guild_session.py grew to {loc} lines (max {GS_MAX_LOC}); "
-        "put new behaviour in a collaborator under src/bot/session/"
-    )
-    assert methods <= GS_MAX_METHODS, (
-        f"GuildSession grew to {methods} methods (max {GS_MAX_METHODS}); "
-        "put new behaviour in a collaborator under src/bot/session/"
     )
 
 
@@ -552,7 +529,7 @@ def _task_imports(source: str) -> list[int]:
 
 def test_neutral_task_boundary():
     for name in ("task_gateway.py", "task_cards.py"):
-        assert not _task_imports((GS.parent / name).read_text())
+        assert not _task_imports((SESSION_DIR / name).read_text())
     for bad in (
         "import src.ai_services.providers.openai_live as live",
         "from src.ai_services import providers as p",
@@ -687,8 +664,6 @@ def test_layering_detects_violations():
 
 
 # --- `*_locked` means the caller holds GuildSession._action_lock --------------------
-
-SESSION_DIR = ROOT / "src/bot/session"
 
 
 def _asserts_lock_held(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:

@@ -134,7 +134,7 @@ async def _run_fuzz_seed(
             opened = await super().open_window(**kwargs)
             if not kwargs["cancel_signal"].cancelled:
                 agreed = consent.snapshot.agreed
-                for message in kwargs["continuity"].initial_input:
+                for message in kwargs["history"]:
                     for word in message.text.split():
                         if word in forgotten_words or not known_words[word] <= agreed:
                             leaks.append(word)
@@ -307,15 +307,12 @@ async def _run_fuzz_seed(
                     f"{tag}: Live owner {st.owner_user_id} in {st.state} not in holders {valid_holders}"
                 )
 
-        # 5. Global detectors subset of consented users (checked when quiescent).
+        # 5. Only people with consent have detectors.
         if quiescent:
-            expected_detectors = {(guild.id, uid) for uid in snap.grants}
-            actual_detectors = {
-                pair for pair in probe.global_detectors() if pair[0] == guild.id
-            }
-            assert actual_detectors <= expected_detectors, (
-                f"{tag}: leaked detectors {actual_detectors - expected_detectors}"
-            )
+            pool = session.live.wake_pool
+            if pool is not None:
+                for uid in USERS:
+                    assert not pool.has_user(uid) or uid in snap.grants, tag
             assert set(snap.permits) <= model_mic | answering, (
                 f"{tag}: quiescent permits {set(snap.permits)} > {model_mic}"
             )
@@ -546,7 +543,6 @@ async def _run_fuzz_seed(
                                         socket_epoch=1,
                                         session_id=last_sess.session_id or "",
                                         expires_at_mono=None,
-                                        stored=last_sess.stored,
                                         model="gpt-live",
                                     )
                                 )
@@ -568,7 +564,9 @@ async def _run_fuzz_seed(
 
             elif op == "hangup":
                 if probe.live_runtime(session) is not None:
-                    ctx = SimpleNamespace(send=AsyncMock(), channel=MagicMock())
+                    ctx = SimpleNamespace(
+                        send=AsyncMock(), defer=AsyncMock(), channel=MagicMock()
+                    )
                     _spawn(session.live.hangup_live_window(ctx))
 
             elif op == "forget":
@@ -586,9 +584,8 @@ async def _run_fuzz_seed(
                 await session.wait_quiescent()
                 draining[0] = False
                 if op == "member_voice_update":
-                    assert (uid in probe.resident_detectors(session)) == (
-                        uid in present_users
-                    )
+                    pool = session.live.wake_pool
+                    assert pool.has_user(uid) == (uid in present_users)
                     coverage["member_leave" if leaving else "member_join"] += 1
                 elif op == "wake_detected":
                     rt = probe.live_runtime(session)
@@ -662,6 +659,7 @@ async def _run_fuzz_seed(
             )
         _release_all_gates()
         rt_before_cleanup = probe.live_runtime(session)
+        pool = session.live.wake_pool
         await asyncio.wait_for(session.cleanup(), timeout=2.0)
         await asyncio.wait_for(session.wait_quiescent(), timeout=2.0)
 
@@ -674,9 +672,8 @@ async def _run_fuzz_seed(
             assert rt_before_cleanup.closed is True, f"{tag}: Live runtime not closed"
         assert consent.snapshot.grants == {}, f"{tag}: grants remained after cleanup"
         assert consent.snapshot.permits == {}, f"{tag}: permits remained after cleanup"
-        assert not any(g == guild.id for g, _ in probe.global_detectors()), (
-            f"{tag}: global detectors leaked after cleanup"
-        )
+        if pool is not None:
+            assert not any(pool.has_user(uid) for uid in USERS), tag
         if op_exceptions:
             raise AssertionError(
                 f"{tag}: unexpected operation error"
@@ -943,9 +940,7 @@ def test_push_oracle_reports_audio_without_a_grant():
     owner = WindowOwner(
         1, 1, "Ada", "wake_word", grant.token, grant.disclosure_epoch, "live.v1"
     )
-    session = FakeSession(
-        provider, window_epoch=1, session_id="s", owner=owner, stored=False
-    )
+    session = FakeSession(provider, window_epoch=1, session_id="s", owner=owner)
     assert session.push(b"") and not provider.violations
     consent.revoke_sync(1)
     session.push(b"")

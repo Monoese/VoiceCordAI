@@ -26,12 +26,19 @@ class HandDrivenWakePool:
     def __init__(self, ingress, **_) -> None:
         self.ingress = ingress
         self.scans: dict[int, ScanQueue] = {}
+        ingress.registry.subscribe(self._revoke)
+
+    def _revoke(self, grant) -> None:
+        scan = self.scans.get(grant.user_id)
+        if scan is not None and scan.grant is grant:
+            self.remove_user(grant.user_id)
 
     def add_user(self, user_id: int, token: int) -> bool:
         grant = self.ingress.registry.snapshot.grants.get(user_id)
         if grant is None or grant.token != token:
             return False
-        self.scans[user_id] = self.ingress.add_scan(grant)
+        if user_id not in self.scans:
+            self.scans[user_id] = self.ingress.add_scan(grant)
         return True
 
     def has_user(self, user_id: int) -> bool:
@@ -42,6 +49,7 @@ class HandDrivenWakePool:
             self.ingress.remove_scan(scan)
 
     def close(self) -> None:
+        self.ingress.registry.unsubscribe(self._revoke)
         for user_id in tuple(self.scans):
             self.remove_user(user_id)
 

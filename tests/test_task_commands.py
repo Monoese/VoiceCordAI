@@ -11,6 +11,7 @@ from src.config.config import Config
 from src.core.consent import is_local_disclosure
 from src.core.preferences import SessionPreferences
 from tests.support.call_only_provider import FunctionCall
+from tests.support.commands import Menu, command_bot, text_command
 from tests.support.fake_runner import TaskHarness
 
 pytestmark = pytest.mark.asyncio
@@ -113,12 +114,12 @@ async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
         await other.close()
 
 
-async def test_cancel_after_access_loss_and_block_switch(monkeypatch):
+@pytest.mark.parametrize("menu", [True, False])
+async def test_cancel_after_access_loss_and_block_switch(monkeypatch, menu):
     h = TaskHarness()
     ctx = context(h)
     h.session.ai_coordinator.provider_specs = PROVIDERS
-    cog = VoiceCog(MagicMock(), PROVIDERS)
-    cog.session_for = lambda ctx: h.session
+    bot = await command_bot(PROVIDERS, h.session)
     try:
         window = await h.open()
         window.request(FunctionCall("a", "run_task", {"text": "hello"}))
@@ -128,11 +129,15 @@ async def test_cancel_after_access_loss_and_block_switch(monkeypatch):
         await h.session.set_provider(ctx, "gemini-live")
         assert "background tasks" in ctx.send.await_args.args[0]
         monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {999})
-        ctx.command = cog.cancel_command
-        assert await cog.cog_check(ctx)
-        await cog.cancel_command.callback(cog, ctx)
+        if menu:
+            request = Menu(h.member)
+            await request.invoke(bot, h.session.guild, "cancel")
+            answer = request.answer
+        else:
+            reply = await text_command(bot, h.session.guild, h.member, "cancel")
+            answer = reply.await_args.args[0]
         assert job.abort == "user_cancel"
-        assert "Stopping your Pi task" in ctx.send.await_args.args[0]
+        assert "Stopping your Pi task" in answer
         await h.gateway.wait_settled()
         h.cards[0].delete.assert_awaited_once()
     finally:

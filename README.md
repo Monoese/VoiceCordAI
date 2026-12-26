@@ -37,9 +37,15 @@ Google Search is off because Google wants its search suggestions shown to whoeve
    - Click **Reset Token** and save your `DISCORD_TOKEN`.
    - Disable **Public Bot** so strangers cannot invite your bot.
    - Enable **Message Content Intent** (required to read prefix commands).
-4. **OAuth2 → URL Generator:** select scope `bot` (`Guild Install`) and permissions:
+4. **OAuth2 → URL Generator:** select `bot` and `applications.commands` (`Guild Install`) and permissions:
    `View Channels`, `Send Messages`, `Add Reactions`, `Read Message History`, `Connect`, `Speak`.
+   For `/connect` in a thread, grant `Send Messages in Threads` instead of `Send Messages`.
 5. Open the generated URL to invite the bot to your server.
+
+**Already installed?** Update and restart the bot. It registers commands for all
+servers at login. Discord normally includes `applications.commands` with `bot`,
+so you shouldn't need a new invite. If the installation lacks that scope,
+use the invite above to authorize it again.
 
 </details>
 
@@ -100,7 +106,9 @@ Update, as the account that owns the folder: `git pull && uv sync --locked --no-
 
 ### Commands
 
-> **Prefix commands, not Discord slash commands:** send `/connect` as a normal chat message. It will **not** appear in Discord's `/` autocomplete menu. (Change the prefix with `COMMAND_PREFIX` in `.env`; unknown commands are ignored.)
+Type `/` and choose a command from Discord's menu, or send it as a chat message.
+Only chat messages use `COMMAND_PREFIX` (default `/`). If the menu hasn't updated
+yet or registration failed, the text commands still work.
 
 | Command | What it does |
 | --- | --- |
@@ -108,7 +116,7 @@ Update, as the account that owns the folder: `git pull && uv sync --locked --no-
 | `/disconnect` | Leaves the voice channel and ends the session. |
 | `/set <provider> [cloud\|local]` | Switches between `openai-live`, `gemini-live`, `gemini`, `openai` while idle. Calling `/set <current>` reconnects an unhealthy provider. |
 | `/hangup` | `openai-live`, `gemini-live`: takes only you out of the shared call. `openai`, `gemini`: ends the current call. The bot stays in the channel. |
-| `/clear` | Forgets the shared conversation. In a shared call everybody stays and the bot connects again, because the old connection knows the conversation. In `openai` and `gemini` a running call ends, and a question that waits for its turn is dropped. Consent, running tasks, posted cards and copies a provider stored stay. |
+| `/clear` | Forgets the shared conversation. In a shared call everybody stays and the bot connects again, because the old connection knows the conversation. In `openai` and `gemini` a running call ends, and a question that waits for its turn is dropped. Consent, running tasks and posted cards stay. |
 | `/brain [cloud\|local]` | Inspect or switch background tasks for this session. |
 | `/cancel` | Stop your own task, including after hangup (also available on its card). |
 | `/settings` | Show effective session settings without secrets, paths or allowlists. |
@@ -135,7 +143,7 @@ Update, as the account that owns the folder: `git pull && uv sync --locked --no-
 | **👂 + say `"Alexa"`** | Add 👂 once to opt in, then say `"Alexa"`. A sound means that the bot hears you now. After 30 s without a word from you, you are out. | Add 👂 once, then say `"Alexa"`: a call you can talk in freely until it has been quiet for 30 s. |
 
 **Good to know:**
-- **The shared call** (`openai-live`, `gemini-live`): only the microphones of the people the card lists are sent, mixed into one stream. Everybody in the voice channel hears the answers. The first person opens the connection and the last one closes it. The provider charges for every connected minute, also for silence; after 2 minutes without a word the bot reminds you. If the connection breaks, the call ends for everybody and the bot says why.
+- **The shared call** (`openai-live`, `gemini-live`): only the microphones of the people the card lists are sent, mixed into one stream. Everybody in the voice channel hears the answers. The first person opens the connection and the last one closes it. Staying connected can cost money even in silence. The bot reminds you once per call, after 10 minutes without anyone speaking. If the connection breaks, the call ends for everybody and the bot says why.
 - **One speaker at a time** (`openai`, `gemini`): hold 🎙️ while you speak. After "Alexa", pauses of up to two seconds are fine. Otherwise anyone can take over with 🎙️ or "Alexa", even during an answer. If you take over before an answer starts, the previous question won't get a separate answer.
 - If the bot loses part of a 🎙️ question while recording or uploading it, it asks you to repeat it rather than asking the model to answer part of it.
 - **If Join, 🎙️, 👂 or `"Alexa"` could not be used**, the bot says why in the channel, but not again for every repeat. Stage channels are refused.
@@ -147,9 +155,9 @@ Update, as the account that owns the folder: `git pull && uv sync --locked --no-
 
 - **Opt-in consent (👂):** wake-word listening is off per user until they add 👂. Removing 👂 immediately stops the listening and ends a call that person started or joined with the wake word. Whoever pressed Join or 🎙️ goes on.
 - **One shared conversation:** everyone in the voice channel shares it, whichever model answers, and each call starts with its text. What somebody said with consent stays in it after they stop, until `/clear`, 30 minutes without a call (`LIVE_CONTEXT_TTL_S`), or the end of the session. It is kept in RAM only.
-- **Changing the vendor:** a switch between OpenAI and Gemini, between a shared call and a model for one person, or one that changes what is stored or run locally, revokes consent and posts a fresh status card (re-add 👂 on the new card). The earlier conversation comes along line by line: a line is sent only after everybody it depends on has added 👂 or 🎙️, or pressed Join, on the new card. From then on it may be part of anybody's call.
-- **No server audio storage by default:** with `LIVE_STORE_SESSIONS=1`, OpenAI keeps the audio and transcripts of `openai-live` calls. `/clear` cannot delete such a copy.
-- **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — commands from anyone else get no reply, because other bots may share the prefix, and their reactions get one short notice (removing an existing reaction and cancelling your own task always work).
+- **Changing the vendor:** a switch between OpenAI and Gemini, between a shared call and a model for one person, or one that turns local tasks on or off, revokes consent and posts a fresh status card (re-add 👂 on the new card). The earlier conversation comes along line by line: a line is sent only after everybody it depends on has added 👂 or 🎙️, or pressed Join, on the new card. From then on it may be part of anybody's call.
+- **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — others get a private refusal in the menu, no reply to text commands and one short notice for reactions. You can still remove your reactions, leave a shared call and cancel your own task.
+- **Removing a role** counts from the next command, reaction or button press. It doesn't stop an open mic. Remove the person's 👂 or 🎙️ reaction to stop that input immediately. Join is separate: that person can press Leave or use `/hangup`. `/disconnect` stops everyone immediately.
 - **Fail-closed boundaries:** clearing status reactions revokes consent/PTT (Join is no reaction, use Leave); deleting the status message or moving the bot to another voice channel ends the session immediately.
 
 ---
@@ -168,12 +176,11 @@ Common settings in `.env` (boolean flags accept `1/0`, `true/false`, `yes/no`, `
 | `COMMAND_PREFIX` | `/` | Prefix for chat commands |
 
 <details>
-<summary><strong>Advanced Configuration (budgets, wake word, privacy, catalog checks)</strong></summary>
+<summary><strong>Advanced Configuration (budgets, wake word, privacy)</strong></summary>
 
 See [`.env.example`](.env.example) for the complete annotated list, including:
-- **Live budgets & cues:** `LIVE_WINDOW_IDLE_SECONDS=30`, `LIVE_BUTTON_IDLE_SECONDS=900`, `LIVE_WINDOW_MAX_SECONDS=900`, `LIVE_READY_CUE=1`, `LIVE_START_TIMEOUT_S=5`, `LIVE_PREROLL_MAX_MS=10000`, `LIVE_STORE_SESSIONS=0`
-- **Wake word:** `WAKE_WORD_MODEL_PATH` (custom openWakeWord `.onnx`, relative to repo root), `MAX_WAKE_WORD_DETECTORS_PER_GUILD=10`, `MAX_WAKE_WORD_DETECTORS_GLOBAL=25`
-- **Model catalog advisory:** `CHECK_LATEST_MODELS=1` checks vendor `/models` in the background at startup and logs advice only (never auto-switches; set `0` to disable)
+- **Live budgets & cues:** `LIVE_WINDOW_IDLE_SECONDS=30`, `LIVE_BUTTON_IDLE_SECONDS=900`, `LIVE_WINDOW_MAX_SECONDS=900`, `LIVE_READY_CUE=1`, `LIVE_START_TIMEOUT_S=5`, `LIVE_PREROLL_MAX_MS=10000`
+- **Wake word:** `WAKE_WORD_MODEL_PATH` (custom openWakeWord `.onnx`, relative to repo root)
 - **`openai` and `gemini`:** `OPENAI_REALTIME_MODEL_NAME`, `GEMINI_REALTIME_MODEL_NAME`, `GEMINI_ENABLE_GOOGLE_SEARCH`, `OPENAI_REQUEST_TIMEOUT=10`
 
 </details>
@@ -183,7 +190,8 @@ See [`.env.example`](.env.example) for the complete annotated list, including:
 ## Troubleshooting
 
 - **Exits with status 78:** a setting is wrong or missing, the Discord token was rejected, or **Message Content Intent** is off. The last line says which. The systemd unit does not restart it then.
-- **Bot ignores `/connect`:** verify **Message Content Intent** is enabled in the Discord Developer Portal, check `COMMAND_PREFIX`, and check `ALLOWED_ROLE_IDS` / `ALLOWED_USER_IDS` (commands from people who are not on the list get no reply).
+- **Commands missing from the menu:** check the startup log for registration errors and your **Use Application Commands** permission in that channel.
+- **Bot ignores text commands:** check **Message Content Intent** in the Discord Developer Portal, `COMMAND_PREFIX`, and `ALLOWED_ROLE_IDS` / `ALLOWED_USER_IDS`.
 - **No sound / `libopus` errors:** install it (`brew install opus` on macOS, `libopus0` on Debian and Ubuntu), or use Docker.
 - **"API key is missing" with Gemini only:** set `AI_SERVICE_PROVIDER=gemini-live` (or `gemini`) in `.env` and restart.
 - **Reactions do nothing:** verify the bot has `Add Reactions` and `Read Message History` in that channel.

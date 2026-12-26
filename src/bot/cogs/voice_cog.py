@@ -11,17 +11,17 @@ import asyncio
 import logging
 import weakref
 from collections.abc import Mapping
-from typing import cast
+from typing import Any, cast
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
-from src.ai_services.registry import ProviderSpec
+from src.ai_services.registry import ProviderSpec, usable_provider_names
 from src.bot.session.context import current_access_policy
 from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
 from src.core.access import Action
-from src.core.consent import is_stored_disclosure
 from src.core.tasks import DELEGATION_MODES
 from src.exceptions import StateTransitionError
 from src.utils.logger import get_logger
@@ -33,6 +33,27 @@ logger = get_logger(__name__)
 KICK_GRACE_S = 3.0
 VOICE_CHECK_S = 1.0
 NOTICE_TIMEOUT_S = 10.0
+MODE_CHOICES = [app_commands.Choice(name=m, value=m) for m in DELEGATION_MODES]
+
+
+class MenuContext(commands.Context):
+    """Track the answer separately from Discord's initial acknowledgement."""
+
+    answered = False
+    private = True
+
+    async def defer(self, *, ephemeral: bool = False) -> None:
+        self.private = ephemeral
+        await super().defer(ephemeral=ephemeral)
+
+    async def send(self, content: str | None = None, **kwargs: Any) -> discord.Message:
+        # Context.send falls back to posting in the channel on expiry.
+        if self.interaction is None or self.interaction.is_expired():
+            raise discord.ClientException("Menu command expired")
+        kwargs.setdefault("ephemeral", self.private)
+        reply = await super().send(content, **kwargs)
+        self.answered = True
+        return reply
 
 
 class VoiceCog(commands.Cog):
@@ -263,7 +284,11 @@ class VoiceCog(commands.Cog):
         guild = ctx.guild
         if guild is None:
             return
-        async with self._session_lock(guild.id):
+        lock = self._session_lock(guild.id)
+        if isinstance(ctx, MenuContext) and lock.locked():
+            await ctx.send("A voice change is in progress. Try again shortly.")
+            return
+        async with lock:
             if guild.id in self._sessions:
                 notice = f"I'm already in a session in this server. Use `{prefix}disconnect` to end it first."
             else:
@@ -278,6 +303,11 @@ class VoiceCog(commands.Cog):
         session = self._get_or_create_session(guild)
         success = False
         try:
+            if isinstance(ctx, MenuContext):
+                # Disconnect or unload can now fence this session during the ack.
+                await ctx.defer(ephemeral=True)
+                if session.is_closed:
+                    return None
             success = await session.initialize_session(ctx)
         except StateTransitionError as e:
             log_unexpected(
@@ -306,6 +336,8 @@ class VoiceCog(commands.Cog):
                     guild.id,
                 )
                 await self._end_session(guild.id, session, "connect failed")
+        if isinstance(ctx, MenuContext) and success and not session.is_closed:
+            return "I joined your voice channel and posted the status card."
         return None
 
     # --- Voice state ---
@@ -566,37 +598,6 @@ class VoiceCog(commands.Cog):
         )
 
     @commands.Cog.listener()
-    async def on_member_update(
-        self, before: discord.Member, after: discord.Member
-    ) -> None:
-        """End wake consent, PTT and a call when a role change removes voice access.
-
-        Discord sends member updates only with the privileged Server Members
-        intent. Without it, a removed role still blocks new grants at the next
-        reaction, but existing grants last until removed or the session ends.
-        """
-        policy = current_access_policy()
-        if (
-            after.guild.id not in self._sessions
-            or not policy.is_restricted
-            or not policy.is_allowed(before, Action.INTERACT)
-            or policy.is_allowed(after, Action.INTERACT)
-        ):
-            return
-        logger.info(
-            "User %s lost voice access in guild %s; revoking everything they started.",
-            after.id,
-            after.guild.id,
-        )
-
-        async def revoke(session: GuildSession) -> None:
-            session.live.revoke_access(after.id)
-            await session.handle_consent_reaction(after.id, False)
-            await session.handle_pushtotalk_reaction(after.id, False, after)
-
-        await self._dispatch_to_session(after.guild.id, revoke)
-
-    @commands.Cog.listener()
     async def on_raw_reaction_clear(
         self, payload: discord.RawReactionClearEvent
     ) -> None:
@@ -747,6 +748,12 @@ class VoiceCog(commands.Cog):
             member, Action.CONTROL, user_id=author.id
         )
 
+    async def cog_after_invoke(self, ctx: commands.Context) -> None:
+        # A connection or model change can lose the session while it waits.
+        # The session itself then has nothing more to send.
+        if isinstance(ctx, MenuContext) and not ctx.answered:
+            await self._safe_send(ctx, "The session changed before I could finish.")
+
     async def cog_command_error(
         self, ctx: commands.Context, error: commands.CommandError
     ) -> None:
@@ -767,7 +774,10 @@ class VoiceCog(commands.Cog):
         elif isinstance(error, commands.NoPrivateMessage):
             await ctx.send("This command can only be used in a server.")
         elif isinstance(error, commands.CheckFailure):
-            # Users outside the access policy get no reply at all.
+            if isinstance(ctx, MenuContext):
+                await self._safe_send(ctx, "You're not allowed to use this command.")
+                return
+            # Another bot may share the text prefix.
             logger.debug(
                 "Ignoring command %s from user %s: access check failed.",
                 command,
@@ -783,38 +793,26 @@ class VoiceCog(commands.Cog):
                 else error,
                 level=logging.ERROR,
             )
+            if isinstance(ctx, MenuContext) and not ctx.answered:
+                await self._safe_send(ctx, "I couldn't finish that command.")
 
-    @commands.command(name="connect", ignore_extra=False)
+    @commands.hybrid_command(name="connect", ignore_extra=False)
     @commands.guild_only()
     async def connect_command(self, ctx: commands.Context) -> None:
-        """
-        Connects the bot to the user's voice channel.
-
-        The bot will join the voice channel and start listening for voice input.
-        Users can interact via push-to-talk or wake word detection.
-
-        Args:
-            ctx: The command context.
-        """
+        """Join your voice channel and post the status card."""
         await self._handle_connect_command(ctx)
 
-    @commands.command(name="set", ignore_extra=False)
+    @commands.hybrid_command(name="set", ignore_extra=False)
     @commands.guild_only()
+    @app_commands.describe(
+        provider_name="Voice model", mode="Where to run background tasks"
+    )
+    @app_commands.choices(mode=MODE_CHOICES)
     async def set_provider_command(
         self, ctx: commands.Context, provider_name: str, mode: str | None = None
     ) -> None:
-        """
-        Delegates the 'set' command to an active GuildSession.
-
-        Runs without holding the guild's cog session lock across candidate
-        staging (up to 30s) so `/disconnect` and fail-closed session ends never
-        stall behind a slow provider connect. Promotion checks `session.is_closed`
-        and epochs under `_action_lock` and tears down stale candidates in `finally`.
-
-        Args:
-            ctx: The command context.
-            provider_name: The name of the AI provider to switch to.
-        """
+        """Switch the voice model for everyone."""
+        # Stage off the guild lock so disconnect never waits for a new provider.
         guild = ctx.guild
         if guild is None:
             return
@@ -826,6 +824,8 @@ class VoiceCog(commands.Cog):
             )
             return
 
+        if isinstance(ctx, MenuContext):
+            await ctx.defer()
         try:
             await session.set_provider(ctx, provider_name, mode)
         except StateTransitionError as e:
@@ -843,31 +843,48 @@ class VoiceCog(commands.Cog):
                 if self._sessions.get(guild.id) is session:
                     await self._end_session(guild.id, session, "state error during set")
 
+    @set_provider_command.autocomplete("provider_name")
+    async def provider_choices(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return [
+            app_commands.Choice(name=name, value=name)
+            for name in usable_provider_names(self.provider_specs)
+            if current.lower() in name
+        ]
+
     def session_for(self, ctx: commands.Context) -> GuildSession | None:
         session = self._sessions.get(ctx.guild.id) if ctx.guild else None
         return session if session and session.is_closed is not True else None
 
-    @commands.command(name="cancel", ignore_extra=False)
+    @commands.hybrid_command(name="cancel", ignore_extra=False)
     @commands.guild_only()
     async def cancel_command(self, ctx: commands.Context) -> None:
-        """Removal, not control. Never acknowledge someone else's task."""
+        """Stop your own Pi task."""
         session = self.session_for(ctx)
         stopped = session is not None and session.live.cancel_task(ctx.author.id)
         if stopped:
             await ctx.send("Stopping your Pi task. What it already did stays done.")
-        elif self._may_control(ctx):  # Others get no reply, as with any command.
+        elif self._may_control(ctx):
             await ctx.send("You have no running Pi task.")
+        else:
+            raise commands.CheckFailure()
 
-    @commands.command(name="brain", ignore_extra=False)
+    @commands.hybrid_command(name="brain", ignore_extra=False)
     @commands.guild_only()
+    @app_commands.describe(mode="Where to run background tasks")
+    @app_commands.choices(mode=MODE_CHOICES)
     async def brain_command(
         self, ctx: commands.Context, mode: str | None = None
     ) -> None:
+        """Show or change where background tasks run."""
         session = self.session_for(ctx)
         if not session or not session.ai_coordinator.active_spec:
             await ctx.send(f"Use `{Config.COMMAND_PREFIX}connect` first.")
             return
         if mode is not None:
+            if isinstance(ctx, MenuContext):
+                await ctx.defer()
             await session.switcher.set_brain(ctx, mode)
             return
         prefs = session.ai_coordinator.preferences
@@ -877,9 +894,10 @@ class VoiceCog(commands.Cog):
             f"Background tasks: {prefs.delegation_mode}. Available: {', '.join(modes)}."
         )
 
-    @commands.command(name="settings", ignore_extra=False)
+    @commands.hybrid_command(name="settings", ignore_extra=False)
     @commands.guild_only()
     async def settings_command(self, ctx: commands.Context) -> None:
+        """Show this session's settings and your task status."""
         session = self.session_for(ctx)
         if not session or not (spec := session.ai_coordinator.active_spec):
             await ctx.send(f"Use `{Config.COMMAND_PREFIX}connect` first.")
@@ -887,7 +905,6 @@ class VoiceCog(commands.Cog):
         coord = session.ai_coordinator
         gateway = session.live.gateway
         active = bool(gateway and ctx.author.id in gateway.jobs)
-        stored = is_stored_disclosure(session.consent_registry.disclosure_version)
         wait_s = Config.LIVE_DELEGATION_MAX_WAIT_S
         manager = coord.active_ai_service_manager
         if manager is not None and (cap := manager.capabilities.tool_wait_s):
@@ -910,13 +927,14 @@ class VoiceCog(commands.Cog):
         await ctx.send(
             f"**{spec.name}** · {spec.vendor_label}\n"
             f"Background tasks: {coord.preferences.delegation_mode}\n"
-            f"Live storage: {'on' if stored else 'off'} · {timers}\n"
+            f"{timers}\n"
             f"Cards: {'configured channel' if Config.TASK_CARD_CHANNEL else 'status channel'} · {pi}Your task: {'active' if active else 'none'}"
         )
 
-    @commands.command(name="help", ignore_extra=False)
+    @commands.hybrid_command(name="help", ignore_extra=False)
     @commands.guild_only()
     async def help_command(self, ctx: commands.Context) -> None:
+        """Show voice commands and models."""
         p, ptt = Config.COMMAND_PREFIX, Config.REACTION_TRIGGER_PTT
         providers = "\n".join(
             f"• `{s.name}` · {s.vendor_label} · "
@@ -935,24 +953,20 @@ class VoiceCog(commands.Cog):
             "Same call: ‘Actually… / 改成…’ corrects a task; ‘Also… / 另外…’ adds work."
         )
 
-    @commands.command(name="hangup", ignore_extra=False)
+    @commands.hybrid_command(name="hangup", ignore_extra=False)
     @commands.guild_only()
     async def hangup_command(self, ctx: commands.Context) -> None:
-        """End one's own call, or leave the shared one. The bot stays in the channel."""
-        guild = ctx.guild
-        if guild is None:
-            return
-        session = self._sessions.get(guild.id)
-        if not session or session.is_closed is True:
+        """Leave the shared call or end the current turn. The bot stays in voice."""
+        session = self.session_for(ctx)
+        if session is None:
             await ctx.send(
                 "The bot is not currently in a session. "
                 f"Use `{Config.COMMAND_PREFIX}connect` first."
             )
             return
-        if self._in_shared_call(ctx) or self._may_control(ctx):
-            await session.live.hangup_live_window(ctx)
+        await session.live.hangup_live_window(ctx)
 
-    @commands.command(name="clear", ignore_extra=False)
+    @commands.hybrid_command(name="clear", ignore_extra=False)
     @commands.guild_only()
     async def clear_command(self, ctx: commands.Context) -> None:
         """Forget the shared conversation, and end a call that knows it."""
@@ -962,19 +976,10 @@ class VoiceCog(commands.Cog):
             return
         await session.live.clear_history(ctx)
 
-    @commands.command(name="disconnect", ignore_extra=False)
+    @commands.hybrid_command(name="disconnect", ignore_extra=False)
     @commands.guild_only()
     async def disconnect_command(self, ctx: commands.Context) -> None:
-        """
-        Terminates and cleans up the session for the current guild.
-
-        This command delegates the cleanup logic to the GuildSession and ensures
-        the session is removed from the cog's memory, effectively ending its
-        lifecycle.
-
-        Args:
-            ctx: The command context.
-        """
+        """End the session for everyone and leave voice."""
         guild = ctx.guild
         if guild is None:
             return
@@ -986,15 +991,17 @@ class VoiceCog(commands.Cog):
             return
         session.fence_cleanup()
         try:
+            if isinstance(ctx, MenuContext):
+                await ctx.defer(ephemeral=True)
             async with self._session_lock(guild.id):
                 if self._sessions.get(guild.id) is not session:
                     return
                 error = await self._end_session(guild.id, session, "disconnect command")
-        except asyncio.CancelledError:
-            # Cancellation while queued must not strand a closed session.
+        finally:
+            # Neither a failed acknowledgement nor cancellation while queued
+            # may strand a fenced session.
             if self._sessions.get(guild.id) is session:
-                self._request_end(guild.id, session, "cancelled disconnect")
-            raise
+                self._request_end(guild.id, session, "interrupted disconnect")
         if isinstance(error, StateTransitionError):
             await ctx.send(
                 "An unexpected internal error occurred during cleanup. "
@@ -1004,3 +1011,5 @@ class VoiceCog(commands.Cog):
             await ctx.send(
                 "An error occurred during cleanup. The session has been forcefully removed."
             )
+        elif isinstance(ctx, MenuContext):
+            await ctx.send("Session ended.")

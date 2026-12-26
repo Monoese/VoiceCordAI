@@ -23,7 +23,6 @@ from src.audio.wakeword import WakeWordPool
 from src.bot.session.call_desk import CallButtons, CallDesk, cannot_join, deliver
 from src.bot.session.call_errors import call_error, open_error
 from src.bot.session.context import (
-    DetectorBudget,
     SessionDeps,
     SessionFlags,
     connection_issue,
@@ -61,15 +60,9 @@ class LiveModeController:
     one call that everybody shares (`desk`), which has no local tasks (`gateway`).
     """
 
-    def __init__(
-        self,
-        deps: SessionDeps,
-        flags: SessionFlags,
-        budget: DetectorBudget,
-    ) -> None:
+    def __init__(self, deps: SessionDeps, flags: SessionFlags) -> None:
         self._deps = deps
         self._flags = flags
-        self.budget = budget
         self.ingress: VoiceIngress | None = None
         self.pump: OwnerStreamPump | None = None
         self.mixer: CallMixer | None = None
@@ -331,7 +324,6 @@ class LiveModeController:
                     exc=exc,
                     level=logging.ERROR,
                 )
-        self.budget.release_all(self._deps.guild.id)
 
     def _start_live_capture(self) -> bool:
         """Attach VoiceIngress, WakeWordPool and a pump or mixer; sync (no `await`), so
@@ -353,11 +345,10 @@ class LiveModeController:
                 self.wake_pool is not wake_pool
                 or grant is None
                 or grant.token != token
-                or user_id not in self.budget.resident
+                or not in_voice_channel(self._deps.voice, user_id)
                 or wake_pool.has_user(user_id)
             ):
                 return
-            self.budget.release(self._deps.guild.id, user_id)
             self._deps.notices.no_detector(user_id, shared=self.desk is not None)
 
         if self._flags.control_link_down:
@@ -534,6 +525,7 @@ class LiveModeController:
             await ctx.send("There is no call to end.")
             return
         rt.hangup("user_hangup")
+        await ctx.defer(ephemeral=True)  # Stop first; closing can take seconds.
         pending = (
             f" Tasks continue on their cards; use {Config.COMMAND_PREFIX}cancel to stop yours."
             if self.has_pending_tasks
@@ -568,7 +560,7 @@ class LiveModeController:
                 if self.desk is not None
                 else "Done. I ended the call and forgot the conversation."
             )
-        text += " Posted cards stay, and so does any copy a provider stored."
+        text += " Posted cards stay."
         if self.has_pending_tasks:
             text += " A running task goes on."
         await ctx.send(text)
@@ -583,38 +575,19 @@ class LiveModeController:
         self.revoke_tasks_sync(user_id, "member_left")
         if self.runtime is not None:
             self.runtime.on_member_left(user_id)
+        if self.wake_pool is not None:
+            self.wake_pool.remove_user(user_id)
 
     def ensure_detector(self, user_id: int) -> None:
-        if self.wake_pool is None:
-            return
-
-        pool = self.wake_pool
         grant = self._deps.consent.snapshot.grants.get(user_id)
         if (
-            self._flags.closed
-            or self._flags.control_lost
-            or grant is None
-            or user_id in self.budget.resident
-            or not in_voice_channel(self._deps.voice, user_id)
+            self.wake_pool is not None
+            and not self._flags.closed
+            and not self._flags.control_lost
+            and grant is not None
+            and in_voice_channel(self._deps.voice, user_id)
         ):
-            return
-        if not self.budget.reserve(self._deps.guild.id, user_id):
-            logger.warning(
-                "Wake-word detector budget reached in guild %s; user %s can still use push-to-talk.",
-                self._deps.guild.id,
-                user_id,
-            )
-            self._deps.notices.no_detector(user_id, shared=self.desk is not None)
-            return
-        if not pool.add_user(user_id, grant.token):
-            self.budget.release(self._deps.guild.id, user_id)
-
-    def evict_detector(self, user_id: int) -> None:
-        if self.wake_pool is not None:
-            try:
-                self.wake_pool.remove_user(user_id)
-            finally:
-                self.budget.release(self._deps.guild.id, user_id)
+            self.wake_pool.add_user(user_id, grant.token)
 
     def handle_pushtotalk_reaction(
         self,
@@ -672,12 +645,6 @@ class LiveModeController:
         if self.turns is not None:
             self.turns.on_ptt_removed(user_id)
         self._deps.consent.revoke_ptt_permit_sync(user_id)
-
-    def revoke_access(self, user_id: int) -> None:
-        """This person may not use the bot any more. Their 👂 is not handled here."""
-        self.abort_push_to_talk(user_id)
-        if self.desk is not None:
-            self.desk.call.leave(user_id, "consent_revoked")
 
     def restore_capture_locked(self) -> bool:
         """Reattach a surviving clock or restart the reader after reconnect."""

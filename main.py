@@ -29,9 +29,8 @@ except ConfigurationError as error:
     raise SystemExit(EXIT_CONFIG) from None
 
 from src.ai_services import registry
-from src.ai_services.model_catalog import check_configured_models
 from src.ai_services.registry import PROVIDERS
-from src.bot.cogs.voice_cog import VoiceCog
+from src.bot.cogs.voice_cog import MenuContext, VoiceCog
 from src.audio.opus import verify_opus_available
 from src.audio.dave_adapter import verify_dave_receive_environment
 from src.utils.logger import configure_logging, get_logger
@@ -44,15 +43,47 @@ logger = get_logger(__name__)
 provider_specs = PROVIDERS
 
 
+class VoiceBot(commands.Bot):
+    async def setup_hook(self) -> None:
+        # Once after login, before the gateway supplies guilds. One global
+        # registration covers current and future servers without duplicates.
+        try:
+            await self.tree.sync()
+        except Exception as exc:
+            log_unexpected(
+                logger,
+                "Could not register menu commands; text commands still work",
+                exc=exc,
+            )
+
+    async def get_context(self, origin, /, *, cls=commands.Context):
+        if isinstance(origin, discord.Interaction) and cls is commands.Context:
+            return await MenuContext.from_interaction(origin)
+        return await super().get_context(origin, cls=cls)
+
+
 # --- Configure Discord Bot ---
 intents = discord.Intents.default()
 intents.message_content = True
-bot: commands.Bot = commands.Bot(
+bot = VoiceBot(
     command_prefix=Config.COMMAND_PREFIX,
     help_command=None,
     intents=intents,
     allowed_mentions=discord.AllowedMentions.none(),
 )
+
+
+@bot.tree.error
+async def on_menu_error(
+    interaction: discord.Interaction, error: discord.app_commands.AppCommandError
+) -> None:
+    """A stale menu entry can fail before discord.py reaches the cog."""
+    log_unexpected(logger, "Could not run menu command", exc=error)
+    if not interaction.response.is_done():
+        await interaction.response.send_message(
+            "That command isn't available. Try the text command instead.",
+            ephemeral=True,
+        )
 
 
 @bot.event
@@ -115,11 +146,6 @@ async def main() -> None:
         logger.warning(warning)
     registry.load_usable_providers()
     logger.info("AI providers registered: %s", list(provider_specs))
-    if Config.ALLOWED_ROLE_IDS and not intents.members:
-        logger.info(
-            "ALLOWED_ROLE_IDS is set without the Server Members intent: a role removed "
-            "mid-session blocks new grants, but existing ones last until removed or the session ends."
-        )
     voice_preflight_error = _voice_preflight()
 
     loop = asyncio.get_running_loop()
@@ -144,13 +170,9 @@ async def main() -> None:
             assert Config.DISCORD_TOKEN is not None  # Checked by Config.validate().
             running = asyncio.create_task(bot.start(Config.DISCORD_TOKEN))
             stopping = asyncio.create_task(stop_requested.wait())
-            tasks = [running, stopping]
-            if Config.CHECK_LATEST_MODELS:
-                tasks.append(asyncio.create_task(check_configured_models()))
+            tasks = (running, stopping)
             try:
-                await asyncio.wait(
-                    (running, stopping), return_when=asyncio.FIRST_COMPLETED
-                )
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 if stop_requested.is_set():
                     # Close before cancelling `running`: it reads the gateway, where
                     # Discord confirms that we left voice. Without that confirmation

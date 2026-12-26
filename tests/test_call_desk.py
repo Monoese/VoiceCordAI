@@ -4,14 +4,13 @@ import asyncio
 import re
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 
 from src.ai_services.events import WindowHealthEvent
 from src.ai_services.registry import PROVIDERS
-from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session import link_recovery
 from src.bot.session.call_card import CallCard
 from src.bot.session.live_call import CallStatus, Participant
@@ -20,7 +19,8 @@ from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
 from src.exceptions import AIConnectionError
-from src.core.consent import ConsentRegistry, live_disclosure, shared_disclosure
+from src.core.consent import DISCLOSURE_SHARED, ConsentRegistry, live_disclosure
+from tests.support.commands import Menu, command_bot, text_command
 from tests.support.live_harness import MANUAL_CAPS, FakeProvider
 from tests.support.live_sessions import Card
 from tests.support.providers import spec
@@ -210,14 +210,14 @@ async def test_the_ear_ends_a_call_by_word_but_not_one_by_button(room, cleared):
     assert room.vendor.sessions[-1].voices == {BOB, CAROL}
 
 
-async def test_leaving_never_needs_access_and_losing_it_ends_the_call(
-    room, monkeypatch
-):
-    for uid in (ALICE, BOB):
-        await room.click(uid)
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {CAROL})
+async def test_losing_a_role_blocks_join_but_not_leave(room, monkeypatch):
+    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {42})
+    room.people[ALICE].roles = [SimpleNamespace(id=42)]
+    await room.click(ALICE)
+    room.people[ALICE].roles.clear()
+    assert "not on the list" in (await room.click(ALICE)).answer
+    assert room.inside == {ALICE}
     assert "You left" in (await room.click(ALICE, "Leave")).answer
-    room.session.live.revoke_access(BOB)
     assert not room.inside
 
 
@@ -230,14 +230,16 @@ async def test_the_mic_reaction_points_to_the_button(room):
     assert "press **Join**" in text and not room.inside
 
 
-async def test_a_long_silence_is_mentioned_once_and_ends_with_a_word(room):
+async def test_cost_reminder_at_ten_minutes_and_idle_exit_at_fifteen(room):
     await room.click(ALICE)
-    await room.let(119)
+    room.call.tick()
+    await room.let(599)
     assert not room.told
-    await room.let(300)
+    await room.let(1)
     (hint,) = room.told
-    assert "2 min" in hint and "connected to OpenAI" in hint
-    await room.let(500)
+    assert "10 min" in hint and "connected to OpenAI" in hint
+    assert "cost" in hint and "Leave" in hint
+    await room.let(300)
     assert not room.inside
     assert "said nothing for 15 min" in room.told[-1] and len(room.told) == 2
 
@@ -252,7 +254,8 @@ async def test_a_call_by_word_ends_quietly_after_30_s(room):
 @pytest.mark.parametrize(
     ("reason", "code", "text"),
     [
-        ("expired", None, "time limit"),
+        ("expired", None, "the provider ended the connection"),
+        ("expired", "requires_reconnection", "the provider ended the connection"),
         ("error", "insufficient_quota", "out of quota"),
         ("disconnect", "insufficient_quota", "out of quota"),  # As the readers end.
         ("disconnect", None, "the connection broke"),
@@ -339,20 +342,19 @@ async def test_the_card_of_a_shared_call_is_plain_and_fits(name):
     members = {n: SimpleNamespace(display_name=f"_{n}_" * 8) for n in range(40)}
     guild = SimpleNamespace(id=1, get_member=members.get)
     ui = SessionUIManager(guild, state, spec_lookup=lambda: model)
-    stores = model.stored_retention_notice
-    ui.disclosure_version = shared_disclosure(stored=bool(stores))
+    ui.disclosure_version = DISCLOSURE_SHARED
     for uid in members:
         consent.grant(uid)
     people = tuple(
         Participant(uid, m.display_name, "button", False) for uid, m in members.items()
     )
-    status = CallStatus(LiveWindowState.OPENING, people, 1, False, "v")
+    status = CallStatus(LiveWindowState.OPENING, people, 1, DISCLOSURE_SHARED)
     ui.call_card = CallCard(status, 1_800_000_000, "x" * 100)
     card = ui.get_message_content()
     assert len(card) <= 2000 and card.count("more") == 2 and "Use `" in card
     assert f"microphones of people in the call go to {model.vendor_label}" in card
     assert "the whole channel hears the answers" in card
-    assert (stores or "storage there is off") in card
+    assert "one conversation in RAM" in card
     assert "what you said here earlier" in card
     assert "Pi" not in card and Config.REACTION_TRIGGER_PTT not in card.split("---")[1]
     assert ui.disclosure_version not in card
@@ -500,24 +502,26 @@ async def test_an_error_that_does_not_end_the_call_is_told_once(room):
     assert "the connection broke" in room.told[-1]
 
 
-async def test_the_reminder_counts_the_silence_of_the_call(room):
+async def test_remind_once_per_call_after_everyone_is_quiet(room):
     await room.click(ALICE)
-    await room.let(100)
-    await room.click(BOB)  # A silent arrival, or a second click, is no speech.
-    await room.click(ALICE)
-    await room.let(30)
-    assert len(room.told) == 1
-    await room.talk(BOB)
-    await room.let(119)
+    await room.click(BOB)
+    await room.let(400)
     await room.talk(BOB)
     await room.click(BOB, "Leave")
-    await room.let(10)
-    assert len(room.told) == 1  # Bob is gone, but he did speak just now.
+    await room.let(400)
+    assert not room.told  # Bob left, but his speech still counts.
+    await room.click(ALICE)  # Renew her time, not the call's silence.
+    await room.let(201)
+    assert len(room.told) == 1
+    await room.talk(ALICE)
+    await room.command(ALICE, room.session.live.clear_history)
+    await room.let(605)
+    assert len(room.told) == 1  # A new connection in the same call.
     await room.click(ALICE, "Leave")
     await room.settle()
     await room.click(CAROL)
-    await room.let(125)
-    assert len(room.told) == 2  # Another call has a reminder of its own.
+    await room.let(605)
+    assert len(room.told) == 2
 
 
 @pytest.mark.parametrize("opted_in", [False, True])
@@ -628,37 +632,41 @@ async def test_every_error_of_a_call_is_told_even_if_it_keeps_coming(room):
 
 async def test_every_call_has_a_reminder_of_its_own_after_a_switch(room):
     await room.click(ALICE)
-    await room.let(130)
+    await room.let(605)
     await room.click(ALICE, "Leave")
     await room.settle()
     await room.command(ALICE, lambda c: room.session.set_provider(c, "gemini-live"))
     await room.click(ALICE)
-    await room.let(130)
+    await room.let(605)
     assert ["OpenAI" in t for t in room.told] == [True, False]
 
 
-async def test_whoever_is_in_the_call_may_hang_up_without_access(room, monkeypatch):
+@pytest.mark.parametrize("menu", [True, False])
+async def test_whoever_is_in_the_call_may_hang_up_without_access(
+    room, monkeypatch, menu
+):
+    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {42})
     for uid in (ALICE, BOB):
+        room.people[uid].roles = [SimpleNamespace(id=42)]
         await room.click(uid)
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {CAROL})
-    cog = VoiceCog(MagicMock(), {})
-    cog._sessions[room.session.guild.id] = room.session
+    assert room.inside == {ALICE, BOB}
+    room.people[ALICE].roles.clear()
+    bot = await command_bot(session=room.session)
+    user = room.people[ALICE]
 
-    async def hangup(uid):
-        ctx = SimpleNamespace(
-            send=AsyncMock(),
-            author=room.people[uid],
-            guild=room.session.guild,
-            command=cog.hangup_command,
-        )
-        if not await cog.cog_check(ctx):
-            return None
-        await cog.hangup_command.callback(cog, ctx)
-        return ctx.send.await_args.args[0]
+    async def hangup():
+        if menu:
+            request = Menu(user)
+            await request.invoke(bot, room.session.guild, "hangup")
+            return request.answer
+        reply = await text_command(bot, room.session.guild, user, "hangup")
+        return reply.await_args.args[0] if reply.called else ""
 
-    assert "You left" in await hangup(ALICE)
+    assert "You left" in await hangup()
     assert room.inside == {BOB}
-    assert await hangup(ALICE) is None  # Not in it any more: no access, no answer.
+    denied = await hangup()
+    assert ("not allowed" in denied) if menu else not denied
+    assert room.inside == {BOB}
 
 
 @pytest.mark.parametrize("works", [True, False])
@@ -701,9 +709,7 @@ async def test_the_card_of_a_broken_link_fits(monkeypatch, name, issue):
     model = PROVIDERS[name]
     ui = SessionUIManager(SimpleNamespace(id=1), state, spec_lookup=lambda: model)
     ui.disclosure_version = (
-        live_disclosure(stored=False, local=True)
-        if model.manual_turns
-        else shared_disclosure(stored=bool(model.stored_retention_notice))
+        live_disclosure(local=True) if model.manual_turns else DISCLOSURE_SHARED
     )
     ui.connection_issue = issue
     assert len(ui.get_message_content()) <= 2000

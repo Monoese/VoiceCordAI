@@ -1,4 +1,4 @@
-"""The shared call with the real adapters of both live models, on a loopback server."""
+"""Calls with the real provider adapters on loopback servers."""
 
 import asyncio
 import base64
@@ -13,7 +13,7 @@ from src.bot.session.live_call import CallFailed
 from src.bot.session.live_policy import LiveWindowState as S
 from tests.support.sessions import wait_until
 from tests.support.shared_call import ALICE, BOB, CallHarness
-from tests.support.stack import GeminiLive, OpenAILive
+from tests.support.stack import Gemini, GeminiLive, OpenAILive, stack
 
 pytestmark = pytest.mark.asyncio
 BOTH = pytest.mark.parametrize("model", [OpenAILive, GeminiLive])
@@ -124,6 +124,39 @@ async def test_gemini_that_wants_a_new_connection_takes_nobody_in_on_the_old_one
         assert await joining == "joined" and len(server.connections) == 2
 
 
+@pytest.mark.parametrize(
+    ("trigger", "line"),
+    [
+        ("wake", "**Last call**: was ended by the provider"),
+        ("press", "Alice's last call was ended by the provider"),
+    ],
+)
+async def test_gemini_restart_on_the_turn_card(monkeypatch, trigger, line):
+    async with stack(Gemini, trigger, monkeypatch) as bot:
+        await bot.open()
+        await bot.model.server.send({"event_type": "interaction.requires_reconnection"})
+        await wait_until(lambda: bot.standby)
+        assert line in bot.session.ui_manager.get_message_content()
+
+
+@pytest.mark.parametrize(
+    ("status", "advice"),
+    [
+        (401, "denied access; check `GEMINI_API_KEY` and permissions"),
+        (403, "denied access; check `GEMINI_API_KEY` and permissions"),
+        (404, "couldn't find the requested resource; check `GEMINI_LIVE_MODEL`"),
+        (429, "is rate-limiting or the account is out of quota"),
+    ],
+)
+async def test_gemini_refuses_the_websocket_upgrade(monkeypatch, status, advice):
+    async with stack(GeminiLive, "press", monkeypatch) as bot:
+        bot.model.server.fail_upgrade_status = status
+        await bot.click("Join")
+        await bot.session.wait_quiescent()
+        (notice,) = bot.notices
+        assert f"Google Gemini {advice}" in notice
+
+
 async def test_openai_says_why_it_refuses_to_start():
     async with wire(OpenAILive) as (h, server):
         server.allow_started.clear()
@@ -136,24 +169,39 @@ async def test_openai_says_why_it_refuses_to_start():
         assert h.notices == [CallFailed("connection", False, "insufficient_quota")]
 
 
-async def test_a_copy_that_openai_refuses_is_no_trouble_of_the_new_connection():
-    async with wire(OpenAILive, stored=True) as (h, server):
-        assert await h.join(ALICE) == "joined"
-        h.call.leave(ALICE)
-        await h.call.wait_idle()
-        h.notices.clear()
-        server.fork_failure = "error"
-        assert await h.join(ALICE) == "joined"
-        await h.let(5)
-        assert not h.notices and len(server.connections) == 3
+async def test_openai_starts_each_call_with_text_and_storage_off(monkeypatch):
+    async with stack(OpenAILive, "press", monkeypatch) as bot:
+        await bot.open()
+        await bot.ask("remember the blue key", "Noted.")
+        await bot.session.live.hangup_live_window(bot.ctx)
+        await wait_until(lambda: bot.standby)
+        await bot.open()
+        server = bot.model.server
+        assert server.paths == ["/v1/live/sessions"] * 2
+        first, second = [
+            f["session"] for f in server.frames if f["type"] == "session.start"
+        ]
+        assert first["store"] is second["store"] is False
+        assert "input" not in first
+        assert [item["content"][0]["text"] for item in second["input"]] == [
+            "remember the blue key",
+            "Noted.",
+        ]
 
 
 async def test_openai_that_wants_to_store_is_refused_and_the_reason_is_told():
     async with wire(OpenAILive) as (h, server):
         server.echo_store = True
-        assert await h.join(ALICE) == "failed"
+        server.allow_started.clear()
+        joining = h.join(ALICE)
+        await server.wait_frames(1)
+        h.speak(ALICE, frames=16)
+        await h.settle()
+        server.allow_started.set()
+        assert await joining == "failed"
         await h.settle()
         assert h.notices == [CallFailed("storage", False)]
+        assert not sounds(server)
 
 
 async def test_openai_gets_an_answer_to_every_request_for_a_tool():

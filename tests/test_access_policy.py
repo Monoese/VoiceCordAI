@@ -2,7 +2,7 @@
 
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
@@ -14,6 +14,7 @@ from src.bot.session.context import current_access_policy, may_interact
 from src.config.config import Config, parse_id_set_env
 from src.core.access import AccessPolicy, Action
 from src.exceptions import ConfigurationError
+from tests.support.commands import Menu, command_bot, text_command
 from tests.support.live_sessions import live_session
 from tests.support.sessions import wait_until
 
@@ -23,11 +24,10 @@ STATUS_ID = 77
 BOT_ID = 999
 
 
-def member(user_id: int, *role_ids: int, guild_id: int = 1) -> SimpleNamespace:
+def member(user_id: int, *role_ids: int) -> SimpleNamespace:
     return SimpleNamespace(
         id=user_id,
         roles=[SimpleNamespace(id=r) for r in role_ids],
-        guild=SimpleNamespace(id=guild_id),
         display_name=f"user{user_id}",
         name=f"user{user_id}",
         voice=None,
@@ -137,6 +137,7 @@ def test_may_interact_resolves_uncached_members_from_the_guild(monkeypatch):
 def _ctx(author) -> MagicMock:
     ctx = MagicMock()
     ctx.author = author
+    ctx.interaction = None
     ctx.send = AsyncMock()
     ctx.bot.can_run = AsyncMock(return_value=True)
     return ctx
@@ -171,18 +172,35 @@ async def test_cog_check_enforces_roles_and_user_ids(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "name", ["connect", "disconnect", "set", "hangup", "brain", "settings", "help"]
+    "name",
+    [
+        "connect",
+        "disconnect",
+        "set",
+        "hangup",
+        "brain",
+        "settings",
+        "help",
+        "clear",
+        "cancel",
+    ],
 )
-async def test_every_command_runs_the_cog_check(monkeypatch, name):
+async def test_every_command_checks_access_by_text_and_menu(monkeypatch, name):
     restrict(monkeypatch, roles=[ROLE])
-    bot = commands.Bot(
-        command_prefix="/", intents=discord.Intents.none(), help_command=None
-    )
-    await bot.add_cog(VoiceCog(bot, {}))
-    command = bot.get_command(name)
-    assert command is not None
-    assert await command.can_run(_ctx(_discord_member(1))) is False
-    assert await command.can_run(_ctx(_discord_member(1, ROLE))) is True
+    bot = await command_bot()
+    guild = MagicMock(id=1)
+    options = {"provider_name": "example"} if name == "set" else {}
+    for allowed in [False, True]:
+        user = _discord_member(1, ROLE if allowed else OTHER_ROLE)
+        user.voice = None
+        sent = await text_command(bot, guild, user, name, " ".join(options.values()))
+        request = Menu(user)
+        await request.invoke(bot, guild, name, **options)
+        if allowed:
+            assert request.answer == sent.await_args.args[0]
+        else:
+            sent.assert_not_awaited()
+            assert "not allowed" in request.answer
 
 
 @pytest.mark.asyncio
@@ -292,68 +310,17 @@ async def test_guild_session_guards_direct_grants(monkeypatch):
     await session.cleanup()
 
 
-# --- Gate 4: mid-session role removal ------------------------------------------
-
-
-async def _cog_with_session(members):
-    """Register a ready session through the public `/connect` command."""
-    session = await _reaction_session(members)
-    session.initialize_session = AsyncMock(return_value=True)
-    cog = VoiceCog(MagicMock(), {})
-    ctx = _ctx(_discord_member(1))
-    ctx.guild = session.guild
-    with patch("src.bot.cogs.voice_cog.GuildSession", return_value=session):
-        await cog.connect_command.callback(cog, ctx)
-    return cog, session
-
-
 @pytest.mark.asyncio
-async def test_role_removal_revokes_wake_consent_and_push_to_talk(monkeypatch):
+async def test_next_reaction_uses_current_roles_even_with_a_cached_member(monkeypatch):
     restrict(monkeypatch, roles=[ROLE])
-    before, after = member(2, ROLE), member(2, OTHER_ROLE)
-    cog, session = await _cog_with_session({2: before})
-    await session.handle_consent_reaction(2, True)
-    await session.handle_pushtotalk_reaction(2, True, member=None)
-    assert set(session.consent_registry.snapshot.permits) == {2}
-
-    await cog.on_member_update(before, after)  # type: ignore[arg-type]
-    await session.wait_quiescent()
-    assert session.bot_state.get_consented_user_ids() == set()
-    assert not session.consent_registry.snapshot.permits
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("policy", "before_roles", "after_roles"),
-    [
-        ({}, (ROLE,), ()),  # unrestricted: roles do not matter
-        ({"roles": [ROLE]}, (), ()),  # never had access
-        ({"roles": [ROLE]}, (ROLE,), (ROLE, OTHER_ROLE)),  # still allowed
-        ({"roles": [ROLE], "users": [2]}, (ROLE,), ()),  # allowed by user ID
-    ],
-)
-async def test_member_updates_that_keep_access_change_nothing(
-    monkeypatch, policy, before_roles, after_roles
-):
-    restrict(monkeypatch, **policy)
-    cog, session = await _cog_with_session({})
-    session.handle_consent_reaction = AsyncMock()
-    session.handle_pushtotalk_reaction = AsyncMock()
-    await cog.on_member_update(member(2, *before_roles), member(2, *after_roles))  # type: ignore[arg-type]
-    session.handle_consent_reaction.assert_not_awaited()
-    session.handle_pushtotalk_reaction.assert_not_awaited()
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_member_update_in_a_guild_without_a_session_is_ignored(monkeypatch):
-    restrict(monkeypatch, roles=[ROLE])
-    cog, session = await _cog_with_session({})
-    session.handle_consent_reaction = AsyncMock()
-    session.handle_pushtotalk_reaction = AsyncMock()
-    before, after = member(2, ROLE, guild_id=2), member(2, guild_id=2)
-    await cog.on_member_update(before, after)  # type: ignore[arg-type]
-    session.handle_consent_reaction.assert_not_awaited()
-    session.handle_pushtotalk_reaction.assert_not_awaited()
-    await session.cleanup()
+    session = await _reaction_session({2: member(2, ROLE)})
+    react = session.interaction_handler.handle_raw_reaction
+    try:
+        await react(raw(2, Config.REACTION_GRANT_CONSENT, member(2, ROLE)), True)
+        await react(raw(2, Config.REACTION_TRIGGER_PTT, member(2)), True)
+        assert not session.consent_registry.snapshot.permits
+        assert session.live.wake_pool.has_user(2)
+        await react(raw(2, Config.REACTION_GRANT_CONSENT), False)
+        assert not session.live.wake_pool.has_user(2)
+    finally:
+        await session.cleanup()

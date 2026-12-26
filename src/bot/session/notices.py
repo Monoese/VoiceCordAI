@@ -204,6 +204,12 @@ class SessionNotices:
         )
 
     @staticmethod
+    def posting_permission(channel: object) -> tuple[str, str]:
+        if isinstance(channel, discord.Thread):
+            return "send_messages_in_threads", "Send Messages in Threads"
+        return "send_messages", "Send Messages"
+
+    @staticmethod
     def _missing_permissions(
         ctx: commands.Context, voice_channel: object
     ) -> tuple[list[str], list[str]]:
@@ -218,7 +224,7 @@ class SessionNotices:
             if callable(text_perms_fn):
                 perms = text_perms_fn(me)
                 for attr, label in (
-                    ("send_messages", "Send Messages"),
+                    SessionNotices.posting_permission(ctx.channel),
                     ("add_reactions", "Add Reactions"),
                     ("read_message_history", "Read Message History"),
                 ):

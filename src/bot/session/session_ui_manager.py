@@ -23,11 +23,7 @@ from src.bot.session.live_policy import LiveWindowState
 from src.bot.session.live_window import LiveWindowStatus
 from src.bot.session.notices import code_span_safe, escape_inline, wake_word_name
 from src.config.config import Config
-from src.core.consent import (
-    is_stored_disclosure,
-    is_local_disclosure,
-    live_disclosure,
-)
+from src.core.consent import DISCLOSURE_LIVE, is_local_disclosure
 from src.bot.state import BotState, BotStateEnum
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -43,7 +39,7 @@ CREATE_TIMEOUT_S = 10.0  # Leaving voice waits for a card that `/set` is posting
 class SessionUIManager:
     """Manages the UI components of a GuildSession, primarily the standby message."""
 
-    disclosure_version: str = live_disclosure(stored=False, local=False)
+    disclosure_version: str = DISCLOSURE_LIVE
     message_epoch: int = 0
     live_status: LiveWindowStatus | None = None
     call_card: CallCard | None = None
@@ -64,7 +60,7 @@ class SessionUIManager:
         self.guild_id = guild.id
         self.bot_state = bot_state
         self.standby_message: discord.Message | None = None
-        self.disclosure_version: str = live_disclosure(stored=False, local=False)
+        self.disclosure_version: str = DISCLOSURE_LIVE
         self.message_epoch: int = 0
         self.live_status: LiveWindowStatus | None = None
         self.call_card: CallCard | None = None  # Of a call that everybody shares.
@@ -119,7 +115,7 @@ class SessionUIManager:
             return f"was ended with {Config.COMMAND_PREFIX}clear"
         if reason == "member_left":
             return "ended because the caller left the voice channel"
-        if reason in ("expired", "window_cap"):
+        if reason == "window_cap":
             return "hit the session time limit"
         if reason == "voice_lost":
             return "ended when the connection to Discord dropped"
@@ -127,7 +123,7 @@ class SessionUIManager:
             return "ended on a connection error" if opened else "couldn't connect"
         if reason == "open_cancelled":
             return "couldn't connect (timed out)"
-        if reason == "content":
+        if reason in ("expired", "content"):
             return "was ended by the provider"
         if reason == "consent_revoked":
             return "ended because consent was withdrawn"
@@ -137,23 +133,17 @@ class SessionUIManager:
         """What happens to audio and requests. Every version of the card shows it."""
         spec = self._spec_lookup()
         vendor = spec.vendor_label if spec is not None else "the AI provider"
-        if not is_stored_disclosure(self.disclosure_version):
-            storage = "session storage there is off"
-        else:
-            storage = (spec.stored_retention_notice if spec is not None else None) or (
-                f"**{vendor} may retain session audio & transcripts**"
-            )
         during = (
             f"Only the microphones of people in the call go to {vendor}, mixed into one "
-            f"stream, and the whole channel hears the answers; {storage}"
+            "stream, and the whole channel hears the answers"
             if self._shared
-            else f"Your audio goes to {vendor} only during a call; {storage}"
+            else f"Your audio goes to {vendor} only during a call"
         )
         agree = f"**{JOIN}**" if self._shared else Config.REACTION_TRIGGER_PTT
         lines = (
             f"- **Privacy**: The wake word is detected on the bot's own machine. "
             f"{during}.\n"
-            "- **Memory**: Everyone here shares one conversation, and each call starts with "
+            "- **Memory**: Everyone shares one conversation in RAM. Each call starts with "
             f"its text. With {Config.REACTION_GRANT_CONSENT} or {agree} "
             f"you let {vendor} have what you said here earlier too, in anybody's call. It "
             "stays when you stop, until "

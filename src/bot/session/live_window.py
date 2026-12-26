@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from src.ai_services.events import (
     AttemptCancelSignal,
     CloseReason,
-    ContinuityPlan,
+    History,
     ControlEvent,
     DelegationFinishedEvent,
     DelegationStartedEvent,
@@ -77,12 +77,10 @@ from src.bot.session.live_policy import (
     BusyNotice,
 )
 from src.bot.session.open_errors import classify_open_error
-from src.config.config import Config
 from src.core.consent import (
     ConsentGrant,
     ConsentRegistry,
     ConsentSnapshot,
-    is_stored_disclosure,
 )
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected, safe_code
@@ -106,7 +104,6 @@ class LiveWindowStatus:
     session_id: str | None
     usage_seconds: float | None
     pending_delegations: int
-    stored: bool
     disclosure_version: str
     stale_ptt_hint: bool
     window_epoch: int = 0
@@ -223,7 +220,7 @@ class _WindowContext:
     epoch: int
     recording: _Recording
     conversation: Conversation
-    plan: ContinuityPlan
+    history: History
     signal: AttemptCancelSignal
     session: LiveWindowSession | None = None
     fenced: bool = False
@@ -273,7 +270,6 @@ class LiveWindowRuntime:
         consent: ConsentRegistry,
         memory: ConversationMemory,
         settings: LiveWindowSettings | None = None,
-        store_sessions: bool | None = None,
         clock: Callable[[], float] = time.monotonic,
         loop: asyncio.AbstractEventLoop | None = None,
         tick_interval_s: float | None = 0.5,
@@ -292,9 +288,6 @@ class LiveWindowRuntime:
         self._consent = consent
         self._memory = memory
         self.settings = settings or LiveWindowSettings.from_config()
-        self._store_sessions = (
-            Config.LIVE_STORE_SESSIONS if store_sessions is None else store_sessions
-        )
         self._clock = clock
         self._loop = loop or asyncio.get_running_loop()
         self._loop_thread = threading.get_ident()
@@ -361,8 +354,6 @@ class LiveWindowRuntime:
         with self._lock:
             p = self._policy
             owner = p.owner
-            ctx = self._ctx
-            stored = p.stored if p.session_id else bool(ctx and ctx.plan.store)
             stale = p.stale_ptt_user_id
             stale_hint = stale is not None and stale in snap.permits
             return LiveWindowStatus(
@@ -373,7 +364,6 @@ class LiveWindowRuntime:
                 session_id=p.session_id,
                 usage_seconds=p.usage_seconds,
                 pending_delegations=len(p.pending_delegations),
-                stored=stored,
                 disclosure_version=snap.disclosure_version,
                 stale_ptt_hint=stale_hint,
                 window_epoch=p.window_epoch,
@@ -568,7 +558,7 @@ class LiveWindowRuntime:
         stale_epoch = (
             self._consent.snapshot.disclosure_epoch != ctx.owner.disclosure_epoch
         )
-        # A new disclosure must not go on from the vendor's copy of this call.
+        # A change of terms ends the call, even for a held mic.
         if stale_epoch or source == "wake_word":
             return "consent_revoked", stale_epoch
         return "ptt_released", False
@@ -912,10 +902,6 @@ class LiveWindowRuntime:
             _, actions = self._policy.on_open_failed(epoch, self._clock())
         self._dispatch(actions)
 
-    def _store_for(self, snap: ConsentSnapshot) -> bool:
-        # Server-side storage only under a disclosure that announces it.
-        return self._store_sessions and is_stored_disclosure(snap.disclosure_version)
-
     def _capture_identity(
         self, capture: _CaptureBinding, owner: WindowOwner
     ) -> CaptureIdentity:
@@ -961,38 +947,19 @@ class LiveWindowRuntime:
             ):
                 self._fail_open_sync(action.window_epoch)
                 return
-            try:
-                fingerprint = self._provider.config_fingerprint()
-            except Exception as exc:
-                log_unexpected(
-                    logger,
-                    "Guild %s: cannot open Live window",
-                    self.guild_id,
-                    exc=exc,
-                    level=logging.ERROR,
-                )
-                self._fail_open_sync(action.window_epoch)
-                return
             if self._memory.current.expired(now, self.settings.context_ttl_s):
                 self._memory.forget()
             conversation = self._memory.current
-            plan = conversation.plan(
-                agreed=snap.agreed,
-                store=self._store_for(snap),
-                config_fingerprint=fingerprint,
-                disclosure_epoch=owner.disclosure_epoch,
-            )
+            history = conversation.begin(snap.agreed)
             conversation.heard((owner.user_id,))
             ctx = self._ctx = _WindowContext(
-                action.window_epoch, rec, conversation, plan, AttemptCancelSignal()
+                action.window_epoch, rec, conversation, history, AttemptCancelSignal()
             )
         logger.info(
-            "Guild %s: Live window %s opening trigger=%s continuity=%s store=%s.",
+            "Guild %s: Live window %s opening trigger=%s.",
             self.guild_id,
             action.window_epoch,
             owner.consent_source,
-            ctx.plan.mode,
-            ctx.plan.store,
         )
         self._spawn(self._open_window(ctx), "live-open", opening=True)
         self._ensure_ticker()
@@ -1010,7 +977,7 @@ class LiveWindowRuntime:
         try:
             session = await self._provider.open_window(
                 window_epoch=ctx.epoch,
-                continuity=ctx.plan,
+                history=ctx.history,
                 output=self._output,
                 events=lambda event: (
                     self._event_sink(event) if self._ctx is ctx else None
@@ -1043,8 +1010,6 @@ class LiveWindowRuntime:
         self._on_opened(ctx, session)
 
     def _on_open_failed(self, ctx: _WindowContext) -> None:
-        if ctx.plan.mode == "fork" and not ctx.signal.cancelled:
-            ctx.conversation.drop_session_id()
         self._teardown(ctx)
         self._fail_open_sync(ctx.epoch)
 
@@ -1235,7 +1200,6 @@ class LiveWindowRuntime:
                 local_reason=reason,
                 server_reason=None,
                 finalized=False,
-                stored=False,
                 quarantined=quarantine,
                 usage_seconds=None,
                 error=type(exc).__name__,
@@ -1264,12 +1228,7 @@ class LiveWindowRuntime:
             if not accepted:
                 return
             self.last_result = result
-            ctx.conversation.settle(
-                result,
-                config_fingerprint=ctx.plan.config_fingerprint,
-                disclosure_epoch=ctx.owner.disclosure_epoch,
-                now=now,
-            )
+            ctx.conversation.settle(result, now=now)
             self._teardown_publication_fenced(ctx)
         self._reset_output_owner_vad()
         gated = ctx.gated_at if ctx.gated_at is not None else now

@@ -100,11 +100,12 @@ async def test_stopping_ends_the_listening_at_once_and_keeps_what_was_said(
         bot.pace = 0.02
         await bot.ask("a remark", "a long answer", seconds=4)
         await bot.withdraw()
-        played, heard = bot.played, bot.model.heard
+        played, sent = bot.played, len(bot.model.audio)
         await bot.frames(*VOICE)
         await wait_until(lambda: bot.standby)
         assert bot.played <= played + 1  # One frame to fade out.
-        assert bot.model.heard == heard
+        # One message may have been on its way already.
+        assert len(bot.model.audio) <= sent + 1
         await bot.opt_in()
         await bot.open()
         assert "a remark" in bot.model.told
@@ -120,6 +121,7 @@ async def test_clearing_stops_the_answer_and_the_next_connection_starts_afresh(
         await bot.session.live.clear_history(bot.ctx)
         said = bot.ctx.send.await_args.args[0]
         assert ("stays in the call" if bot.shared else "ended the call") in said
+        assert "stored" not in said
         assert await bot.silent()
         if bot.shared:
             await wait_until(lambda: bot.active and bot.model.calls == 2)

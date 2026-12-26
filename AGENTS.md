@@ -5,8 +5,9 @@ Gemini share one streaming pipeline. Manual models (`openai`, `gemini`) serve on
 person at a time: they ask on push-to-talk release, then play the answer, and can
 delegate background tasks to local Pi. `openai-live` and `gemini-live` hold one call
 that everybody shares, mixed into one stream, and have no local tasks.
-Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
-(default `/`), not Discord slash commands.
+Switch with `/set <provider>`. The same commands and access checks serve Discord's
+`/` menu and text messages (`COMMAND_PREFIX`, default `/`). Register once at login.
+Fence a stop before awaiting a menu acknowledgement.
 
 ## Where things live
 
@@ -44,9 +45,11 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
 - A session has one `Conversation`, shared by everybody and every model, in RAM only
   and in our own format; each provider converts it when a window opens. Each line
   knows whose words it depends on and goes to a vendor only if all of them are in
-  `snapshot.agreed`. An answer, and a vendor's stored copy, depend on everybody that
-  connection heard, transcribed or not. `/clear` ends the call and drops whatever was
-  said for the next one; tasks go on. A shared call keeps its people and reconnects. A forgotten conversation ignores late writes.
+  `snapshot.agreed`. An answer depends on everybody the connection heard,
+  transcribed or not. Request no session storage and refuse a session reported
+  as stored. `/clear` ends the call and drops whatever was said for the next one;
+  tasks go on. A shared call keeps its people and reconnects. A forgotten
+  conversation ignores late writes.
 - Authorize audio by packet arrival, not callback time. After any await, reject
   stale results: the same user may have a new grant, session or provider.
 - The gateway (reactions, commands) and voice link fail independently. After 5 s
@@ -128,8 +131,8 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
   while work is pending), not just the end state. Raise `VCAI_FUZZ_SEEDS`
   for deeper interleavings; `VCAI_FUZZ_START` splits session-interleaving,
   shared-session and manual-task runs into parallel parts.
-- In `tests/architecture/`, lower a limit when its metric shrinks. Never raise it
-  to pass.
+- In `tests/architecture/`, lower the private-access and `getattr` limits when
+  their counts shrink. Never raise them to pass.
 
 ```sh
 uv run --no-sync ruff check --no-cache .

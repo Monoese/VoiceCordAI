@@ -393,7 +393,7 @@ async def test_overload_drops_stale_prediction_and_resets_features(monkeypatch):
         assert model.reset.called
         history = pool.preroll(1, grant.token, after_seq=0)
         assert [f.serial for f in history] == [17, 18, 19, 20]
-        sink.registry.advance_disclosure_epoch("live_stored.v1")
+        sink.registry.advance_disclosure_epoch("live_local.v1")
         assert pool.detector_count() == 0
         assert not pool.preroll(1, grant.token, after_seq=0)
     finally:
