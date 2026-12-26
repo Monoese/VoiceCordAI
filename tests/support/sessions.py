@@ -147,8 +147,8 @@ class Click:
             *self.followup.send.await_args_list,
         ]
         assert all(call.kwargs["ephemeral"] for call in sent)
-        (text,) = (call.args[0] for call in sent)
-        return text
+        (call,) = sent
+        return call.args[0] if call.args else call.kwargs["content"]
 
 
 async def wait_until(predicate, *, limit_s: float = 4.0) -> None:

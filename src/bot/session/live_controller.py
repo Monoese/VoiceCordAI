@@ -542,6 +542,7 @@ class LiveModeController:
             await ctx.send("There is no call to end.")
             return
         rt.hangup("user_hangup")
+        await ctx.defer(ephemeral=True)  # Stop first; closing can take seconds.
         pending = (
             f" Tasks continue on their cards; use {Config.COMMAND_PREFIX}cancel to stop yours."
             if self.has_pending_tasks

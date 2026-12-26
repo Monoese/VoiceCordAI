@@ -14,6 +14,7 @@ from src.bot.session.context import current_access_policy, may_interact
 from src.config.config import Config, parse_id_set_env
 from src.core.access import AccessPolicy, Action
 from src.exceptions import ConfigurationError
+from tests.support.commands import Menu, command_bot, text_command
 from tests.support.live_sessions import live_session
 from tests.support.sessions import wait_until
 
@@ -137,6 +138,7 @@ def test_may_interact_resolves_uncached_members_from_the_guild(monkeypatch):
 def _ctx(author) -> MagicMock:
     ctx = MagicMock()
     ctx.author = author
+    ctx.interaction = None
     ctx.send = AsyncMock()
     ctx.bot.can_run = AsyncMock(return_value=True)
     return ctx
@@ -171,18 +173,35 @@ async def test_cog_check_enforces_roles_and_user_ids(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "name", ["connect", "disconnect", "set", "hangup", "brain", "settings", "help"]
+    "name",
+    [
+        "connect",
+        "disconnect",
+        "set",
+        "hangup",
+        "brain",
+        "settings",
+        "help",
+        "clear",
+        "cancel",
+    ],
 )
-async def test_every_command_runs_the_cog_check(monkeypatch, name):
+async def test_every_command_checks_access_by_text_and_menu(monkeypatch, name):
     restrict(monkeypatch, roles=[ROLE])
-    bot = commands.Bot(
-        command_prefix="/", intents=discord.Intents.none(), help_command=None
-    )
-    await bot.add_cog(VoiceCog(bot, {}))
-    command = bot.get_command(name)
-    assert command is not None
-    assert await command.can_run(_ctx(_discord_member(1))) is False
-    assert await command.can_run(_ctx(_discord_member(1, ROLE))) is True
+    bot = await command_bot()
+    guild = MagicMock(id=1)
+    options = {"provider_name": "example"} if name == "set" else {}
+    for allowed in [False, True]:
+        user = _discord_member(1, ROLE if allowed else OTHER_ROLE)
+        user.voice = None
+        sent = await text_command(bot, guild, user, name, " ".join(options.values()))
+        request = Menu(user)
+        await request.invoke(bot, guild, name, **options)
+        if allowed:
+            assert request.answer == sent.await_args.args[0]
+        else:
+            sent.assert_not_awaited()
+            assert "not allowed" in request.answer
 
 
 @pytest.mark.asyncio

@@ -566,7 +566,9 @@ async def _run_fuzz_seed(
 
             elif op == "hangup":
                 if probe.live_runtime(session) is not None:
-                    ctx = SimpleNamespace(send=AsyncMock(), channel=MagicMock())
+                    ctx = SimpleNamespace(
+                        send=AsyncMock(), defer=AsyncMock(), channel=MagicMock()
+                    )
                     _spawn(session.live.hangup_live_window(ctx))
 
             elif op == "forget":
