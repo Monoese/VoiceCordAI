@@ -14,7 +14,7 @@ from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
 from src.audio.contracts import OutputPort, PlaybackStreamHandle
 from tests.support.providers import openai_live_settings
 
-OWNER = WindowOwner(321, 123456789, "owner", "ptt", 10, 1, "v1")
+OWNER = WindowOwner(321, 123456789, "owner", "ptt", 10)
 
 
 class Window:

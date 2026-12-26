@@ -120,8 +120,7 @@ async def test_b1_a_switch_and_back_stops_the_existing_voice_reader(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_b3_consent_reaction_during_disclosure_switch_gap_rejected(monkeypatch):
-    """B3 regression: consent reaction during unlocked set_provider teardown cannot become a live.v1 grant."""
+async def test_b3_consent_reaction_during_handoff(monkeypatch):
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
 
     guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
@@ -142,30 +141,27 @@ async def test_b3_consent_reaction_during_disclosure_switch_gap_rejected(monkeyp
 
     entered_gap = asyncio.Event()
     release_gap = asyncio.Event()
-    orig_finish = session.ui_manager.finish_disclosure_rebuild
+    orig_finish = session.ui_manager.refresh_controls
 
     async def slow_finish(*args):
         entered_gap.set()
         await release_gap.wait()
         return await orig_finish(*args)
 
-    session.ui_manager.finish_disclosure_rebuild = slow_finish  # type: ignore[method-assign]
+    session.ui_manager.refresh_controls = slow_finish  # type: ignore[method-assign]
 
     try:
         assert await session.initialize_session(ctx) is True
         old_msg_id = session.ui_manager.get_message_id()
         switch_task = asyncio.create_task(session.set_provider(ctx, "gemini-live"))
         await entered_gap.wait()
-        # Old message is already detached synchronously under _action_lock!
-        assert session.ui_manager.get_message_id() is None
-        assert session.ui_manager.get_message_id() != old_msg_id
-        # Even if a reaction callback arrives in the gap, it must be rejected.
+        assert session.ui_manager.get_message_id() == old_msg_id
         await session.handle_consent_reaction(member.id, True)
-        assert session.consent_registry.snapshot.grants == {}
-        assert session.bot_state.get_consented_user_ids() == set()
+        grant = session.consent_registry.snapshot.grants[member.id]
+        assert session.bot_state.get_consented_user_ids() == {member.id}
         release_gap.set()
         await switch_task
-        assert session.consent_registry.snapshot.grants == {}
+        assert session.consent_registry.snapshot.grants[member.id] is grant
     finally:
         await session.cleanup()
 
@@ -305,10 +301,9 @@ async def test_codex_b2_b4_b5_regressions_with_real_sdk():
 
 
 @pytest.mark.asyncio
-async def test_cross_vendor_live_switch_resets_consent_and_keeps_the_conversation(
+async def test_cross_vendor_live_switch_keeps_consent_and_the_conversation(
     monkeypatch,
 ):
-    """Switching openai-live <-> gemini-live resets consent, rebuilds the card and retargets the capture. What was said goes along once its speaker agrees there."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
 
     guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
@@ -366,9 +361,7 @@ async def test_cross_vendor_live_switch_resets_consent_and_keeps_the_conversatio
             assert "OpenAI" in session.ui_manager.get_message_content()
             msg1 = session.ui_manager.standby_message
             assert msg1 is not None
-            epoch1 = session.consent_registry.disclosure_epoch
 
-            # Somebody has to be heard, or no words can be theirs.
             await Click(member).press(msg1, "Join")
             assert session.live.runtime.state is LiveWindowState.ACTIVE
             for seq, frame in enumerate(VOICE):
@@ -385,35 +378,43 @@ async def test_cross_vendor_live_switch_resets_consent_and_keeps_the_conversatio
                 }
             )
             await _wait_until(lambda: bool(session.conversation_memory.current))
-            await session.live.hangup_live_window(ctx)
-            assert session.consent_registry.snapshot.grants == {}
-            assert session.consent_registry.snapshot.calls == {}
-            await session.wait_quiescent()
-
-            # Switch openai-live -> gemini-live!
-            await session.set_provider(ctx, "gemini-live")
-            assert session.consent_registry.disclosure_epoch == epoch1 + 1
-            assert session.conversation_memory.current.lines[0].people == {member.id}
+            permit = session.consent_registry.snapshot.calls[member.id]
+            # The last transcript can follow session.close, before session.closed.
+            openai_server.allow_closed.clear()
+            switching = asyncio.create_task(session.set_provider(ctx, "gemini-live"))
+            try:
+                await asyncio.wait_for(openai_server.close_received.wait(), 2)
+                await openai_server.send(
+                    {
+                        "type": "session.input_transcript.delta",
+                        "delta": " LAST WORDS",
+                    }
+                )
+            finally:
+                openai_server.allow_closed.set()
+                await switching
             assert session.live.mixer is not None
             assert session.live.mixer.target_rate == 16000
-            msg1.delete.assert_awaited_once()
+            msg1.delete.assert_not_awaited()
             msg2 = session.ui_manager.standby_message
-            assert msg2 is not None and msg2.id != msg1.id
+            assert msg2 is msg1
             assert "Google Gemini" in session.ui_manager.get_message_content()
 
-            # The new vendor gets the words only now that their speaker presses there.
-            assert not gemini_server.creates
-            await Click(member).press(msg2, "Join")
-            assert "User: OpenAI private note" in gemini_server.creates[0]["input"]
+            assert session.consent_registry.snapshot.calls[member.id] is permit
+            await _wait_until(lambda: bool(gemini_server.creates))
+            assert (
+                "User: OpenAI private note LAST WORDS"
+                in gemini_server.creates[0]["input"]
+            )
             await session.live.hangup_live_window(ctx)
             await session.wait_quiescent()
 
-            # Grant wake consent under gemini-live, then switch back to openai-live -> consent revoked & pump back to 24 kHz.
+            # Grant wake consent under gemini-live, then switch back to openai-live -> consent kept & pump back to 24 kHz.
             await session.handle_consent_reaction(member.id, True)
             assert member.id in session.consent_registry.snapshot.grants
             await session.set_provider(ctx, "openai-live")
-            assert session.consent_registry.snapshot.grants == {}
-            assert session.bot_state.get_consented_user_ids() == set()
+            assert member.id in session.consent_registry.snapshot.grants
+            assert session.bot_state.get_consented_user_ids() == {member.id}
             assert session.live.mixer is not None
             assert session.live.mixer.target_rate == 24000
             assert "OpenAI" in session.ui_manager.get_message_content()
@@ -422,10 +423,9 @@ async def test_cross_vendor_live_switch_resets_consent_and_keeps_the_conversatio
 
 
 @pytest.mark.asyncio
-async def test_degraded_live_vendor_switch_still_revokes_consent_and_advances_epoch(
+async def test_degraded_live_vendor_switch_keeps_consent(
     monkeypatch,
 ):
-    """N1 regression: switching openai-live -> gemini-live when _live_runtime is None still revokes prior consent."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
 
     guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
@@ -476,16 +476,14 @@ async def test_degraded_live_vendor_switch_still_revokes_consent_and_advances_ep
             assert await session.initialize_session(ctx) is True
             await session.handle_consent_reaction(member.id, True)
             assert member.id in session.consent_registry.snapshot.grants
-            epoch_before = session.consent_registry.disclosure_epoch
 
             # Simulate degraded Live state where capture failed and _live_runtime was torn down.
             await session.live.teardown_live_mode()
             assert session.live.runtime is None
 
             await session.set_provider(ctx, "gemini-live")
-            assert session.consent_registry.disclosure_epoch == epoch_before + 1
-            assert session.consent_registry.snapshot.grants == {}
-            assert session.bot_state.get_consented_user_ids() == set()
+            assert member.id in session.consent_registry.snapshot.grants
+            assert session.bot_state.get_consented_user_ids() == {member.id}
             assert "Google Gemini" in session.ui_manager.get_message_content()
         finally:
             await session.cleanup()

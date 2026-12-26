@@ -55,8 +55,8 @@ from tests.ai_services.fake_gemini_live_server import (
 
 pytestmark = pytest.mark.asyncio
 
-PTT_OWNER = WindowOwner(12, 34, "caller", "ptt", 1, 2, "v2")
-WAKE_OWNER = WindowOwner(12, 34, "caller", "wake_word", 1, 2, "v2")
+PTT_OWNER = WindowOwner(12, 34, "caller", "ptt", 1)
+WAKE_OWNER = WindowOwner(12, 34, "caller", "wake_word", 1)
 HISTORY = (
     ContinuityMessage("developer", "keep it short"),
     ContinuityMessage("user", "what is the capital of France?"),

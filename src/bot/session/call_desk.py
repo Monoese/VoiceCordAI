@@ -276,6 +276,10 @@ class CallDesk:
             return False
 
     # ------------------------------------------------------------- commands
+    def end_for_switch(self) -> None:
+        if self.call.hangup("handoff"):
+            self._cue("live_end")
+
     async def hangup(self, ctx: commands.Context) -> None:
         """`/hangup` takes out only whoever sends it."""
         others = bool(self.call.status.people)

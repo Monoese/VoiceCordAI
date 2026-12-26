@@ -110,8 +110,6 @@ class AIServiceCoordinator:
     ) -> LiveProvider | None:
         """Publish a ready candidate without doing network I/O under the session lock."""
         old = self.active_ai_service_manager
-        if old:
-            old.suppress_callbacks()
         self.active_ai_service_manager = candidate
         self.preferences = preferences or SessionPreferences(provider_name)
         self.active_pi_launch = launch

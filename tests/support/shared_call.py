@@ -238,7 +238,7 @@ class CallHarness:
     def __init__(
         self, *, provider=None, submit_tool=None, text_channel=None, **settings
     ) -> None:
-        self.consent = ConsentRegistry("shared.v1")
+        self.consent = ConsentRegistry()
         self.memory = ConversationMemory()
         self.clock = FakeClock()
         self.output = FakeOutput()
@@ -274,8 +274,6 @@ class CallHarness:
         self.mixer = HandDrivenMixer(self.ingress)
         self.call.attach_capture(
             self.mixer,
-            guild_session_id=10,
-            voice_epoch=1,
             reader_epoch=self.ingress.reader_epoch,
         )
 

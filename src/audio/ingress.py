@@ -229,7 +229,6 @@ class VoiceIngress(voice_recv.AudioSink):
                 or identity.reader_epoch != self.reader_epoch
                 or grant is None
                 or grant.token != identity.grant_token
-                or grant.disclosure_epoch != identity.disclosure_epoch
             ):
                 raise ValueError("Stale capture identity")
             if identity.user_id in self._owners:

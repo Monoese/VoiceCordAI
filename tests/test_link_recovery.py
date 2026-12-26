@@ -303,41 +303,20 @@ async def test_regrant_and_new_press_during_the_read_survive():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "error",
-    [None, RuntimeError("503"), discord.NotFound(MagicMock(status=404), "gone")],
-)
-async def test_answer_for_a_replaced_card_is_ignored(error):
+async def test_withdraw_and_regrant_while_reading_the_same_card_preserves_only_the_new_grant():
     session = await make_session()
-    old = Card(session)
-    old.release.clear()
-    reread = asyncio.create_task(session.reconcile_after_gateway_reset())
-    await old.reading.wait()
-    session.ui_manager.detach_for_disclosure("live.v1")
-    Card(session, ear={1})
+    card = Card(session)
     await session.handle_consent_reaction(1, True)
-    old.error = error
-    old.release.set()
-
-    assert await reread
-    assert not session.flags.control_lost
-    assert session.bot_state.get_consented_user_ids() == {1}
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_card_replaced_while_listing_reactions_is_read_again():
-    session = await make_session()
-    old = Card(session)
-    old.finish_listing.clear()
+    first = session.consent_registry.snapshot.grants[1]
+    card.finish_listing.clear()
     reread = asyncio.create_task(session.reconcile_after_gateway_reset())
-    await old.listing.wait()
-    session.ui_manager.detach_for_disclosure("live.v1")
-    new = Card(session)
-    old.finish_listing.set()
-
+    await card.listing.wait()
+    await session.handle_consent_reaction(1, False)
+    await session.handle_consent_reaction(1, True)
+    current = session.consent_registry.snapshot.grants[1]
+    card.finish_listing.set()
     assert await reread
-    assert new.listing.is_set()
+    assert first != current and session.consent_registry.snapshot.grants[1] is current
     await session.cleanup()
 
 
@@ -787,7 +766,7 @@ async def test_a_wake_word_already_heard_opens_nothing_while_the_gateway_is_down
     grant = session.consent_registry.grant(1)
     session.links.gateway_lost()
     await wait_until(lambda: session.flags.control_link_down)
-    session.live.on_wake_detected(1, grant.token, grant.disclosure_epoch, 0)
+    session.live.on_wake_detected(1, grant.token, 0)
     await session.wait_quiescent()
     assert not provider.pending and not provider.sessions
     await session.cleanup()

@@ -45,7 +45,6 @@ from src.bot.session.show_text import TextChannel
 from src.bot.session.task_board import ResultCallback, TaskBoard
 from src.bot.state import BotStateEnum
 from src.config.config import Config
-from src.core.consent import is_local_disclosure
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -222,7 +221,7 @@ class LiveModeController:
                 return
             advice = (
                 "If you asked for a task, check its card before asking again."
-                if is_local_disclosure(self._deps.consent.disclosure_version)
+                if self._deps.coordinator.active_pi_launch is not None
                 else "If you didn't get an answer, please ask again."
             )
             text = f"The call hit an error{call_error(notice.detail, spec)}. {advice}"
@@ -255,7 +254,6 @@ class LiveModeController:
         self,
         user_id: int,
         grant_token: int,
-        disclosure_epoch: int,
         serial: int,
     ) -> None:
         """Loop-thread callback from WakeWordPool for Live mode."""
@@ -264,7 +262,6 @@ class LiveModeController:
             or self._flags.control_lost
             or self._flags.control_link_down
             or self.runtime is None
-            or disclosure_epoch != self._deps.consent.disclosure_epoch
             or not in_voice_channel(self._deps.voice, user_id)
         ):
             return
@@ -398,21 +395,41 @@ class LiveModeController:
         if self.desk is not None and self.mixer is not None:
             self.desk.call.attach_capture(
                 self.mixer,
-                guild_session_id=self._deps.guild.id,
-                voice_epoch=self._flags.voice_epoch,
                 reader_epoch=self._flags.reader_epoch,
             )
         elif self.turns is not None and self.pump is not None:
             self.turns.attach_capture(
                 self.pump,
-                guild_session_id=self._deps.guild.id,
                 voice_epoch=self._flags.voice_epoch,
                 reader_epoch=self._flags.reader_epoch,
             )
 
+    def change_provider(self, provider: LiveProvider) -> bool:
+        """Fence the old model synchronously. Only a shared call can carry on."""
+        if (
+            self.desk is not None
+            and not provider.capabilities.manual_turns
+            and self._flags.reader_ok
+            and self.desk.call.has_capture
+        ):
+            launch = self._deps.coordinator.active_pi_launch
+            self._board.runner = PiSupervisor(launch) if launch else None
+            self.desk.call.change_provider(
+                provider, self._shared_tool if launch else None
+            )
+            return True
+        if self.desk is not None:
+            self.desk.end_for_switch()
+        elif self.turns is not None:
+            self.turns.hangup("handoff")
+        # A press ends with this turn. Neither Join nor a new press is implied.
+        for uid in tuple(self._deps.consent.snapshot.permits):
+            self.abort_push_to_talk(uid)
+        return False
+
     async def start_live_mode(self, provider: LiveProvider) -> bool:
         """Activate Live capture without `_action_lock`: only from connect (no status card
-        yet) or switch phase 2 (`flags.switching_provider` blocks grants and PTT)."""
+        yet) or switch phase 2 (`flags.switching_provider` blocks new calls)."""
         if self._flags.closed:
             return False
         self._deps.voice.audio_playback_manager.start()
@@ -477,8 +494,6 @@ class LiveModeController:
 
     def _make_buttons(self) -> CallButtons:
         """For a new card. They reach whatever call there is when they are pressed."""
-        ui = self._deps.ui
-        card = ui.message_epoch
 
         async def press(
             interaction: discord.Interaction, what: Literal["join", "leave"]
@@ -489,7 +504,7 @@ class LiveModeController:
                 return
             if what == "leave":
                 text = "You are not in the call, so nothing you say is sent."
-            elif card != ui.message_epoch:
+            elif buttons.is_finished():
                 text = "This card is out of date. Press **Join** on the newest one."
             elif desk is not None:
                 await desk.join_clicked(interaction)
@@ -499,7 +514,8 @@ class LiveModeController:
                 text = self._deps.notices.why("join", why or "voice")
             await deliver(interaction.response.send_message(text, ephemeral=True))
 
-        return CallButtons(press)
+        buttons = CallButtons(press)
+        return buttons
 
     def _on_capture_lost(self, reader_epoch: int) -> None:
         """The capture clock stopped by itself. Discord's reader may not know."""

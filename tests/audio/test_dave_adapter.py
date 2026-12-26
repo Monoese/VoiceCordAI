@@ -553,7 +553,7 @@ def test_audio_from_before_a_permit_never_reaches_the_owner_queue(
     """Neither a packet delayed in decryption nor the Opus tail may cross the grant."""
     loud = _wire(1, encoded_tone)
 
-    registry = ConsentRegistry("live.v1")
+    registry = ConsentRegistry()
     sink = VoiceIngress(registry, reader_epoch=1)
     member = SimpleNamespace(id=7)
     recv_client.guild.get_member.return_value = member
@@ -615,7 +615,7 @@ def opus_stream(monkeypatch, encoded_tone):
             made.append(self)
             super().__init__()
 
-    sink = VoiceIngress(ConsentRegistry("live.v1"), reader_epoch=1)
+    sink = VoiceIngress(ConsentRegistry(), reader_epoch=1)
     sink.arrivals = dave_adapter.PacketArrivals(1, authorized_since=lambda _uid: 10.0)
     router = voice_recv_router.PacketRouter(sink, MagicMock())
     decoder = PacketDecoder(router, 99)

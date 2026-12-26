@@ -382,7 +382,6 @@ class LiveWindowPolicy:
             or self.awaiting_since is not None
             or identity.user_id != owner.user_id
             or identity.grant_token != owner.grant_token
-            or identity.disclosure_epoch != owner.disclosure_epoch
         ):
             return False
         self.last_spoke_at = max(self.last_spoke_at, heard_at)

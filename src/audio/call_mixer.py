@@ -71,12 +71,15 @@ class CallMixer(CaptureClock):
                 token = lane.identity.grant_token
                 self.chunks.replace_all(lambda chunk: chunk.without(token))
 
-    def forget_sync(self) -> None:
+    def forget_sync(self, *, target_rate: int | None = None) -> None:
         """Everybody stays, but nothing said until now comes out any more.
 
         That includes packets still in the decoder and the frame being converted now.
         """
         with self._lock:
+            if target_rate is not None:
+                self.target_rate = target_rate
+                self._silence = bytes(bytes_for_ms(target_rate, 1, 20))
             self.ingress.forget_wake()
             for user_id, lane in self._lanes.items():
                 self.ingress.restart_owner(lane.queue)

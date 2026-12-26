@@ -84,7 +84,6 @@ async def test_speak_after_showing_the_details(model, trigger, monkeypatch):
         history = bot.session.conversation_memory.current.lines
         shown = [line for line in history if "Shown in the text channel" in line.text]
         assert len(shown) == 1 and "Steps" in shown[0].text and "Jump" in shown[0].text
-        assert shown[0].people == {USER}
 
 
 async def test_a_failed_or_slow_post_is_not_claimed(
@@ -267,15 +266,18 @@ async def test_a_conversation_from_another_model_is_told_in_order(
         talk = bot.session.conversation_memory.current
         start = time.monotonic()
         for role, text in said:
-            talk.record(role, text, speakers=[USER], now=start)
-        talk.begin({USER})
+            talk.record(role, text, now=start)
+        talk.begin()
         result = 'Result of task 3 ("Is it done?"): Ready.'
         talk.task_result_sink()(result)
         said.append(("assistant", result))
-        # Bob has not agreed to this vendor's terms. The answer repeats his words.
-        talk.record("user", "Bob's secret", speakers=[USER + 1], now=start)
-        talk.record("assistant", "Bob said a secret", now=start)
-        talk.task_result_sink()("Result of task 4: Another secret.")
+        # Bob has since withdrawn and is absent when somebody else calls.
+        consent = bot.session.consent_registry
+        consent.grant(USER + 1)
+        talk.record("user", "Bob spoke", now=start)
+        consent.revoke_sync(USER + 1)
+        talk.record("assistant", "I heard Bob", now=start)
+        said.extend([("user", "Bob spoke"), ("assistant", "I heard Bob")])
         await bot.open()
         told = bot.model.told.replace("\\\\", "\\")
         for role, text in said:
@@ -283,7 +285,6 @@ async def test_a_conversation_from_another_model_is_told_in_order(
             assert found, text
             other = "assistant" if role == "user" else "user"
             assert role in before.lower() and other not in before.lower()
-        assert "secret" not in told
 
 
 async def test_a_lost_voice_link_stops_the_call_and_keeps_the_history(
@@ -333,11 +334,13 @@ async def test_a_lost_gateway_stops_listening_until_the_reactions_are_read(
         await bot.ask("another question")
 
 
-async def test_a_call_cannot_be_switched_away(model, trigger, monkeypatch):
+async def test_selecting_the_current_model_leaves_a_healthy_call_alone(
+    model, trigger, monkeypatch
+):
     async with stack(model, trigger, monkeypatch) as bot:
         await bot.open()
         await bot.session.set_provider(bot.ctx, model.name)
-        assert "Finish the current call" in bot.ctx.send.await_args.args[0]
+        assert "already set" in bot.ctx.send.await_args.args[0]
         await bot.ask()
 
 

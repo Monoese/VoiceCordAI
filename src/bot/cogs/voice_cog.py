@@ -1027,10 +1027,12 @@ class VoiceCog(commands.Cog):
             f"{providers}\n"
             f"After {PTT_SILENCE_S}s of silence I release {ptt} for you and ask only if you spoke. "
             "If still lit, remove it and add it again to speak. Anyone can interrupt an answer.\n"
-            "Ask for details in text. Everyone in the status card’s channel can read them.\n"
-            f"To hear a result, use Join. If you join by saying '{wake_word_name()}', "
-            f"{Config.LIVE_WINDOW_IDLE_SECONDS:g} s of silence takes you out of the call.\n"
-            "With local tasks, Pi can run commands on the host. "
+            "Switching between shared models keeps everyone in. Otherwise start a new call.\n"
+            "One agreement covers all configured models and local tasks for this session. "
+            "Earlier words stay after you leave. Ask for details in text; everyone in the status channel can read them.\n"
+            f"To hear a result, use Join on a model that reads results aloud. With '{wake_word_name()}', "
+            f"{Config.LIVE_WINDOW_IDLE_SECONDS:g} s of silence takes you out of the call. "
+            "Pi can run commands on the host. "
             f"Tasks continue after hangup. Use `{p}cancel [number]` or Cancel on a card. Disconnect stops them all."
         )
 

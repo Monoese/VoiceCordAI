@@ -152,15 +152,18 @@ class History:
 
     async def switch(self, uid):
         room = self.room
-        # A connection that never settles would hold up the switch, as it should.
-        await self.vendor_answers(uid)
-        await room.settle()
-        before, card = room.inside, len(room.cards)
+        # Include a replacement while the old socket is still opening or closing.
+        before, card = room.session.consent_registry.snapshot, room.cards[-1]
         target = self.rng.choice(["openai-live", "gemini-live"])
+        # Let the old connection answer the close while the command waits.
+        asyncio.get_running_loop().call_soon(room.vendor.may_close.set)
         await room.command(uid, lambda c: room.session.set_provider(c, target))
-        if len(room.cards) > card:
-            assert not before and not room.session.consent_registry.snapshot.grants
-            self.lit.clear()
+        assert room.cards == [card]
+        snap = room.session.consent_registry.snapshot
+        assert snap.grants == before.grants
+        assert all(before.calls.get(uid) is grant for uid, grant in snap.calls.items())
+        if before.calls and room.vendor.error is None and room.session.flags.reader_ok:
+            assert snap.calls == before.calls
 
     def check(self) -> None:
         room = self.room
@@ -169,7 +172,7 @@ class History:
         assert set(snap.grants) <= self.lit
         for vendor in room.vendors:
             assert not vendor.violations
-            assert vendor is room.vendor or not vendor.connected
+        assert sum(len(v.connected) for v in room.vendors) <= 1
         mixer = room.session.live.mixer
         for uid in room.inside:
             assert mixer is not None and mixer.hears(uid, snap.calls[uid].token)

@@ -22,26 +22,37 @@ from tests.support.providers import spec
 
 
 @pytest.mark.asyncio
-async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
+async def test_card_names_only_configured_companies_and_the_task_destination(
     monkeypatch,
 ):
-    """#21: a cross-vendor switch reply says that listening stopped and links the new status card."""
+    session, _ = await live_session()
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {1})
+    monkeypatch.setattr(Config, "TASK_CARD_CHANNEL", 123456)
+    specs = session.ai_coordinator.provider_specs
+    specs["openai"] = spec("openai", api_key=lambda: "offline")
+    specs["gemini-live"] = spec("gemini-live", api_key=lambda: None)
+    try:
+        card = session.ui_manager.get_message_content()
+        assert "OpenAI" in card and "Google" not in card
+        assert (
+            "**Local tasks** (off)" in card and "Pi runs commands on the host" in card
+        )
+        assert "channel 123456" not in card
+        session.ai_coordinator.active_pi_launch = object()
+        assert "channel 123456" in session.ui_manager.get_message_content()
+        specs["gemini-live"] = spec("gemini-live", api_key=lambda: "offline")
+        assert "OpenAI and Google Gemini" in session.ui_manager.get_message_content()
+    finally:
+        await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_set_provider_keeps_one_status_message(monkeypatch):
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
 
     guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
     bot = MagicMock()
     bot.user = SimpleNamespace(id=9999)
-
-    orig_send = text_channel.send.side_effect
-
-    async def _send_with_jump(content: str, **kwargs):
-        msg = await orig_send(content, **kwargs)
-        msg.jump_url = (
-            f"https://discord.com/channels/{guild.id}/{text_channel.id}/{msg.id}"
-        )
-        return msg
-
-    text_channel.send = AsyncMock(side_effect=_send_with_jump)
 
     session = session_on_fakes(guild, bot, "openai", "gemini-live")
     session.voice_connection._owned_client = vc
@@ -52,12 +63,13 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
 
     try:
         assert await session.initialize_session(ctx) is True
+        card = session.ui_manager.standby_message
         await session.set_provider(ctx, "gemini-live")
         reply = ctx.send.call_args[0][0]
         assert "GEMINI-LIVE" in reply
-        assert "permissions were cleared" in reply and "Privacy terms changed" in reply
-        assert "only after the people who said it add" in reply
-        assert "https://discord.com/channels/" in reply
+        assert session.ui_manager.standby_message is card
+        assert "OpenAI" in session.ui_manager.get_message_content()
+        assert "Google Gemini" in session.ui_manager.get_message_content()
     finally:
         await session.cleanup()
 
@@ -173,7 +185,6 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
         consent_source="wake_word",
         session_id="s1",
         usage_seconds=1.0,
-        disclosure_version="live.v1",
         stale_ptt_hint=False,
     )
     session.live.turns = fake_rt
@@ -298,7 +309,6 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             consent_source="wake_word",
             session_id="s1",
             usage_seconds=5.0,
-            disclosure_version="live.v1",
             stale_ptt_hint=True,
             stale_ptt_user_id=member.id,
             last_close_reason="idle",
@@ -318,7 +328,6 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             consent_source=None,
             session_id=None,
             usage_seconds=None,
-            disclosure_version="live.v1",
             stale_ptt_hint=True,
             stale_ptt_user_id=member.id,
             last_close_reason="handoff",
@@ -348,7 +357,7 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
 async def test_clearing_all_reactions_while_a_call_closes_keeps_what_was_said():
     session, provider = await live_session()
     await open_call(session, provider)
-    session.conversation_memory.current.record("user", "earlier", speakers=[1])
+    session.conversation_memory.current.record("user", "earlier")
     provider.may_close.clear()
     await session.handle_pushtotalk_reaction(1, False)
     await asyncio.sleep(0)
@@ -366,7 +375,7 @@ async def test_anybody_may_clear_the_shared_conversation():
     session, provider = await live_session()
     session.voice_connection.current_channel().voice_states[2] = None
     await open_call(session, provider)
-    session.conversation_memory.current.record("user", "private", speakers=[1])
+    session.conversation_memory.current.record("user", "private")
     session.live.runtime.hangup()
     await session.handle_pushtotalk_reaction(1, False)
     await session.live.runtime.wait_idle()
@@ -388,7 +397,7 @@ async def test_removing_the_ear_touches_neither_a_mic_call_nor_the_words(how, re
         session.consent_registry.grant(1)
     await open_call(session, provider)
     runtime, memory = session.live.runtime, session.conversation_memory
-    memory.current.record("user", "before", speakers=[1])
+    memory.current.record("user", "before")
     if how == "one":
         await session.handle_consent_reaction(1, False)
     else:

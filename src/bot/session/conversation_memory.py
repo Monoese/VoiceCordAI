@@ -6,8 +6,6 @@ API takes when a connection opens.
 
 * Leaving a call or withdrawing 👂 only stops the listening. What was said with
   consent stays, until `/clear`, a channel move, or the end of the session.
-* Every line knows whose words it depends on. It goes to a vendor only if all of
-  them agreed to the current terms, so it can outlive a change of the vendor.
 * A forgotten conversation stays forgotten: whoever still holds it, such as a
   connection that is closing, writes into nothing.
 
@@ -22,11 +20,11 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Iterable, Set
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from typing import Literal
 
-from src.ai_services.events import ContinuityMessage, History, WindowCloseResult
+from src.ai_services.events import ContinuityMessage as Line, History, WindowCloseResult
 
 MAX_CONTINUITY_MESSAGES = 128
 """Hard cap on replayed messages, comfortably under ``SessionConfigParam.input`` limits."""
@@ -67,15 +65,6 @@ def _keep_tail_within(text: str, max_tokens: int) -> str:
     return text[start:].lstrip()
 
 
-@dataclass(frozen=True, slots=True)
-class Line:
-    """One message, and everybody whose words are in it or behind it."""
-
-    role: TranscriptRole
-    text: str
-    people: frozenset[int] = frozenset()
-
-
 def bound_lines(
     lines: list[Line],
     *,
@@ -108,21 +97,19 @@ class _OpenLine:
     parts: list[str]
     size: int
     last_delta_at: float
-    people: set[int] = field(default_factory=set)
 
     def sealed(self) -> Line | None:
         text = "".join(self.parts).strip()
-        return Line(self.role, text, frozenset(self.people)) if text else None
+        return Line(self.role, text) if text else None
 
 
 class Conversation:
-    """The lines so far and the people the current connection has heard."""
+    """The bounded conversation shared by every model in this session."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._lines: list[Line] = []
         self._open: _OpenLine | None = None
-        self._known: set[int] = set()  # Whose words the connected model has.
         self._forgotten = False
 
     def __bool__(self) -> bool:
@@ -140,26 +127,16 @@ class Conversation:
             return (*self._lines, *((line,) if line else ()))
 
     # ----------------------------------------------------------------- write
-    def heard(self, people: Iterable[int]) -> None:
-        """The connected model hears them, so its answers may depend on them."""
-        with self._lock:
-            if not self._forgotten:
-                self._known.update(people)
-
     def task_result_sink(
         self, on_line: Callable[[Line], None] | None = None
     ) -> Callable[[str], None]:
-        """Bind a board callback to this conversation and what the model knows now."""
-        with self._lock:
-            people = frozenset(self._known)
+        """Bind the result to this conversation; a clear ends delivery."""
 
         def finish(line: str) -> None:
             with self._lock:
                 if self._forgotten:
                     return
-                # Put it before any unfinished sentence. The connected model
-                # hasn't heard this result, so its dependencies don't change.
-                result = Line("assistant", line, people)
+                result = Line("assistant", line)
                 self._lines = bound_lines([*self._lines, result])
             if on_line is not None:
                 on_line(result)
@@ -171,24 +148,16 @@ class Conversation:
         role: TranscriptRole,
         delta: str,
         *,
-        speakers: Iterable[int] = (),
         now: float | None = None,
     ) -> None:
         """Add to the open line, or start a new one after a pause or a change of role.
 
-        `speakers` said it, or may have: words of nobody could go to anybody. An
-        answer depends on all the model knows.
         A delta of only spaces separates words, but never starts a line.
         """
         at = time.monotonic() if now is None else now
-        people = frozenset(speakers)
-        if role == "user" and not people:
-            raise ValueError("Somebody must have said it")
         with self._lock:
             if self._forgotten or not delta:
                 return
-            if role == "user":
-                self._known.update(people)
             line = self._open
             if (
                 line is None
@@ -199,7 +168,6 @@ class Conversation:
                     return
                 self._seal()
                 line = self._open = _OpenLine(role, [], 0, at)
-            line.people.update(people if role == "user" else self._known)
             line.parts.append(delta)
             line.size += len(delta.encode("utf-8"))
             line.last_delta_at = at
@@ -213,14 +181,12 @@ class Conversation:
             self._lines = bound_lines([*self._lines, sealed])
 
     def settle(self, result: WindowCloseResult) -> None:
-        """Seal the last line. Do not replay content the vendor refused."""
+        """Seal the last line. Never replay content the vendor refused."""
         with self._lock:
             if result.local_reason == "content" or result.server_reason == "content":
                 self.forget()
-            if self._forgotten:
-                return
-            self._seal()
-            self._known.clear()
+            else:
+                self._seal()
 
     def forget(self) -> None:
         """For good: nothing is written into it any more."""
@@ -228,16 +194,13 @@ class Conversation:
             self._forgotten = True
             self._lines.clear()
             self._open = None
-            self._known.clear()
 
     # ------------------------------------------------------------------ read
-    def begin(self, agreed: Set[int]) -> History:
-        """Start a connection with the lines everybody involved has agreed to share."""
+    def begin(self) -> History:
+        """Give a new connection the conversation so far."""
         with self._lock:
             self._seal()
-            lines = [line for line in self._lines if line.people <= agreed]
-            self._known = {person for line in lines for person in line.people}
-            return tuple(ContinuityMessage(line.role, line.text) for line in lines)
+            return tuple(self._lines)
 
 
 class ConversationMemory:

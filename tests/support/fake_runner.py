@@ -8,7 +8,6 @@ from pytest import MonkeyPatch
 from src.config.config import Config
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_window import LiveWindowRuntime
-from src.core.consent import live_disclosure
 from src.core.tasks import TaskResult
 from tests.support.call_only_provider import CallOnlyProvider
 from tests.support.live_harness import (
@@ -103,7 +102,6 @@ class TaskHarness:
         self.session = s = GuildSession(guild, MagicMock(), {})
         s.origin_channel_id = self.voice.id
         self.consent = s.consent_registry
-        self.consent.advance_disclosure_epoch(live_disclosure(local=local))
         s.voice_connection.current_channel = lambda: self.voice
         s.ui_manager.standby_message = SimpleNamespace(channel=self.channel)
         self.cards = []
@@ -143,7 +141,6 @@ class TaskHarness:
         self.pump = FakePump(asyncio.get_running_loop())
         self.rt.attach_capture(
             self.pump,
-            guild_session_id=1,
             voice_epoch=0,
             reader_epoch=0,
         )

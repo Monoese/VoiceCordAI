@@ -160,7 +160,7 @@ async def test_coordinator_live_provider_validation_failure_cleans_up():
 
 
 @pytest.mark.asyncio
-async def test_guild_session_set_provider_blocks_live_busy_and_promotes_live_provider():
+async def test_guild_session_set_provider_promotes_live_provider():
     guild = MagicMock()
     guild.id = 999
     guild.voice_client = None
@@ -182,18 +182,6 @@ async def test_guild_session_set_provider_blocks_live_busy_and_promotes_live_pro
     ctx.send = AsyncMock()
 
     await session.bot_state.set_state(BotStateEnum.STANDBY)
-    await session.bot_state.set_live_state(
-        BotStateEnum.LIVE_OPENING, user_id=1, user_name="Alice"
-    )
-    await session.bot_state.set_live_state(
-        BotStateEnum.LIVE_ACTIVE, user_id=1, user_name="Alice"
-    )
-    await session.set_provider(ctx, "openai-live")
-    assert "Finish the current call" in ctx.send.call_args[0][0]
-
-    await session.bot_state.set_live_state(BotStateEnum.LIVE_CLOSING)
-    await session.bot_state.set_state(BotStateEnum.STANDBY)
-    ctx.send.reset_mock()
     await session.set_provider(ctx, "openai-live")
     assert isinstance(
         session.ai_coordinator.active_ai_service_manager, FakeLiveProvider
