@@ -644,6 +644,25 @@ def test_a_reordered_early_packet_leaves_no_trace_in_authorized_audio(opus_strea
     assert peaks[1] == peaks[3] == peaks[4] == 0
 
 
+def test_next_packet_wakes_router_after_a_missed_signal(opus_stream, monkeypatch):
+    decoder, packet, _made = opus_stream
+    waiter = decoder.router.waiter
+    decoder.push_packet(packet(1, at=11.0))
+    signal = threading.Event()
+    monkeypatch.setattr(waiter, "_ready", signal)
+    clear = signal.clear
+
+    def late_clear():
+        signal.clear = clear
+        decoder.push_packet(packet(2, at=11.0))  # After the empty check, before clear.
+        clear()
+
+    signal.clear = late_clear
+    assert not waiter.wait(0)
+    decoder.push_packet(packet(3, at=11.0))
+    assert waiter.is_ready() and waiter.items == [decoder]
+
+
 def test_router_schedules_a_backlog_once_and_waits_on_the_last_packet(opus_stream):
     decoder, packet, _made = opus_stream
     waiter = decoder.router.waiter

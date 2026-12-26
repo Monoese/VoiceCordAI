@@ -467,9 +467,9 @@ def _flag_ready_state(self: voice_recv_opus.PacketDecoder) -> None:
     is no longer ready, consuming even the lookahead packet.
     """
     waiter = self.router.waiter
-    if not self._buffer._has_item.is_set():
-        waiter.unregister(self)
-    elif self not in waiter.items:
+    waiter.unregister(self)
+    if self._buffer._has_item.is_set():
+        # Signal again: wait() can clear the previous signal as it goes to sleep.
         waiter.register(self)
 
 
