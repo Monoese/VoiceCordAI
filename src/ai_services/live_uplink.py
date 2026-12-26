@@ -22,6 +22,7 @@ class GatedPcmUplink:
     STEADY_MAX = 64
     CHUNK_MS = 40
     MIN_BURST_CHUNKS = 250
+    DRAIN_TIMEOUT_S = 10.0
 
     def __init__(
         self, loop: asyncio.AbstractEventLoop | None, *, preroll_max_ms: int
@@ -40,6 +41,21 @@ class GatedPcmUplink:
         self._quarantined = False
         self._finished = False  # No more audio; the end is still to be sent.
         self._end_sent = False
+        self._on_stall: Callable[[], object] | None = None
+        self._drain: asyncio.TimerHandle | None = None
+
+    def hold_question(self, on_stall: Callable[[], object]) -> None:
+        """Before activation: keep the burst allowance for a whole press."""
+        self._on_stall = on_stall
+
+    def _expired(self) -> None:
+        with self._lock:
+            if not self._open or self._settling or self._end_sent:
+                return
+            self._open = False
+            self._queue.clear()
+        assert self._on_stall is not None
+        self._on_stall()
 
     @property
     def lock(self) -> threading.Lock:
@@ -110,6 +126,10 @@ class GatedPcmUplink:
             if not self._open or self._settling or self._finished:
                 return False
             self._finished = True
+            if self._on_stall is not None:
+                self._drain = asyncio.get_running_loop().call_later(
+                    self.DRAIN_TIMEOUT_S, self._expired
+                )
         self.call_on_loop(self._ready.set)
         return True
 
@@ -120,6 +140,8 @@ class GatedPcmUplink:
         with self._lock:
             self._open = False
             self._quarantined |= quarantine
+            if self._drain is not None:
+                self.call_on_loop(self._drain.cancel)
             self._queue.clear()
             if under_lock is not None:
                 under_lock()
@@ -135,18 +157,28 @@ class GatedPcmUplink:
             with self._lock:
                 if not self._open or self._settling:
                     return None
+                # The writer may resume before the overdue timer runs.
+                if (
+                    self._drain is not None
+                    and asyncio.get_running_loop().time() >= self._drain.when()
+                ):
+                    return None
                 if self._queue:
                     pcm = self._queue.popleft()
-                    if len(self._queue) <= self.STEADY_MAX:
+                    if self._on_stall is None and len(self._queue) <= self.STEADY_MAX:
                         self._burst = 0
                     if isinstance(pcm, CallChunk):
                         # As late as possible: a voice can still leave the queue.
                         voices = [voice for _, voice in pcm.voices]
                         return self._mixer.mix(voices, pcm.size)
                     return pcm
-                self._burst = 0
+                if self._on_stall is None:
+                    self._burst = 0
                 if self._finished and not self._end_sent:
                     self._end_sent = True
+                    if self._drain is not None:
+                        self._drain.cancel()
+                        self._drain = None
                     return b""
                 # Clear under the same lock as the producer's empty-to-nonempty
                 # transition so a concurrent push or close cannot lose a wakeup.

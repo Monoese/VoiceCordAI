@@ -9,6 +9,33 @@ import pytest
 from src.ai_services.live_uplink import GatedPcmUplink
 
 
+@pytest.mark.asyncio
+async def test_a_held_question_keeps_the_large_queue_until_release():
+    uplink = opened()
+    uplink.hold_question(lambda: pytest.fail("unexpected timeout"))
+    assert uplink.push(b"first") and await uplink.next_chunk() == b"first"
+    chunks = [bytes([i]) for i in range(250)]
+    assert all(uplink.push(pcm) for pcm in chunks)
+    assert uplink.finish()
+    assert [await uplink.next_chunk() for _ in chunks] == chunks
+    assert await uplink.next_chunk() == b""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writer_resumes", [True, False])
+async def test_stalled_upload_never_reaches_the_end_marker(monkeypatch, writer_resumes):
+    uplink = opened()
+    failed = asyncio.Event()
+    uplink.hold_question(failed.set)
+    monkeypatch.setattr(uplink, "DRAIN_TIMEOUT_S", 0)
+    assert uplink.push(b"last") and await uplink.next_chunk() == b"last"
+    assert uplink.finish()
+    if writer_resumes:
+        assert await uplink.next_chunk() is None  # Before even the timer can run.
+    await asyncio.wait_for(failed.wait(), 1)
+    assert await uplink.next_chunk() is None
+
+
 def opened(preroll_ms=4000):
     uplink = GatedPcmUplink(asyncio.get_running_loop(), preroll_max_ms=preroll_ms)
     uplink.mark_started()
