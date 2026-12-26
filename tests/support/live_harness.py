@@ -28,12 +28,12 @@ from src.audio.owner_pump import OwnerChunk
 from src.core.consent import ConsentRegistry
 from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.live_policy import (
+    BusyNotice,
     LiveWindowPolicy,
     LiveWindowSettings,
     LiveWindowState,
 )
 from src.bot.session.live_window import (
-    BusyNotice,
     LiveHealthNotice,
     LiveWindowRuntime,
     LiveWindowStatus,
@@ -49,7 +49,6 @@ SETTINGS = LiveWindowSettings(
     idle_timeout_s=30.0,
     max_window_s=900.0,
     delegation_max_wait_s=120.0,
-    handoff_idle_s=8.0,
     preroll_max_ms=4000,
     expiry_margin_s=15.0,
     open_timeout_s=30.0,
@@ -150,6 +149,8 @@ class FakePump:
         if self.identity is not None:
             self.gate_close_sync()
         self.identity = identity
+        self.seq = identity.seq
+        self.finished = 0
         self.activations.append((identity, after_seq))
 
     def gate_close_sync(self) -> None:
@@ -166,7 +167,8 @@ class FakePump:
         if self.identity is None:
             return False
         identity, self.identity = self.identity, None
-        return self.chunks.push(UtteranceEnd(identity, speech))
+        end = dataclasses.replace(identity, seq=self.seq)
+        return self.chunks.push(UtteranceEnd(end, speech, True))
 
     def feed(self, pcm: bytes) -> bool:
         if self.identity is None:

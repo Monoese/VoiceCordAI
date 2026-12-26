@@ -33,6 +33,7 @@ _REMOVED = (
     "GEMINI_REQUEST_TIMEOUT",
     "GEMINI_SESSION_SETUP_TIMEOUT",
     "LIVE_FORK_TIMEOUT_MS",
+    "LIVE_HANDOFF_IDLE_S",
     "LIVE_STORE_SESSIONS",
     "MAX_RECORDING_SECONDS",
     "OPENAI_SESSION_SETUP_TIMEOUT",
@@ -325,11 +326,8 @@ class Config:
     LIVE_DELEGATION_MAX_WAIT_S: float = parse_positive_float_env(
         "LIVE_DELEGATION_MAX_WAIT_S", "120", max_value=600.0
     )
-    LIVE_HANDOFF_IDLE_S: float = parse_positive_float_env(
-        "LIVE_HANDOFF_IDLE_S", "8", max_value=120.0
-    )
     LIVE_PREROLL_MAX_MS: int = parse_positive_int_env(
-        "LIVE_PREROLL_MAX_MS", "5000", max_value=10000
+        "LIVE_PREROLL_MAX_MS", "10000", max_value=10000
     )
     LIVE_CONTEXT_TTL_S: float = parse_positive_float_env(
         "LIVE_CONTEXT_TTL_S", "1800", max_value=86400.0
@@ -510,7 +508,7 @@ class Config:
             warnings.append(
                 f"LIVE_PREROLL_MAX_MS={cls.LIVE_PREROLL_MAX_MS} is shorter than the "
                 f"Live startup budget ({budget_ms:g} ms from LIVE_START_TIMEOUT_S). "
-                "Slow starts may drop initial speech."
+                "On a slow start, you may need to ask again."
             )
         return warnings
 

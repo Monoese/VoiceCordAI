@@ -5,7 +5,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.bot.session.live_window import BusyNotice, LiveHealthNotice
+from src.bot.session.live_policy import BusyNotice
+from src.bot.session.live_window import LiveHealthNotice
 from src.bot.session.notices import code_span_safe, escape_inline, member_display_name
 from src.bot.state import BotStateEnum
 from tests.support import probe

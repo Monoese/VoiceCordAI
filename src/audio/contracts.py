@@ -68,6 +68,7 @@ class UtteranceEnd:
 
     identity: CaptureIdentity
     speech: bool  # Whether the local VAD heard any.
+    complete: bool  # No local loss before chunking. identity.seq counts emitted chunks.
 
 
 @dataclass(frozen=True, slots=True)

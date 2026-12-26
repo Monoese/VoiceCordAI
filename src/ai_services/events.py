@@ -26,6 +26,7 @@ CloseReason = Literal[
     "content",
     "open_cancelled",
     "answered",
+    "incomplete",
     "no_speech",
     "no_answer",
 ]

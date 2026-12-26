@@ -128,14 +128,36 @@ async def test_the_next_person_hears_when_to_try_again(one_question):
         await call_by_word(session, provider, ALICE)
     await session.handle_pushtotalk_reaction(BOB, True)
     [text] = await told(session)
-    # A question ends with its answer; only a call has to go quiet first.
-    assert ("When its answer is over" in text) is one_question
-    assert ("of quiet" in text) is not one_question
+    assert "is speaking" in text and "remove" in text
+    assert "answer" not in text and "quiet" not in text
     await session.cleanup()
 
 
 @pytest.mark.asyncio
-async def test_the_wake_word_during_ones_own_answer_gets_a_hint():
+async def test_a_takeover_before_the_answer_names_the_lost_question_and_new_speaker():
+    session, provider = await room()
+    session.guild.get_member = lambda uid: SimpleNamespace(
+        id=uid, display_name="Alice" if uid == ALICE else "Bob"
+    )
+    call = await open_call(session, provider, ALICE)
+    await ask(session, call, ALICE)
+    provider.may_close.clear()
+    try:
+        await session.handle_pushtotalk_reaction(BOB, True)
+        card = session.ui_manager.get_message_content
+        await wait_until(lambda: "Listening to Bob" in card())
+        await session.handle_pushtotalk_reaction(BOB, False)
+        await wait_until(lambda: "question saved for Bob" in card())
+    finally:
+        provider.may_close.set()
+    [text] = await told(session)
+    assert "Alice" in text and "took over before your answer" in text
+    assert "Please ask again if you still need it." in text
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_the_wake_word_during_ones_own_answer_starts_a_call():
     session, provider = await room(MANUAL_CAPS)
     await session.handle_consent_reaction(ALICE, True)
     token = session.consent_registry.snapshot.grants[ALICE].token
@@ -146,9 +168,9 @@ async def test_the_wake_word_during_ones_own_answer_gets_a_hint():
     assert not await told(session)  # Still recording: the word is part of it.
     await ask(session, call, ALICE)
     session.live.on_wake_detected(ALICE, token, epoch, 2)
-    [text] = await told(session)
-    assert "still on your last question" in text
-    assert session.live.runtime.state is LiveWindowState.ACTIVE
+    await wait_until(lambda: provider.pending)
+    assert not await told(session)
+    assert session.live.runtime.status.consent_source == "wake_word"
     await session.cleanup()
 
 
