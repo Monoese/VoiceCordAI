@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -9,9 +10,9 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
-from src.ai_services.events import WindowHealthEvent
+from src.ai_services.events import TranscriptDeltaEvent, WindowHealthEvent
 from src.ai_services.registry import PROVIDERS
-from src.bot.session import link_recovery
+from src.bot.session import link_recovery, live_controller
 from src.bot.session.call_card import CallCard
 from src.bot.session.live_call import CallStatus, Participant
 from src.bot.session.live_policy import LiveWindowState
@@ -20,9 +21,11 @@ from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
 from src.exceptions import AIConnectionError
 from src.core.consent import DISCLOSURE_SHARED, ConsentRegistry, live_disclosure
+from src.core.tasks import TaskResult
 from tests.support.commands import Menu, command_bot, text_command
+from tests.support.fake_runner import FakeRunner
 from tests.support.live_harness import MANUAL_CAPS, FakeProvider
-from tests.support.live_sessions import Card
+from tests.support.live_sessions import Card, open_call, ask
 from tests.support.providers import spec
 from tests.support.sessions import Click
 from tests.support.shared_call import ALICE, BOB, CAROL
@@ -36,6 +39,161 @@ async def room(monkeypatch):
     room = await Room.open(monkeypatch)
     yield room
     await room.close()
+
+
+@pytest_asyncio.fixture
+async def local(room, monkeypatch):
+    """Switch a real session to local work. Only Pi itself is a stand-in."""
+    session = room.session
+    room.clock.now = time.monotonic()
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
+    monkeypatch.setattr(
+        session.ai_coordinator, "preflight", AsyncMock(return_value=object())
+    )
+    monkeypatch.setattr(live_controller, "PiSupervisor", lambda _: FakeRunner())
+    old = room.cards[-1]
+    await room.ear(ALICE)
+    notice = await room.command(
+        ALICE, lambda ctx: session.switcher.set_brain(ctx, "local")
+    )
+    assert "Privacy terms changed" in notice and old.view.is_finished()
+    assert not session.consent_registry.snapshot.agreed
+    assert "Pi can execute commands on the host" in room.card
+    assert "aloud" in room.card and "this channel" in room.card
+    assert "You're in" in (await room.click(ALICE)).answer
+    await room.talk(ALICE, frames=24)
+    call = room.vendor.sessions[-1]
+    call.request("first", "Take notes")
+    job = await session.board.runner.started()
+    assert "Accepted" in call.replies[0] and job.request.text == "Take notes"
+    call.answered("first")
+    return call, job
+
+
+async def test_tasks_in_a_shared_call_speak_the_same_line_as_history(room, local):
+    call, job = local
+    await room.talk(frames=40)
+    job.result = TaskResult(job.job_id, "Saved /notes. token=private\n\nMore details.")
+    job.finish()
+    await room.session.board.wait_settled()
+    await room.let(5)
+    (line,) = room.session.conversation_memory.current.lines
+    assert line.people == {ALICE}
+    assert "Saved /notes. [redacted]" in line.text and "More details" not in line.text
+    assert call.announcements == [line.text]
+    assert (
+        "More details" in room.tasks[0].content
+        and "private" not in room.tasks[0].content
+    )
+
+
+async def test_constant_talk_does_not_starve_a_result_or_lose_the_next_request(
+    room, local
+):
+    call, job = local
+    job.finish()
+    await room.session.board.wait_settled()
+    await room.talk(frames=40)
+    for _ in range(14):
+        await room.talk(ALICE, frames=50)
+        room.call.tick()
+        await room.settle()
+        assert not call.announcements
+    await room.talk(ALICE, frames=50)
+    room.call.tick()
+    await room.settle()
+    assert len(call.announcements) == 1 and "Done" in call.announcements[0]
+    call.request("second", "Read notes")
+    await room.settle()
+    assert "Accepted" in call.replies[-1]
+
+
+async def test_lost_access_in_the_mix_refuses_new_work_not_the_original_job(
+    room, local, monkeypatch
+):
+    call, job = local
+    await room.click(BOB)
+    await room.talk(frames=40)
+    await room.talk(BOB, frames=24)
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE}))
+    call.request("two", "New notes")
+    await room.settle()
+    assert "not available" in call.replies[-1]
+    assert room.session.board.runner.jobs == [job] and not job.abort
+
+
+async def test_a_late_result_still_waits_for_an_answer_and_playback(room, local):
+    call, job = local
+    job.finish()
+    await room.session.board.wait_settled()
+    call.request("search")
+    await room.let(18)
+    assert not call.announcements
+    output = room.session.voice_connection.audio_playback_manager
+    output.state = "playing"
+    call.answered("search")
+    await room.let(3)
+    assert not call.announcements
+    output.state = "idle"
+    await room.let(1)
+    assert len(call.announcements) == 1 and "Done" in call.announcements[0]
+
+
+async def test_result_after_clear_reaches_only_the_card(room, local):
+    first, job = local
+    await room.command(ALICE, room.session.live.clear_history)
+    job.finish()
+    await room.session.board.wait_settled()
+    await room.let(18)
+    second = room.vendor.sessions[-1]
+    assert "Done" in room.tasks[0].content
+    assert first is not second and not first.announcements and not second.announcements
+    assert not room.session.conversation_memory.current.lines
+
+
+async def test_returning_after_a_task_ended_gets_history_not_an_announcement(
+    room, local
+):
+    first, job = local
+    await room.click(ALICE, "Leave")
+    assert not job.abort and not room.inside
+    job.finish()
+    await room.session.board.wait_settled()
+    await room.let(20)
+    assert len(room.vendor.sessions) == 1 and not first.announcements
+    await room.click(ALICE)
+    second = room.vendor.sessions[-1]
+    assert len(second.history) == 1 and "Done" in second.history[0].text
+    await room.let(20)
+    assert not second.announcements
+
+
+async def test_after_switching_to_turns_the_next_question_can_ask_if_it_is_done(
+    room, local
+):
+    first, job = local
+    session = room.session
+    manual = FakeProvider(session.consent_registry)
+    manual.capabilities = MANUAL_CAPS
+    session.ai_coordinator.provider_specs["openai"] = spec(
+        "openai", factory=lambda **_: manual
+    )
+    await room.click(ALICE, "Leave")
+    await session.wait_quiescent()
+    notice = await room.command(ALICE, lambda ctx: session.set_provider(ctx, "openai"))
+    assert "Privacy terms changed" in notice and not job.abort
+    job.finish()
+    await session.board.wait_settled()
+    assert not first.announcements and not session.consent_registry.snapshot.agreed
+    assert not session.conversation_memory.current.begin(frozenset())
+    window = await open_call(session, manual, uid=ALICE)
+    (line,) = manual.calls[0]["history"]
+    assert "Done" in line.text
+    await ask(session, window, uid=ALICE)
+    manual.sink()(
+        TranscriptDeltaEvent(window.window_epoch, 1, "user", "Is it done?", None, None)
+    )
+    assert session.conversation_memory.current.lines[-1].text == "Is it done?"
 
 
 async def test_join_answers_in_private_without_a_sound_and_the_card_shows_it(room):
@@ -485,6 +643,12 @@ async def test_the_card_of_a_shared_call_is_plain_and_fits(name):
     assert "what you said here earlier" in card
     assert "Pi" not in card and Config.REACTION_TRIGGER_PTT not in card.split("---")[1]
     assert ui.disclosure_version not in card
+    if model.local_tasks:
+        ui.disclosure_version = live_disclosure(local=True, shared=True)
+        card = ui.get_message_content()
+        assert "Pi can execute commands on the host" in card
+        assert f"{model.vendor_label} gets the summary to say aloud" in card
+        assert len(card) <= 2000 and card.count("more") == 2 and "Use `" in card
 
 
 async def test_the_buttons_reach_the_call_that_there_is_now(room):
@@ -835,8 +999,8 @@ async def test_the_card_of_a_broken_link_fits(monkeypatch, name, issue):
     await state.enter_connection_error_state()
     model = PROVIDERS[name]
     ui = SessionUIManager(SimpleNamespace(id=1), state, spec_lookup=lambda: model)
-    ui.disclosure_version = (
-        live_disclosure(local=True) if model.manual_turns else DISCLOSURE_SHARED
+    ui.disclosure_version = live_disclosure(
+        local=model.local_tasks, shared=not model.manual_turns
     )
     ui.connection_issue = issue
     assert len(ui.get_message_content()) <= 2000

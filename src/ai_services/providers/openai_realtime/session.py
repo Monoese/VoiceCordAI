@@ -307,7 +307,7 @@ class OpenAIRealtimeWindowSession:
                 self._give_up(left, outgoing)
         self._emit(outgoing)
 
-    def finish_client_delegation(self, delegation_id: str) -> None:
+    def finish_delegation(self, delegation_id: str) -> None:
         outgoing: list[ControlEvent] = []
         with self._uplink.lock:
             if delegation_id not in self._calls or not self._uplink.is_open:

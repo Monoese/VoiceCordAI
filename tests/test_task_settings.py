@@ -26,34 +26,37 @@ def test_capabilities_and_modes(monkeypatch):
     assert config.DELEGATION_MODES == DELEGATION_MODES
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({7}))
     prefs = SessionPreferences(OPENAI.name, "local")
-    # The mode follows the user to another provider, but not into a shared call.
+    # A visit to a model without local tools does not forget our preference.
     for model in (GEMINI, OPENAI_LIVE, GEMINI_LIVE):
-        mode = "local" if model.manual_turns else "cloud"
+        mode = "cloud" if model is GEMINI_LIVE else "local"
         switched = resolve_preferences(model, prefs, None)
         assert switched.delegation_mode == mode
         assert resolve_preferences(OPENAI, switched, None) == prefs
         if mode == "cloud":
-            with pytest.raises(ConfigurationError, match="everybody shares"):
+            with pytest.raises(
+                ConfigurationError, match="does not support local tasks"
+            ):
                 resolve_preferences(model, prefs, "local")
 
 
-def test_the_configured_mode_is_ignored_with_a_warning_in_a_shared_call(monkeypatch):
+def test_only_models_without_the_tool_warn_and_ignore_the_configured_mode(monkeypatch):
     monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({7}))
-    for model in (OPENAI, OPENAI_LIVE):
+    for model in (OPENAI, GEMINI, OPENAI_LIVE, GEMINI_LIVE):
         monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", model.name)
         local = default_preferences(model).delegation_mode == "local"
         warned = any("DELEGATION_MODE=local" in text for text in startup_warnings())
-        assert local is model.manual_turns and warned is not local
+        assert local is (model is not GEMINI_LIVE) and warned is not local
 
 
 def test_only_a_model_that_can_have_local_tasks_needs_their_settings(monkeypatch):
     monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset())
     Config.validate()
-    validate_selected_provider(OPENAI_LIVE.name)
-    with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
-        validate_selected_provider(OPENAI.name)
+    validate_selected_provider(GEMINI_LIVE.name)
+    for model in (OPENAI_LIVE, OPENAI, GEMINI):
+        with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
+            validate_selected_provider(model.name)
 
 
 def test_vad_aggressiveness(monkeypatch):
@@ -65,7 +68,8 @@ def test_only_consent_owns_versions():
     for path in Path("src").rglob("*.py"):
         if path.name != "consent.py":
             assert not any(
-                s in path.read_text() for s in ("live.v1", "live_local.v1", "shared.v1")
+                s in path.read_text()
+                for s in ("live.v1", "live_local.v1", "shared.v1", "shared_local.v1")
             )
 
 

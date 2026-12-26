@@ -1263,10 +1263,10 @@ async def test_a_task_without_a_result_ends_the_manual_answer(window):
         "c1", RESULT, can_publish=lambda: False
     )
     assert not window.of_type(ReplyFinishedEvent)
-    session.finish_client_delegation("other")
+    session.finish_delegation("other")
     assert not window.of_type(ReplyFinishedEvent)
-    session.finish_client_delegation("c1")
-    session.finish_client_delegation("c1")
+    session.finish_delegation("c1")
+    session.finish_delegation("c1")
     assert len(window.of_type(ReplyFinishedEvent)) == 1
     await asyncio.sleep(0.05)
     assert not window.server.of_type("function_result")
@@ -1285,7 +1285,7 @@ async def test_a_pause_reported_before_its_call_does_not_end_the_answer(window):
 
 async def test_cancelling_before_any_pause_ends_the_answer(window):
     session = await calling(window, *said("u", "user", "tidy up"))
-    session.finish_client_delegation("c1")
+    session.finish_delegation("c1")
     await window.wait_for(ReplyFinishedEvent)
     # The model goes on, but nobody waits for it.
     await window.send(status("in_progress"), *audio("a"), *said("m", "model", "Hm."))
@@ -1303,7 +1303,7 @@ async def test_a_call_after_the_task_was_stopped_is_ignored(window):
     await window.heard(0)
     await window.send(FUNCTION_CALL)
     await window.wait_for(ToolBatchRequestedEvent)
-    session.finish_client_delegation("c1")
+    session.finish_delegation("c1")
     await window.send(FUNCTION_CALL | {"call_id": "c2"}, *said("u2", "user", "late"))
     await window.wait_for(TranscriptDeltaEvent, 2)
     assert len(window.of_type(ToolBatchRequestedEvent)) == 1
@@ -1318,7 +1318,7 @@ async def test_cancelling_while_the_first_words_play_lets_them_end(window):
     await window.heard(0)
     await window.send(*said("m1", "model", "On it."), FUNCTION_CALL)
     await window.wait_for(ToolBatchRequestedEvent)
-    session.finish_client_delegation("c1")
+    session.finish_delegation("c1")
     late = said("m2", "model", "Something else.")
     await window.send(status("requires_action"), *late, *said("u2", "user", "late"))
     await window.wait_for(TranscriptDeltaEvent, 2)
@@ -1350,7 +1350,7 @@ async def test_a_result_given_up_during_its_write_settles_the_call(
         session.submit_tool_outputs("c1", RESULT, can_publish=lambda: allowed)
     )
     await written.wait()
-    session.finish_client_delegation("c1")
+    session.finish_delegation("c1")
     if how == "timeout":
         submit.cancel()
         await asyncio.gather(submit, return_exceptions=True)
@@ -1366,7 +1366,7 @@ async def test_a_result_given_up_during_its_write_settles_the_call(
 
 async def test_a_stopped_task_is_told_to_a_running_conversation(window):
     session = await calling(window, owner=WAKE_OWNER)
-    session.finish_client_delegation("c1")
+    session.finish_delegation("c1")
     assert (await window.server.wait_for("function_result"))["result"] == NO_RESULT
     assert not await session.submit_tool_outputs("c1", RESULT, can_publish=yes)
 
@@ -1375,7 +1375,7 @@ async def test_a_closed_gate_sends_no_result(window):
     session = await calling(window)
     session.gate_close_sync()
     assert not await session.submit_tool_outputs("c1", RESULT, can_publish=yes)
-    session.finish_client_delegation("c1")
+    session.finish_delegation("c1")
     await asyncio.sleep(0.05)
     assert not window.server.of_type("function_result")
     assert not window.of_type(ReplyFinishedEvent)
@@ -1433,7 +1433,7 @@ async def test_a_call_alone_counts_as_the_reaction(window):
     await window.send(FUNCTION_CALL, status("idle"))
     await window.wait_for(ToolBatchRequestedEvent)
     await asyncio.sleep(0.05)
-    session.finish_client_delegation("c1")
+    session.finish_delegation("c1")
     await window.wait_for(ReplyFinishedEvent)
 
 

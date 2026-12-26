@@ -196,7 +196,6 @@ class DelegationStartedEvent:
     response_id: str | None
     target: str
     offset_ms: int | None
-    background: bool = False
 
 
 @dataclass(frozen=True, slots=True)

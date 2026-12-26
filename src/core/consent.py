@@ -17,15 +17,20 @@ DISCLOSURE_LIVE_LOCAL = "live_local.v1"
 DISCLOSURE_LIVE = "live.v1"
 # People in a shared call agree to more: their voices are mixed into one stream.
 DISCLOSURE_SHARED = "shared.v1"
-_VERSIONS = frozenset({DISCLOSURE_LIVE, DISCLOSURE_LIVE_LOCAL, DISCLOSURE_SHARED})
+DISCLOSURE_SHARED_LOCAL = "shared_local.v1"
+_VERSIONS = frozenset(
+    {DISCLOSURE_LIVE, DISCLOSURE_LIVE_LOCAL, DISCLOSURE_SHARED, DISCLOSURE_SHARED_LOCAL}
+)
 
 
-def live_disclosure(*, local: bool) -> str:
+def live_disclosure(*, local: bool, shared: bool = False) -> str:
+    if shared:
+        return DISCLOSURE_SHARED_LOCAL if local else DISCLOSURE_SHARED
     return DISCLOSURE_LIVE_LOCAL if local else DISCLOSURE_LIVE
 
 
 def is_local_disclosure(version: str) -> bool:
-    return version == DISCLOSURE_LIVE_LOCAL
+    return version in (DISCLOSURE_LIVE_LOCAL, DISCLOSURE_SHARED_LOCAL)
 
 
 @dataclass(frozen=True, slots=True)

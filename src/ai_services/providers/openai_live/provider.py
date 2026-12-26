@@ -53,14 +53,7 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
         config = self._config
         if not (config.api_key or "").strip():
             raise ConfigurationError("OPENAI_API_KEY is required for openai-live.")
-        if (
-            config.delegation_mode == "cloud"
-            and (config.enable_web_search or config.tools)
-            and not (config.backend_model or "").strip()
-        ):
-            raise ConfigurationError(
-                "LIVE_BACKEND_MODEL is required for Responses delegation."
-            )
+        config.validate()
 
     def _start_params(self, owner: Caller, history: History) -> dict[str, Any]:
         config = self._config
@@ -153,11 +146,6 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
             events=events,
             on_settled=self._sessions.discard,
             config=self._config,
-            routing_mode="client"
-            if self._config.delegation_mode == "local"
-            else "responses"
-            if params.get("delegation")
-            else "refuse",
         )
         try:
             async with asyncio.timeout(self._config.start_timeout_s):

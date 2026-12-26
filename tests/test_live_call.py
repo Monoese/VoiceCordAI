@@ -6,7 +6,6 @@ import random
 import threading
 import time
 from contextlib import asynccontextmanager
-from dataclasses import replace
 
 import pytest
 
@@ -18,6 +17,7 @@ from src.ai_services.events import (
     ToolCall,
     WindowHealthEvent,
 )
+from src.audio.contracts import CallChunk
 from src.exceptions import AIConnectionError, ConfigurationError
 from tests.support.ingress import write
 from tests.support.shared_call import ALICE, BOB, CAROL, CallHarness
@@ -378,13 +378,265 @@ async def test_every_request_for_a_tool_is_answered_once():
         ids = session.window_epoch, session.socket_epoch
         calls = ToolCall("a", "post_card", "{}"), ToolCall("b", "post_card", "{}")
         session.events(ToolBatchRequestedEvent(*ids, "batch", "d", "r", calls))
-        started = DelegationStartedEvent(*ids, "job", None, "client", 0)
-        session.events(replace(started, background=True))
         await h.settle()
         assert session.outputs == [("batch", ["a", "b"])]
-        assert session.finished == ["job"]
         await h.let(31)
         assert not h.people  # Nothing is awaited, so silence counts.
+
+
+class Tasks:
+    def __init__(self):
+        self.done = {}
+
+    def submit(self, call, *, fresh_speech, on_result):
+        if not fresh_speech:
+            return False, "Ask again by voice"
+        if call.call_id in self.done:
+            return False, "Already running"
+        self.done[call.call_id] = on_result
+        return True, "Accepted"
+
+
+async def test_all_tasks_for_one_utterance_share_its_speech_but_not_the_next_request():
+    tasks = Tasks()
+    async with call(submit_tool=tasks.submit) as h:
+        session = await h.joined(ALICE, BOB)
+        session.request("no-voice", "a")
+        await h.talk(ALICE)
+        session.request("one", "a", "b", "c")
+        session.request("one", "a", batch="repeat")
+        session.answered("one")
+        session.request("two", "d")
+        await h.settle()
+        assert list(tasks.done) == ["a", "b", "c"]
+        assert session.replies == [
+            "Ask again by voice",
+            "Accepted",
+            "Accepted",
+            "Accepted",
+            "Already running",
+            "Ask again by voice",
+        ]
+        await h.talk(BOB)
+        session.request("three", "d")
+        assert "d" in tasks.done
+
+
+@pytest.mark.parametrize("overlap", [False, True], ids=["and-also", "friends-talking"])
+async def test_more_speech_allows_a_second_request_without_a_gap(overlap):
+    tasks = Tasks()
+    async with call(submit_tool=tasks.submit) as h:
+        session = await h.joined(ALICE, BOB)
+        h.speak(ALICE, frames=24)
+        await h.settle()
+        session.request("one", "write notes")
+        session.answered("one")
+        if overlap:
+            for _ in range(30):
+                h.speak(ALICE, BOB, frames=50)
+                await h.settle()
+        else:
+            h.speak(ALICE, frames=16)
+            await h.settle()
+        session.request("two", "add a reminder")
+        assert list(tasks.done) == ["write notes", "add a reminder"]
+
+
+async def test_a_click_and_the_vad_tail_do_not_authorize_work():
+    tasks = Tasks()
+    async with call(submit_tool=tasks.submit) as h:
+        session = await h.joined(ALICE)
+        token = h.consent.snapshot.calls[ALICE].token
+        sound, vad = ((token, VOICE[0]),), frozenset({token})
+        for _ in range(5):
+            h.mixer.chunks.push(CallChunk(sound, len(VOICE[0])))
+        h.mixer.chunks.push(CallChunk(sound, len(VOICE[0]), vad))
+        for _ in range(5):
+            h.mixer.chunks.push(CallChunk((), len(VOICE[0]), vad))
+        await h.settle()
+        session.request("noise", "write notes")
+        await h.settle()
+        assert not tasks.done and session.replies == ["Ask again by voice"]
+
+
+@pytest.mark.parametrize("lost", ["link", "member"])
+async def test_a_tool_just_after_losing_the_link_or_listener_starts_nothing(lost):
+    tasks = Tasks()
+    async with call(submit_tool=tasks.submit) as h:
+        session = await h.joined(ALICE)
+        await h.talk(ALICE)
+        if lost == "link":
+            h.link_ok = False
+        else:
+            h.present.remove(ALICE)
+        session.request("one", "write notes")
+        assert not tasks.done and not h.people
+
+
+async def test_a_late_function_does_not_use_the_next_speakers_words():
+    tasks = Tasks()
+    async with call(submit_tool=tasks.submit) as h:
+        session = await h.joined(ALICE, BOB)
+        await h.talk(ALICE)
+        session.request("one", "a")
+        session.answered("one")
+        session.events(
+            DelegationStartedEvent(
+                session.window_epoch, 1, "late", "late", "responses", 0
+            )
+        )
+        await h.talk(BOB)
+        session.request("late", "not-bobs", batch="late-batch")
+        session.request("two", "b")
+        assert list(tasks.done) == ["a", "b"]
+
+
+async def test_results_wait_for_speech_an_owed_answer_and_playback_then_take_turns():
+    tasks = Tasks()
+    async with call(submit_tool=tasks.submit) as h:
+        session = await h.joined(ALICE, BOB, way="word")
+        await h.talk(ALICE)
+        session.request("one", "a", "b")
+        h.consent.revoke_sync(ALICE)
+        assert h.people == {BOB}
+        tasks.done["a"]("Notes at /a/b. See card.")
+        tasks.done["b"]("Done.")
+        await h.let(5)
+        assert not session.announcements  # The acknowledgement is still owed.
+        session.answered("one")
+        h.speak(BOB, frames=20)
+        await h.settle()
+        await h.let(5)
+        assert not session.announcements
+        h.output.state = "playing"
+        await h.talk()
+        await h.let(5)
+        assert not session.announcements
+        h.output.state = "idle"
+        await h.let(4)
+        assert session.announcements == ["Notes at /a/b. See card."]
+        await h.let(1)
+        assert len(session.announcements) == 1
+        await h.let(10)
+        assert session.announcements[1:] == ["Done."]
+        session.request("unasked", "c")
+        assert "c" not in tasks.done
+
+
+@pytest.mark.parametrize("interrupt", ["speech", "search", "playback"])
+async def test_an_announcement_rechecks_for_speech_or_an_answer_before_writing(
+    interrupt,
+):
+    tasks = Tasks()
+    async with call(submit_tool=tasks.submit) as h:
+        session = await h.joined(ALICE)
+        await h.talk(ALICE)
+        session.request("one", "a")
+        session.answered("one")
+        session.may_announce.clear()
+        tasks.done["a"]("Ready")
+        await h.let(5)
+        if interrupt == "speech":
+            h.speak(ALICE, frames=20)
+        elif interrupt == "search":
+            session.request("search")
+        else:
+            h.output.state = "playing"
+        await h.settle()
+        session.may_announce.set()
+        await h.settle()
+        assert not session.announcements
+        if interrupt == "search":
+            session.answered("search")
+        h.output.state = "idle"
+        await h.talk()
+        await h.let(4)
+        assert session.announcements == ["Ready"]
+
+
+async def test_a_failed_write_is_not_repeated_or_logged_as_sent(caplog):
+    caplog.set_level("INFO")
+    attempts = []
+
+    async def fail(text, *, can_publish):
+        assert can_publish()
+        attempts.append(text)
+        raise OSError("SECRET")
+
+    tasks = Tasks()
+    async with call(submit_tool=tasks.submit) as h:
+        first = await h.joined(ALICE)
+        await h.talk(ALICE)
+        first.request("one", "SECRET")
+        first.answered("one")
+        first.announce = fail
+        tasks.done["SECRET"]("SECRET result")
+        await h.let(5)
+        await h.let(5)
+        first.hang_up("disconnect")
+        await h.let(2)
+        await h.let(5)
+        assert attempts == ["SECRET result"] and not h.session.announcements
+        assert caplog.text.count("task result not sent") == 1
+        assert "task result sent" not in caplog.text and "SECRET" not in caplog.text
+
+
+@pytest.mark.parametrize("when", ["waiting", "sending", "sent"])
+async def test_results_cross_a_reconnect_once_and_history_is_not_fresh_speech(when):
+    tasks = Tasks()
+    async with call(submit_tool=tasks.submit) as h:
+        first = await h.joined(ALICE)
+        await h.talk(ALICE)
+        first.request("one", "a")
+        first.answered("one")
+        if when != "waiting":
+            if when == "sending":
+                first.may_announce.clear()
+            tasks.done["a"]("Finished.")
+            await h.let(5)
+        first.hang_up("disconnect")
+        if when == "waiting":
+            tasks.done["a"]("Finished.")
+        first.may_announce.set()
+        await h.let(2)
+        await h.let(5)
+        second = h.session
+        assert first is not second
+        assert first.announcements + second.announcements == ["Finished."]
+        assert bool(first.announcements) == (when == "sent")
+        second.request("new", "again")
+        assert "again" not in tasks.done
+
+
+@pytest.mark.parametrize("end", ["clear", "leave"])
+async def test_results_queued_and_late_never_follow_a_clear_or_an_empty_call(
+    end, caplog
+):
+    caplog.set_level("INFO")
+    tasks = Tasks()
+    async with call(submit_tool=tasks.submit) as h:
+        first = await h.joined(ALICE)
+        await h.talk(ALICE)
+        first.request("one", "a", "b", "c")
+        first.answered("one")
+        first.may_announce.clear()
+        tasks.done["a"]("In flight")
+        tasks.done["c"]("Queued")
+        await h.let(5)
+        if end == "clear":
+            h.call.forget()
+        else:
+            h.call.leave(ALICE)
+        first.may_announce.set()
+        await h.let(5)
+        if end == "leave":
+            assert not h.vendor.connected and len(h.vendor.sessions) == 1
+            await h.joined(BOB)
+        tasks.done["b"]("Late")
+        await h.let(5)
+        assert not first.announcements and not h.session.announcements
+        # Clear forgets the conversation: no late result line is ever made.
+        assert caplog.text.count("task result not sent") == (2 if end == "clear" else 3)
 
 
 # ------------------------------------------------------------------ silence
