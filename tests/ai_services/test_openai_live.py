@@ -27,6 +27,7 @@ from src.ai_services.events import (
     TranscriptDeltaEvent,
     UsageUpdatedEvent,
     WindowClosedEvent,
+    WindowClosingEvent,
     WindowHealthEvent,
     WindowStartedEvent,
 )
@@ -458,7 +459,10 @@ async def test_cancel_before_wire(window, during_upgrade):
     result = caught.value.result
     assert result.session_id is None and not result.finalized and result.quarantined
     assert result.local_reason == "consent_revoked"
-    assert window.events == [WindowClosedEvent(45, 1, result)]
+    assert window.events == [
+        WindowClosingEvent(45, 1, result.local_reason),
+        WindowClosedEvent(45, 1, result),
+    ]
     assert server.frames == []
 
 
@@ -570,7 +574,10 @@ async def test_cancel_with_missing_started_is_bounded(window):
     result = caught.value.result
     assert result.session_id is None and not result.finalized and result.quarantined
     assert window.types == ["session.start"]
-    assert window.events == [WindowClosedEvent(45, 1, result)]
+    assert window.events == [
+        WindowClosingEvent(45, 1, result.local_reason),
+        WindowClosedEvent(45, 1, result),
+    ]
     await asyncio.wait_for(server.connections[-1].wait_closed(), 1)
 
 

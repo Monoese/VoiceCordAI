@@ -31,6 +31,10 @@ from src.audio.processing import (
 )
 from src.config.config import Config, bytes_for_ms
 from src.core.consent import ConsentGrant
+from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
+
+logger = get_logger(__name__)
 
 type _Frame = IngressPacket | PrerollFrame
 _PERIOD = 0.020
@@ -301,6 +305,14 @@ class CaptureClock(threading.Thread):
             self.ingress.remove_close_callback(self.close)
 
     def run(self) -> None:
+        try:
+            self._run()
+        except Exception as exc:
+            log_unexpected(logger, "%s failed", self.name, exc=exc)
+        finally:
+            self.close()  # Whoever waits for audio learns that none will come.
+
+    def _run(self) -> None:
         deadline = time.perf_counter()
         while not self._shutdown.wait(max(0.0, deadline - time.perf_counter())):
             skipped = max(0, int((time.perf_counter() - deadline) / _PERIOD))

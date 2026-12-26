@@ -1,0 +1,120 @@
+"""The shared call with the real adapters of both live models, on a loopback server."""
+
+import asyncio
+import base64
+from contextlib import asynccontextmanager
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from src.ai_services.registry import PROVIDERS
+from src.bot.session.live_call import CallFailed
+from src.bot.session.live_policy import LiveWindowState as S
+from tests.support.sessions import wait_until
+from tests.support.shared_call import ALICE, BOB, CallHarness
+from tests.support.stack import GeminiLive, OpenAILive
+
+pytestmark = pytest.mark.asyncio
+BOTH = pytest.mark.parametrize("model", [OpenAILive, GeminiLive])
+
+
+@asynccontextmanager
+async def wire(model, *, provider_close_s=2.0, **settings):
+    async with model.Server() as server:
+        config = replace(model(server).settings(), close_timeout_s=provider_close_s)
+        provider = PROVIDERS[model.name].factory(service_config=config)
+        h = CallHarness(provider=provider, **settings)
+        try:
+            yield h, server
+        finally:
+            for name in ("allow_closed", "allow_completed", "allow_started"):
+                if (barrier := getattr(server, name, None)) is not None:
+                    barrier.set()
+            await h.close()
+            await provider.aclose()
+
+
+def sounds(server) -> list[bool]:
+    """For every piece of audio the vendor got: was there any sound in it?"""
+    kinds = "session.input_audio.append", "input.audio.append"
+    pieces = [
+        f.get("audio") or f.get("data")
+        for f in server.frames
+        if (f.get("type") or f.get("event_type")) in kinds
+    ]
+    return [bool(np.frombuffer(base64.b64decode(p), "<i2").any()) for p in pieces]
+
+
+@BOTH
+async def test_after_clearing_the_new_connection_hears_nothing_old(model):
+    async with wire(model) as (h, server):
+        assert await h.join(ALICE) == "joined"
+        h.speak(ALICE, frames=16)
+        await wait_until(lambda: any(sounds(server)))
+        h.speak(ALICE, frames=16)
+        h.call.forget()
+        server.frames.clear()
+        await wait_until(lambda: h.call.state is S.ACTIVE)
+        h.speak(frames=40)
+        await wait_until(lambda: len(sounds(server)) >= 20)
+        assert not any(sounds(server))
+        h.speak(ALICE, frames=16)
+        await wait_until(lambda: any(sounds(server)))
+        assert len(server.connections) == 2
+
+
+async def test_openai_never_has_two_connections_even_if_one_does_not_close():
+    async with wire(OpenAILive, provider_close_s=0.5, close_timeout_s=0.05) as (
+        h,
+        server,
+    ):
+        assert await h.join(ALICE) == "joined"
+        server.allow_closed.clear()
+        h.call.leave(ALICE)
+        assert await h.join(BOB) == "failed"
+        assert len(server.connections) == 1
+        await h.call.wait_idle()  # The adapter gave up and dropped the socket.
+        assert await h.join(BOB) == "joined"
+        assert [c.state.name for c in server.connections] == ["CLOSED", "OPEN"]
+
+
+async def test_gemini_that_wants_a_new_connection_takes_nobody_in_on_the_old_one():
+    async with wire(GeminiLive) as (h, server):
+        assert await h.join(ALICE) == "joined"
+        server.allow_completed.clear()
+        await server.send({"event_type": "interaction.requires_reconnection"})
+        await wait_until(lambda: not h.people)
+        joining = h.join(BOB)
+        await server.wait_for("interaction.complete")
+        assert not joining.done()
+        assert CallFailed("expired", True) in h.notices
+        server.allow_completed.set()
+        assert await joining == "joined" and len(server.connections) == 2
+
+
+async def test_openai_that_wants_to_store_is_refused_and_the_reason_is_told():
+    async with wire(OpenAILive) as (h, server):
+        server.echo_store = True
+        assert await h.join(ALICE) == "failed"
+        await h.settle()
+        assert h.notices == [CallFailed("storage", False)]
+
+
+async def test_openai_gets_an_answer_to_every_request_for_a_tool():
+    async with wire(OpenAILive) as (h, server):
+        assert await h.join(ALICE) == "joined"
+        await server.parallel_cards(2)
+        kinds = lambda: [f["type"] for f in server.frames]  # noqa: E731
+        await wait_until(lambda: "response.create" in kinds())
+        assert kinds().count("response.item.create") == 2
+
+
+async def test_gemini_gets_an_answer_to_every_request_for_a_tool():
+    async with wire(GeminiLive) as (h, server):
+        assert await h.join(ALICE) == "joined"
+        call = {"call_id": "c", "name": "run_task", "arguments": {}}
+        await server.send({"event_type": "function_call"} | call)
+        await server.wait_for("function_result")
+        await asyncio.sleep(0.02)
+        assert len(server.of_type("function_result")) == 1

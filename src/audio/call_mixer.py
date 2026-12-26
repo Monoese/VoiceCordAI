@@ -71,6 +71,21 @@ class CallMixer(CaptureClock):
                 token = lane.identity.grant_token
                 self.chunks.replace_all(lambda chunk: chunk.without(token))
 
+    def forget_sync(self) -> None:
+        """Everybody stays, but nothing said until now comes out any more.
+
+        That includes packets still in the decoder and the frame being converted now.
+        """
+        with self._lock:
+            self.ingress.forget_wake()
+            for user_id, lane in self._lanes.items():
+                self.ingress.restart_owner(lane.queue)
+                self._lanes[user_id] = SpeakerLane(
+                    lane.identity, lane.queue, self.target_rate
+                )
+            self._half = None
+            self.chunks.clear()
+
     def hears(self, user_id: int, token: int) -> bool:
         """True if this person's voice reaches the call."""
         with self._lock:

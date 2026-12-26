@@ -1,0 +1,601 @@
+"""The shared call: who is in it, whose voice is sent, and the one connection."""
+
+import asyncio
+import os
+import random
+import threading
+import time
+from contextlib import asynccontextmanager
+from dataclasses import replace
+
+import pytest
+
+from src.bot.session.live_call import CallFailed, PersonLeft, WakeWord
+from src.bot.session.live_policy import LiveWindowState as S
+from src.ai_services.events import (
+    DelegationStartedEvent,
+    ToolBatchRequestedEvent,
+    ToolCall,
+    WindowHealthEvent,
+    WindowStartedEvent,
+)
+from tests.support.ingress import write
+from tests.support.shared_call import ALICE, BOB, CAROL, CallHarness
+from tests.support.stack import VOICE
+
+pytestmark = pytest.mark.asyncio
+START = int(os.getenv("VCAI_FUZZ_START", "0"))
+SEEDS = range(START, START + int(os.getenv("VCAI_FUZZ_SEEDS", "40")))
+
+
+@asynccontextmanager
+async def call(**kwargs):
+    h = CallHarness(**kwargs)
+    try:
+        yield h
+        h.check()
+    finally:
+        await h.close()
+
+
+# ------------------------------------------------------------------ joining
+@pytest.mark.parametrize("way", ["button", "word"])
+async def test_nobody_is_told_they_are_in_before_they_are(way):
+    async with call() as h:
+        h.vendor.may_open.clear()
+        outcome = h.join(ALICE, way)
+        await h.talk(ALICE)
+        assert h.call.state is S.OPENING and not outcome.done()
+        h.vendor.may_open.set()
+        await h.settle()
+        assert outcome.result() == "joined" and h.call.state is S.ACTIVE
+        assert h.session.voices == {ALICE}  # What was said meanwhile came along.
+
+
+async def test_the_second_person_joins_the_same_connection():
+    async with call() as h:
+        await h.joined(ALICE, BOB)
+        await h.talk(ALICE, BOB)
+        assert len(h.vendor.sessions) == 1 and h.session.voices == {ALICE, BOB}
+
+
+async def test_only_people_in_the_call_are_heard():
+    async with call() as h:
+        h.consent.grant(BOB)  # Bob's 👂 only waits for the wake word.
+        await h.joined(ALICE)
+        await h.talk(ALICE, BOB, CAROL)
+        assert h.session.voices == {ALICE}
+
+
+async def test_joining_again_changes_nothing_but_the_silence_time():
+    async with call() as h:
+        await h.joined(ALICE, way="word")
+        permit = h.consent.snapshot.calls[ALICE]
+        await h.let(20)
+        assert h.join(ALICE, "word").result() == "again"
+        await h.let(20)
+        assert h.people == {ALICE} and h.consent.snapshot.calls[ALICE] is permit
+
+
+@pytest.mark.parametrize("why", ["absent", "denied", "no_capture"])
+async def test_who_cannot_be_heard_does_not_join(why):
+    async with call() as h:
+        word = WakeWord(99) if why == "denied" else None
+        if why == "absent":
+            h.present.clear()
+        elif why == "no_capture":
+            h.call.detach_capture()
+        assert h.join(ALICE, word=word).result() == why
+        await h.settle()
+        assert not h.people and not h.vendor.sessions and not h.vendor.opening
+
+
+async def test_a_call_that_cannot_open_lets_everybody_know():
+    async with call() as h:
+        h.vendor.may_open.clear()
+        outcomes = [h.join(ALICE), h.join(BOB)]
+        await h.settle()
+        h.vendor.error = TimeoutError()
+        h.vendor.may_open.set()
+        await h.settle()
+        assert [o.result() for o in outcomes] == ["failed", "failed"]
+        assert h.notices == [CallFailed("timeout", False)]
+        assert h.call.state is S.STANDBY and not h.people
+        h.vendor.error = None
+        await h.joined(ALICE)
+
+
+# ------------------------------------------------------------------ leaving
+OUT = {
+    "leave": lambda h: h.call.leave(ALICE),
+    "ear": lambda h: h.consent.revoke_sync(ALICE),
+    "all ears": lambda h: h.consent.revoke_all_grants_sync(),
+    "left voice": lambda h: h.call.on_member_left(ALICE),
+}
+
+
+@pytest.mark.parametrize("how", OUT)
+async def test_who_leaves_is_silent_at_once_and_the_others_go_on(how):
+    async with call() as h:
+        await h.joined(ALICE, way="word")
+        await h.joined(BOB)
+        h.speak(ALICE, BOB, frames=16)  # Some of it still waits in the mixer.
+        await h.settle()
+        assert h.session.queue
+        h.speak(ALICE, BOB, frames=4)
+        OUT[how](h)
+        assert h.session.voices == {BOB}
+        await h.talk(ALICE, BOB)
+        assert h.session.voices == {BOB} and h.people == {BOB}
+        assert h.call.state is S.ACTIVE and not h.output.flushes
+
+
+@pytest.mark.parametrize("how", OUT)
+async def test_the_last_one_out_ends_the_connection_and_the_answer(how):
+    async with call() as h:
+        session = await h.joined(ALICE, way="word")
+        OUT[how](h)
+        assert not session.open and h.output.flushes
+        await h.settle()
+        assert h.call.state is S.STANDBY and not h.vendor.connected
+        await h.talk(ALICE)
+        assert len(h.vendor.sessions) == 1
+
+
+async def test_the_button_outlives_the_ear():
+    async with call() as h:
+        await h.joined(ALICE, way="word")
+        assert h.join(ALICE, "button").result() == "again"
+        h.consent.revoke_sync(ALICE)
+        await h.talk(ALICE)
+        assert h.people == {ALICE} and h.session.voices == {ALICE}
+
+
+async def test_leaving_while_it_connects_sends_nothing():
+    async with call() as h:
+        h.vendor.may_open.clear()
+        outcome = h.join(ALICE)
+        await h.talk(ALICE)
+        h.call.leave(ALICE)
+        assert outcome.result() == "left"
+        await h.settle()
+        assert h.call.state is S.STANDBY and not h.vendor.sessions
+        assert not h.notices  # They know: they left.
+
+
+async def test_joining_while_the_last_call_closes_opens_the_next_one_after_it():
+    async with call() as h:
+        first = await h.joined(ALICE)
+        h.vendor.may_close.clear()
+        h.call.leave(ALICE)
+        await h.settle()
+        outcome = h.join(BOB)
+        await h.talk(BOB)
+        assert not outcome.done() and h.vendor.connected == {first}
+        h.vendor.may_close.set()
+        await h.settle()
+        assert outcome.result() == "joined"
+        assert h.session is not first and h.session.voices == {BOB}
+
+
+async def test_leaving_and_joining_again_sends_nothing_from_before():
+    async with call() as h:
+        await h.joined(ALICE, BOB)
+        h.speak(ALICE, frames=16)
+        await h.settle()
+        h.call.leave(ALICE)
+        old = set(h.vendor.whose)
+        outcome = h.join(ALICE)
+        await h.settle()
+        assert outcome.result() == "joined"
+        await h.talk(ALICE)
+        sent = {t for c in h.session.queue for t, _ in c.voices}
+        assert sent == {h.consent.snapshot.calls[ALICE].token} and not sent & old
+
+
+# --------------------------------------------------- the old one is really gone
+async def test_nobody_waits_for_ever_and_nobody_gets_a_second_connection():
+    async with call(close_timeout_s=0.03) as h:
+        await h.joined(ALICE)
+        h.vendor.may_close.clear()
+        h.call.leave(ALICE)
+        waiting = h.join(BOB)
+        assert await waiting == "failed"
+        assert len(h.vendor.connected) == 1 and h.call.state is S.CLOSING
+        assert await h.join(CAROL) == "failed"  # At once: it is still not gone.
+        h.vendor.may_close.set()
+        await h.settle()
+        assert h.call.state is S.STANDBY
+        await h.joined(BOB)
+        assert len(h.vendor.connected) == 1
+
+
+async def test_a_connection_that_comes_up_late_is_closed_and_nobody_is_in():
+    async with call(open_timeout_s=0.03) as h:
+
+        async def slow(*args, **kwargs):  # Nothing stops it, not even our signal.
+            await h.vendor.may_open.wait()
+            return await original(*args, **kwargs)
+
+        original, h.vendor.open_window = h.vendor.open_window, slow
+        h.vendor.may_open.clear()
+        assert await h.join(ALICE) == "failed"
+        await h.settle()
+        assert h.notices == [CallFailed("timeout", False)] and not h.people
+        assert await h.join(ALICE) == "failed" and h.call.state is S.CLOSING
+        h.vendor.may_open.set()
+        await h.call.wait_idle()
+        assert h.call.state is S.STANDBY and not h.vendor.connected
+
+
+async def test_a_vendor_that_listens_no_more_lets_nobody_believe_they_are_in():
+    async with call() as h:
+        session = await h.joined(ALICE)
+        h.vendor.may_close.clear()
+        session.hang_up()
+        assert not h.people and h.call.state is S.CLOSING
+        outcome = h.join(BOB)
+        await h.settle()
+        assert not outcome.done() and [p.connected for p in h.call.status.people] == [
+            False
+        ]
+        assert CallFailed("expired", True) in h.notices
+        h.vendor.may_close.set()
+        await h.settle()
+        assert outcome.result() == "joined" and h.session is not session
+
+
+async def test_clearing_makes_an_ordinary_end_a_hard_one():
+    async with call(stored=True) as h:
+        session = await h.joined(ALICE)
+        h.vendor.may_close.clear()
+        h.call.leave(ALICE)
+        await h.settle()
+        assert not session.quarantined
+        h.call.forget()
+        assert session.quarantined
+    async with call() as h:
+        session = await h.joined(ALICE)
+        h.call.on_disconnect()
+        assert session.quarantined
+
+
+async def test_saying_the_word_while_it_starts_over_is_answered_when_it_works():
+    async with call() as h:
+        await h.joined(ALICE, way="word")
+        h.vendor.may_open.clear()
+        h.call.forget()
+        again = h.join(ALICE, "word")
+        await h.settle()
+        assert not again.done()
+        h.vendor.may_open.set()
+        await h.settle()
+        assert again.result() == "again"
+
+
+@pytest.mark.parametrize("why", ["storage", "cancelled", "hung up"])
+async def test_the_real_reason_is_told_when_it_does_not_open(why):
+    async with call() as h:
+        original = h.vendor.open_window
+
+        async def fail(*, events, window_epoch, **kwargs):
+            if why == "storage":
+                events(WindowHealthEvent(window_epoch, 1, "open_failed", "storage"))
+                raise RuntimeError
+            if why == "cancelled":
+                raise asyncio.CancelledError
+            session = await original(events=events, window_epoch=window_epoch, **kwargs)
+            session.hang_up()
+            return session
+
+        h.vendor.open_window = fail
+        outcome = h.join(ALICE)
+        await h.call.wait_idle()
+        await h.settle()
+        assert outcome.result() == "failed" and not h.people
+        category = "storage" if why == "storage" else "connection"
+        assert h.notices == [CallFailed(category, False)]
+        assert h.call.state is S.STANDBY
+
+
+# ------------------------------------------------------------ nobody is heard
+@pytest.mark.parametrize("how", ["reader", "listening"])
+async def test_without_ears_there_is_no_call(how):
+    async with call() as h:
+        session = await h.joined(ALICE, BOB)
+        h.speak(ALICE)
+        if how == "reader":
+            h.mixer.close()
+        else:
+            h.call._roster.heard = None  # The next chunk raises.
+        await h.settle()
+        assert not h.people and not h.call.has_capture and not session.open
+        assert {n.reason for n in h.notices} == {"voice_lost"}
+        assert h.join(ALICE).result() == "no_capture"
+
+
+async def test_nothing_begins_once_it_shuts_down():
+    async with call() as h:
+        await h.joined(ALICE)
+        h.vendor.may_close.clear()
+        first = asyncio.create_task(h.call.shutdown())
+        await h.settle()
+        h.attach()
+        assert h.join(BOB).result() == "no_capture"
+        first.cancel()  # Whoever asked is gone, the shutdown is not.
+        await h.settle()
+        second = asyncio.create_task(h.call.shutdown())
+        await h.settle()
+        assert not second.done()
+        h.vendor.may_close.set()
+        await second
+        assert len(h.vendor.sessions) == 1 and not h.vendor.connected
+
+
+# ------------------------------------------------------- those who are told
+async def test_one_who_stops_waiting_does_not_spoil_it_for_the_other():
+    async with call() as h:
+        h.vendor.may_open.clear()
+        first, second = h.join(ALICE), h.join(ALICE)
+        first.cancel()
+        h.vendor.may_open.set()
+        await h.settle()
+        assert second.result() == "joined"
+
+
+async def test_a_listener_that_fails_changes_nothing_about_the_call():
+    async with call() as h:
+
+        def fail(_):
+            raise RuntimeError
+
+        h.call._on_notice = fail
+        await h.joined(ALICE, BOB)
+        h.call.leave(ALICE)
+        await h.settle()
+        assert h.people == {BOB} and h.session.open
+        assert [p.user_id for p in h.statuses[-1].people] == [BOB]
+
+
+async def test_the_status_says_how_somebody_joined_and_what_is_really_stored():
+    async with call(stored=True) as h:
+        session = await h.joined(ALICE, way="word")
+        h.join(ALICE, "button")
+        await h.settle()
+        assert h.statuses[-1].people[0].way == "button" and h.statuses[-1].stored
+        session.events(
+            WindowStartedEvent(session.window_epoch, 1, "s", None, False, "m")
+        )
+        await h.settle()
+        assert not h.statuses[-1].stored
+
+
+async def test_every_request_for_a_tool_is_answered_once():
+    async with call() as h:
+        session = await h.joined(ALICE, way="word")
+        ids = session.window_epoch, session.socket_epoch
+        calls = ToolCall("a", "post_card", "{}"), ToolCall("b", "post_card", "{}")
+        session.events(ToolBatchRequestedEvent(*ids, "batch", "d", "r", calls))
+        started = DelegationStartedEvent(*ids, "job", None, "client", 0)
+        session.events(replace(started, background=True))
+        await h.settle()
+        assert session.outputs == [("batch", ["a", "b"])]
+        assert session.finished == ["job"]
+        await h.let(31)
+        assert not h.people  # Nothing is awaited, so silence counts.
+
+
+# ------------------------------------------------------------------ silence
+async def test_everybody_has_silence_time_of_their_own():
+    async with call() as h:
+        await h.joined(ALICE, way="word")
+        await h.joined(BOB)
+        await h.let(25)
+        await h.talk(ALICE)
+        for _ in range(5):  # A click is no speech.
+            h.speak(ALICE, frames=2)
+            h.speak(frames=40)
+        await h.settle()
+        await h.let(24)
+        assert h.people == {ALICE, BOB}
+        await h.let(3)
+        assert h.people == {BOB} and h.notices[-1].reason == "idle"
+        await h.let(840)
+        assert h.people == {BOB}
+        await h.let(10)
+        assert not h.people and h.call.state is S.STANDBY
+
+
+async def test_no_time_passes_while_the_ai_speaks_or_connects():
+    async with call() as h:
+        h.vendor.may_open.clear()
+        h.join(ALICE, "word")
+        await h.let(60)
+        h.vendor.may_open.set()
+        await h.settle()
+        h.output.state = "playing"
+        await h.let(60)
+        assert h.people == {ALICE}
+        h.output.state = "idle"
+        await h.let(31)
+        assert not h.people
+
+
+# ------------------------------------------------------- the connection ends
+async def test_a_connection_that_the_vendor_ends_is_the_end_for_everybody():
+    async with call() as h:
+        session = await h.joined(ALICE, BOB)
+        session.hang_up()
+        await h.settle()
+        assert not h.people and h.call.state is S.STANDBY
+        assert [type(n) for n in h.notices] == [PersonLeft, PersonLeft, CallFailed]
+        assert len(h.vendor.sessions) == 1
+
+
+async def test_a_vendor_that_takes_no_more_audio_does_not_look_like_a_call():
+    async with call() as h:
+        session = await h.joined(ALICE)
+        session.accepts = False
+        await h.talk(ALICE)
+        assert not h.people and CallFailed("stalled", True) in h.notices
+
+
+@pytest.mark.parametrize("how", ["lost", "moved", "disconnect"])
+async def test_without_the_voice_channel_there_is_no_call(how):
+    async with call() as h:
+        await h.joined(ALICE, BOB)
+        h.memory.current.record("user", "earlier", speakers=[ALICE])
+        match how:
+            case "lost":
+                h.call.on_voice_lost()
+            case "moved":
+                h.call.on_channel_moved()
+            case "disconnect":
+                h.call.on_disconnect()
+        assert not h.people and not h.consent.snapshot.calls
+        await h.settle()
+        assert h.call.state is S.STANDBY
+        assert bool(h.memory.current) is (how == "lost")
+        h.attach()
+        await h.joined(ALICE)
+
+
+# ------------------------------------------------------------- conversation
+@pytest.mark.parametrize("state", ["opening", "active", "closing"])
+async def test_clearing_starts_over_and_nobody_has_to_join_again(state):
+    async with call(stored=True) as h:
+        h.memory.current.record("user", "earlier", speakers=[ALICE], now=h.clock.now)
+        if state == "opening":
+            h.vendor.may_open.clear()
+            h.join(ALICE)
+            await h.settle()
+        else:
+            session = await h.joined(ALICE)
+            session.say("assistant", "of the first call")
+        if state == "closing":
+            h.vendor.may_close.clear()
+            h.call.leave(ALICE)
+            await h.settle()
+            h.join(ALICE)
+        h.speak(ALICE, frames=16)  # Said before, still on its way.
+        old = h.consent.snapshot.calls[ALICE].token
+        before = time.monotonic()
+        assert h.call.forget() == (True, True)
+        assert h.people == {ALICE}
+        if state != "opening":
+            session.say("user", "late")
+        h.vendor.may_open.set()
+        h.vendor.may_close.set()
+        await h.settle()
+        assert h.call.state is S.ACTIVE and not h.memory.current
+        assert h.session.plan.mode == "fresh"
+        # Nothing said before comes out later, not even a packet that was late.
+        write(h.ingress, h.seq + 1, uid=ALICE, ssrc=ALICE, sound=VOICE[0], at=before)
+        h.speak(frames=40)
+        await h.settle()
+        assert h.session.queue and not h.session.voices
+        await h.talk(ALICE)
+        assert h.session.voices == {ALICE}
+        assert h.consent.snapshot.calls[ALICE].token == old
+
+
+async def test_a_line_belongs_to_everybody_who_may_have_said_it():
+    async with call() as h:
+        session = await h.joined(ALICE, BOB, CAROL)
+        await h.talk(ALICE)
+        await h.talk(BOB)
+        session.say("user", "one of us")  # Carol was there, but said nothing.
+        session.say("assistant", "I see")
+        h.vendor.may_close.clear()
+        h.call.hangup()
+        session.say("user", "last words")
+        session.say("assistant", "never played")
+        h.vendor.may_close.set()
+        await h.settle()
+        assert [(line.text, line.people) for line in h.memory.current.lines] == [
+            ("one of us", {ALICE, BOB}),
+            ("I see", {ALICE, BOB}),
+            ("last words", {ALICE, BOB}),
+        ]
+
+
+async def test_a_word_said_before_clearing_calls_nobody():
+    async with call() as h:
+        ear = h.consent.grant(ALICE)
+        scan = h.ingress.add_scan(ear)
+        h.speak(ALICE)
+        word = WakeWord(ear.token, scan.serial - 2)
+        h.call.forget()
+        assert h.join(ALICE, "word", word=word).result() == "denied"
+        assert not h.people and not h.consent.snapshot.calls
+        h.speak(ALICE)
+        h.join(ALICE, "word", word=WakeWord(ear.token, scan.serial - 2))
+        await h.settle()
+        assert h.people == {ALICE} and h.session.plan.mode == "fresh"
+
+
+async def test_a_withdrawal_from_another_thread_is_an_error_not_a_delay():
+    async with call() as h:
+        await h.joined(ALICE)
+        errors = []
+        h.consent.on_listener_error = errors.extend
+        thread = threading.Thread(target=h.consent.leave_call_sync, args=(ALICE,))
+        thread.start()
+        thread.join(2)
+        assert [type(e) for e in errors] == [RuntimeError]
+        h.consent.on_listener_error = None
+        h.call.on_disconnect()  # What the session does about it.
+        h.call._roster.leave(ALICE)
+
+
+# --------------------------------------------------------------- everything
+@pytest.mark.parametrize("seed", SEEDS)
+async def test_whatever_happens_the_call_stays_consistent(seed):
+    rng = random.Random(seed)
+    async with call(stored=seed % 2 == 0) as h:
+        joins = []
+        for _ in range(150):
+            uid = rng.choice((ALICE, BOB, CAROL))
+            match rng.randrange(15):
+                case 0 | 1:
+                    joins.append(h.join(uid))
+                case 2 | 3:
+                    joins.append(h.join(uid, "word"))
+                case 4:
+                    h.call.leave(uid)
+                case 5:
+                    h.consent.revoke_sync(uid)
+                case 6:
+                    h.speak(*rng.sample((ALICE, BOB, CAROL), 2))
+                case 7:
+                    h.vendor.may_open.set()
+                case 8:
+                    h.vendor.may_close.set()
+                case 9 if rng.random() < 0.5:
+                    h.vendor.may_open.clear()
+                case 10 if rng.random() < 0.5:
+                    h.vendor.may_close.clear()
+                case 11:
+                    h.call.forget()
+                case 12 if h.vendor.connected and rng.random() < 0.3:
+                    next(iter(h.vendor.connected)).hang_up()
+                case 13:
+                    await h.let(rng.choice((1, 10)))
+                case 14 if rng.random() < 0.2:
+                    h.call.on_voice_lost()
+                    h.attach()
+            if h.vendor.sessions and h.session.open and rng.random() < 0.5:
+                h.session.send()
+            h.check()
+            if rng.random() < 0.6:
+                await h.settle()
+                h.check()
+        h.vendor.may_open.set()
+        h.vendor.may_close.set()
+        await h.settle()
+        await h.settle()
+        h.check()
+        assert all(join.done() for join in joins)
+        assert bool(h.vendor.connected) == bool(h.people)
+        assert h.call.state is (S.ACTIVE if h.people else S.STANDBY)
+        assert len(h.vendor.sessions) > 2

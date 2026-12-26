@@ -44,7 +44,7 @@ from src.ai_services.providers.gemini_live import turn_session
 from src.ai_services.providers.gemini_live.config import build_create_params
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
 from src.config.config import Config
-from src.bot.session.live_window import classify_open_error
+from src.bot.session.open_errors import classify_open_error
 from src.exceptions import AIConnectionError, ConfigurationError
 from tests.ai_services.fake_gemini_live_server import (
     FakeGeminiLiveServer,

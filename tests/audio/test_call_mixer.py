@@ -127,6 +127,41 @@ def test_leaving_while_a_frame_is_converted_drops_that_frame(sink, mixer, monkey
     assert permit.token not in tokens(drain(mixer.chunks))
 
 
+def test_forgetting_drops_the_past_and_keeps_the_person(sink, mixer, monkeypatch):
+    permit = join(sink, mixer, 1)
+    mixer.set_running(True)
+    say(sink, 1, 9000, range(1, 20))
+    decode = capture_clock.SpeakerLane.decode
+
+    def forget_meanwhile(lane, *args):
+        frame = decode(lane, *args)
+        mixer.forget_sync()
+        return frame
+
+    tick(mixer, 6)
+    before = time.monotonic()
+    with monkeypatch.context() as patch:
+        patch.setattr(capture_clock.SpeakerLane, "decode", forget_meanwhile)
+        tick(mixer)
+    write(sink, 20, uid=1, ssrc=1, value=9000, at=before)  # Was still in the decoder.
+    tick(mixer, 30)
+    assert not tokens(drain(mixer.chunks))
+    say(sink, 1, 500, range(60, 70))
+    tick(mixer, 14)
+    assert levels(drain(mixer.chunks)) == {permit.token: pytest.approx(500, rel=0.1)}
+
+
+def test_a_clock_that_fails_says_that_nobody_is_heard(sink, monkeypatch):
+    mixer = CallMixer(sink, loop=Mock())
+    permit = join(sink, mixer, 1)
+    monkeypatch.setattr(mixer, "_tick", Mock(side_effect=RuntimeError))
+    mixer.start()
+    mixer.join(2)
+    assert not mixer.is_alive() and not mixer.hears(1, permit.token)
+    with pytest.raises(asyncio.QueueShutDown):
+        mixer.chunks.get_nowait()
+
+
 def test_coming_back_starts_a_new_lane_without_old_audio(sink, mixer):
     old = join(sink, mixer, 1)
     mixer.set_running(True)
