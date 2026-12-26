@@ -1,0 +1,208 @@
+"""A GuildSession with a shared call, three people, a card, and a clock by hand."""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+from src.audio.ingress import ScanQueue
+from src.bot.session import call_desk, live_controller
+from src.bot.session.live_call import LiveCall
+from src.config.config import Config
+from tests.support.ingress import tick, write
+from tests.support.live_harness import FakeClock
+from tests.support.providers import spec
+from tests.support.sessions import Click, make_session
+from tests.support.shared_call import ALICE, BOB, CAROL, HandDrivenMixer, Vendor
+from tests.support.stack import VOICE
+
+NAMES = {ALICE: "Alice", BOB: "Bob", CAROL: "Carol"}
+
+
+class HandDrivenWakePool:
+    """Listens like the real one, but the test says when the word was heard."""
+
+    def __init__(self, ingress, **_) -> None:
+        self.ingress = ingress
+        self.scans: dict[int, ScanQueue] = {}
+
+    def add_user(self, user_id: int, token: int) -> bool:
+        grant = self.ingress.registry.snapshot.grants.get(user_id)
+        if grant is None or grant.token != token:
+            return False
+        self.scans[user_id] = self.ingress.add_scan(grant)
+        return True
+
+    def has_user(self, user_id: int) -> bool:
+        return user_id in self.scans
+
+    def remove_user(self, user_id: int) -> None:
+        if (scan := self.scans.pop(user_id, None)) is not None:
+            self.ingress.remove_scan(scan)
+
+    def close(self) -> None:
+        for user_id in tuple(self.scans):
+            self.remove_user(user_id)
+
+
+class Room:
+    """What people do in Discord, and what they get to see and hear."""
+
+    @classmethod
+    async def open(cls, monkeypatch, name="openai-live") -> Room:
+        room = cls()
+        room.clock = FakeClock()
+        monkeypatch.setattr(Config, "LIVE_READY_CUE", True)
+        monkeypatch.setattr(live_controller, "CallMixer", HandDrivenMixer)
+        monkeypatch.setattr(live_controller, "WakeWordPool", HandDrivenWakePool)
+        monkeypatch.setattr(HandDrivenMixer, "start", lambda self: None)
+        monkeypatch.setattr(
+            call_desk,
+            "LiveCall",
+            lambda **kw: LiveCall(clock=room.clock, tick_interval_s=None, **kw),
+        )
+        room.vendors = []
+        room.session = session = await make_session(MagicMock())
+        coord = session.ai_coordinator
+        for model in ("openai-live", "gemini-live"):
+            coord.provider_specs[model] = spec(model, factory=room.vendor_of)
+        await session.bot_state.set_active_ai_provider_name(name)
+        room.people = {
+            uid: SimpleNamespace(id=uid, display_name=who, name=who, roles=[])
+            for uid, who in NAMES.items()
+        }
+        session.guild.get_member = room.people.get
+        room.channel = SimpleNamespace(id=7, voice_states=dict.fromkeys(NAMES))
+        session.voice_connection.current_channel.return_value = room.channel
+        output = session.voice_connection.audio_playback_manager
+        output.start = output.prewarm_cue = lambda *_: None
+        room.cues = []
+        output.overlay_cue = room.cues.append
+        room.text = MagicMock(id=8, parent_id=None)
+        room.cards = []
+        room.text.send = AsyncMock(side_effect=room._post)
+        room.ctx = SimpleNamespace(send=AsyncMock(), channel=room.text, author=None)
+        coord.active_ai_service_manager = room.vendor_of()
+        room.seq = 0
+        await session.switcher.initialize_capture(room.ctx)  # type: ignore[arg-type]
+        assert await session.ui_manager.create(room.text)
+        return room
+
+    def vendor_of(self, **_) -> Vendor:
+        vendor = Vendor(self.session.consent_registry)
+        self.vendors.append(vendor)
+        return vendor
+
+    async def _post(self, content, *, view=None):
+        card = MagicMock(id=100 + len(self.cards), content=content, view=view)
+        card.channel = self.text
+        card.edit = card.delete = AsyncMock()
+        card.reactions = []
+        card.add_reaction = AsyncMock(side_effect=card.reactions.append)
+        self.cards.append(card)
+        return card
+
+    @property
+    def vendor(self) -> Vendor:
+        return self.vendors[-1]
+
+    @property
+    def call(self) -> LiveCall:
+        return self.session.live.desk.call
+
+    @property
+    def inside(self) -> set[int]:
+        return {p.user_id for p in self.call.status.people}
+
+    @property
+    def card(self) -> str:
+        return self.session.ui_manager.get_message_content()
+
+    @property
+    def told(self) -> list[str]:
+        """Everything posted in the channel."""
+        return [c.args[0] for c in self.session.notices.send_notice.await_args_list]
+
+    async def settle(self) -> None:
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    async def click(self, uid, label="Join", card=None) -> Click:
+        click = Click(self.people[uid])
+        task = asyncio.create_task(click.press(card or self.cards[-1], label))
+        click.task = task
+        await self.settle()
+        if task.done():
+            task.result()
+        self._remember()
+        return click
+
+    async def ear(self, uid, on=True) -> None:
+        await self.session.handle_consent_reaction(uid, on, self.people[uid])
+
+    async def say_alexa(self, uid) -> None:
+        """The detector heard it, if it listens to this person."""
+        live = self.session.live
+        await self.talk(uid, frames=2)
+        pool = live.wake_pool
+        if pool is not None and pool.has_user(uid):
+            scan = pool.scans[uid]
+            grant = scan.grant
+            live.on_wake_detected(uid, grant.token, grant.disclosure_epoch, scan.serial)
+        self._remember()
+        await self.settle()
+
+    def _remember(self) -> None:
+        for vendor in self.vendors:
+            for permit in self.session.consent_registry.snapshot.calls.values():
+                vendor.whose[permit.token] = permit.user_id
+
+    async def talk(self, *uids, frames=16) -> None:
+        live = self.session.live
+        for _ in range(frames):
+            self.seq += 1
+            for uid in uids:
+                if live.ingress is not None:
+                    sound = VOICE[self.seq % len(VOICE)]
+                    write(live.ingress, self.seq, uid=uid, ssrc=uid, sound=sound)
+            if live.mixer is not None:
+                tick(live.mixer)
+            self.clock.advance(0.02)
+        await self.settle()
+
+    async def let(self, seconds: float) -> None:
+        while seconds > 0:
+            self.clock.advance(min(1.0, seconds))
+            if self.session.live.desk is not None:
+                self.call.tick()
+            seconds -= 1.0
+        await self.settle()
+
+    async def command(self, uid, do) -> str:
+        ctx = SimpleNamespace(
+            send=AsyncMock(), author=self.people[uid], channel=self.text
+        )
+        await do(ctx)
+        await self.settle()
+        return ctx.send.await_args.args[0]
+
+    async def leave_voice(self, uid, *, back=False) -> None:
+        there = SimpleNamespace(channel=self.channel)
+        gone = SimpleNamespace(channel=None)
+        if back:
+            self.channel.voice_states[uid] = None
+            before, after = gone, there
+        else:
+            self.channel.voice_states.pop(uid, None)
+            before, after = there, gone
+        await self.session.handle_member_voice_update(self.people[uid], before, after)
+
+    async def close(self) -> None:
+        for vendor in self.vendors:
+            vendor.may_open.set()
+            vendor.may_close.set()
+        await self.session.cleanup()
+        for vendor in self.vendors:
+            assert not vendor.violations and not vendor.connected
+        assert not self.session.consent_registry.snapshot.calls

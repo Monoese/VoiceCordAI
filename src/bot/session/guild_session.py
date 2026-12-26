@@ -348,9 +348,10 @@ class GuildSession:
     async def handle_reactions_cleared(self, kind: str | None) -> None:
         if self.flags.closed or self.flags.control_lost:
             return
+        # Whoever pressed Join stays in the call: that is no reaction.
         if kind in (None, "consent"):
-            self._evict_detectors(self._revoke_sync(wake_only=kind == "consent"))
-        if kind == "ptt":
+            self._evict_detectors(self._revoke_sync(wake_only=True))
+        if kind in (None, "ptt"):
             for user_id in tuple(self.consent_registry.snapshot.permits):
                 self.live.abort_push_to_talk(user_id)
         self.ui_manager.schedule_update()

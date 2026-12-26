@@ -1,0 +1,187 @@
+"""Random histories of a session with a shared call, with everything but Discord real.
+
+Three people click, talk, leave and come back while links drop and models change.
+After every step: a voice reaches the vendor only with a permit, whoever is shown as
+in is heard, and nobody pays for a connection without people.
+"""
+
+import asyncio
+import os
+import random
+from types import SimpleNamespace
+
+import pytest
+
+from src.bot.session.live_policy import LiveWindowState
+from src.config.config import Config
+from tests.support.shared_call import ALICE, BOB, CAROL
+from tests.support.shared_room import Room
+
+SEEDS = int(os.environ.get("VCAI_FUZZ_SEEDS", "8"))
+START = int(os.environ.get("VCAI_FUZZ_START", "0"))
+PEOPLE = ALICE, BOB, CAROL
+
+
+class History:
+    def __init__(self, room: Room, rng: random.Random) -> None:
+        self.room, self.rng = room, rng
+        self.lit: set[int] = set()  # Whose 👂 the card shows.
+        self.clicks: list = []
+
+    async def join(self, uid):
+        self.clicks.append(await self.room.click(uid))
+
+    async def leave(self, uid):
+        await self.room.click(uid, "Leave")
+        assert uid not in self.room.inside
+
+    async def ear_on(self, uid):
+        self.lit.add(uid)
+        await self.room.ear(uid)
+
+    async def ear_off(self, uid):
+        self.lit.discard(uid)
+        await self.room.ear(uid, False)
+
+    async def word(self, uid):
+        await self.room.say_alexa(uid)
+
+    async def talk(self, uid):
+        await self.room.talk(*self.rng.sample(PEOPLE, self.rng.randint(1, 3)))
+
+    async def wait(self, uid):
+        await self.room.let(self.rng.choice([1, 5, 31, 125]))
+
+    async def hangup(self, uid):
+        await self.room.command(uid, self.room.session.live.hangup_live_window)
+        assert uid not in self.room.inside
+
+    async def clear(self, uid):
+        before = self.room.inside
+        await self.room.command(uid, self.room.session.live.clear_history)
+        # They stay, unless the vendor refuses the new connection.
+        assert self.room.inside == before or self.room.vendor.error
+
+    async def clear_reactions(self, uid):
+        self.lit.clear()
+        await self.room.session.handle_reactions_cleared(None)
+
+    async def out_and_back(self, uid):
+        await self.room.leave_voice(uid)
+        assert uid not in self.room.inside
+        await self.room.talk(uid, frames=4)
+        await self.room.leave_voice(uid, back=True)
+
+    async def voice_drop(self, uid):
+        session = self.room.session
+        await session.handle_voice_connection_update(7, None)
+        assert not self.room.inside
+        await self.room.talk(uid, frames=4)
+        assert "voice connection" in (await self.room.click(uid)).answer
+        await session.handle_voice_connection_update(None, 7)
+
+    async def reread(self, uid):
+        await self.room.session.reconcile_after_gateway_reset()
+
+    async def open_later(self, uid):
+        self.room.vendor.may_open.clear()
+
+    async def close_later(self, uid):
+        self.room.vendor.may_close.clear()
+
+    async def vendor_answers(self, uid):
+        self.room.vendor.may_open.set()
+        self.room.vendor.may_close.set()
+
+    async def refuse(self, uid):
+        self.room.vendor.error = self.rng.choice([None, OSError("no route")])
+
+    async def break_off(self, uid):
+        for session in tuple(self.room.vendor.connected):
+            session.hang_up(self.rng.choice(["expired", "error"]))
+
+    async def switch(self, uid):
+        room = self.room
+        # A connection that never settles would hold up the switch, as it should.
+        await self.vendor_answers(uid)
+        await room.settle()
+        before, card = room.inside, len(room.cards)
+        target = self.rng.choice(["openai-live", "gemini-live"])
+        await room.command(uid, lambda c: room.session.set_provider(c, target))
+        if len(room.cards) > card:
+            assert not before and not room.session.consent_registry.snapshot.grants
+            self.lit.clear()
+
+    def check(self) -> None:
+        room = self.room
+        snap = room.session.consent_registry.snapshot
+        assert set(snap.calls) == room.inside
+        assert set(snap.grants) <= self.lit
+        for vendor in room.vendors:
+            assert not vendor.violations
+            assert vendor is room.vendor or not vendor.connected
+        mixer = room.session.live.mixer
+        for uid in room.inside:
+            assert mixer is not None and mixer.hears(uid, snap.calls[uid].token)
+
+    async def settled(self) -> None:
+        """Given time and a vendor that answers, nothing hangs."""
+        await self.vendor_answers(0)
+        await asyncio.wait_for(self.room.session.wait_quiescent(), 2)
+        await self.room.settle()
+        self.check()
+        state = self.room.call.state
+        assert (state is LiveWindowState.ACTIVE) is bool(self.room.inside)
+        assert len(self.room.vendor.connected) == bool(self.room.inside)
+        for click in self.clicks:
+            assert click.task.done() and click.answer
+        self.clicks.clear()
+        for person in self.room.call.status.people:
+            assert person.connected and person.name in self.room.card
+
+
+OPERATIONS = [
+    name
+    for name, member in vars(History).items()
+    if asyncio.iscoroutinefunction(member) and name != "settled"
+]
+
+
+async def run(seed: int, monkeypatch) -> None:
+    rng = random.Random(seed)
+    room = await Room.open(monkeypatch, rng.choice(["openai-live", "gemini-live"]))
+    history, done = History(room, rng), []
+
+    async def read():
+        return card_of(history)
+
+    room.session.ui_manager.fetch_status_message = read
+    try:
+        for step in range(60):
+            name = rng.choice([*OPERATIONS, "join", "join", "talk", "talk"])
+            done.append(name)
+            await getattr(history, name)(rng.choice(PEOPLE))
+            history.check()
+            if step % 15 == 14:
+                await history.settled()
+        await history.settled()
+        await room.close()
+    except BaseException as exc:
+        exc.add_note(f"seed={seed} after {done}")
+        raise
+
+
+def card_of(history):
+    async def users():
+        for uid in sorted(history.lit):
+            yield SimpleNamespace(id=uid)
+
+    ear = SimpleNamespace(emoji=Config.REACTION_GRANT_CONSENT, users=users)
+    return SimpleNamespace(id=history.room.cards[-1].id, reactions=[ear])
+
+
+@pytest.mark.asyncio
+async def test_random_histories_of_a_shared_session(monkeypatch):
+    for seed in range(START, START + SEEDS):
+        with monkeypatch.context() as patch:
+            await run(seed, patch)

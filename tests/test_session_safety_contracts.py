@@ -387,7 +387,7 @@ async def test_status_message_bounded_and_escaped():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", PROVIDERS)
+@pytest.mark.parametrize("name", [n for n, s in PROVIDERS.items() if s.manual_turns])
 async def test_the_card_explains_every_model_in_plain_words(name):
     model = PROVIDERS[name]
     ui = SessionUIManager(SimpleNamespace(id=1), BotState(), spec_lookup=lambda: model)
@@ -400,7 +400,7 @@ async def test_the_card_explains_every_model_in_plain_words(name):
     assert "Pi can execute commands on the host" in card
     # The wake word needs the consent reaction, so that is named first.
     assert card.index(Config.REACTION_GRANT_CONSENT) < card.index("then say")
-    assert ("remove it to get the answer" in card) is model.manual_turns
+    assert "remove it to get the answer" in card
     assert ui.disclosure_version not in card
 
 

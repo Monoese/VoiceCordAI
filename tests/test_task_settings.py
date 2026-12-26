@@ -4,9 +4,13 @@ from pathlib import Path
 import pytest
 
 from src.ai_services.registry import (
-    OPENAI_LIVE,
+    GEMINI,
     GEMINI_LIVE,
+    OPENAI,
+    OPENAI_LIVE,
+    default_preferences,
     resolve_preferences,
+    startup_warnings,
     validate_selected_provider,
 )
 from src.ai_services.harness import PiLaunch
@@ -23,12 +27,29 @@ from src.exceptions import ConfigurationError
 def test_capabilities_and_modes(monkeypatch):
     assert config.DELEGATION_MODES == DELEGATION_MODES
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({7}))
-    prefs = SessionPreferences(OPENAI_LIVE.name, "local")
-    assert OPENAI_LIVE.build_config(prefs).delegation_mode == "local"
-    # The mode follows the user to another provider.
-    assert resolve_preferences(GEMINI_LIVE, prefs, None) == SessionPreferences(
-        GEMINI_LIVE.name, "local"
-    )
+    prefs = SessionPreferences(OPENAI.name, "local")
+    # The mode follows the user to another provider, but not into a shared call.
+    for model in (GEMINI, OPENAI_LIVE, GEMINI_LIVE):
+        mode = "local" if model.manual_turns else "cloud"
+        assert resolve_preferences(model, prefs, None) == SessionPreferences(
+            model.name, mode
+        )
+        if mode == "cloud":
+            with pytest.raises(ConfigurationError, match="everybody shares"):
+                resolve_preferences(model, prefs, "local")
+
+
+def test_the_configured_mode_is_ignored_with_a_warning_in_a_shared_call(monkeypatch):
+    monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({7}))
+    for model in (OPENAI, OPENAI_LIVE):
+        monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", model.name)
+        local = default_preferences(model).delegation_mode == "local"
+        warned = any("DELEGATION_MODE=local" in text for text in startup_warnings())
+        assert local is model.manual_turns and warned is not local
+
+
+def test_vad_aggressiveness(monkeypatch):
     monkeypatch.setenv("VAD_AGGRESSIVENESS", "0")
     assert parse_int_range_env("VAD_AGGRESSIVENESS", 1, lo=0, hi=3) == 0
 
@@ -118,11 +139,11 @@ async def test_local_requires_explicit_users(monkeypatch, roles):
     monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", roles)
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset())
     monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
-    prefs = SessionPreferences(OPENAI_LIVE.name, "local")
+    prefs = SessionPreferences(OPENAI.name, "local")
     with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
-        validate_selected_provider(OPENAI_LIVE.name)
+        validate_selected_provider(OPENAI.name)
     with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
-        resolve_preferences(OPENAI_LIVE, prefs, None)
+        resolve_preferences(OPENAI, prefs, None)
     with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
         await AIServiceCoordinator.preflight(prefs)
 
@@ -131,7 +152,7 @@ async def test_local_requires_explicit_users(monkeypatch, roles):
 async def test_the_log_names_the_pi_setting_and_discord_does_not(monkeypatch, caplog):
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({1}))
     monkeypatch.setattr(Config, "PI_COMMAND", "no-such-program")
-    prefs = SessionPreferences(OPENAI_LIVE.name, "local")
+    prefs = SessionPreferences(OPENAI.name, "local")
     with pytest.raises(ConfigurationError) as raised:
         await AIServiceCoordinator.preflight(prefs)
     assert "PI_COMMAND" in caplog.text and "PI_COMMAND" not in raised.value.message

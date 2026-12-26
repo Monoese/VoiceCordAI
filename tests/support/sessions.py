@@ -6,11 +6,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotStateEnum
-from tests.support.live_harness import FakeOutput, FakeProvider
+from tests.support.live_harness import MANUAL_CAPS, FakeOutput, FakeProvider
 
 
 async def make_session(provider=None) -> GuildSession:
-    """A connected session in STANDBY whose capture has not been started."""
+    """A connected session in STANDBY whose capture has not been started.
+
+    Its fake model answers one person at a time, unless the caller brings another.
+    """
     guild = SimpleNamespace(id=1, voice_client=None)
     session = GuildSession(guild, MagicMock(), {})
     session.origin_channel_id = 7
@@ -22,9 +25,10 @@ async def make_session(provider=None) -> GuildSession:
     session.voice_connection.start_listening = MagicMock(return_value=True)
     session.voice_connection.stop_listening = MagicMock()
     session.voice_connection.audio_playback_manager = FakeOutput()
-    session.ai_coordinator.active_ai_service_manager = provider or FakeProvider(
-        session.consent_registry
-    )
+    if provider is None:
+        provider = FakeProvider(session.consent_registry)
+        provider.capabilities = MANUAL_CAPS
+    session.ai_coordinator.active_ai_service_manager = provider
     session.send_notice = session.notices.send_notice = AsyncMock()
     await session.bot_state.set_state(BotStateEnum.STANDBY)
     await session.bot_state.set_active_ai_provider_name("openai")
@@ -106,11 +110,12 @@ def make_guild_and_channel(
     text_channel.parent_id = None
     msg_counter = [100]
 
-    async def _send(content: str):
+    async def _send(content: str, *, view=None):
         msg_counter[0] += 1
         msg = MagicMock()
         msg.id = msg_counter[0]
         msg.content = content
+        msg.view = view
         msg.channel = text_channel
         msg.add_reaction = AsyncMock()
         msg.edit = AsyncMock()
@@ -119,6 +124,31 @@ def make_guild_and_channel(
 
     text_channel.send = AsyncMock(side_effect=_send)
     return guild, voice_channel, text_channel, member, vc
+
+
+class Click:
+    """What Discord hands to a button: who pressed it, and two ways to answer."""
+
+    def __init__(self, user):
+        self.user = user
+        self.response = SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock())
+        self.followup = SimpleNamespace(send=AsyncMock())
+
+    async def press(self, message, label):
+        (button,) = (b for b in message.view.children if b.label == label)
+        assert not message.view.is_finished(), "Discord knows no such button any more"
+        await button.callback(self)
+
+    @property
+    def answer(self):
+        """What only this person got to read."""
+        sent = [
+            *self.response.send_message.await_args_list,
+            *self.followup.send.await_args_list,
+        ]
+        assert all(call.kwargs["ephemeral"] for call in sent)
+        (text,) = (call.args[0] for call in sent)
+        return text
 
 
 async def wait_until(predicate, *, limit_s: float = 4.0) -> None:

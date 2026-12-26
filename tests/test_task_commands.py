@@ -25,7 +25,7 @@ async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, "PI_WORKDIR", tmp_path)
     monkeypatch.setattr(Config, "OPENAI_API_KEY", "SECRETMARKER")
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "SECRETMARKER")
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
     h = TaskHarness(local=False)
     other = TaskHarness(local=False)
     s = h.session
@@ -47,7 +47,7 @@ async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
             monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset())
             await s.switcher.set_brain(ctx, "local")
             assert "ALLOWED_USER_IDS" in ctx.send.await_args.args[0]
-            await s.switcher.set_provider(ctx, "openai-live", "local")
+            await s.switcher.set_provider(ctx, "openai", "local")
             assert "ALLOWED_USER_IDS" in ctx.send.await_args.args[0]
             assert coord.preferences.delegation_mode == "cloud"
         monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({42}))
@@ -81,8 +81,19 @@ async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
         )
         await s.switcher.set_brain(ctx, "remote")
         assert "cloud, local" in ctx.send.await_args.args[0]
-        await cog.set_provider_command.callback(cog, ctx, "gemini-live")
-        assert coord.preferences == SessionPreferences("gemini-live", "local")
+        await cog.set_provider_command.callback(cog, ctx, "gemini")
+        assert coord.preferences == SessionPreferences("gemini", "local")
+        assert coord.active_pi_launch
+        # A shared call has none: a mixed voice cannot prove who asks.
+        await s.switcher.set_provider(ctx, "gemini-live", "local")
+        assert "everybody shares" in ctx.send.await_args.args[0]
+        assert coord.preferences.provider_name == "gemini"
+        await s.switcher.set_provider(ctx, "gemini-live")
+        assert "Background tasks: cloud." in ctx.send.await_args.args[0]
+        assert not coord.active_pi_launch
+        await s.switcher.set_brain(ctx, "local")
+        assert "everybody shares" in ctx.send.await_args.args[0]
+        await s.switcher.set_provider(ctx, "gemini", "local")
         assert coord.active_pi_launch
         await s.switcher.set_brain(ctx, "cloud")
         assert (
@@ -90,7 +101,7 @@ async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
         )
         before = coord.active_ai_service_manager
         monkeypatch.setattr(Config, "PI_COMMAND", "/nonexistent/SECRETMARKER")
-        await s.switcher.set_provider(ctx, "openai-live", "local")
+        await s.switcher.set_provider(ctx, "openai", "local")
         assert coord.active_ai_service_manager is before
         assert (
             "SECRETMARKER" not in ctx.send.await_args.args[0]

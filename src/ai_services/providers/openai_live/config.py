@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Any, Self
 
 from src.ai_services.events import ProviderCapabilities
+from src.ai_services.group_prompt import with_group_rules
 from src.ai_services.local_tools import POST_CARD
 from src.config.config import Config
 from src.core.tasks import DelegationMode
@@ -75,7 +76,7 @@ class OpenAILiveSettings:
             fork_timeout_ms=Config.LIVE_FORK_TIMEOUT_MS,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
-            instructions=Config.SYSTEM_INSTRUCTION,
+            instructions=with_group_rules(Config.SYSTEM_INSTRUCTION),
             log_provider_content=Config.LOG_PROVIDER_CONTENT,
         )
 

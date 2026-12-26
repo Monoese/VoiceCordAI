@@ -15,6 +15,7 @@ from src.config.config import Config, parse_id_set_env
 from src.core.access import AccessPolicy, Action
 from src.exceptions import ConfigurationError
 from tests.support.live_sessions import live_session
+from tests.support.sessions import wait_until
 
 ROLE = 500
 OTHER_ROLE = 501
@@ -272,8 +273,8 @@ async def test_removals_are_never_gated(monkeypatch):
     restrict(monkeypatch, roles=[ROLE])  # user 2 is now outside the policy
     await handler.handle_raw_reaction(raw(2, Config.REACTION_TRIGGER_PTT), False)
     await handler.handle_raw_reaction(raw(2, Config.REACTION_GRANT_CONSENT), False)
-    await session.wait_quiescent()
-    assert not session.consent_registry.snapshot.permits
+    session.ai_coordinator.active_ai_service_manager.resolve_all()
+    await wait_until(lambda: not session.consent_registry.snapshot.permits)
     assert session.bot_state.get_consented_user_ids() == set()
     await session.cleanup()
 

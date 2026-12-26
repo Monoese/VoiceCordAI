@@ -37,9 +37,12 @@ class ProviderCapabilities(NamedTuple):
     input_format: tuple[int, int]
     output_format: tuple[int, int]
     turn_boundaries: bool
-    interruption_signal: Literal["server_event", "none"]
+    # Who stops an answer that somebody talks over: the vendor says when, we have to
+    # notice it, or the model gives way by itself and must not be cut off.
+    interruption_signal: Literal["server_event", "none", "model"]
     continuity: Literal["fork", "none"]  # Of a copy the vendor stored.
     # Push-to-talk ends the utterance and the reply follows; see ManualTurnSession.
+    # Without them the model holds one call that everybody shares.
     manual_turns: bool = False
     # How long the model can wait for a task before it makes up a result.
     tool_wait_s: float | None = None

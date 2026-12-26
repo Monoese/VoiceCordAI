@@ -180,7 +180,7 @@ def raw(user_id, emoji, *, message_id=STATUS_ID, guild_id=1, member=None):
 
 @pytest.mark.asyncio
 async def test_raw_remove_works_for_uncached_member(ui_session):
-    session, _provider = ui_session
+    session, provider = ui_session
     handler, consent = session.interaction_handler, session.consent_registry
     await handler.handle_raw_reaction(raw(1, Config.REACTION_GRANT_CONSENT), True)
     assert set(consent.snapshot.grants) == {1}
@@ -194,7 +194,8 @@ async def test_raw_remove_works_for_uncached_member(ui_session):
     await handler.handle_raw_reaction(raw(1, "🎙"), True)
     assert set(consent.snapshot.permits) == {1}
     await handler.handle_raw_reaction(raw(1, "🎙", member=None), False)
-    assert not consent.snapshot.permits
+    provider.resolve_all()
+    await wait_until(lambda: not consent.snapshot.permits)
 
 
 @pytest.mark.asyncio

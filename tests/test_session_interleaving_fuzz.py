@@ -1,4 +1,6 @@
-"""Seeded interleaving fuzz for ``GuildSession`` (calls and push-to-talk questions).
+"""Seeded interleaving fuzz for ``GuildSession`` (one person at a time).
+
+The call that everybody shares has its own in `test_shared_session_fuzz.py`.
 
 Drives real ``BotState`` + ``StateTransitionValidator``, ``ConsentRegistry``,
 ``ConversationMemory`` and ``LiveWindowRuntime`` with fake network/audio edges and event-gated async operations released in random order.
@@ -79,7 +81,6 @@ class _StateTransitionLogCatcher(logging.Handler):
 async def _run_fuzz_seed(
     seed: int,
     *,
-    mode: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rng = random.Random(seed)
@@ -213,12 +214,10 @@ async def _run_fuzz_seed(
 
     session.ai_coordinator.preflight = _gated_preflight
 
-    first, second = (
-        ("openai", "gemini") if mode == "manual" else ("openai-live", "gemini-live")
-    )
+    first, second = "openai", "gemini"  # `/set` also visits the shared calls.
     await state.set_state(BotStateEnum.STANDBY)
     session.origin_channel_id = voice_channel.id
-    provider = (manual if mode == "manual" else live)()
+    provider = manual()
     session.ai_coordinator.active_ai_service_manager = provider
     await state.set_active_ai_provider_name(first)
     assert await session.live.start_live_mode(provider)
@@ -262,7 +261,7 @@ async def _run_fuzz_seed(
                 p.resolve_all()
 
     def _check_invariants(step: int, *, quiescent: bool = False) -> None:
-        tag = f"mode={mode} seed={seed} step={step}"
+        tag = f"seed={seed} step={step}"
         if op_exceptions:
             raise AssertionError(
                 f"{tag}: unexpected operation error"
@@ -596,7 +595,7 @@ async def _run_fuzz_seed(
                             break
                         _release_all_gates()
                         await asyncio.sleep(0)
-                    assert rt.state is LiveWindowState.ACTIVE, (mode, seed)
+                    assert rt.state is LiveWindowState.ACTIVE, seed
                     coverage["wake_call"] += 1
                 elif op == "live_pump_and_events":
                     call = provider.sessions[-1]
@@ -604,13 +603,13 @@ async def _run_fuzz_seed(
                         if call.pushes:
                             break
                         await asyncio.sleep(0)
-                    assert call.pushes, (mode, seed)
+                    assert call.pushes, seed
                     coverage["wake_push"] += 1
                 elif op == "voice_conn_update":
                     assert session.voice_ok == (after_ch is not None)
                     coverage["reconnect" if session.voice_ok else "disconnect"] += 1
                 elif op == "set_provider" and state.active_ai_provider_name == target:
-                    assert probe.live_runtime(session).provider is live_providers[-1]
+                    assert session.live.runtime.provider is live_providers[-1]
                     coverage["switch"] += 1
             else:
                 for _ in range(rng.randint(0, 3)):
@@ -629,7 +628,7 @@ async def _run_fuzz_seed(
                     "reconnect",
                     "switch",
                 }
-                assert not required.difference(coverage), (mode, seed, coverage)
+                assert not required.difference(coverage), (seed, coverage)
             if step >= 0 and step % 40 == 39:
                 draining[0] = True
                 try:
@@ -665,7 +664,7 @@ async def _run_fuzz_seed(
         await asyncio.wait_for(session.wait_quiescent(), timeout=2.0)
 
         # 7. Final post-cleanup invariants.
-        tag = f"mode={mode} seed={seed} final"
+        tag = f"seed={seed} final"
         assert not probe.pending_tasks(session), (
             f"{tag}: pending tasks {probe.pending_tasks(session)}"
         )
@@ -946,10 +945,9 @@ def test_push_oracle_reports_audio_without_a_grant():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["manual", "live"])
 async def test_guild_session_seeded_interleaving_invariants(
-    mode: str, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ):
     for seed in range(START, START + SEEDS):
         with monkeypatch.context() as patch:
-            await _run_fuzz_seed(seed, mode=mode, monkeypatch=patch)
+            await _run_fuzz_seed(seed, monkeypatch=patch)

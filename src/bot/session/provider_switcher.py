@@ -14,10 +14,10 @@ from src.bot.session.context import SessionDeps, SessionFlags
 from src.bot.session.live_controller import LiveModeController
 from src.bot.state import BotStateEnum
 from src.config.config import Config
-from src.core.consent import live_disclosure
+from src.core.consent import live_disclosure, shared_disclosure
 from src.core.preferences import SessionPreferences
 from src.core.tasks import DELEGATION_MODES
-from src.ai_services.registry import resolve_preferences
+from src.ai_services.registry import NO_LOCAL_TASKS, resolve_preferences
 from src.exceptions import ConfigurationError
 from src.bot.session.live_policy import LiveWindowState
 from src.utils.logger import get_logger
@@ -59,11 +59,14 @@ class ProviderSwitcher:
     def _target_disclosure_version(
         provider: LiveProvider, preferences: SessionPreferences
     ) -> str:
+        # Without server-side continuity there is nothing to ask the vendor to keep.
+        stored = (
+            Config.LIVE_STORE_SESSIONS and provider.capabilities.continuity != "none"
+        )
+        if not provider.capabilities.manual_turns:
+            return shared_disclosure(stored=stored)
         return live_disclosure(
-            # Without server-side continuity there is nothing to ask the vendor to keep.
-            stored=Config.LIVE_STORE_SESSIONS
-            and provider.capabilities.continuity != "none",
-            local=preferences.delegation_mode == "local",
+            stored=stored, local=preferences.delegation_mode == "local"
         )
 
     async def initialize_capture(self, ctx: commands.Context) -> bool:
@@ -151,12 +154,15 @@ class ProviderSwitcher:
                 preferences = resolve_preferences(spec, coord.preferences, mode)
             except ConfigurationError:
                 asked = mode or coord.preferences.delegation_mode
-                await ctx.send(
-                    "Local tasks unavailable. Check ALLOWED_USER_IDS and Pi configuration on the host."
-                    if asked.strip().lower() == "local"
-                    else f"Background tasks run in one of: {', '.join(DELEGATION_MODES)}."
-                )
+                if asked.strip().lower() != "local":
+                    text = f"Background tasks run in one of: {', '.join(DELEGATION_MODES)}."
+                elif not spec.manual_turns:
+                    text = NO_LOCAL_TASKS
+                else:
+                    text = "Local tasks unavailable. Check ALLOWED_USER_IDS and Pi configuration on the host."
+                await ctx.send(text)
                 return
+            mode_before = coord.preferences.delegation_mode
             try:
                 launch = await coord.preflight(preferences)
             except ConfigurationError:
@@ -271,7 +277,12 @@ class ProviderSwitcher:
                 )
                 return
             notice = (
-                f" Background tasks: {preferences.delegation_mode}." if mode else ""
+                f" Background tasks: {preferences.delegation_mode}."
+                if mode or preferences.delegation_mode != mode_before
+                else ""
+            )
+            agree = (
+                Config.REACTION_TRIGGER_PTT if spec.manual_turns else "press **Join**"
             )
             if disclosure_changed:
                 url = self._deps.ui.status_jump_url()
@@ -281,7 +292,7 @@ class ProviderSwitcher:
                     f"listening; re-add {Config.REACTION_GRANT_CONSENT} on the new status "
                     f"message{where}What was said before goes to the new provider only after "
                     f"the people who said it add {Config.REACTION_GRANT_CONSENT} or "
-                    f"{Config.REACTION_TRIGGER_PTT} there.{notice}"
+                    f"{agree} there.{notice}"
                 )
             else:
                 await ctx.send(

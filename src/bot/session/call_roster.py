@@ -53,6 +53,11 @@ class CallRoster:
     def get(self, user_id: int) -> Person | None:
         return self._people.get(user_id)
 
+    @property
+    def quiet_s(self) -> float:
+        """For how long nobody has said anything. 0 if nobody is in the call."""
+        return min((p.quiet_s for p in self._people.values()), default=0.0)
+
     def join(self, user_id: int, name: str, way: Way, now: float) -> bool:
         """True if they are new. Joining again restarts the silence time.
 

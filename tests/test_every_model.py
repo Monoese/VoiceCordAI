@@ -7,7 +7,15 @@ import pytest
 
 from src.bot.session import link_recovery
 from tests.support.live_sessions import Card
-from tests.support.stack import MODELS, QUIET, USER, VOICE, OpenAILive, stack
+from tests.support.stack import (
+    MODELS,
+    QUIET,
+    USER,
+    VOICE,
+    GeminiLive,
+    OpenAILive,
+    stack,
+)
 from tests.support.sessions import wait_until
 
 pytestmark = [
@@ -20,15 +28,21 @@ pytestmark = [
 async def test_an_answer_is_heard_and_the_call_ends_by_itself(
     model, trigger, monkeypatch
 ):
-    async with stack(model, trigger, monkeypatch, LIVE_WINDOW_IDLE_SECONDS=0.2) as bot:
+    limits = {"LIVE_WINDOW_IDLE_SECONDS": 0.2, "LIVE_BUTTON_IDLE_SECONDS": 0.2}
+    async with stack(model, trigger, monkeypatch, **limits) as bot:
         await bot.open()
         await bot.ask()
         await bot.model.finish()
         await wait_until(lambda: bot.standby)
-        reason = "answered" if bot.manual else "idle"
-        assert bot.runtime.status.last_close_reason == reason
         await wait_until(lambda: bot.model.ended == 1)
+        if bot.shared and trigger == "press":
+            (notice,) = bot.notices  # Join promises to say so.
+            assert "took you out of the call" in notice
+            return
         assert not bot.notices
+        if not bot.shared:
+            reason = "answered" if bot.manual else "idle"
+            assert bot.runtime.status.last_close_reason == reason
 
 
 async def test_hanging_up_ends_the_call_and_keeps_the_history(
@@ -39,8 +53,11 @@ async def test_hanging_up_ends_the_call_and_keeps_the_history(
         bot.pace = 0.02
         await bot.ask(seconds=4)
         await bot.session.live.hangup_live_window(bot.ctx)
-        assert bot.standby and await bot.silent()
-        assert "ended" in bot.ctx.send.await_args.args[0]
+        assert await bot.silent()
+        await wait_until(lambda: bot.standby)
+        assert ("You left" if bot.shared else "ended") in bot.ctx.send.await_args.args[
+            0
+        ]
         await wait_until(lambda: bot.model.ended == 1)
         await bot.release()
         await bot.open()
@@ -57,6 +74,11 @@ async def test_the_speaker_can_cut_an_answer_short(model, trigger, monkeypatch):
             assert await bot.silent()
         else:
             async with bot.talking():
+                if model is GeminiLive:
+                    # It gives way by itself, says nothing, and must not be cut off.
+                    await asyncio.sleep(0.5)
+                    assert not await bot.silent() and bot.active
+                    return
                 if model is not OpenAILive:
                     # This model decides itself what an interruption is.
                     await asyncio.sleep(0.5)
@@ -88,7 +110,7 @@ async def test_stopping_ends_the_listening_at_once_and_keeps_what_was_said(
         assert "a remark" in bot.model.told
 
 
-async def test_clearing_ends_the_call_and_the_next_one_starts_afresh(
+async def test_clearing_stops_the_answer_and_the_next_connection_starts_afresh(
     model, trigger, monkeypatch
 ):
     async with stack(model, trigger, monkeypatch) as bot:
@@ -96,8 +118,14 @@ async def test_clearing_ends_the_call_and_the_next_one_starts_afresh(
         bot.pace = 0.02
         await bot.ask("a secret", "a long answer", seconds=4)
         await bot.session.live.clear_history(bot.ctx)
-        assert "ended the call" in bot.ctx.send.await_args.args[0]
+        said = bot.ctx.send.await_args.args[0]
+        assert ("goes on" if bot.shared else "ended the call") in said
         assert await bot.silent()
+        if bot.shared:
+            await wait_until(lambda: bot.active and bot.model.calls == 2)
+            assert not bot.model.told
+            await bot.ask()  # Nobody had to join again.
+            return
         await wait_until(lambda: bot.standby)
         await bot.session.live.clear_history(bot.ctx)
         assert "no earlier conversation" in bot.ctx.send.await_args.args[0]
@@ -164,13 +192,18 @@ async def test_a_lost_gateway_stops_listening_until_the_reactions_are_read(
         await wait_until(lambda: bot.standby)
         heard, calls = bot.model.heard, bot.model.calls
         await bot.release()
-        await bot.session.handle_pushtotalk_reaction(USER, True, bot.member)
+        if bot.shared:
+            assert "reconnecting to Discord" in (await bot.click("Join")).answer
+        else:
+            await bot.session.handle_pushtotalk_reaction(USER, True, bot.member)
         await bot.frames(*VOICE)
         await asyncio.sleep(0.05)
         assert (bot.model.heard, bot.model.calls) == (heard, calls)
         assert bot.standby
         await bot.release()
+        view = bot.session.ui_manager.standby_message.view
         Card(bot.session, ear={USER} if trigger == "wake" else ())
+        bot.session.ui_manager.standby_message.view = view
         assert await bot.session.reconcile_after_gateway_reset()
         await bot.open()
         await bot.ask("another question")

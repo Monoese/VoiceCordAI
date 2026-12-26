@@ -10,18 +10,27 @@ from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.live_policy import LiveWindowState
 from src.config.config import Config
 from src.core.consent import live_disclosure
-from tests.support.live_harness import MANUAL_CAPS, FakeProvider
+from tests.support.live_harness import MANUAL_CAPS
 from tests.support.live_sessions import EAR, MIC, Card, ask, live_session, open_call
 from tests.support.sessions import wait_until
 
 ALICE, BOB = 1, 2
 
 
-async def room(capabilities=FakeProvider.capabilities):
+async def room(capabilities=MANUAL_CAPS):
     """Alice and Bob share the bot's voice channel."""
     session, provider = await live_session(capabilities)
     session.voice_connection.current_channel().voice_states[BOB] = None
     return session, provider
+
+
+async def call_by_word(session, provider, uid):
+    await session.handle_consent_reaction(uid, True)
+    grant = session.consent_registry.snapshot.grants[uid]
+    session.live.on_wake_detected(uid, grant.token, grant.disclosure_epoch, 0)
+    await wait_until(lambda: provider.pending)
+    provider.resolve_all()
+    await wait_until(lambda: session.live.runtime.state is LiveWindowState.ACTIVE)
 
 
 async def told(session) -> list[str]:
@@ -112,10 +121,11 @@ async def test_a_removal_is_never_refused(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("one_question", [True, False])
 async def test_the_next_person_hears_when_to_try_again(one_question):
-    session, provider = await room(
-        MANUAL_CAPS if one_question else FakeProvider.capabilities
-    )
-    await open_call(session, provider, ALICE)
+    session, provider = await room()
+    if one_question:
+        await open_call(session, provider, ALICE)
+    else:
+        await call_by_word(session, provider, ALICE)
     await session.handle_pushtotalk_reaction(BOB, True)
     [text] = await told(session)
     # A question ends with its answer; only a call has to go quiet first.

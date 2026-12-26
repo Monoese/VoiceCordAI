@@ -21,15 +21,21 @@ _LIVE = {
     (False, True): DISCLOSURE_LIVE_LOCAL,
     (True, True): DISCLOSURE_LIVE_STORED_LOCAL,
 }
-_VERSIONS = frozenset(_LIVE.values())
+# People in a shared call agree to more: their voices are mixed into one stream.
+_SHARED = {False: "shared.v1", True: "shared_stored.v1"}
+_VERSIONS = frozenset({*_LIVE.values(), *_SHARED.values()})
 
 
 def live_disclosure(*, stored: bool, local: bool) -> str:
     return _LIVE[stored, local]
 
 
+def shared_disclosure(*, stored: bool) -> str:
+    return _SHARED[stored]
+
+
 def is_stored_disclosure(version: str) -> bool:
-    return version in (_LIVE[True, False], _LIVE[True, True])
+    return version in (_LIVE[True, False], _LIVE[True, True], _SHARED[True])
 
 
 def is_local_disclosure(version: str) -> bool:

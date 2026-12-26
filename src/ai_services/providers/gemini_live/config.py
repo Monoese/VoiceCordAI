@@ -11,6 +11,7 @@ from src.ai_services.events import (
     ContinuityPlan,
     ProviderCapabilities,
 )
+from src.ai_services.group_prompt import GEMINI_QUIET, with_group_rules
 from src.ai_services.local_tools import RUN_LOCAL_TASK
 from src.config.config import Config
 from src.core.preferences import SessionPreferences
@@ -26,7 +27,7 @@ GEMINI_LIVE_CAPABILITIES = ProviderCapabilities(
     input_format=(16000, 1),
     output_format=(24000, 1),
     turn_boundaries=False,
-    interruption_signal="server_event",
+    interruption_signal="model",
     continuity="none",  # Google requires `store: false` for live sessions.
     tool_wait_s=TOOL_WAIT_S,
 )
@@ -78,7 +79,7 @@ class GeminiLiveSettings:
             enable_google_search=Config.GEMINI_LIVE_ENABLE_GOOGLE_SEARCH,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
-            instructions=Config.SYSTEM_INSTRUCTION,
+            instructions=with_group_rules(Config.SYSTEM_INSTRUCTION, GEMINI_QUIET),
             log_provider_content=Config.LOG_PROVIDER_CONTENT,
         )
 

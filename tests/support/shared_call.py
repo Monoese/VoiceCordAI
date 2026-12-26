@@ -167,6 +167,16 @@ class Vendor:
     def config_fingerprint(self) -> str:
         return "fp"
 
+    def validate_ready(self) -> None:
+        pass
+
+    def suppress_callbacks(self) -> None:
+        pass
+
+    async def aclose(self) -> None:
+        self.may_open.set()
+        self.may_close.set()
+
     async def open_window(
         self, *, window_epoch, continuity, events, cancel_signal, owner, **_
     ) -> Session:

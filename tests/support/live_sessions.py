@@ -4,11 +4,12 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from src.ai_services.registry import PROVIDERS
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_policy import LiveWindowState
 from src.config.config import Config
 from tests.support import probe
-from tests.support.live_harness import FakeProvider
+from tests.support.live_harness import MANUAL_CAPS, FakeProvider, capabilities
 from tests.support.providers import spec
 from tests.support.sessions import make_session, wait_until
 
@@ -54,18 +55,24 @@ class Card:
 def session_on_fakes(guild, bot, *names) -> GuildSession:
     """A session whose providers are fakes, for tests that switch between them."""
 
-    def factory(**_kwargs):
-        return FakeProvider(session.consent_registry)
+    def fake(name):
+        def factory(**_kwargs):
+            provider = FakeProvider(session.consent_registry)
+            manual = PROVIDERS[name].manual_turns
+            provider.capabilities = capabilities(manual_turns=manual)
+            return provider
+
+        return spec(name, factory=factory)
 
     session = GuildSession(
         guild=guild,
         bot=bot,
-        provider_specs={name: spec(name, factory=factory) for name in names},
+        provider_specs={name: fake(name) for name in names},
     )
     return session
 
 
-async def live_session(capabilities=FakeProvider.capabilities) -> tuple:
+async def live_session(capabilities=MANUAL_CAPS) -> tuple:
     session = await make_session()
     provider = session.ai_coordinator.active_ai_service_manager
     provider.capabilities = capabilities
