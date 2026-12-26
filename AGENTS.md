@@ -75,6 +75,7 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
 
 - Only manual models have them (`resolve_preferences`): a mixed voice cannot prove who
   asks. A shared call has no `TaskGateway` and answers a tool call with `NO_RESULT`.
+  A task is refused if the model was told other people's words (`knows_others`).
 - Each delegation or tool call gets one output or, if none will come,
   `finish_client_delegation`. A manual answer finishes only after the reply
   to that output.
