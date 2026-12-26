@@ -202,7 +202,7 @@ async def test_nobody_waits_for_ever_and_nobody_gets_a_second_connection():
         waiting = h.join(BOB)
         assert await waiting == "failed"
         assert len(h.vendor.connected) == 1 and h.call.state is S.CLOSING
-        assert await h.join(CAROL) == "failed"  # At once: it is still not gone.
+        assert await h.join(CAROL) == "ending"  # At once: it is still not gone.
         h.vendor.may_close.set()
         await h.settle()
         assert h.call.state is S.STANDBY
@@ -222,7 +222,7 @@ async def test_a_connection_that_comes_up_late_is_closed_and_nobody_is_in():
         assert await h.join(ALICE) == "failed"
         await h.settle()
         assert h.notices == [CallFailed("timeout", False)] and not h.people
-        assert await h.join(ALICE) == "failed" and h.call.state is S.CLOSING
+        assert await h.join(ALICE) == "ending" and h.call.state is S.CLOSING
         h.vendor.may_open.set()
         await h.call.wait_idle()
         assert h.call.state is S.STANDBY and not h.vendor.connected

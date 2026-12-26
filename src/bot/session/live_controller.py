@@ -6,6 +6,7 @@ import asyncio
 import logging
 import secrets
 from collections import deque
+from typing import Literal
 
 import discord
 from discord.ext import commands
@@ -19,7 +20,7 @@ from src.audio.call_mixer import CallMixer
 from src.audio.ingress import VoiceIngress
 from src.audio.owner_pump import OwnerStreamPump
 from src.audio.wakeword import WakeWordPool
-from src.bot.session.call_desk import CallDesk
+from src.bot.session.call_desk import CallButtons, CallDesk, cannot_join, deliver
 from src.bot.session.call_errors import call_error, open_error
 from src.bot.session.context import (
     DetectorBudget,
@@ -446,8 +447,10 @@ class LiveModeController:
         if provider.capabilities.manual_turns:
             self._start_turns(provider, runner)
         else:
-            self.desk = CallDesk(self._deps, self._flags, provider)
-        self._deps.ui.make_buttons = self.desk.buttons if self.desk else None
+            self.desk = CallDesk(
+                self._deps, self._flags, provider, self._on_capture_lost
+            )
+        self._deps.ui.make_buttons = self._make_buttons if self.desk else None
         if not self._start_live_capture():
             self._deps.memory.forget()  # Without a runtime it would never expire.
             await self.teardown_live_mode()
@@ -474,6 +477,7 @@ class LiveModeController:
             on_busy=self.on_busy,
             on_health=self.on_health,
             is_member_present=lambda uid: in_voice_channel(self._deps.voice, uid),
+            on_capture_lost=self._on_capture_lost,
         )
         # Window epochs restart with every runtime, so neither the dedup keys nor
         # the throttle of the previous one may silence this one.
@@ -481,6 +485,38 @@ class LiveModeController:
         self._open_cue_epoch = 0
         self._health_noticed_epochs.clear()
         self._deps.notices.notice_at.pop(("live_health",), None)
+
+    def _make_buttons(self) -> CallButtons:
+        """For a new card. They reach whatever call there is when they are pressed."""
+        ui = self._deps.ui
+        card = ui.message_epoch
+
+        async def press(
+            interaction: discord.Interaction, what: Literal["join", "leave"]
+        ) -> None:
+            desk = self.desk
+            if what == "leave" and desk is not None:
+                await desk.leave_clicked(interaction)  # From an old card as well.
+                return
+            if what == "leave":
+                text = "You are not in the call, so nothing you say is sent."
+            elif card != ui.message_epoch:
+                text = "This card is out of date. Press **Join** on the newest one."
+            elif desk is not None:
+                await desk.join_clicked(interaction)
+                return
+            else:
+                why = cannot_join(self._deps, self._flags, interaction.user)
+                text = self._deps.notices.why("join", why or "voice")
+            await deliver(interaction.response.send_message(text, ephemeral=True))
+
+        return CallButtons(press)
+
+    def _on_capture_lost(self, reader_epoch: int) -> None:
+        """The capture clock stopped by itself. Discord's reader may not know."""
+        ours = (self.pump or self.mixer) is not None
+        if ours and reader_epoch == self._flags.reader_epoch:
+            self._deps.on_reader_stopped()
 
     async def teardown_live_mode(self) -> None:
         rt, self.turns, self.desk = self.runtime, None, None
@@ -532,7 +568,8 @@ class LiveModeController:
         text = "Done. The next call starts without the earlier conversation."
         if ended:
             text = (
-                "Done. I forgot the conversation. The call goes on and starts from zero."
+                "Done. I forgot the conversation. Everybody stays in the call, and I'm "
+                "connecting again."
                 if self.desk is not None
                 else "Done. I ended the call and forgot the conversation."
             )
@@ -628,6 +665,8 @@ class LiveModeController:
             return issue
         if self.turns is None or not self.turns.has_capture:
             return "voice"  # It is back, but not attached yet.
+        if self._flags.deafened:
+            return "deaf"
         return None if in_voice_channel(self._deps.voice, user_id) else "absent"
 
     def answers(self, user_id: int) -> bool:

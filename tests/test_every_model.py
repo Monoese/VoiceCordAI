@@ -119,7 +119,7 @@ async def test_clearing_stops_the_answer_and_the_next_connection_starts_afresh(
         await bot.ask("a secret", "a long answer", seconds=4)
         await bot.session.live.clear_history(bot.ctx)
         said = bot.ctx.send.await_args.args[0]
-        assert ("goes on" if bot.shared else "ended the call") in said
+        assert ("stays in the call" if bot.shared else "ended the call") in said
         assert await bot.silent()
         if bot.shared:
             await wait_until(lambda: bot.active and bot.model.calls == 2)

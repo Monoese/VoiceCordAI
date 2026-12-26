@@ -40,6 +40,9 @@ class CallRoster:
         self._min_speech_s = min_speech_s
         self._people: dict[int, Person] = {}
         self._was_paused = True
+        # For how long nobody has said anything, whoever came or went meanwhile.
+        self.quiet_s = 0.0
+        self._quiet_at = 0.0  # Counted up to here.
 
     def __len__(self) -> int:
         return len(self._people)
@@ -53,17 +56,14 @@ class CallRoster:
     def get(self, user_id: int) -> Person | None:
         return self._people.get(user_id)
 
-    @property
-    def quiet_s(self) -> float:
-        """For how long nobody has said anything. 0 if nobody is in the call."""
-        return min((p.quiet_s for p in self._people.values()), default=0.0)
-
     def join(self, user_id: int, name: str, way: Way, now: float) -> bool:
         """True if they are new. Joining again restarts the silence time.
 
         The button wins if both ways were used: it is the longer promise.
         """
         person = self._people.get(user_id)
+        if not self._people:
+            self.quiet_s, self._quiet_at = 0.0, now
         if person is None:
             self._people[user_id] = Person(user_id, name, way, now)
             return True
@@ -73,7 +73,10 @@ class CallRoster:
         return False
 
     def leave(self, user_id: int) -> Person | None:
-        return self._people.pop(user_id, None)
+        person = self._people.pop(user_id, None)
+        if not self._people:
+            self.quiet_s = 0.0
+        return person
 
     def heard(self, speaking: Set[int], seconds: float, now: float) -> None:
         """Who spoke in the next `seconds` of audio, however late they are processed."""
@@ -84,6 +87,7 @@ class CallRoster:
                 person.speaking_s = 0.0
             if self._really_speaks(person):
                 person.quiet_s, person.counted_at = 0.0, now
+                self.quiet_s, self._quiet_at = 0.0, now
 
     def forget_speech(self) -> None:
         """What they are saying right now does not count."""
@@ -93,6 +97,10 @@ class CallRoster:
     def _really_speaks(self, person: Person) -> bool:
         return person.speaking_s >= self._min_speech_s - 1e-9
 
+    @staticmethod
+    def _step(since: float, now: float) -> float:
+        return min(max(0.0, now - since), _MAX_STEP_S)
+
     def tick(self, now: float, *, paused: bool) -> tuple[Person, ...]:
         """Count the silence since the last tick. Returns whose time is up.
 
@@ -100,11 +108,13 @@ class CallRoster:
         """
         counts = not (paused or self._was_paused)
         self._was_paused = paused
+        if counts and not any(map(self._really_speaks, self._people.values())):
+            self.quiet_s += self._step(self._quiet_at, now)
+        self._quiet_at = now
         for person in self._people.values():
-            passed = min(max(0.0, now - person.counted_at), _MAX_STEP_S)
-            person.counted_at = now
             if counts and not self._really_speaks(person):
-                person.quiet_s += passed
+                person.quiet_s += self._step(person.counted_at, now)
+            person.counted_at = now
         if paused:
             return ()
         return tuple(

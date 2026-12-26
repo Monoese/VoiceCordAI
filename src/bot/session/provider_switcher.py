@@ -357,7 +357,8 @@ class ProviderSwitcher:
                 capture_ok,
                 rebuild_ok,
             )
-            return capture_ok, rebuild_ok
+            # The reader may have stopped again while the card was being posted.
+            return capture_ok and self._flags.reader_ok, rebuild_ok
         except asyncio.CancelledError:
             # Cancellation from inside a dependency, not the shielded command.
             self._deps.on_ui_control_lost()

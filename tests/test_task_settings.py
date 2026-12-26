@@ -49,6 +49,15 @@ def test_the_configured_mode_is_ignored_with_a_warning_in_a_shared_call(monkeypa
         assert local is model.manual_turns and warned is not local
 
 
+def test_only_a_model_that_can_have_local_tasks_needs_their_settings(monkeypatch):
+    monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset())
+    Config.validate()
+    validate_selected_provider(OPENAI_LIVE.name)
+    with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
+        validate_selected_provider(OPENAI.name)
+
+
 def test_vad_aggressiveness(monkeypatch):
     monkeypatch.setenv("VAD_AGGRESSIVENESS", "0")
     assert parse_int_range_env("VAD_AGGRESSIVENESS", 1, lo=0, hi=3) == 0
@@ -90,7 +99,7 @@ def test_rejects_invalid_settings(monkeypatch, key, value):
     monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({42}))
     with pytest.raises(ConfigurationError, match=key) as error:
-        Config.validate()
+        validate_selected_provider(OPENAI.name)
     assert "secret" not in str(error.value)
 
 

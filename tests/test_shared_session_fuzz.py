@@ -15,11 +15,15 @@ import pytest
 from src.bot.session.live_policy import LiveWindowState
 from src.config.config import Config
 from tests.support.shared_call import ALICE, BOB, CAROL
-from tests.support.shared_room import Room
+from tests.support.shared_room import NAMES, Room
 
 SEEDS = int(os.environ.get("VCAI_FUZZ_SEEDS", "8"))
 START = int(os.environ.get("VCAI_FUZZ_START", "0"))
 PEOPLE = ALICE, BOB, CAROL
+
+
+async def _fails():
+    raise OSError("no route")
 
 
 class History:
@@ -83,6 +87,32 @@ class History:
     async def reread(self, uid):
         await self.room.session.reconcile_after_gateway_reset()
 
+    async def unreadable(self, uid):
+        """A quick recovery of the gateway, but the reactions cannot be read."""
+        room, ui = self.room, self.room.session.ui_manager
+        read, ui.fetch_status_message = ui.fetch_status_message, _fails
+        room.session.links.gateway_lost()
+        told = len(room.told)
+        await room.session.reconcile_after_gateway_reset()
+        ui.fetch_status_message = read
+        for text in room.told[told:]:
+            assert not (room.inside and "call has ended" in text)
+
+    async def reader_dies(self, uid):
+        """And `/set` with the same model starts it again, on the same card."""
+        room = self.room
+        await self.vendor_answers(uid)
+        room.session.live.mixer.close()
+        await room.settle()
+        assert not room.inside
+        name, card = room.session.ai_coordinator.active_spec.name, room.cards[-1]
+        await room.command(uid, lambda c: room.session.set_provider(c, name))
+        assert room.cards[-1] is card and room.session.flags.reader_ok
+
+    async def uplink(self, uid):
+        for session in tuple(self.room.vendor.connected):
+            session.send()  # What was queued goes out only with a permit.
+
     async def open_later(self, uid):
         self.room.vendor.may_open.clear()
 
@@ -98,7 +128,7 @@ class History:
 
     async def break_off(self, uid):
         for session in tuple(self.room.vendor.connected):
-            session.hang_up(self.rng.choice(["expired", "error"]))
+            session.hang_up(self.rng.choice(["expired", "error", "disconnect"]))
 
     async def switch(self, uid):
         room = self.room
@@ -136,8 +166,9 @@ class History:
         for click in self.clicks:
             assert click.task.done() and click.answer
         self.clicks.clear()
-        for person in self.room.call.status.people:
-            assert person.connected and person.name in self.room.card
+        assert all(person.connected for person in self.room.call.status.people)
+        for uid, name in NAMES.items():
+            assert (name in self.room.listed) is (uid in self.room.inside)
 
 
 OPERATIONS = [

@@ -42,6 +42,7 @@ from src.audio.contracts import (
 )
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
+from src.utils.safe_log import safe_code
 
 from .config import GEMINI_LIVE_CAPABILITIES, TOOL_WAIT_S, GeminiLiveSettings
 
@@ -585,7 +586,7 @@ class GeminiLiveWindowSession:
                 self._usage(event)
             case "error":
                 error = getattr(event, "error", None)
-                safe_detail = _field(error, "code") or "error"
+                safe_detail = safe_code(_field(error, "code"), "error")
                 logger.warning(
                     "Gemini Live window=%s.%s server error detail=%s.",
                     self.window_epoch,

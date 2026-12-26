@@ -11,7 +11,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from itertools import count
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import discord
 
@@ -156,9 +156,7 @@ class LinkRecovery:
             interrupted, self._interrupted = self._interrupted, False
         logger.info("Gateway verified in guild %s.", self._deps.guild.id)
         if interrupted:
-            await self._deps.notices.gateway_reset(
-                False, shared=self._live.desk is not None
-            )
+            await self._deps.notices.gateway_reset(False, call=self._call(True))
 
     async def reconcile(self, generation: int | None = None) -> bool:
         """Re-read the card's reactions after READY/RESUME. False if control was lost.
@@ -254,15 +252,25 @@ class LinkRecovery:
         """Discard every grant and permit we could not verify."""
         if read.number < self._newest_read:
             return True
+        desk = self._live.desk  # Whoever joined by the wake word is out with their 👂.
+        in_call = desk is not None and bool(desk.call.status.people)
         revoked = self._withdraw(before, read, grants=set(before.grants), holding=set())
         if revoked is None:
             return False
         if revoked or before.permits:
-            self._interrupted = False
+            interrupted, self._interrupted = self._interrupted, False
             await self._deps.notices.gateway_reset(
-                revoked, shared=self._live.desk is not None
+                revoked, call=self._call(interrupted or in_call)
             )
         return True
+
+    def _call(self, was_on: bool) -> Literal["ended", "on", "none"] | None:
+        """What became of the shared call. None if this model has none."""
+        if self._live.desk is None:
+            return None
+        if self._live.desk.call.status.people:
+            return "on"
+        return "ended" if was_on else "none"
 
     def _withdraw(
         self,

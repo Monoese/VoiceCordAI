@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from src.ai_services.registry import ProviderSpec
-from src.bot.session.notices import SAFE_CODE
+from src.utils.safe_log import safe_code
 
 _BAD_COMMAND = "{vendor} rejected a command from the bot"
 _TOOL_RESULT = "a background tool result was missing"
@@ -48,7 +48,8 @@ def open_error(category: str, spec: ProviderSpec | None) -> str:
 def call_error(code: object, spec: ProviderSpec | None) -> str:
     """The end of a sentence. `code` comes from the vendor."""
     vendor = vendor_name(spec)
-    if not isinstance(code, str) or not SAFE_CODE.fullmatch(code) or code == "error":
+    code = safe_code(code, "error")
+    if code == "error":
         return f": {vendor} gave no error code"
     if reason := _CALL_ERRORS.get(code):
         return f": {reason.format(vendor=vendor)} (`{code}`)"

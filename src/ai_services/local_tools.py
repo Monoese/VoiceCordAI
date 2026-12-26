@@ -44,6 +44,11 @@ NO_RESULT = (
     "No result will be given in this call. If the task finishes, its card in the "
     "Discord channel shows the result. Tell the user that briefly if they wait for it."
 )
+# A call that everybody shares runs no tools of ours at all.
+NOT_AVAILABLE = (
+    "This tool is not available in this call. Nothing was done or posted. "
+    "Tell the user that briefly."
+)
 
 
 @dataclass(frozen=True, slots=True)

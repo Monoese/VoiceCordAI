@@ -56,7 +56,7 @@ class GeminiLiveSettings:
     api_key: str | None
     model: str
     voice: str = "Kore"
-    enable_google_search: bool = True
+    enable_google_search: bool = False
     preroll_max_ms: int = 10000
     start_timeout_s: float = 5.0
     close_timeout_s: float = 3.0

@@ -77,7 +77,6 @@ from src.bot.session.live_policy import (
     OwnerSpeech,
     RejectAction,
 )
-from src.bot.session.notices import SAFE_CODE
 from src.bot.session.open_errors import classify_open_error
 from src.config.config import Config
 from src.core.consent import (
@@ -87,7 +86,7 @@ from src.core.consent import (
     is_stored_disclosure,
 )
 from src.utils.logger import get_logger
-from src.utils.safe_log import log_unexpected
+from src.utils.safe_log import log_unexpected, safe_code
 
 if TYPE_CHECKING:
     from src.audio.owner_pump import OwnerChunk
@@ -286,7 +285,7 @@ def _loggable_reason(reason: str | None) -> str:
     """The provider's close reason, unless it is not shaped like an identifier."""
     if reason is None:
         return "none"
-    return reason if SAFE_CODE.fullmatch(reason) else "other"
+    return safe_code(reason, "other")
 
 
 class LiveWindowRuntime:
@@ -317,6 +316,7 @@ class LiveWindowRuntime:
         on_task_event: Callable[[TaskWindow, ControlEvent], None] | None = None,
         on_task_end: Callable[[TaskWindow, CloseReason, bool], None] | None = None,
         is_member_present: Callable[[int], bool] | None = None,
+        on_capture_lost: Callable[[int], None] | None = None,
     ) -> None:
         self.guild_id = guild_id
         self._provider = provider
@@ -339,6 +339,7 @@ class LiveWindowRuntime:
         self._on_task_event = on_task_event
         self._on_task_end = on_task_end
         self._is_member_present = is_member_present
+        self._on_capture_lost = on_capture_lost  # Gets the reader's epoch.
 
         self._lock = threading.RLock()
         self._policy = LiveWindowPolicy(self.settings)
@@ -465,6 +466,8 @@ class LiveWindowRuntime:
             try:
                 chunk = await binding.pump.chunks.get()
             except asyncio.QueueShutDown:
+                if self._capture is binding and self._on_capture_lost is not None:
+                    self._on_capture_lost(binding.reader_epoch)
                 return
             self._on_owner_chunk(binding, chunk)
 
@@ -1509,18 +1512,19 @@ class LiveWindowRuntime:
             case WindowHealthEvent():
                 if event.kind != "unknown_event":
                     ctx.health_errors += 1
+                detail = safe_code(event.detail, "error") if event.detail else ""
                 logger.log(
                     logging.DEBUG if event.kind == "unknown_event" else logging.WARNING,
                     "Guild %s: Live health %s: %s",
                     self.guild_id,
                     event.kind,
-                    event.detail,
+                    detail,
                 )
                 self._notify_health(
                     LiveHealthNotice(
                         event.window_epoch,
                         event.kind,
-                        event.detail,
+                        detail,
                         user_id=ctx.owner.user_id,
                     )
                 )

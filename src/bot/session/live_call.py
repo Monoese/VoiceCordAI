@@ -41,7 +41,7 @@ from src.ai_services.interface import (
     SharedCallSession,
     TaskWindowSession,
 )
-from src.ai_services.local_tools import NO_RESULT
+from src.ai_services.local_tools import NOT_AVAILABLE
 from src.audio.call_mixer import CallMixer
 from src.audio.contracts import (
     CallChunk,
@@ -57,16 +57,19 @@ from src.config.config import Config
 from src.core.consent import ConsentGrant, ConsentRegistry, is_stored_disclosure
 from src.exceptions import ConfigurationError
 from src.utils.logger import get_logger
-from src.utils.safe_log import log_unexpected
+from src.utils.safe_log import log_unexpected, safe_code
 
 logger = get_logger(__name__)
 
 CHUNK_MS = 40
 QUIET_HINT_S = 120.0
+TROUBLE_AFTER_S = 1.0  # An error that ends the call does so sooner than this.
+BLAME_WITHIN_S = 10.0  # A later end has another cause.
 
 # How joining went. Everything but "joined" and "again" means: not in the call.
+# "ending": the last connection is stuck, and there is never a second one.
 type Outcome = Literal[
-    "joined", "again", "failed", "left", "absent", "denied", "no_capture"
+    "joined", "again", "failed", "ending", "left", "absent", "denied", "no_capture"
 ]
 
 # Somebody wanted it. For all other reasons, whoever still waits to join is told that
@@ -87,7 +90,7 @@ class Participant(NamedTuple):
     user_id: int
     name: str
     way: Way
-    connected: bool  # False while they still wait to get in.
+    connected: bool  # The AI hears them now. False while a connection opens.
 
 
 class PersonLeft(NamedTuple):
@@ -108,7 +111,13 @@ class CallQuiet(NamedTuple):
     seconds: float
 
 
-type CallNotice = PersonLeft | CallFailed | CallQuiet
+class CallTrouble(NamedTuple):
+    """The vendor reported an error, and the call goes on."""
+
+    code: str
+
+
+type CallNotice = PersonLeft | CallFailed | CallQuiet | CallTrouble
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,7 +147,8 @@ class _Connection:
     quarantine: bool = False
     ended: bool = False  # The vendor hung up before we had the session.
     failure: str | None = None  # Why it did not open, if the provider knows.
-    error: str | None = None  # The last code the vendor sent while it was open.
+    error: tuple[str, float] | None = None  # The vendor's last code, and when.
+    troubles: set[str] = field(default_factory=set)  # Codes that were told.
     overdue: bool = False  # It should be gone by now, and is not.
     heard: set[int] = field(default_factory=set)  # Whose voice was sent.
     # Searches and tasks: since when, and for which response.
@@ -169,8 +179,8 @@ def _failure(task: asyncio.Task[Any]) -> BaseException | None:
     return asyncio.CancelledError() if task.cancelled() else task.exception()
 
 
-def _participant(person: Person) -> Participant:
-    return Participant(person.user_id, person.name, person.way, person.connected)
+def _participant(person: Person, connected: bool) -> Participant:
+    return Participant(person.user_id, person.name, person.way, connected)
 
 
 class LiveCall:
@@ -190,6 +200,7 @@ class LiveCall:
         tick_interval_s: float | None = 0.5,
         on_status_change: Callable[[CallStatus], None] | None = None,
         on_notice: Callable[[CallNotice], None] | None = None,
+        on_capture_lost: Callable[[int], None] | None = None,
     ) -> None:
         self.provider = provider
         self.settings = settings or LiveWindowSettings.from_config()
@@ -208,6 +219,7 @@ class LiveCall:
         self._ticker: asyncio.Task[None] | None = None
         self._on_status_change = on_status_change
         self._on_notice = on_notice
+        self._on_capture_lost = on_capture_lost  # Gets the reader's epoch.
         self._last_status: CallStatus | None = None
         self._roster = CallRoster(
             word_idle_s=self.settings.idle_timeout_s,
@@ -247,9 +259,10 @@ class LiveCall:
     @property
     def status(self) -> CallStatus:
         conn, snap = self._conn, self._consent.snapshot
+        active = self.state is LiveWindowState.ACTIVE
         return CallStatus(
             self.state,
-            tuple(map(_participant, self._roster)),
+            tuple(_participant(p, active and p.connected) for p in self._roster),
             self._epoch,
             conn is not None and conn.stored,
             snap.disclosure_version,
@@ -297,9 +310,10 @@ class LiveCall:
             pass
         except Exception as exc:
             log_unexpected(logger, "Shared call: listening failed", exc=exc)
-        if self._capture is capture:
+        if self._capture is capture and not self._stopping:
             logger.warning("Shared call: the voice reader ended.")
             self.detach_capture()
+            self._tell(self._on_capture_lost, capture.reader_epoch)
 
     def _on_chunk(self, chunk: CallChunk) -> None:
         now, conn = self._clock(), self._conn
@@ -371,7 +385,7 @@ class LiveCall:
         if not self._is_member_present(user_id):
             return self._answer("absent")
         if self._conn is not None and self._conn.overdue:
-            return self._answer("failed")
+            return self._answer("ending")
         with self._consent.publication_lock:
             permit = self._consent.join_call(
                 user_id,
@@ -484,7 +498,7 @@ class LiveCall:
                 self._capture.mixer.set_running(False)
         self._resolve(user_id, "left" if reason in _ON_PURPOSE else "failed")
         if person is not None and person.connected:
-            self._notify(PersonLeft(_participant(person), reason))
+            self._notify(PersonLeft(_participant(person, True), reason))
         self._emit_status()
 
     # =========================================================== connection
@@ -709,16 +723,17 @@ class LiveCall:
                     self._ended_by_vendor(conn, event.result.local_reason)
                 self._settle(conn, event.result)
             case WindowHealthEvent():
+                detail = safe_code(event.detail, "error") if event.detail else ""
                 if event.kind == "open_failed":
-                    conn.failure = event.detail
+                    conn.failure = detail
                 elif event.kind == "error":
-                    conn.error = event.detail
+                    conn.error = detail or "error", self._clock()
                 known = event.kind != "unknown_event"
                 logger.log(
                     logging.WARNING if known else logging.DEBUG,
                     "Shared call health %s: %s",
                     event.kind,
-                    event.detail,
+                    detail,
                 )
             case _ if conn.closing:
                 pass
@@ -748,7 +763,7 @@ class LiveCall:
     ) -> None:
         await session.submit_tool_outputs(
             event.batch_id,
-            tuple(ToolOutput(call.call_id, NO_RESULT) for call in event.calls),
+            tuple(ToolOutput(call.call_id, NOT_AVAILABLE) for call in event.calls),
             can_publish=lambda: self._conn is conn and not conn.closing,
         )
 
@@ -766,8 +781,12 @@ class LiveCall:
         """It listens no more. Nobody may believe that they are still heard."""
         conn.close_reason = reason
         conn.waits.clear()
-        self._everybody_leaves(reason)
-        category = conn.error if reason == "error" and conn.error else reason
+        self._everybody_leaves("error")
+        category: str = reason
+        if reason in ("error", "disconnect") and conn.error is not None:
+            code, at = conn.error
+            if self._clock() - at <= BLAME_WITHIN_S:
+                category = code
         self._notify(CallFailed(category, True))
 
     # ================================================================ whole
@@ -830,6 +849,7 @@ class LiveCall:
                     del conn.waits[key]
                     if isinstance(conn.session, TaskWindowSession):
                         conn.session.finish_client_delegation(key)
+            self._note_trouble(conn, now)
         paused = (
             self.state is not LiveWindowState.ACTIVE
             or conn is None
@@ -839,6 +859,15 @@ class LiveCall:
         for person in self._roster.tick(now, paused=paused):
             self.leave(person.user_id, "idle")
         self._note_quiet()
+
+    def _note_trouble(self, conn: _Connection, now: float) -> None:
+        """An error that did not end the call may still have cost an answer."""
+        if conn.error is None or conn.state is not LiveWindowState.ACTIVE:
+            return
+        code, at = conn.error
+        if code not in conn.troubles and now - at >= TROUBLE_AFTER_S:
+            conn.troubles.add(code)
+            self._notify(CallTrouble(code))
 
     def _note_quiet(self) -> None:
         """Once per silence that everybody shares."""

@@ -6,7 +6,7 @@ import asyncio
 import secrets
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
 
 import discord
 from discord.ext import commands
@@ -26,6 +26,7 @@ from src.bot.session.live_call import (
     CallNotice,
     CallQuiet,
     CallStatus,
+    CallTrouble,
     LiveCall,
     Outcome,
     PersonLeft,
@@ -44,9 +45,10 @@ from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
-type Click = Callable[[discord.Interaction], Awaitable[None]]
+type Press = Callable[[discord.Interaction, Literal["join", "leave"]], Awaitable[None]]
 
 _ENDED = {
+    "disconnect": "the connection broke",
     "expired": "the provider's time limit was reached",
     "window_cap": "the provider's time limit was reached",
     "content": "the provider ended it",
@@ -56,21 +58,23 @@ _ENDED = {
 
 
 class CallButtons(discord.ui.View):
-    def __init__(self, join: Click, leave: Click) -> None:
+    """Belongs to a card, which may outlive the call. So it is told what was pressed."""
+
+    def __init__(self, press: Press) -> None:
         super().__init__(timeout=None)
-        self._join, self._leave = join, leave
+        self._press = press
 
     @discord.ui.button(label=JOIN, style=discord.ButtonStyle.success)
     async def join_button(
         self, interaction: discord.Interaction, _button: discord.ui.Button[CallButtons]
     ) -> None:
-        await self._join(interaction)
+        await self._press(interaction, "join")
 
     @discord.ui.button(label=LEAVE, style=discord.ButtonStyle.secondary)
     async def leave_button(
         self, interaction: discord.Interaction, _button: discord.ui.Button[CallButtons]
     ) -> None:
-        await self._leave(interaction)
+        await self._press(interaction, "leave")
 
     async def on_error(
         self,
@@ -81,15 +85,40 @@ class CallButtons(discord.ui.View):
         log_unexpected(logger, "A button of the status card failed", exc=error)
 
 
+async def deliver(sending: Awaitable[object]) -> bool:
+    """Discord may have given up on the click. That changes nothing in the call."""
+    try:
+        await sending
+        return True
+    except Exception as exc:
+        logger.warning("Could not answer a click (%s).", type(exc).__name__)
+        return False
+
+
+def cannot_join(
+    deps: SessionDeps, flags: SessionFlags, user: discord.User | discord.Member
+) -> IgnoredReason | None:
+    if flags.closed or flags.control_lost:
+        return "ended"
+    if why := refusal(flags, deps.guild, user.id, user):
+        return why
+    return connection_issue(flags, deps.voice) or ("deaf" if flags.deafened else None)
+
+
 class CallDesk:
     """Buttons, wake word and texts for one `LiveCall`."""
 
     def __init__(
-        self, deps: SessionDeps, flags: SessionFlags, provider: LiveProvider
+        self,
+        deps: SessionDeps,
+        flags: SessionFlags,
+        provider: LiveProvider,
+        on_capture_lost: Callable[[int], None],
     ) -> None:
         self._deps = deps
         self._flags = flags
         self._since: int | None = None
+        self._since_epoch = 0  # Which connection that was.
         self._last = ""
         channel = deps.voice.current_channel()
         self.call = LiveCall(
@@ -102,42 +131,32 @@ class CallDesk:
             is_member_present=lambda uid: in_voice_channel(deps.voice, uid),
             on_status_change=self._on_status,
             on_notice=self._on_notice,
+            on_capture_lost=on_capture_lost,
         )
-
-    def buttons(self) -> CallButtons:
-        return CallButtons(self.join_clicked, self.leave_clicked)
 
     # -------------------------------------------------------------- joining
-    def _refusal(self, user: discord.User | discord.Member) -> IgnoredReason | None:
-        flags = self._flags
-        if flags.closed or flags.control_lost:
-            return "ended"
-        return refusal(flags, self._deps.guild, user.id, user) or connection_issue(
-            flags, self._deps.voice
-        )
-
     async def join_clicked(self, interaction: discord.Interaction) -> None:
         """They are in before the first await. What they get to read follows that."""
         user = interaction.user
-        if why := self._refusal(user):
+        if why := cannot_join(self._deps, self._flags, user):
             await self._answer(interaction, self._deps.notices.why("join", why))
             return
         name = member_display_name(self._deps.guild, user.id, user)
         outcome = self.call.join(user.id, name)
         if outcome.done():
-            await self._answer(interaction, self._outcome_text(outcome.result()))
+            await self._answer(interaction, self._join_text(user, outcome.result()))
             return
         # Connecting may take longer than Discord waits for a first answer.
-        waiting = await self._deliver(
+        waiting = await deliver(
             interaction.response.defer(ephemeral=True, thinking=True)
         )
-        text = self._outcome_text(await outcome)
-        if outcome.result() == "failed" and (why := self._refusal(user)):
-            text = self._deps.notices.why("join", why)
-        if not waiting or not await self._deliver(
+        await outcome
+        # They may have done something else since, so the text is made only now.
+        text = self._join_text(user, outcome.result())
+        if not waiting or not await deliver(
             interaction.followup.send(text, ephemeral=True)
         ):
-            self._tell_in_channel(user.id, name, text)
+            self._tell_in_channel(user)
 
     async def leave_clicked(self, interaction: discord.Interaction) -> None:
         """Always possible, also for somebody who may not join any more."""
@@ -146,55 +165,58 @@ class CallDesk:
     def _leave(self, user_id: int) -> str:
         if not self.call.leave(user_id):
             return "You are not in the call, so nothing you say is sent."
+        text = "You left. Nothing you say is sent any more."
+        if user_id in self._deps.consent.snapshot.grants:
+            text += f" I still listen for '{wake_word_name()}'."
         if self.call.status.people:
-            return "You left. Nothing you say is sent any more. The others go on."
-        return "You left. Nobody is in the call any more, so it ends."
+            return f"{text} The others go on."
+        return f"{text} Nobody is in the call any more, so it ends."
 
     async def _answer(self, interaction: discord.Interaction, text: str) -> None:
-        if not await self._deliver(
-            interaction.response.send_message(text, ephemeral=True)
-        ):
-            user = interaction.user
-            name = member_display_name(self._deps.guild, user.id, user)
-            self._tell_in_channel(user.id, name, text)
+        if not await deliver(interaction.response.send_message(text, ephemeral=True)):
+            self._tell_in_channel(interaction.user)
 
-    async def _deliver(self, sending: Awaitable[object]) -> bool:
-        """Discord may have given up on the click. That changes nothing in the call."""
-        try:
-            await sending
-            return True
-        except Exception as exc:
-            logger.warning(
-                "Could not answer a click in guild %s (%s).",
-                self._deps.guild.id,
-                type(exc).__name__,
-            )
-            return False
+    def _presence(self, user_id: int) -> Literal["heard", "waiting", "out"]:
+        """Whether this person is in the call at this moment."""
+        for person in self.call.status.people:
+            if person.user_id == user_id:
+                return "heard" if person.connected else "waiting"
+        return "out"
 
-    def _tell_in_channel(self, user_id: int, name: str, text: str) -> None:
-        self._deps.notices.throttled_notice(
-            ("click", user_id, text), f"{escape_inline(name)}: {text}", 20.0
-        )
+    def _tell_in_channel(self, user: discord.User | discord.Member) -> None:
+        """Discord lost a private answer. Say only what the card shows anyway."""
+        text = {
+            "heard": "you are in the call, and I hear you.",
+            "waiting": "you are in the call, and I'm still connecting.",
+            "out": "you are not in the call.",
+        }[self._presence(user.id)]
+        name = member_display_name(self._deps.guild, user.id, user)
+        self._deps.notices.spawn_notice(f"{escape_inline(name)}: {text}")
 
-    def _outcome_text(self, outcome: Outcome) -> str:
+    def _join_text(self, user: discord.User | discord.Member, outcome: Outcome) -> str:
         why = self._deps.notices.why
         limit = duration(Config.LIVE_BUTTON_IDLE_SECONDS)
-        match outcome:
-            case "joined":
+        match self._presence(user.id), outcome:
+            case "heard", "again":
+                return f"You're already in the call. I hear you, for another {limit}."
+            case "heard", _:
                 return (
                     f"You're in. I hear you now. Press **{LEAVE}** to stop. "
                     f"After {limit} without a word from you, you are out."
                 )
-            case "again":
-                return f"You're already in the call. I hear you, for another {limit}."
-            case "left":
+            case "waiting", _:
+                return "You're in the call, but I'm connecting again. Wait for 🟢 on the card."
+            case _, "joined" | "again":
+                return "You are out of the call again, so nothing you say is sent."
+            case _, "left":
                 return "You left before the call was ready."
-            case "absent":
-                return why("join", "absent")
-            case "failed":
-                return "That didn't work, so you are not in the call. The status card says why."
-            case "denied" | "no_capture":
-                return why("join", "voice")
+            case _, "absent" | "ending" as reason:
+                return why("join", reason)
+        if reason := cannot_join(self._deps, self._flags, user):
+            return why("join", reason)
+        if outcome == "failed":
+            return "That didn't work, so you are not in the call. The status card says why."
+        return why("join", "voice")
 
     def said_wake_word(self, user_id: int, grant_token: int, after_seq: int) -> None:
         """The cue means: I hear you now. So it comes only when that is true."""
@@ -207,22 +229,29 @@ class CallDesk:
                 return
             if done.result() == "no_capture":
                 self._deps.notices.ignored(user_id, "word", "voice")
+            elif done.result() == "ending":
+                self._deps.notices.ignored(user_id, "word", "ending")
             elif done.result() in ("joined", "again"):
                 now = self._deps.consent.snapshot.get(user_id, "call")
-                if permit is not None and now is permit:  # They are still in.
-                    self._cue()
+                heard = self._presence(user_id) == "heard"
+                if heard and now is permit and not self._cue():
+                    self._deps.notices.spawn_notice(
+                        f"{escape_inline(name)}: you're in the call, and I hear you."
+                    )
 
         outcome.add_done_callback(answer)
 
-    def _cue(self) -> None:
+    def _cue(self) -> bool:
+        """False if it should have played, and did not."""
         if not Config.LIVE_READY_CUE or self._flags.closed or self._flags.control_lost:
-            return
+            return True
         try:
-            self._deps.voice.audio_playback_manager.overlay_cue("live_start")
+            return self._deps.voice.audio_playback_manager.overlay_cue("live_start")
         except Exception as exc:
             log_unexpected(
                 logger, "The cue failed in guild %s", self._deps.guild.id, exc=exc
             )
+            return False
 
     # ------------------------------------------------------------- commands
     async def hangup(self, ctx: commands.Context) -> None:
@@ -240,11 +269,10 @@ class CallDesk:
 
     # ---------------------------------------------------------------- news
     def _on_status(self, status: CallStatus) -> None:
-        if not status.people:
-            self._since = None
-        elif status.state is LiveWindowState.ACTIVE:
+        new = status.window_epoch != self._since_epoch
+        if status.people and status.state is LiveWindowState.ACTIVE and new:
             self._last = ""
-            self._since = self._since or int(time.time())
+            self._since, self._since_epoch = int(time.time()), status.window_epoch
         self._show(status)
 
     def _show(self, status: CallStatus) -> None:
@@ -285,11 +313,18 @@ class CallDesk:
                 )
             case CallQuiet(seconds):
                 notices.throttled_notice(
-                    ("call_quiet",),
+                    ("call_quiet", self.call.status.window_epoch),
                     f"Nobody has said anything for {duration(seconds)}. I'm still "
-                    f"listening, and {vendor_name(spec)} still charges for the call. "
-                    f"Press **{LEAVE}** if you are done.",
+                    f"connected to {vendor_name(spec)}, and that costs money in silence "
+                    f"too. Press **{LEAVE}** if you are done.",
                     600.0,
+                )
+            case CallTrouble(code):
+                notices.throttled_notice(
+                    ("call_trouble",),
+                    f"The call goes on, but it hit an error{call_error(code, spec)}. "
+                    "If you didn't get an answer, please ask again.",
+                    10.0,
                 )
 
     def _broke_off(self, what: str, more: str) -> None:

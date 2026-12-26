@@ -29,10 +29,11 @@ type IgnoredReason = Literal[
     "absent",
     "missed",
     "ended",
+    "ending",
+    "deaf",
     "shared",
 ]
 
-SAFE_CODE = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 CODE_SPAN_TICK = "\u02bc"
 
 
@@ -129,6 +130,10 @@ class SessionNotices:
 
     def server_restricted(self, voice: discord.VoiceState | None) -> None:
         """Say why the bot is silent or deaf after a moderator restricted it."""
+        deaf = voice is not None and voice.deaf is True
+        if deaf is not self.flags.deafened:
+            self.flags.deafened = self.ui_manager.deafened = deaf
+            self.ui_manager.schedule_update()
         if voice is None or self.ui_manager.standby_message is None:
             return
         if voice.mute is True:
@@ -175,6 +180,8 @@ class SessionNotices:
             "reader": f"I stopped receiving audio. Use `{prefix}disconnect` and `{prefix}connect`.",
             "absent": f"You are not in my voice channel. Join it, then {again}.",
             "missed": f"I was reconnecting to Discord. Please {again}.",
+            "ending": f"The last call is still ending. In a moment, {again}.",
+            "deaf": f"I'm server-deafened, so I can't hear anyone. Undeafen me, then {again}.",
             "ended": f"This session is over. Use `{prefix}connect` to start a new one.",
             "shared": "With this model, press **Join** on the card instead.",
         }[reason]
@@ -249,15 +256,20 @@ class SessionNotices:
             return False
         return True
 
-    async def gateway_reset(self, revoked: bool, *, shared: bool = False) -> None:
+    async def gateway_reset(
+        self, revoked: bool, *, call: Literal["ended", "on", "none"] | None = None
+    ) -> None:
+        """`call`: what became of a call that everybody shares, if the model holds one."""
+        ptt = Config.REACTION_TRIGGER_PTT
         parts = ["Connection to Discord was briefly interrupted."]
         if revoked:
             parts.append(
                 f"Re-add {Config.REACTION_GRANT_CONSENT} if you want wake-word listening."
             )
-        parts.append(
-            "The call has ended. Press **Join** to start again."
-            if shared
-            else f"If {Config.REACTION_TRIGGER_PTT} is still highlighted, remove and re-add it."
-        )
+        if call is None:
+            parts.append(f"If {ptt} is still highlighted, remove and re-add it.")
+        elif call == "ended":
+            parts.append("The call has ended. Press **Join** to start again.")
+        elif call == "on":
+            parts.append("The call goes on: the card says who is still in it.")
         await self.send_notice(" ".join(parts))
