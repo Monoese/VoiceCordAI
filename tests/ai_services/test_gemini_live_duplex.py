@@ -719,7 +719,7 @@ async def test_a_long_task_leaves_the_result_to_its_card(window, monkeypatch):
     assert not await session.submit_tool_outputs(
         "long", (ToolOutput("long", "Done"),), can_publish=lambda: True
     )
-    session.finish_client_delegation("long")
+    session.finish_delegation("long")
     await asyncio.sleep(0.05)
     assert [
         (frame["call_id"], frame["result"])

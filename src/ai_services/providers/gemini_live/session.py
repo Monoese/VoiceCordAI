@@ -311,7 +311,7 @@ class GeminiLiveWindowSession:
                 return False
         return True
 
-    def finish_client_delegation(self, delegation_id: str) -> None:
+    def finish_delegation(self, delegation_id: str) -> None:
         if not self._uplink.is_open or (name := self._take_call(delegation_id)) is None:
             return
         task = asyncio.create_task(self._send_result(delegation_id, name, NO_RESULT))
@@ -350,7 +350,7 @@ class GeminiLiveWindowSession:
         if not self._uplink.is_open:
             return
         self._events(DelegationFinishedEvent(*self._epochs, call_id, None, "expired"))
-        self.finish_client_delegation(call_id)
+        self.finish_delegation(call_id)
 
     def _tool_call(self, event: Any) -> None:
         if not event.call_id or not event.name:

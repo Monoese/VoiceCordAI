@@ -129,6 +129,10 @@ async def test_local_wire_and_privacy(window, search, caplog):
     assert backend["parallel_tool_calls"]
     assert "run_task" in backend["instructions"]
     assert "self-contained" in backend["instructions"]
+    assert "several people" in backend["instructions"]
+    assert "asked the assistant" in backend["instructions"]
+    assert ("web searches" in params["instructions"]) is search
+    assert "The result comes later." in RUN_LOCAL_TASK["description"]
     assert "commentary" in params["instructions"]
     await server.parallel_tools(
         "run_task", [{"text": f"SECRETMARKER {i}"} for i in range(3)]
@@ -218,7 +222,7 @@ async def test_expired_delegation_cannot_start_a_late_task(window):
         }
     )
     await window.wait_for(DelegationStartedEvent)
-    session.finish_client_delegation("d")
+    session.finish_delegation("d")
     assert (await window.wait_for(DelegationFinishedEvent)).status == "expired"
     await server.parallel_cards(1)
     await server.send({"type": "session.usage.updated", "usage": {"seconds": 1}})
@@ -247,7 +251,7 @@ async def test_announcement_is_independent_and_preserves_links_and_punctuation(w
         "content": content,
         "delegation_id": None,
     }
-    assert window.server.frames[2]["content"] == "查" * 160
+    assert window.server.frames[2]["content"] == "查" * 399 + "…"
 
 
 @pytest.mark.parametrize("search", [True, False])
@@ -812,6 +816,39 @@ async def test_settings_and_validation(window):
         12, 3, b"k"
     )
     await provider.aclose()
+
+
+def test_a_new_delegation_is_not_assumed_to_continue_an_earlier_one(caplog):
+    caplog.set_level("INFO")
+    events = []
+    steps = ResponseSteps((1, 1), events.append)
+    for key in ("private-a", "private-b"):
+        assert steps.start(key, key)
+        item = {
+            "type": "function_call",
+            "call_id": key,
+            "name": "lookup",
+            "arguments": "{}",
+        }
+        assert steps.receive(
+            key,
+            {"type": "response.completed", "response": {"id": key, "output": [item]}},
+        )
+        batch = events[-1]
+        assert steps.claim(batch.batch_id, (ToolOutput(key, "ok"),)) == key
+        assert steps.continue_step(key, batch.batch_id)
+    assert "new delegation while waiting for a continuation" in caplog.text
+    assert "private" not in caplog.text
+    reply = {"type": "response.completed", "response": {"id": "next", "output": []}}
+    assert not steps.receive(None, reply)  # Two candidates. Do not guess.
+    assert steps.receive("private-a", reply)
+    assert steps.receive(None, {"type": "response.created", "response": {"id": "last"}})
+    assert steps.receive(
+        None, {"type": "response.completed", "response": {"id": "last"}}
+    )
+    assert [
+        e.delegation_id for e in events if isinstance(e, DelegationFinishedEvent)
+    ] == ["private-a", "private-b"]
 
 
 @pytest.mark.parametrize("call_id,index", [("b", 0), ("a", 1)])

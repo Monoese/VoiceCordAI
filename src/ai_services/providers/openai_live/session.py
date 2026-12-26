@@ -282,16 +282,14 @@ class OpenAILiveWindowSession:
                     raise
                 return False
 
-    def finish_client_delegation(self, delegation_id: str) -> None:
+    def finish_delegation(self, delegation_id: str) -> None:
         self._steps.expire(delegation_id)
 
     async def announce(self, text: str, *, can_publish: PublishCheck) -> bool:
-        """Invite speech, independently of any earlier tool call.
-
-        One token per byte is an upper bound; leave room under the 500-token
-        limit without stripping punctuation, paths or links.
-        """
-        text = text.encode()[:480].decode(errors="ignore")
+        """Invite speech independently of a tool call. Budget ~400 of 500 tokens."""
+        encoded = text.encode()
+        if len(encoded) > 1200:
+            text = encoded[:1197].decode(errors="ignore") + "…"
         async with self._submit:
             if (
                 not text.strip()

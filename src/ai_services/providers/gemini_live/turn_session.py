@@ -97,9 +97,9 @@ class GeminiTurnSession(GeminiLiveWindowSession):
         self._owed = True  # The reply can come before the send returns.
         return await super()._send_result(call_id, name, result)
 
-    def finish_client_delegation(self, delegation_id: str) -> None:
+    def finish_delegation(self, delegation_id: str) -> None:
         if not self._manual:
-            super().finish_client_delegation(delegation_id)
+            super().finish_delegation(delegation_id)
         elif self._take_call(delegation_id):
             self._give_up()
 

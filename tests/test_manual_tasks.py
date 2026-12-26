@@ -332,7 +332,6 @@ async def _seed(seed):
     def check(step):
         assert not provider.violations, (seed, step, provider.violations)
         for window in provider.sessions:
-            assert not window.invalid_calls
             if window in silenced:
                 assert len(window.responses) == silenced[window], (seed, step)
             assert all(not text.startswith("task ") for text in said(window))

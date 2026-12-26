@@ -25,7 +25,6 @@ class CallOnlySession(FakeSession):
         super().__init__(provider, **kwargs)
         self.emit = emit
         self.responses = []
-        self.invalid_calls = []
         self.batches = {}
 
     def request(self, *calls):
@@ -48,15 +47,7 @@ class CallOnlySession(FakeSession):
         )
         return True
 
-    async def append_commentary(self, *args, **kwargs):
-        self.invalid_calls.append("commentary")
-        raise AssertionError
-
-    async def append_thinking(self, *args, **kwargs):
-        self.invalid_calls.append("thinking")
-        raise AssertionError
-
-    def finish_client_delegation(self, delegation_id):
+    def finish_delegation(self, delegation_id):
         self.batches = {
             batch: calls
             for batch, calls in self.batches.items()

@@ -247,9 +247,11 @@ async def test_one_person_withdrawing_cancels_the_post_not_the_shared_call():
         assert h.people == {BOB} and not h.memory.current.lines
 
 
+@pytest.mark.parametrize("delegation", ["d", None])
 async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
-    monkeypatch,
+    monkeypatch, delegation, caplog
 ):
+    caplog.set_level("INFO", logger="src.bot.session.live_call")
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
     deps = (await make_session()).deps
 
@@ -291,7 +293,7 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
             await server.send(
                 {
                     "type": "response.event",
-                    "delegation_id": "d",
+                    "delegation_id": delegation,
                     "event": {
                         "type": "response.completed",
                         "response": {"id": "next", "output": []},
@@ -311,6 +313,12 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
                 if f["type"] == "session.commentary.append"
             ] == [line.text for line in h.memory.current.lines]
             assert "Done" in h.memory.current.lines[0].text
+            assert "accepted=1 refused=1" in caplog.text
+            assert (
+                caplog.text.count("task result sent") == 1
+                and "waited_s=" in caplog.text
+            )
+            assert "Write my notes" not in caplog.text and "Done" not in caplog.text
     finally:
         await board.aclose()
 

@@ -28,7 +28,7 @@ RUN_LOCAL_TASK = {
         "Ask a local agent to use files or programs or do lengthy work. "
         "Each task must stand on its own: the agent hasn't heard this conversation. "
         "Put the complete request in text, at most 1,900 characters. It will be public in Discord. "
-        "Say in a few words what the tool reports. The result comes later on the card. "
+        "Say in a few words what the tool reports. The result comes later. "
         "Never guess the result or repeat the request."
     ),
     "parameters": {

@@ -22,6 +22,7 @@ from src.ai_services.registry import ProviderSpec, usable_provider_names
 from src.bot.session.context import current_access_policy
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_policy import PTT_SILENCE_S
+from src.bot.session.notices import wake_word_name
 from src.config.config import Config
 from src.core.access import Action
 from src.core.tasks import DELEGATION_MODES
@@ -1027,6 +1028,8 @@ class VoiceCog(commands.Cog):
             f"After {PTT_SILENCE_S}s of silence I release {ptt} for you and ask only if you spoke. "
             "If still lit, remove it and add it again to speak. Anyone can interrupt an answer.\n"
             "Ask for details in text. Everyone in the status card’s channel can read them.\n"
+            f"To hear a result, use Join. If you join by saying '{wake_word_name()}', "
+            f"{Config.LIVE_WINDOW_IDLE_SECONDS:g} s of silence takes you out of the call.\n"
             "With local tasks, Pi can run commands on the host. "
             f"Tasks continue after hangup. Use `{p}cancel [number]` or Cancel on a card. Disconnect stops them all."
         )
