@@ -43,8 +43,10 @@ from src.ai_services.providers.gemini_live.config import (
     compute_config_fingerprint,
 )
 from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
+from src.audio.output import OutputController
 from src.exceptions import AIConnectionError, ConfigurationError
 from tests.support.providers import gemini_live_settings
+from tests.support.sessions import make_guild_and_channel, wait_until
 from tests.ai_services.fake_gemini_live_server import (
     FakeGeminiLiveServer,
     find_pydantic_extras,
@@ -306,11 +308,10 @@ async def test_duplex(window):
     assert window.of_type(DelegationFinishedEvent) == [
         DelegationFinishedEvent(45, 1, "s", None, "completed")
     ]
-    handle = PlaybackStreamHandle("a", 1, (24000, 1), OutputProfile.LIVE)
+    handle = PlaybackStreamHandle("gemini-45-1", 1, (24000, 1), OutputProfile.LIVE)
     assert window.output.method_calls == [
-        call.begin("a", (24000, 1), profile=OutputProfile.LIVE),
+        call.begin(handle.stream_id, (24000, 1), profile=OutputProfile.LIVE),
         call.enqueue(handle, b"\x01\x02"),
-        call.end_stream(handle),
     ]
     a, b = await asyncio.gather(session.close("idle"), session.close("idle"))
     assert a is b and a.finalized and not a.stored and not a.quarantined
@@ -345,6 +346,50 @@ async def test_log_shows_which_opening_step_was_slow(window, slow, caplog):
     )
 
 
+async def test_segments_sound_like_continuous_speech_until_interrupted(window):
+    guild, _, _, _, vc = make_guild_and_channel()
+    output = window.output = OutputController(guild)
+    session = await window.open()
+
+    def segment(stream, pcm):
+        return [
+            {"event_type": "output.audio.start", "stream_id": stream},
+            APPEND | {"stream_id": stream, "data": base64.b64encode(pcm).decode()},
+            {"event_type": "output.audio.stop", "stream_id": stream},
+        ]
+
+    async def send(*events):
+        count = len(window.of_type(TranscriptDeltaEvent))
+        for event in events:
+            await window.server.send(event)
+        await window.server.send(
+            {"event_type": "output.transcript.delta", "text": "done"}
+        )
+        await window.wait_for(TranscriptDeltaEvent, count + 1)
+
+    def play():
+        assert vc.is_playing() and output.snapshot().speech_state == "playing"
+        assert output.snapshot().queued_ms == 320
+        # Read 16 Discord frames and let the trailing fade finish.
+        return [vc.source.read() for _ in range(18)]
+
+    first, second = b"\x00\x10" * 3840, b"\x00\xf0" * 3840  # 160 ms each.
+    a, b = segment("a", first), segment("b", second)
+    # A late chunk and stop for the first segment must not disturb the second.
+    await send(*a, b[0], a[1], a[2], *b[1:])
+    split = play()
+    assert all(any(frame) for frame in split[:16])
+
+    c = segment("c", first)
+    await send(*c, {"event_type": "output.interrupted"}, c[1], a[1])
+    assert output.snapshot().active_handle is None and not output.snapshot().queued_ms
+    await send(*segment("d", first + second))
+    assert play() == split
+    await wait_until(lambda: output.snapshot().speech_state == "idle")
+    await session.close("idle")
+    await output.stop()
+
+
 async def test_interrupted_and_inline_audio(window):
     session = await window.open()
     for event in [
@@ -369,15 +414,14 @@ async def test_interrupted_and_inline_audio(window):
     ]:
         await window.server.send(event)
     await window.wait_for(TranscriptDeltaEvent)
-    first = PlaybackStreamHandle("a", 1, (24000, 1), OutputProfile.LIVE)
-    second = replace(first, stream_id="b", token=2)
+    first = PlaybackStreamHandle("gemini-45-1", 1, (24000, 1), OutputProfile.LIVE)
+    second = replace(first, token=2)
     assert window.output.method_calls == [
-        call.begin("a", (24000, 1), profile=OutputProfile.LIVE),
+        call.begin(first.stream_id, (24000, 1), profile=OutputProfile.LIVE),
         call.enqueue(first, b"\x01\x02"),
         call.flush(first),
-        call.begin("b", (24000, 1), profile=OutputProfile.LIVE),
+        call.begin(second.stream_id, (24000, 1), profile=OutputProfile.LIVE),
         call.enqueue(second, b"\x03\x04"),
-        call.end_stream(second),
         call.flush(second),
     ]
     await session.close("idle")
@@ -464,6 +508,7 @@ async def test_thread_safe_gate(window):
         threading.get_ident()
     )
     await server.send(APPEND)
+    await server.send({"event_type": "output.audio.stop", "stream_id": "a"})
     await server.send({"event_type": "output.transcript.delta", "text": "first"})
     await window.wait_for(TranscriptDeltaEvent)
 
@@ -476,7 +521,7 @@ async def test_thread_safe_gate(window):
     thread.join(timeout=1)
     assert not thread.is_alive() and not session.push(b"cd")
     session.gate_close_sync()
-    await server.send(APPEND)
+    await server.send(APPEND | {"stream_id": "late"})
     await server.send({"event_type": "output.transcript.delta", "text": "second"})
     await window.wait_for(TranscriptDeltaEvent, 2)
     assert threads == [loop_thread]
