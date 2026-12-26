@@ -435,10 +435,11 @@ class GuildSession:
         await self.bot_state.set_state(BotStateEnum.STANDBY)
         if not await self.ui_manager.create(ctx.channel):
             self.fence.close_sync()  # The card may be up; it must not start anything.
+            _, posting = self.notices.posting_permission(ctx.channel)
             await self.notices.safe_ctx_send(
                 ctx,
                 "I couldn't set up the control message here. "
-                "I need Send Messages, Add Reactions and Read Message History in this channel.",
+                f"I need {posting}, Add Reactions and Read Message History in this channel.",
             )
             return False
         if self.flags.closed:

@@ -6,6 +6,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import numpy as np
 import pytest
 
@@ -191,15 +192,21 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_initialize_session_permission_preflight_and_create_failure():
+@pytest.mark.parametrize("thread", [True, False])
+async def test_initialize_session_permission_preflight_and_create_failure(thread):
     """#29: missing permissions fail before AI connect; ui_manager.create failure posts clear hint."""
     guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
     guild.me = SimpleNamespace(id=9999)
-    text_channel.permissions_for = MagicMock(
-        return_value=SimpleNamespace(
-            send_messages=True, add_reactions=False, read_message_history=True
-        )
+    if thread:
+        text_channel = MagicMock(spec=discord.Thread)
+    posting = "Send Messages in Threads" if thread else "Send Messages"
+    permissions = discord.Permissions(
+        send_messages=thread,
+        send_messages_in_threads=not thread,
+        add_reactions=False,
+        read_message_history=True,
     )
+    text_channel.permissions_for.return_value = permissions
     voice_channel.permissions_for = MagicMock(
         return_value=SimpleNamespace(connect=True, speak=True)
     )
@@ -210,21 +217,23 @@ async def test_initialize_session_permission_preflight_and_create_failure():
 
     assert await session.initialize_session(ctx) is False
     session.ai_coordinator.ensure_ready.assert_not_awaited()
-    assert "Add Reactions" in ctx.send.call_args[0][0]
+    assert f"{posting}, Add Reactions" in ctx.send.call_args[0][0]
+    permissions.add_reactions = True
+    assert await session.initialize_session(ctx) is False
+    session.ai_coordinator.ensure_ready.assert_not_awaited()
+    assert posting in ctx.send.call_args[0][0]
 
     # Now permissions pass, but ui_manager.create fails -> posts clear permission hint.
-    text_channel.permissions_for = MagicMock(
-        return_value=SimpleNamespace(
-            send_messages=True, add_reactions=True, read_message_history=True
-        )
-    )
+    permissions.update(send_messages=not thread, send_messages_in_threads=thread)
+    session.switcher.initialize_capture = AsyncMock(return_value=True)
     session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
     session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
     session.voice_connection.start_listening = MagicMock(return_value=True)
     session.ui_manager.create = AsyncMock(return_value=False)
 
     assert await session.initialize_session(ctx) is False
-    assert "Add Reactions" in ctx.send.call_args[0][0]
+    session.ui_manager.create.assert_awaited_once_with(text_channel)
+    assert f"{posting}, Add Reactions" in ctx.send.call_args[0][0]
     await session.cleanup()
 
 

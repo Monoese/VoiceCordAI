@@ -39,6 +39,7 @@ Google Search is off because Google wants its search suggestions shown to whoeve
    - Enable **Message Content Intent** (required to read prefix commands).
 4. **OAuth2 → URL Generator:** select scope `bot` (`Guild Install`) and permissions:
    `View Channels`, `Send Messages`, `Add Reactions`, `Read Message History`, `Connect`, `Speak`.
+   For `/connect` in a thread, grant `Send Messages in Threads` instead of `Send Messages`.
 5. Open the generated URL to invite the bot to your server.
 
 </details>
