@@ -24,6 +24,7 @@ class _Step:
     positions: dict[int, str] = field(default_factory=dict)
     batch_id: str | None = None
     claimed: bool = False
+    awaiting_continuation: bool = False
     started_at: float = field(default_factory=time.monotonic)
 
 
@@ -45,6 +46,11 @@ class ResponseSteps:
             or (response is not None and self._bound(response))
         ):
             return False
+        if any(step.awaiting_continuation for step in self.active.values()):
+            logger.info(
+                "OpenAI Live window=%s.%s new delegation while waiting for a continuation.",
+                *self.epochs,
+            )
         self.seen.add(key)
         self.active[key] = _Step(response)
         self.steps += 1
@@ -71,6 +77,10 @@ class ResponseSteps:
         )
         self._retire(key)
         self.emit(DelegationFinishedEvent(*self.epochs, key, response, status))
+
+    def expire(self, key: str) -> None:
+        if key in self.active:
+            self._finish(key, "expired")
 
     def _add(self, step: _Step, item: Any, index: Any) -> bool:
         if not isinstance(item, dict) or not isinstance(item.get("type"), str):
@@ -123,6 +133,12 @@ class ResponseSteps:
             key = next(
                 (k for k, s in self.active.items() if s.response_id == rid), None
             )
+            # The server may omit delegation_id after response.create. Never
+            # guess between continuations, or reassign an explicit ID.
+            if key is None:
+                waiting = [k for k, s in self.active.items() if s.awaiting_continuation]
+                if len(waiting) == 1:
+                    key = waiting[0]
         if not key or key not in self.active:
             return bool(key and key in self.seen)
         step = self.active[key]
@@ -136,6 +152,7 @@ class ResponseSteps:
             if step.response_id:
                 self.responses.add(step.response_id)
             step.response_id = rid
+            step.awaiting_continuation = False
         if kind in {"response.failed", "response.incomplete", "error"}:
             self._finish(key, kind.removeprefix("response."))
         elif step.batch_id:
@@ -196,5 +213,7 @@ class ResponseSteps:
         started_at = self.active[key].started_at
         self._retire(key)
         self.steps += 1
-        self.active[key] = _Step(None, started_at=started_at)
+        self.active[key] = _Step(
+            None, started_at=started_at, awaiting_continuation=True
+        )
         return True

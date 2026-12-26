@@ -159,7 +159,7 @@ async def test_a_task_cancelled_during_the_write_is_not_spoken(
     )
     await written.wait()
     allowed = False
-    session.finish_client_delegation("call_1_1")
+    session.finish_delegation("call_1_1")
     assert not window.of(ReplyFinishedEvent)
     release.set()
     assert not await submit
@@ -217,14 +217,14 @@ async def test_a_result_answer_still_queued_when_the_user_speaks_is_not_asked_fo
 async def test_a_task_without_a_result_ends_the_manual_answer(window, refused):
     session = await calling(window)
     before = len(window.server.frames)
-    session.finish_client_delegation("other")
+    session.finish_delegation("other")
     assert not window.of(ReplyFinishedEvent)
     if refused:
         assert not await session.submit_tool_outputs(
             "resp_1", result(), can_publish=lambda: False
         )
-    session.finish_client_delegation("call_1_1")
-    session.finish_client_delegation("call_1_1")
+    session.finish_delegation("call_1_1")
+    session.finish_delegation("call_1_1")
     assert len(window.of(ReplyFinishedEvent)) == 1
     await asyncio.sleep(0.05)
     assert len(window.server.frames) == before
@@ -235,7 +235,7 @@ async def test_a_closed_gate_sends_no_result(window):
     before = len(window.server.frames)
     session.gate_close_sync()
     assert not await session.submit_tool_outputs("resp_1", result(), can_publish=yes)
-    session.finish_client_delegation("call_1_1")
+    session.finish_delegation("call_1_1")
     await asyncio.sleep(0.05)
     assert len(window.server.frames) == before and not window.of(ReplyFinishedEvent)
 
@@ -379,7 +379,7 @@ async def test_a_refused_result_answer_does_not_end_the_call(window, owner):
 async def test_a_stopped_task_is_mentioned_but_not_answered(window):
     session = await conversation(window)
     server = window.server
-    session.finish_client_delegation("call_1_1")
+    session.finish_delegation("call_1_1")
     await server.wait_frames(2)
     assert server.frames[1]["item"]["output"] == NO_RESULT
     await asyncio.sleep(0.05)

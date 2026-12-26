@@ -77,6 +77,15 @@ type PublishCheck = Callable[[], bool]
 
 
 @runtime_checkable
+class AnnouncingSession(Protocol):
+    """A model we can invite to speak without a pending tool call."""
+
+    async def announce(self, text: str, *, can_publish: PublishCheck) -> bool:
+        """Check just before writing. False means nothing was sent."""
+        ...
+
+
+@runtime_checkable
 class TaskWindowSession(LiveWindowSession, Protocol):
     async def submit_tool_outputs(
         self,
@@ -91,7 +100,7 @@ class TaskWindowSession(LiveWindowSession, Protocol):
         """
         ...
 
-    def finish_client_delegation(self, delegation_id: str) -> None:
+    def finish_delegation(self, delegation_id: str) -> None:
         """Nothing more follows for this delegation or tool call.
 
         A tool call that still has no output is then over without a result.

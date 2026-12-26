@@ -1207,7 +1207,7 @@ class LiveWindowRuntime:
             finally:
                 if not delivered:
                     for call in batch.calls:
-                        session.finish_client_delegation(call.call_id)
+                        session.finish_delegation(call.call_id)
 
         self._spawn(respond(), "task-reply")
 

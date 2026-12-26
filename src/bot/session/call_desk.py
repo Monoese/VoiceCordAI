@@ -31,6 +31,7 @@ from src.bot.session.live_call import (
     Outcome,
     PersonLeft,
     SpeechLost,
+    SubmitTool,
     WakeWord,
 )
 from src.bot.session.live_policy import LiveWindowState
@@ -114,6 +115,8 @@ class CallDesk:
         flags: SessionFlags,
         provider: LiveProvider,
         on_capture_lost: Callable[[int], None],
+        *,
+        submit_tool: SubmitTool | None,
     ) -> None:
         self._deps = deps
         self._flags = flags
@@ -134,6 +137,7 @@ class CallDesk:
             on_status_change=self._on_status,
             on_notice=self._on_notice,
             on_capture_lost=on_capture_lost,
+            submit_tool=submit_tool,
         )
 
     # -------------------------------------------------------------- joining
