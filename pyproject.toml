@@ -19,7 +19,6 @@ dependencies = [
     # Audio Processing & Realtime Transport
     "numpy>=2.5.5",
     "websockets>=17.4",
-    "httpx2>=2.18.1",  # startup model catalog advisory (src/ai_services/model_catalog.py)
 
     # AI Service Providers
     "openai>=3.65.0",

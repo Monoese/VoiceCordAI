@@ -433,7 +433,6 @@ async def stack(model_class, trigger, monkeypatch, **config):
     settings = {
         "AI_SERVICE_PROVIDER": model_class.name,
         "LIVE_READY_CUE": False,
-        "CHECK_LATEST_MODELS": False,
         **config,
     }
     for name, value in settings.items():

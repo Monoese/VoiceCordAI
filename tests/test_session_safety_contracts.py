@@ -435,7 +435,6 @@ def fake_bot(monkeypatch):
     bot.__aexit__ = AsyncMock(return_value=False)
     bot.add_cog = AsyncMock()
     monkeypatch.setattr(main_module, "bot", bot)
-    monkeypatch.setattr(main_module, "check_configured_models", AsyncMock())
     monkeypatch.setattr(main_module, "configure_logging", MagicMock())
     monkeypatch.setattr(main_module, "verify_opus_available", MagicMock())
     monkeypatch.setattr(main_module, "verify_dave_receive_environment", MagicMock())
