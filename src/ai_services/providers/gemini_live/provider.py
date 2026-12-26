@@ -14,11 +14,11 @@ from src.ai_services.providers.window_provider import (
 )
 from src.ai_services.events import (
     AttemptCancelSignal,
+    Caller,
     ContinuityPlan,
     ControlEventSink,
     ProviderCapabilities,
     WindowCloseResult,
-    WindowOwner,
 )
 from src.audio.contracts import OutputPort
 from src.exceptions import AIConnectionError, ConfigurationError
@@ -77,7 +77,7 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
         continuity: ContinuityPlan,
         output: OutputPort,
         events: ControlEventSink,
-        owner: WindowOwner,
+        owner: Caller,
         cancel_signal: AttemptCancelSignal,
         on_ready_check: Callable[[], bool] | None = None,
     ) -> GeminiLiveWindowSession:
@@ -120,7 +120,7 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
         plan: ContinuityPlan,
         output: OutputPort,
         events: ControlEventSink,
-        owner: WindowOwner,
+        owner: Caller,
         signal: AttemptCancelSignal,
         ready: Callable[[], bool] | None,
     ) -> GeminiLiveWindowSession:
@@ -128,9 +128,7 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
         can_store = self._config.capabilities.continuity != "none"
         stored = plan.store and can_store
         previous = plan.fork_session_id if stored and plan.mode == "fork" else None
-        manual = (
-            self._config.capabilities.manual_turns and owner.consent_source == "ptt"
-        )
+        manual = self._config.capabilities.manual_turns and owner.manual
         vad_mode = "manual" if manual else "auto"
         session_type = GeminiLiveWindowSession
         if self._config.capabilities.turn_boundaries:

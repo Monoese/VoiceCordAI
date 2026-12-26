@@ -24,7 +24,8 @@ from src.audio.contracts import (
     OwnerVadChanged,
     UtteranceEnd,
 )
-from src.audio.owner_pump import CoalescedAsyncQueue, OwnerChunk
+from src.audio.capture_clock import CoalescedAsyncQueue
+from src.audio.owner_pump import OwnerChunk
 from src.core.consent import ConsentRegistry
 from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.live_policy import (

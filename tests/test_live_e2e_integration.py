@@ -568,7 +568,7 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
         try:
             assert await session.initialize_session(ctx) is True
             assert session.live.pump is not None
-            assert session.live.pump._target.sample_rate == 24000
+            assert session.live.pump.target_rate == 24000
             assert "OpenAI" in session.ui_manager.get_message_content()
             msg1 = session.ui_manager.standby_message
             assert msg1 is not None
@@ -602,7 +602,7 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
             assert session.consent_registry.disclosure_epoch == epoch1 + 1
             assert key not in session.conversation_memory
             assert session.live.pump is not None
-            assert session.live.pump._target.sample_rate == 16000
+            assert session.live.pump.target_rate == 16000
             msg1.delete.assert_awaited_once()
             msg2 = session.ui_manager.standby_message
             assert msg2 is not None and msg2.id != msg1.id
@@ -627,7 +627,7 @@ async def test_cross_vendor_live_switch_revokes_consent_wipes_memory_and_retarge
             assert session.consent_registry.snapshot.grants == {}
             assert session.bot_state.get_consented_user_ids() == set()
             assert session.live.pump is not None
-            assert session.live.pump._target.sample_rate == 24000
+            assert session.live.pump.target_rate == 24000
             assert "OpenAI" in session.ui_manager.get_message_content()
         finally:
             await session.cleanup()

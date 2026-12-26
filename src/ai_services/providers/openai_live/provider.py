@@ -14,10 +14,10 @@ from src.ai_services.providers.window_provider import (
 )
 from src.ai_services.events import (
     AttemptCancelSignal,
+    Caller,
     ContinuityPlan,
     ControlEventSink,
     ProviderCapabilities,
-    WindowOwner,
 )
 from src.audio.contracts import OutputPort
 from src.exceptions import AIConnectionError, ConfigurationError
@@ -67,7 +67,7 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
         return compute_config_fingerprint(self._config)
 
     def _start_params(
-        self, owner: WindowOwner, plan: ContinuityPlan, fork: bool
+        self, owner: Caller, plan: ContinuityPlan, fork: bool
     ) -> dict[str, Any]:
         config = self._config
         params: dict[str, Any] = {"audio": {"format": PCM_24KHZ}, "store": plan.store}
@@ -86,7 +86,7 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
             model=config.model,
             instructions=effective_instructions(config),
             safety_identifier=compute_safety_identifier(
-                owner.guild_id, owner.user_id, secret
+                owner.guild_id, owner.subject, secret
             ),
             delegation=delegation,
         )
@@ -116,7 +116,7 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
         continuity: ContinuityPlan,
         output: OutputPort,
         events: ControlEventSink,
-        owner: WindowOwner,
+        owner: Caller,
         cancel_signal: AttemptCancelSignal,
         on_ready_check: Callable[[], bool] | None = None,
     ) -> OpenAILiveWindowSession:
@@ -148,7 +148,7 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
         plan: ContinuityPlan,
         output: OutputPort,
         events: ControlEventSink,
-        owner: WindowOwner,
+        owner: Caller,
         signal: AttemptCancelSignal,
         ready: Callable[[], bool] | None,
     ) -> OpenAILiveWindowSession:

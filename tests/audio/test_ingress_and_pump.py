@@ -12,11 +12,12 @@ import pytest
 from discord.ext.voice_recv import router
 from discord.ext.voice_recv.buffer import HeapJitterBuffer
 
-from src.audio import owner_pump, wakeword
+from src.audio import capture_clock, wakeword
 from src.audio.contracts import UtteranceEnd
 from src.audio.dave_adapter import PacketArrivals, install_dave_receive_adapter
 from src.audio.ingress import PREROLL_FRAMES, VoiceIngress
-from src.audio.owner_pump import CoalescedAsyncQueue, OwnerChunk, OwnerStreamPump
+from src.audio.capture_clock import CoalescedAsyncQueue
+from src.audio.owner_pump import OwnerChunk, OwnerStreamPump
 from src.audio.processing import (
     DISCORD_FORMAT,
     OPENAI_FORMAT,
@@ -28,9 +29,11 @@ from src.core.consent import ConsentRegistry
 from src.config.config import Config
 from tests.support.ingress import (
     BlockingModel,
+    drain,
     identity,
     pcm,
     rtp,
+    tick,
     write,
 )
 
@@ -154,20 +157,6 @@ def pump_for(sink, *, seq=0, target_rate=24000):
     return pump
 
 
-def tick(pump, count):
-    for _ in range(count):
-        pump._tick()
-
-
-def drain(queue):
-    items = []
-    while True:
-        try:
-            items.append(queue.get_nowait())
-        except asyncio.QueueEmpty:
-            return items
-
-
 def test_exact_dtx_and_wraparound_with_reordered_and_late_packets(sink):
     pump = pump_for(sink, seq=31)
     start = 0xFFFFFF00
@@ -250,14 +239,15 @@ def test_gate_close_during_inflight_conversion(monkeypatch, sink):
     tick(pump, 3)
     started = threading.Event()
     release = threading.Event()
-    convert = pump._convert
+    processor = pump._stream.processor
+    convert = processor.convert_sync
 
     def blocked(*args):
         started.set()
         release.wait(3)
         return convert(*args)
 
-    monkeypatch.setattr(pump, "_convert", blocked)
+    monkeypatch.setattr(processor, "convert_sync", blocked)
     worker = threading.Thread(target=pump._tick)
     worker.start()
     try:
@@ -455,13 +445,11 @@ def test_bounded_per_grant_preroll_and_ptt_isolation(sink):
 
 
 def test_absolute_deadline_skips_stalled_slots(monkeypatch, sink):
-    from src.audio import owner_pump
-
     pump = pump_for(sink)
     clock = Mock()
     # At the second deadline the OS wakes us 105 ms late.
     clock.perf_counter.side_effect = [0, 0, 0, 0.001, 0.125, 0.126]
-    monkeypatch.setattr(owner_pump, "time", clock)
+    monkeypatch.setattr(capture_clock, "time", clock)
     wait = Mock(side_effect=[False, False, True])
     monkeypatch.setattr(pump._shutdown, "wait", wait)
     tick_mock = Mock()
@@ -684,7 +672,7 @@ def _loud(seq):
 
 
 def test_a_release_sends_what_arrived_before_it_and_then_an_end(sink, monkeypatch):
-    monkeypatch.setattr(owner_pump.webrtcvad.Vad, "is_speech", lambda *_: True)
+    monkeypatch.setattr(capture_clock.webrtcvad.Vad, "is_speech", lambda *_: True)
     pump = pump_for(sink)
     for seq in range(1, 6):
         write(sink, seq)

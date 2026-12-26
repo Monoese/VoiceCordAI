@@ -9,10 +9,10 @@ from openai import AsyncOpenAI
 
 from src.ai_services.events import (
     AttemptCancelSignal,
+    Caller,
     ContinuityPlan,
     ControlEventSink,
     ProviderCapabilities,
-    WindowOwner,
 )
 from src.ai_services.providers.window_provider import WindowProvider
 from src.audio.contracts import OutputPort
@@ -51,7 +51,7 @@ class OpenAIRealtimeProvider(WindowProvider[OpenAIRealtimeWindowSession]):
         continuity: ContinuityPlan,
         output: OutputPort,
         events: ControlEventSink,
-        owner: WindowOwner,
+        owner: Caller,
         cancel_signal: AttemptCancelSignal,
         on_ready_check: Callable[[], bool] | None = None,
     ) -> OpenAIRealtimeWindowSession:
@@ -67,7 +67,7 @@ class OpenAIRealtimeProvider(WindowProvider[OpenAIRealtimeWindowSession]):
         session = OpenAIRealtimeWindowSession(
             window_epoch=window_epoch,
             socket_epoch=next(self._socket_epoch),
-            manual=owner.consent_source == "ptt",
+            manual=owner.manual,
             config=self._config,
             output=output,
             events=self._unless_suppressed(events),

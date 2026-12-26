@@ -6,15 +6,15 @@ from typing import Protocol, runtime_checkable
 
 from src.ai_services.events import (
     AttemptCancelSignal,
+    Caller,
     CloseReason,
     ContinuityPlan,
     ControlEventSink,
     ProviderCapabilities,
     ToolOutput,
     WindowCloseResult,
-    WindowOwner,
 )
-from src.audio.contracts import OutputPort
+from src.audio.contracts import CallChunk, OutputPort
 from src.core.tasks import TaskRequest, TaskResult, TaskUpdate, CancelCause
 
 
@@ -45,8 +45,8 @@ class LiveWindowSession(Protocol):
 class ManualTurnSession(LiveWindowSession, Protocol):
     """A window whose push-to-talk owner decides when the utterance ends.
 
-    With `capabilities.manual_turns`, a window whose `owner.consent_source` is
-    "ptt" holds exactly one utterance and its answer: no server turn detection.
+    With `capabilities.manual_turns`, a window whose owner is `manual` holds
+    exactly one utterance and its answer: no server turn detection.
     Every other window detects turns on the server and may hold many.
     """
 
@@ -56,6 +56,17 @@ class ManualTurnSession(LiveWindowSession, Protocol):
         Synchronous like `push`. Nothing may be pushed afterwards. The gate still
         applies: closing it before the end was sent means no answer is requested.
         """
+        ...
+
+
+@runtime_checkable
+class SharedCallSession(LiveWindowSession, Protocol):
+    """A window opened for a `SharedCall`: several people, each with a voice of their own."""
+
+    def push(self, pcm: bytes | CallChunk) -> bool: ...
+
+    def drop_voice_sync(self, token: int) -> None:
+        """Nothing captured under this permit is sent any more. The other voices are."""
         ...
 
 
@@ -150,7 +161,7 @@ class LiveProvider(ABC):
         continuity: ContinuityPlan,
         output: OutputPort,
         events: ControlEventSink,
-        owner: WindowOwner,
+        owner: Caller,
         cancel_signal: AttemptCancelSignal,
         on_ready_check: Callable[[], bool] | None = None,
     ) -> LiveWindowSession: ...

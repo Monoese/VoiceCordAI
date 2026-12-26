@@ -921,7 +921,7 @@ async def test_shutdown_waits_for_a_socket_whose_opening_was_cancelled_twice(
     opening = asyncio.create_task(
         manager.open_window(
             window_epoch=1,
-            owner=SimpleNamespace(consent_source="ptt"),
+            owner=SimpleNamespace(manual=True),
             continuity=ContinuityPlan("fresh"),
             output=MagicMock(),
             events=MagicMock(),

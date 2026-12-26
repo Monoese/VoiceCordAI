@@ -7,6 +7,9 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
+from src.audio.contracts import CallChunk
+from src.audio.mixing import VoiceMixer
+
 
 class GatedPcmUplink:
     """Bounded PCM queue with a synchronous consent fence.
@@ -26,7 +29,8 @@ class GatedPcmUplink:
         self._loop = loop
         self._lock = threading.Lock()
         self._ready = asyncio.Event()
-        self._queue: deque[bytes] = deque()
+        self._queue: deque[bytes | CallChunk] = deque()
+        self._mixer = VoiceMixer()
         self._burst = max(
             math.ceil(max(0, preroll_max_ms) / self.CHUNK_MS), self.MIN_BURST_CHUNKS
         )
@@ -72,7 +76,7 @@ class GatedPcmUplink:
             self._open = True
             return True
 
-    def push(self, pcm: bytes) -> bool:
+    def push(self, pcm: bytes | CallChunk) -> bool:
         with self._lock:
             if (
                 not self._open
@@ -87,6 +91,18 @@ class GatedPcmUplink:
         if wake:
             self.call_on_loop(self._ready.set)
         return True
+
+    def drop_voice_sync(self, token: int) -> None:
+        """Take one voice out of everything that was not sent yet.
+
+        Call it on the loop: there, a chunk the writer took is sent already. Another
+        thread could still see the one chunk go out that is being encoded.
+        """
+        with self._lock:
+            self._queue = deque(
+                item.without(token) if isinstance(item, CallChunk) else item
+                for item in self._queue
+            )
 
     def finish(self) -> bool:
         """End the utterance after the queued audio. Later pushes are refused."""
@@ -112,7 +128,8 @@ class GatedPcmUplink:
     async def next_chunk(self) -> bytes | None:
         """Return None when fenced, and b"" once after the last chunk of `finish()`.
 
-        Only the writer coroutine touches Event.clear.
+        Only the writer coroutine touches Event.clear. It must send what it gets
+        without an await in between, or a voice could be withdrawn unnoticed.
         """
         while True:
             with self._lock:
@@ -122,6 +139,10 @@ class GatedPcmUplink:
                     pcm = self._queue.popleft()
                     if len(self._queue) <= self.STEADY_MAX:
                         self._burst = 0
+                    if isinstance(pcm, CallChunk):
+                        # As late as possible: a voice can still leave the queue.
+                        voices = [voice for _, voice in pcm.voices]
+                        return self._mixer.mix(voices, pcm.size)
                     return pcm
                 self._burst = 0
                 if self._finished and not self._end_sent:

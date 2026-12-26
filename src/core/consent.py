@@ -5,13 +5,14 @@ from __future__ import annotations
 import itertools
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
 from typing import Literal
 
-type Source = Literal["wake_word", "ptt"]
+type SpeakerSource = Literal["wake_word", "ptt"]  # What starts one speaker's window.
+type Source = SpeakerSource | Literal["call"]  # Being in a shared call.
 DISCLOSURE_LIVE_LOCAL = "live_local.v1"
 DISCLOSURE_LIVE_STORED_LOCAL = "live_stored_local.v1"
 _LIVE = {
@@ -39,7 +40,7 @@ def is_local_disclosure(version: str) -> bool:
 class ConsentGrant:
     user_id: int
     token: int
-    granted_at: float
+    granted_at: float  # Audio that arrived earlier is not covered.
     disclosure_version: str
     disclosure_epoch: int
     source: Source
@@ -51,13 +52,14 @@ class ConsentSnapshot:
     disclosure_epoch: int
     grants: Mapping[int, ConsentGrant]
     permits: Mapping[int, ConsentGrant]
+    calls: Mapping[int, ConsentGrant] = MappingProxyType({})
 
     def get(self, user_id: int, source: Source = "wake_word") -> ConsentGrant | None:
         if source == "wake_word":
             return self.grants.get(user_id)
         if source == "ptt":
             return self.permits.get(user_id)
-        return None
+        return self.calls.get(user_id)
 
 
 class ConsentRegistry:
@@ -77,6 +79,9 @@ class ConsentRegistry:
             raise ValueError("Unknown disclosure version")
         self.publication_lock = threading.RLock()
         self._tokens = itertools.count(1)
+        self._ear_bound: set[int] = (
+            set()
+        )  # In a call by wake word: ends with that grant.
         self._clear_listeners: set[Callable[[], None]] = set()
         self._listeners: set[Callable[[ConsentGrant], None]] = set()
         self.on_listener_error: Callable[[Sequence[Exception]], None] | None = None
@@ -131,7 +136,7 @@ class ConsentRegistry:
         self.on_listener_error(errors)
 
     def _change(
-        self, user_id: int, source: Source, *, issue: bool
+        self, user_id: int, source: SpeakerSource, *, issue: bool
     ) -> ConsentGrant | None:
         with self.publication_lock:
             snap = self._snapshot
@@ -152,12 +157,16 @@ class ConsentRegistry:
                 )
             else:
                 del entries[user_id]
+            ended = [] if previous is None else [previous]
             if source == "wake_word":
-                self._snapshot = replace(snap, grants=MappingProxyType(entries))
+                snap = replace(snap, grants=MappingProxyType(entries))
+                if not issue:
+                    snap, bound = self._without_ear_bound(snap, {user_id})
+                    ended += bound
+                self._snapshot = snap
             else:
                 self._snapshot = replace(snap, permits=MappingProxyType(entries))
-            if previous is not None:
-                self._notify(previous)
+            self._notify(*ended)
             return entries[user_id] if issue else previous
 
     def grant(self, user_id: int) -> ConsentGrant:
@@ -187,14 +196,74 @@ class ConsentRegistry:
             if len(kept) < len(snap.permits):
                 self._snapshot = replace(snap, permits=MappingProxyType(kept))
 
+    def join_call(
+        self, user_id: int, *, ear_token: int | None = None, called: bool = False
+    ) -> ConsentGrant | None:
+        """Allow this person's voice in the shared call, until `leave_call_sync`.
+
+        `ear_token` is the wake-word grant they take part with. The permit then ends
+        together with that grant, until they also join by button (no token).
+        None if that grant is gone. `called`: they just said the wake word, so the
+        permit also covers what the ear heard since. Otherwise it starts now.
+        """
+        with self.publication_lock:
+            snap = self._snapshot
+            ear = snap.grants.get(user_id)
+            if ear_token is not None and (ear is None or ear.token != ear_token):
+                return None
+            if (current := snap.calls.get(user_id)) is not None:
+                if ear_token is None:
+                    self._ear_bound.discard(user_id)
+                return current
+            permit = ConsentGrant(
+                user_id,
+                next(self._tokens),
+                ear.granted_at
+                if called and ear_token is not None and ear is not None
+                else time.monotonic(),
+                snap.disclosure_version,
+                snap.disclosure_epoch,
+                "call",
+            )
+            if ear_token is not None:
+                self._ear_bound.add(user_id)
+            self._snapshot = replace(
+                snap, calls=MappingProxyType({**snap.calls, user_id: permit})
+            )
+            return permit
+
+    def leave_call_sync(self, user_id: int) -> ConsentGrant | None:
+        with self.publication_lock:
+            snap = self._snapshot
+            permit = snap.calls.get(user_id)
+            if permit is None:
+                return None
+            self._snapshot = self._without_calls(snap, {user_id})
+            self._notify(permit)
+            return permit
+
+    def _without_calls(self, snap: ConsentSnapshot, users: Set[int]) -> ConsentSnapshot:
+        self._ear_bound.difference_update(users)
+        kept = {u: p for u, p in snap.calls.items() if u not in users}
+        return replace(snap, calls=MappingProxyType(kept))
+
+    def _without_ear_bound(
+        self, snap: ConsentSnapshot, users: Set[int]
+    ) -> tuple[ConsentSnapshot, list[ConsentGrant]]:
+        bound = self._ear_bound.intersection(users)
+        ended = [snap.calls[u] for u in bound]
+        return self._without_calls(snap, bound), ended
+
     def _clear(self, version: str, epoch: int) -> None:
         old = self._snapshot
         self._snapshot = ConsentSnapshot(
             version, epoch, MappingProxyType({}), MappingProxyType({})
         )
+        self._ear_bound.clear()
         self._notify(
             *old.grants.values(),
             *old.permits.values(),
+            *old.calls.values(),
             first=tuple(self._clear_listeners),
         )
 
@@ -203,14 +272,15 @@ class ConsentRegistry:
             self._clear(self.disclosure_version, self.disclosure_epoch)
 
     def revoke_all_grants_sync(self) -> tuple[ConsentGrant, ...]:
-        """Revoke every wake-word grant; PTT permits and the epoch are unchanged."""
+        """Revoke every wake-word grant, and the calls joined with it."""
         with self.publication_lock:
             snap = self._snapshot
             old = tuple(snap.grants.values())
             if not old:
                 return ()
-            self._snapshot = replace(snap, grants=MappingProxyType({}))
-            self._notify(*old)
+            snap = replace(snap, grants=MappingProxyType({}))
+            self._snapshot, bound = self._without_ear_bound(snap, snap.calls.keys())
+            self._notify(*old, *bound)
             return old
 
     def advance_disclosure_epoch(self, version: str) -> int:
