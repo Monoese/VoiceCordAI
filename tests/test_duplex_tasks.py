@@ -1,4 +1,4 @@
-"""Background tasks in an open `gemini-live` call, which must not wait for long."""
+"""Several background tasks in one open conversation, started by the wake word."""
 
 import asyncio
 from functools import partial
@@ -27,7 +27,7 @@ class Call:
             base_url=self.server.base_url, tools=(RUN_LOCAL_TASK,)
         )
         self.h = TaskHarness(provider=GeminiLiveProvider(settings))
-        await self.h.open()
+        await self.h.open(wake=True)
         await wait_until(lambda: self.h.rt.state is S.ACTIVE)
         return self
 
@@ -114,7 +114,6 @@ async def test_a_cancelled_task_ends_the_wait_without_its_result():
 async def test_a_withdrawal_closes_the_call_and_drops_the_task():
     async with Call() as call:
         job = await call.ask()
-        call.h.consent.revoke_ptt_permit_sync(42)
         await call.h.session.handle_consent_reaction(42, False)
         assert job.abort == "consent_revoked"
         await wait_until(lambda: call.h.rt.state is S.STANDBY)
@@ -176,7 +175,6 @@ async def test_a_new_request_starts_even_if_its_words_come_late(stopped, late):
 
 async def test_a_withdrawal_while_waiting_for_the_words_starts_nothing():
     async with Call() as call:
-        call.h.consent.grant(42)
         (await call.ask()).finish()
         await call.h.gateway.wait_settled()
         await call.sound()

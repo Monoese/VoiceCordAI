@@ -152,15 +152,13 @@ class LiveWindowPolicy:
     the actions the runtime must perform. Instances are not thread-safe. The
     runtime serializes access with its own lock.
 
-    With `manual_ptt`, a push-to-talk window is one utterance and its answer:
-    it is held while the reaction is lit, and closes once the answer has played.
+    A push-to-talk window is one utterance and its answer: it is held while the
+    reaction is lit, and closes once the answer has played. A wake word window
+    is a conversation and closes when it goes quiet.
     """
 
-    def __init__(
-        self, settings: LiveWindowSettings | None = None, *, manual_ptt: bool = False
-    ) -> None:
+    def __init__(self, settings: LiveWindowSettings | None = None) -> None:
         self.settings = settings or LiveWindowSettings()
-        self.manual_ptt = manual_ptt
         self.state = LiveWindowState.STANDBY
         self.window_epoch = 0
         self.owner: WindowOwner | None = None
@@ -197,7 +195,7 @@ class LiveWindowPolicy:
     @property
     def manual(self) -> bool:
         owner = self.owner
-        return self.manual_ptt and owner is not None and owner.consent_source == "ptt"
+        return owner is not None and owner.consent_source == "ptt"
 
     def accepts(self, window_epoch: int) -> bool:
         """True when an event tagged `window_epoch` belongs to the live attempt."""

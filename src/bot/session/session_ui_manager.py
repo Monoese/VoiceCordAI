@@ -193,8 +193,6 @@ class SessionUIManager:
         state = self.bot_state.current_state
         wake_word = wake_word_name()
         ls = self.live_status
-        spec = self._spec_lookup()
-        manual = spec is not None and spec.manual_turns
         # Two separate connections: a Live provider is attached only during a call.
         voice_info = "🟢 In channel"
         ai_info = "Initializing..."
@@ -228,8 +226,6 @@ class SessionUIManager:
             trigger = wake_word if src == "wake_word" else Config.REACTION_TRIGGER_PTT
             if src == "wake_word":
                 end_hint = f"{Config.COMMAND_PREFIX}hangup to end"
-            elif not manual:
-                end_hint = f"remove {trigger} or {Config.COMMAND_PREFIX}hangup"
             elif ls is not None and ls.answering:
                 end_hint = f"{trigger} again asks something new"
             else:
@@ -284,16 +280,10 @@ class SessionUIManager:
         ptt, consent = Config.REACTION_TRIGGER_PTT, Config.REACTION_GRANT_CONSENT
         hangup = f"`{Config.COMMAND_PREFIX}hangup`"
         silence = f"{int(Config.LIVE_WINDOW_IDLE_SECONDS)}s of silence"
-        if manual:
-            ptt_line = (
-                f"- **Ask**: Add {ptt} and speak. Your words are sent as you talk; "
-                "remove it to get the answer. Add it again to interrupt.\n"
-            )
-        else:
-            ptt_line = (
-                f"- **Talk**: Add {ptt} to start a call and keep it on. "
-                f"Removing it, {hangup} or {silence} ends the call.\n"
-            )
+        ptt_line = (
+            f"- **Ask**: Add {ptt} and speak. Your words are sent as you talk; "
+            "remove it to get the answer. Add it again to interrupt.\n"
+        )
         wake_line = (
             f"- **Hands-free**: Add {consent} once, then say '{wake_word}' to start a call. "
             f"{hangup} or {silence} ends it. "

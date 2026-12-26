@@ -243,7 +243,7 @@ async def test_a_withdrawal_during_the_wait_says_nothing(peer, stop):
 
 def manual_policy(*, background=True):
     """A released press that waits for one delegation since second 0."""
-    policy = LiveWindowPolicy(manual_ptt=True)
+    policy = LiveWindowPolicy()
     policy.request_open(owner(source="ptt"), 0)
     policy.on_open_succeeded(1, 0)
     policy.release_manual(owner().user_id)

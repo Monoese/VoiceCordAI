@@ -236,11 +236,11 @@ def test_policy_ptt_release_and_stale_release_noop():
     assert p.ptt_released(ALICE, 1.0) == (CloseWindowAction(1, "ptt_released", False),)
     p.on_window_closed(1, closed_result("ptt_released"), 2.0)
     assert p.stale_ptt_user_id is None
-    # Idle auto-close leaves a stale PTT reaction behind.
+    # A close by the server leaves a stale PTT reaction behind.
     p.request_open(dataclasses.replace(ptt, grant_token=21), 10.0)
     p.on_open_succeeded(2, 10.0)
-    assert p.tick(40.0) == (CloseWindowAction(2, "idle", False),)
-    p.on_window_closed(2, closed_result("idle"), 40.5)
+    assert p.tick(40.0) == ()  # A held press never idles out.
+    p.on_window_closed(2, closed_result("expired"), 40.5)
     assert p.stale_ptt_user_id == ALICE
     assert p.ptt_released(ALICE, 41.0) == ()  # Clean no-op.
     assert p.stale_ptt_user_id is None and p.state is S.STANDBY
@@ -830,13 +830,13 @@ async def test_ptt_add_open_release_and_stale_release_noop():
     assert session.close_calls == [("ptt_released", False)]
     assert h.memory.current.lines[0].text == "ptt words"
 
-    # Second press: the window idles out while the reaction is still held.
+    # Second press: the call reaches its limit while the reaction is still held.
     session2 = await h.open_active(ALICE, via="ptt")
     assert h.provider.calls[-1]["continuity"].mode == "input"
-    h.clock.advance(31.0)
+    h.clock.advance(SETTINGS.max_window_s)
     h.rt.tick()
     await h.settle()
-    assert session2.close_calls == [("idle", False)]
+    assert session2.close_calls == [("window_cap", False)]
     assert h.rt.state is S.STANDBY
     assert h.rt.status.stale_ptt_hint is True
     assert h.rt.on_ptt_removed(ALICE) is False  # Stale removal: clean no-op.
@@ -881,20 +881,20 @@ async def test_taking_the_ear_off_does_not_touch_a_call_started_with_the_mic():
 
 
 @pytest.mark.asyncio
-async def test_owner_vad_forwarded_to_output_and_keeps_window_alive():
+async def test_owner_vad_keeps_window_alive_and_leaves_the_output_alone():
     h = await make_harness()
     await h.open_active(ALICE)
     h.clock.advance(5.0)
     h.pump.vad(True, h.clock.now)
     await h.settle()
-    assert [e.speaking for e in h.output.vad] == [True]
     assert h.rt.policy.owner_speaking
     h.clock.advance(60.0)
     h.rt.tick()
     assert h.rt.state is S.ACTIVE  # Speaking: never idle.
     h.pump.vad(False, h.clock.now)
     await h.settle()
-    assert [e.speaking for e in h.output.vad] == [True, False]
+    assert not h.rt.policy.owner_speaking
+    assert not h.output.vad  # The server tells when somebody interrupts.
     h.clock.advance(29.0)
     h.rt.tick()
     assert h.rt.state is S.ACTIVE
@@ -1231,18 +1231,18 @@ async def test_status_exposes_last_close_and_stale_user():
     assert (status.last_close_reason, status.last_close_opened) == (None, False)
     assert status.stale_ptt_user_id is None
     await h.open_active(ALICE, via="ptt")
-    h.clock.advance(31.0)
+    h.clock.advance(SETTINGS.max_window_s)
     h.rt.tick()
     await h.settle()
     status = h.rt.status
     assert status.state is S.STANDBY
-    assert status.last_close_reason == "idle" and status.last_close_opened is True
+    assert status.last_close_reason == "window_cap" and status.last_close_opened is True
     assert status.stale_ptt_hint is True and status.stale_ptt_user_id == ALICE
     assert h.statuses[-1] == status
     h.consent.revoke_ptt_permit_sync(ALICE)  # The 🎙️ is gone: no hint, no user.
     status = h.rt.status
     assert status.stale_ptt_hint is False and status.stale_ptt_user_id is None
-    assert status.last_close_reason == "idle"
+    assert status.last_close_reason == "window_cap"
     await h.rt.shutdown()
 
 

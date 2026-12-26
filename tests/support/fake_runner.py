@@ -239,9 +239,13 @@ class TaskHarness:
             channel_id=self.voice.id,
         )
 
-    async def open(self, uid=42):
-        self.consent.issue_ptt_permit(uid)
-        assert self.rt.on_ptt_added(uid) == "opened"
+    async def open(self, uid=42, *, wake=False):
+        if wake:
+            token = self.consent.grant(uid).token
+            assert self.rt.on_wake_word_detected(uid, token) == "opened"
+        else:
+            self.consent.issue_ptt_permit(uid)
+            assert self.rt.on_ptt_added(uid) == "opened"
         await wait_until(lambda: self.rt.session is not None)
         return self.rt.session
 

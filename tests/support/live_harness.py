@@ -428,7 +428,6 @@ async def make_harness(
     status_hook: Callable[[LiveWindowStatus], Awaitable[None]] | None = None,
     health_hook: Callable[[LiveHealthNotice], Awaitable[None]] | None = None,
     is_member_present: Callable[[int], bool] | None = None,
-    manual: bool = False,
     memory: ConversationMemory | None = None,
     tick_interval_s: float | None = None,
 ) -> Harness:
@@ -438,7 +437,7 @@ async def make_harness(
     clock = FakeClock()
     output = FakeOutput()
     provider = FakeProvider(consent)
-    provider.capabilities = MANUAL_CAPS if manual else LIVE_CAPS
+    provider.capabilities = MANUAL_CAPS
     pump = FakePump(loop)
     h = Harness(
         rt=None,  # type: ignore[arg-type]
