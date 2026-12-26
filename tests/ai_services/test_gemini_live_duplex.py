@@ -390,14 +390,34 @@ async def test_segments_sound_like_continuous_speech_until_interrupted(window):
     await output.stop()
 
 
+async def test_gate_closed_during_begin_flushes_without_playing(window):
+    session = await window.open()
+    output = window.output
+    begin = output.begin.side_effect
+
+    def begin_then_close(*args, **kwargs):
+        handle = begin(*args, **kwargs)
+        session.gate_close_sync()
+        return handle
+
+    output.begin.side_effect = begin_then_close
+    await window.server.send(APPEND)
+    await window.server.send({"event_type": "output.transcript.delta", "text": "done"})
+    await window.wait_for(TranscriptDeltaEvent)
+    output.flush.assert_called_once()
+    output.enqueue.assert_not_called()
+    await session.close("idle")
+
+
 async def test_interrupted_and_inline_audio(window):
     session = await window.open()
     for event in [
         {"event_type": "output.audio.start", "stream_id": "a"},
-        APPEND,
+        {"event_type": "output.audio.append", "data": "AQI="},  # No stream ID.
         {"event_type": "output.interrupted"},
-        APPEND,  # A delayed frame from the interrupted stream.
-        {"event_type": "output.audio.start", "stream_id": "b"},
+        APPEND | {"data": "BQY="},  # A delayed frame from the interrupted stream.
+        {"event_type": "output.audio.start", "stream_id": "a"},
+        APPEND,  # An explicit start can reuse the same ID.
         {
             "event_type": "step.delta",
             "index": 1,
@@ -408,7 +428,7 @@ async def test_interrupted_and_inline_audio(window):
             "index": 2,
             "delta": {"type": "audio", "data": "AwQ="},
         },
-        {"event_type": "output.audio.stop", "stream_id": "b"},
+        {"event_type": "output.audio.stop", "stream_id": "a"},
         {"event_type": "output.interrupted"},  # Its end may still be playing.
         {"event_type": "output.transcript.delta", "text": "done"},
     ]:
@@ -421,6 +441,7 @@ async def test_interrupted_and_inline_audio(window):
         call.enqueue(first, b"\x01\x02"),
         call.flush(first),
         call.begin(second.stream_id, (24000, 1), profile=OutputProfile.LIVE),
+        call.enqueue(second, b"\x01\x02"),
         call.enqueue(second, b"\x03\x04"),
         call.flush(second),
     ]

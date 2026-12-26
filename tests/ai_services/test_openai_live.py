@@ -758,6 +758,62 @@ async def test_client_request_is_refused_once_and_bound_only_without_responses(
 
 
 @pytest.mark.asyncio
+async def test_refusals_outlive_the_task_limit_but_do_not_repeat(window):
+    window.config = replace(window.config, enable_web_search=False, backend_model="")
+    session = await window.open()
+    server = window.server
+    ids = [f"d{i}" for i in range(513)]
+    for key in [*ids, ids[0], ids[-1]]:
+        await server.send(
+            {
+                "type": "session.delegation.created",
+                "delegation": {"id": key, "target": "client", "type": "delegation"},
+            }
+        )
+    await server.send({"type": "session.usage.updated", "usage": {"seconds": 1}})
+    await window.wait_for(UsageUpdatedEvent)
+    await session.close("idle")
+    assert not window.of_type(DelegationStartedEvent)
+    assert [frame["delegation_id"] for frame in server.frames[1:-1]] == ids
+
+
+@pytest.mark.asyncio
+async def test_refusal_waiting_for_a_send_rechecks_the_gate(window, monkeypatch):
+    sending, resume, requested = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    send, recv = AsyncLiveConnection.send, AsyncLiveConnection.recv
+
+    async def hold(connection, event):
+        await send(connection, event)
+        if event["type"] == "session.thinking.append":
+            sending.set()
+            await resume.wait()
+
+    async def receive(connection):
+        event = await recv(connection)
+        if event.type == "session.delegation.created":
+            requested.set()  # The reader now runs until the refusal needs the lock.
+        return event
+
+    monkeypatch.setattr(AsyncLiveConnection, "send", hold)
+    monkeypatch.setattr(AsyncLiveConnection, "recv", receive)
+    session = await window.open()
+    first = asyncio.create_task(
+        session.append_thinking("busy", delegation_id=None, can_publish=lambda: True)
+    )
+    try:
+        await asyncio.wait_for(sending.wait(), 3)
+        await window.server.delegate("d", "question", 200)
+        await asyncio.wait_for(requested.wait(), 3)
+        session.gate_close_sync()
+    finally:
+        resume.set()
+        await first
+    await window.wait_for(WindowHealthEvent)  # Client requested on a Responses socket.
+    await session.close("idle")
+    assert window.types == ["session.start", "session.thinking.append", "session.close"]
+
+
+@pytest.mark.asyncio
 async def test_gate_flushes_and_silences_both_directions_in_same_step(window):
     session = await window.open()
     server = window.server

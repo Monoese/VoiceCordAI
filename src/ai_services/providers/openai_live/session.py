@@ -534,10 +534,10 @@ class OpenAILiveWindowSession:
         ):
             return False
         if target == "client":
-            if (
-                identifier in self._seen_clients
-                or len(self._seen_clients) >= 512
-                or len(self._client_ids) >= 16
+            if identifier in self._seen_clients:
+                return False
+            if self._routing == "client" and (
+                len(self._seen_clients) >= 512 or len(self._client_ids) >= 16
             ):
                 return False
             self._seen_clients.add(identifier)
