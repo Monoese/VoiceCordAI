@@ -50,13 +50,6 @@ class _SafeFormatter(logging.Formatter):
     """
 
     def format(self, record: logging.LogRecord) -> str:
-        if record.name == "discord.ext.voice_recv.opus" and (
-            "packets were lost being flushed" in str(record.msg)
-        ):
-            # Report the library's actual discard count, not its packet list.
-            record = copy.copy(record)
-            record.msg = record.getMessage().partition("\n")[0]
-            record.args = ()
         if Config.LOG_PROVIDER_CONTENT:
             return super().format(record)
         if record.name == "asyncio" and isinstance(record.args, tuple):

@@ -295,24 +295,11 @@ def _run_router(self: voice_recv_router.PacketRouter) -> None:
     later readers go deaf.
     """
     try:
-        _route_packets(self)
+        self._do_run()
     except Exception as exc:  # noqa: BLE001
         _stop_failed_reader(self.reader, exc)
     finally:
         self.waiter.clear()
-
-
-def _route_packets(self: voice_recv_router.PacketRouter) -> None:
-    """Stop can wake a waiting router or race an in-flight decode."""
-    while not self._end_thread.is_set():
-        self.waiter.wait()
-        with self._lock:
-            for decoder in self.waiter.items:
-                if self._end_thread.is_set():
-                    return
-                data = decoder.pop_data()
-                if data is not None and not self._end_thread.is_set():
-                    self.sink.write(data.source, data)
 
 
 def _run_event_router(self: voice_recv_router.SinkEventRouter) -> None:
