@@ -50,10 +50,12 @@ class SessionUIManager:
         *,
         spec_lookup: Callable[[], ProviderSpec | None] = lambda: None,
         providers: Callable[[], Iterable[ProviderSpec]] = lambda: (),
+        local_tasks_on: Callable[[], bool] = lambda: False,
     ):
         self.guild = guild
         self._spec_lookup = spec_lookup
         self._providers = providers
+        self._local_tasks_on = local_tasks_on
         self.guild_id = guild.id
         self.bot_state = bot_state
         self.standby_message: discord.Message | None = None
@@ -131,7 +133,7 @@ class SessionUIManager:
             f"- **Privacy**: I detect “Alexa” locally. {during}.\n"
             f"- **Memory**: {Config.REACTION_GRANT_CONSENT}, {Config.REACTION_TRIGGER_PTT} or **{JOIN}** means you agree for this session "
             f"to share one conversation with {companies or vendor}, including after a switch. "
-            "Stopping or leaving stops listening, not sharing. What you said stays in memory "
+            "Withdrawing or leaving stops listening, not sharing. Your words stay in memory "
             f"until `{Config.COMMAND_PREFIX}clear` or I leave.\n"
         )
         if any(m.local_tasks for m in models) and (
@@ -147,9 +149,11 @@ class SessionUIManager:
                 if Config.TASK_APPROVAL == "owner"
                 else "without approval"
             )
+            mode = "on" if self._local_tasks_on() else "off"
             lines += (
-                f"- **Local tasks**: You also agree that Pi can execute commands on the host {approval} "
-                "when enabled. Anyone's words may influence tasks. Pi and its services get requests. "
+                f"- **Local tasks** (now {mode}): You also agree that when enabled, "
+                f"Pi can execute commands on the host {approval}. "
+                "Anyone's words may influence tasks. Pi and its services get requests. "
                 f"Requests and results appear in {destination}; models may read summaries aloud. "
                 f"Tasks continue after you leave. Use `{Config.COMMAND_PREFIX}cancel` to stop them.\n"
             )
@@ -493,14 +497,26 @@ class SessionUIManager:
 
     async def refresh_controls(self) -> None:
         """Keep the same card and ear reactions across a change of model."""
-        message = self.standby_message
-        if (self._buttons is None) != (self.make_buttons is None):
-            self._stop_buttons()
-            self._buttons = self.make_buttons() if self.make_buttons else None
-            self._controls_changed = True
-            if message and not self._shared:
-                await self.restore_reactions()
         self.schedule_update()
+        if (self._buttons is None) == (self.make_buttons is None):
+            return
+        self._stop_buttons()
+        self._buttons = self.make_buttons() if self.make_buttons else None
+        self._controls_changed = True
+        message = self.standby_message
+        if message is not None:
+            # Change only our own mic reaction, never anybody else's or the ears.
+            mic = Config.REACTION_TRIGGER_PTT
+            try:
+                async with asyncio.timeout(CREATE_TIMEOUT_S):
+                    if self._shared:
+                        await message.remove_reaction(mic, message.author)
+                    else:
+                        await message.add_reaction(mic)
+            except (TimeoutError, discord.DiscordException):
+                logger.warning(
+                    "Could not update mic reaction in guild %s", self.guild_id
+                )
 
     async def fetch_status_message(self) -> discord.Message | None:
         """Re-fetches the live standby message from Discord for gateway reconciliation."""

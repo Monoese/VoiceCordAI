@@ -83,13 +83,12 @@ async def test_a_mic_that_does_nothing_says_why_once(trouble, why):
 
 
 @pytest.mark.asyncio
-async def test_an_ear_during_a_switch_says_why():
+async def test_an_ear_during_a_switch_counts_but_does_not_start_a_call():
     session, _ = await room()
     switching(session)
     await session.handle_consent_reaction(ALICE, True)
-    [text] = await told(session)
-    assert "switching" in text and EAR in text
-    assert not session.consent_registry.snapshot.grants
+    assert ALICE in session.consent_registry.snapshot.grants
+    assert session.live.runtime.state is LiveWindowState.STANDBY
     await session.cleanup()
 
 

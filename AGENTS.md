@@ -47,8 +47,9 @@ Fence a stop before awaiting a menu acknowledgement.
 - A session has one `Conversation`, shared by everybody and every model, in RAM only
   and bounded. One agreement (👂, 🎙️ or Join) covers the session, all configured
   companies and local tasks. Tell people this on the card. Withdrawal stops
-  listening; it never filters earlier words or task summaries out of history. Request no session storage and refuse a session reported
-  as stored. `/clear` ends the call and drops whatever was said for the next one;
+  listening; it never filters earlier words or task summaries out of history.
+  Request no session storage and refuse a session reported as stored.
+  `/clear` ends the call and drops whatever was said for the next one;
   tasks go on. A shared call keeps its people and reconnects. A forgotten
   conversation ignores late writes.
 - Authorize audio by packet arrival, not callback time. After any await, reject
@@ -87,8 +88,11 @@ Fence a stop before awaiting a menu acknowledgement.
   manual answers (`heard_reply.py`).
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under
   `publication_lock` with the exact grant. Take that lock before the policy lock.
-- Keep the same card and 👂 grants across provider and task-mode changes. Stage the candidate off-lock, revalidate epochs before promotion, and
-  finish a committed provider switch even if `/set` is cancelled.
+- Keep the same card and 👂 grants across provider and task-mode changes.
+  Stage off-lock, revalidate epochs and finish promotion even if cancelled.
+  Shared → shared replaces only the connection. Keep people, retry budget
+  and history, never PCM at a different rate. Otherwise end the turn or call
+  synchronously. No gesture from the old model starts a new one.
 
 ## Local tasks
 

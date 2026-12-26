@@ -153,7 +153,7 @@ async def test_second_set_during_candidate_staging_is_rejected():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "case", ["invalid_name", "busy", "already_set", "not_ready", "cancel_reason"]
+    "case", ["invalid_name", "already_set", "not_ready", "cancel_reason"]
 )
 async def test_ticket_released_on_every_exit(case):
     session, mgr1 = await live_session()
@@ -165,8 +165,6 @@ async def test_ticket_released_on_every_exit(case):
     target = "gemini"
     if case == "invalid_name":
         target = "nope"
-    elif case == "busy":
-        await open_call(session, mgr1)
     elif case == "already_set":
         target = "openai"
     elif case == "not_ready":
@@ -186,12 +184,6 @@ async def test_ticket_released_on_every_exit(case):
     assert session.ai_coordinator.active_ai_service_manager is mgr1
     assert not any(IN_PROGRESS in r for r in _replies(ctx))
     assert refused.closed is (case in ("not_ready", "cancel_reason"))
-    if case == "busy":
-        assert "Finish the current call" in _replies(ctx)[0]
-        await session.handle_pushtotalk_reaction(1, False)
-        runtime = session.live.runtime
-        await wait_until(lambda: runtime.state is LiveWindowState.STANDBY)
-        await session.wait_quiescent()
     if case == "cancel_reason":
         assert "the session changed meanwhile" in _replies(ctx)[0]
     good = FakeLive()
@@ -208,7 +200,7 @@ async def test_ticket_released_on_every_exit(case):
 
 
 @pytest.mark.asyncio
-async def test_a_call_started_while_staging_cancels_the_switch():
+async def test_a_turn_started_while_staging_ends_without_starting_another():
     session, provider = await live_session()
     entered, release = hold_staging(session)
     session.ai_coordinator.provider_specs["gemini"] = spec(
@@ -221,9 +213,10 @@ async def test_a_call_started_while_staging_cancels_the_switch():
     release.set()
     await switch
 
-    assert "Provider switch cancelled: a call started meanwhile" in _replies(ctx)[-1]
-    assert session.ai_coordinator.active_ai_service_manager is provider
-    assert not call.gated
+    assert "ended" in _replies(ctx)[-1] and "Alexa" in _replies(ctx)[-1]
+    assert session.ai_coordinator.active_ai_service_manager is not provider
+    assert call.gated and not session.consent_registry.snapshot.permits
+    assert session.live.runtime.state is LiveWindowState.STANDBY
     await session.cleanup()
 
 
@@ -376,7 +369,7 @@ async def test_late_loader_failure_cannot_evict_its_replacement(monkeypatch, cha
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancel_at", ["dispose", "rebuild", "dispose_then_cleanup"])
+@pytest.mark.parametrize("cancel_at", ["dispose", "controls", "dispose_then_cleanup"])
 async def test_cancel_after_live_promotion_finishes_capture_and_controls(
     cancel_at, caplog
 ):
@@ -397,10 +390,10 @@ async def test_cancel_after_live_promotion_finishes_capture_and_controls(
         await release.wait()
         return True
 
-    if cancel_at != "rebuild":
+    if cancel_at != "controls":
         old.closing = pause
     session.ui_manager.refresh_controls = AsyncMock(
-        side_effect=pause if cancel_at == "rebuild" else None, return_value=True
+        side_effect=pause if cancel_at == "controls" else None, return_value=True
     )
     switch = asyncio.create_task(session.set_provider(_ctx(), "gemini-live"))
     try:
@@ -632,6 +625,7 @@ async def test_a_card_overtaken_by_a_switch_stays_current(monkeypatch, held):
         )
         card.channel = channel
         card.add_reaction = lambda _emoji: hold("reaction", card)
+        card.remove_reaction = AsyncMock()
         cards.append(card)
         await hold("send", card)
         return card
@@ -676,7 +670,7 @@ async def test_a_card_that_could_not_be_finished_accepts_no_clicks(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("how", ["release", "clear"])
 async def test_a_press_that_ends_during_the_handoff_leaves_no_permit(how):
-    """Same vendor and terms: consent survives, and no runtime exists meanwhile."""
+    """During the change there is no runtime to receive a mic release."""
     session, provider = await live_session()
     session.ai_coordinator.provider_specs.update(
         {
@@ -713,8 +707,7 @@ async def test_a_press_that_ends_during_the_handoff_leaves_no_permit(how):
 @pytest.mark.parametrize(
     "step", ["prepare_candidate_provider", "promote_candidate_provider"]
 )
-@pytest.mark.parametrize("target", ["gemini", "openai"])
-async def test_agreeing_during_staging_counts_for_every_vendor(step, target):
+async def test_agreeing_during_staging_counts_for_the_new_vendor(step):
     session, _provider = await live_session()
     session.ai_coordinator.provider_specs.update(
         {
@@ -733,11 +726,9 @@ async def test_agreeing_during_staging_counts_for_every_vendor(step, target):
         return await original(*args)
 
     setattr(session.ai_coordinator, step, with_a_click)
-    await session.set_provider(_ctx(), target)
+    await session.set_provider(_ctx(), "gemini")
     await asyncio.gather(*clicks)
-    assert set(consent.snapshot.grants) == (
-        {1} if step == "prepare_candidate_provider" else set()
-    )
+    assert set(consent.snapshot.grants) == {1}
     await session.cleanup()
 
 

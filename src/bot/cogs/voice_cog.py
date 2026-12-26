@@ -1026,8 +1026,9 @@ class VoiceCog(commands.Cog):
             f"{providers}\n"
             f"After {PTT_SILENCE_S}s of silence I release {ptt} for you and ask only if you spoke. "
             "If still lit, remove it and add it again to speak. Anyone can interrupt an answer.\n"
-            "One agreement covers all listed models and local tasks for this session. "
-            "Leaving stops listening, not sharing earlier words. Pi can run commands on the host. "
+            "Switching between shared calls keeps everyone in. Otherwise, start a new call.\n"
+            "Agree once per session for all configured models and local tasks. Leaving stops listening, "
+            "not sharing earlier words. Pi can run host commands. "
             f"Tasks continue after hangup. Use `{p}cancel [number]` or Cancel on a card. Disconnect stops them all."
         )
 

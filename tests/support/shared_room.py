@@ -111,6 +111,7 @@ class Room:
     def vendor_of(self, **_) -> Vendor:
         vendor = Vendor(self.session.consent_registry)
         self.vendors.append(vendor)
+        self._remember()
         return vendor
 
     async def post(self, content, *, view=None, **kwargs):
@@ -126,6 +127,9 @@ class Room:
         card.delete = AsyncMock()
         card.reactions = []
         card.add_reaction = AsyncMock(side_effect=card.reactions.append)
+        card.remove_reaction = AsyncMock(
+            side_effect=lambda emoji, _: card.reactions.remove(emoji)
+        )
         (self.tasks if "allowed_mentions" in kwargs else self.cards).append(card)
         return card
 

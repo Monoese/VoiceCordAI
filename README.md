@@ -6,7 +6,7 @@ A self-hosted Discord voice bot that brings OpenAI and Google Gemini voice model
 
 ## Voice Modes
 
-Switch modes anytime while idle with `/set <provider>`, or set the startup default with `AI_SERVICE_PROVIDER` in `.env`:
+Switch with `/set <provider>`, or set the startup default with `AI_SERVICE_PROVIDER` in `.env`:
 
 | Mode (`AI_SERVICE_PROVIDER`) | Style | Default Model | Web Search | Notes |
 | --- | --- | --- | --- | --- |
@@ -114,10 +114,10 @@ yet or registration failed, the text commands still work.
 | --- | --- |
 | `/connect` | Joins your voice channel and posts the status card in standby (`$0` while idle). |
 | `/disconnect` | Stops all tasks, leaves voice and ends the session. |
-| `/set <provider> [cloud\|local]` | Switches between `openai-live`, `gemini-live`, `gemini`, `openai` while idle. Calling `/set <current>` reconnects an unhealthy provider. |
+| `/set <provider> [cloud\|local]` | Switch even during a call. Shared → shared reconnects everyone. Other changes end the call: say “Alexa”, press 🎙️ again or Join. Select the current model to repair a broken connection. |
 | `/hangup` | `openai-live`, `gemini-live`: takes only you out of the shared call. `openai`, `gemini`: stops only your own turn, including a waiting question or an "Alexa" still being recognized. Works even if you lost access. The bot stays in the channel. |
 | `/clear` | Forgets the shared conversation. In a shared call everybody stays and the bot connects again, because the old connection knows the conversation. In `openai` and `gemini` a running call ends, and a question that waits for its turn is dropped. Consent, running tasks and posted cards stay. |
-| `/brain [cloud\|local]` | Inspect or switch background tasks for this session. |
+| `/brain [cloud\|local]` | Inspect or switch task mode. Same call rules as `/set`. |
 | `/cancel [number]` | Stop a task by its card number, or choose one. Anyone with access can do this. |
 | `/settings` | Show effective session settings without secrets, paths or allowlists. |
 | `/help` | List providers, modes and commands, even before connecting. |
@@ -125,7 +125,7 @@ yet or registration failed, the text commands still work.
 ### Background tasks
 
 - **Cloud** (default): `openai-live` can search the web through a backend model, if `LIVE_ENABLE_WEB_SEARCH=1`. The other models use their own web search, if it is enabled, and have no further tools.
-- **Local** (`openai-live`, `openai`, `gemini`): install and authenticate Pi on a dedicated POSIX host. Set `ALLOWED_USER_IDS` or `ALLOWED_ROLE_IDS` to trusted people. Use `/brain local` while idle, or start with `DELEGATION_MODE=local`. `gemini-live` stays cloud-only; switching back restores your preference. `openai-live` needs `LIVE_BACKEND_MODEL` for local tasks even with web search off.
+- **Local** (`openai-live`, `openai`, `gemini`): install and authenticate Pi on a dedicated POSIX host. Set `ALLOWED_USER_IDS` or `ALLOWED_ROLE_IDS` to trusted people. Use `/brain local`, or start with `DELEGATION_MODE=local`. `gemini-live` stays cloud-only; switching back restores your preference. `openai-live` needs `LIVE_BACKEND_MODEL` for local tasks even with web search off.
 - **Trust boundary:** anybody's words can influence what runs with the host account's privileges. This is **not a sandbox**. Pi can use its profile, credentials, extensions, tools, files and network. Its models may be remote and have their own retention policies.
 - You can ask for several tasks at once. The model answers briefly without waiting. **Everyone who can see the card channel** can read the request and result. Pi gets the exact request shown (up to 1,900 characters), not the conversation. `--append-system-prompt` keeps Pi's own instructions and tools and asks for plain text in the request's language, one or two short sentences suitable for reading aloud in the first paragraph, then details, and no credentials. In Pi 1.12.0 this option replaces the host’s `APPEND_SYSTEM.md` additions.
 - In **`openai-live`**, ask for a task and keep talking. The bot sends OpenAI the short result to announce to the whole channel. It looks for a pause for up to 15 seconds, then lets the model pick its moment, always waiting for a pending or playing answer. Check the card if you miss it. The other models do not announce results.

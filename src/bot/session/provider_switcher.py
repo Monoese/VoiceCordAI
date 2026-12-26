@@ -10,7 +10,6 @@ from discord.ext import commands
 from src.ai_services.interface import LiveProvider
 from src.bot.session.context import SessionDeps, SessionFlags
 from src.bot.session.live_controller import LiveModeController
-from src.bot.state import BotStateEnum
 from src.config.config import Config
 from src.core.tasks import DELEGATION_MODES
 from src.ai_services.registry import NO_LOCAL_TASKS, resolve_preferences
@@ -62,20 +61,10 @@ class ProviderSwitcher:
     async def set_brain(self, ctx: commands.Context, mode: str) -> None:
         await self.set_provider(ctx, self._deps.bot_state.active_ai_provider_name, mode)
 
-    def _busy(self) -> bool:
-        rt = self._live.runtime
-        return (
-            rt is not None and rt.state is not LiveWindowState.STANDBY
-        ) or self._deps.bot_state.current_state in (
-            BotStateEnum.LIVE_OPENING,
-            BotStateEnum.LIVE_ACTIVE,
-            BotStateEnum.LIVE_CLOSING,
-        )
-
     async def set_provider(
         self, ctx: commands.Context, provider_name: str, mode: str | None = None
     ) -> None:
-        """Stage a candidate off-lock and promote only into the same idle voice session."""
+        """Stage a candidate off-lock and promote only into the same voice session."""
         provider_name = provider_name.lower()
         coord = self._deps.coordinator
         if provider_name not in coord.provider_specs:
@@ -98,11 +87,8 @@ class ProviderSwitcher:
             in_progress = (
                 self._switch_ticket is not None or self._flags.switching_provider
             )
-            busy = False
             if not in_progress:
-                busy = self._busy()
-                if not busy:
-                    self._switch_ticket = ticket
+                self._switch_ticket = ticket
             epochs = (
                 self._flags.provider_epoch,
                 self._flags.voice_epoch,
@@ -112,9 +98,6 @@ class ProviderSwitcher:
             await ctx.send(
                 "A provider switch is already in progress. Try again in a moment."
             )
-            return
-        if busy:
-            await ctx.send("Finish the current call before switching providers.")
             return
         try:
             try:
@@ -147,16 +130,12 @@ class ProviderSwitcher:
                 return
             dispose = candidate
             cancel_reason: str | None = None
-            promoted = False
+            promoted = continued = ended = False
             try:
                 async with self._deps.lock:
                     if self._flags.closed or self._flags.control_lost:
                         return
-                    if self._busy():
-                        cancel_reason = "a call started meanwhile"
-                    elif (
-                        not self._flags.voice_ok or not self._deps.voice.is_connected()
-                    ):
+                    if not self._flags.voice_ok or not self._deps.voice.is_connected():
                         cancel_reason = "the voice connection dropped"
                     elif epochs != (
                         self._flags.provider_epoch,
@@ -165,22 +144,23 @@ class ProviderSwitcher:
                         cancel_reason = "the session changed meanwhile"
                     else:
                         self._flags.provider_epoch += 1
-                        # From here a grant would be for the provider being replaced.
+                        rt = self._live.runtime
+                        ended = (
+                            rt is not None and rt.state is not LiveWindowState.STANDBY
+                        )
                         self._flags.switching_provider = True
                         dispose = await coord.promote_candidate_provider(
                             provider_name, candidate, preferences, launch
                         )
                         promoted = True
+                        continued = self._live.change_provider(candidate)
                         await self._deps.reconcile_under_lock()
             finally:
                 if promoted:
                     # Transfer ticket and disposal ownership before the first off-lock
                     # await. Cancelling /set must not interrupt a committed handoff.
                     handoff = asyncio.create_task(
-                        self._finish_handoff(
-                            candidate,
-                            dispose,
-                        )
+                        self._finish_handoff(candidate, dispose, continued)
                     )
                     self._handoff = handoff
                     self._deps.tasks.track_control(handoff)
@@ -218,6 +198,13 @@ class ProviderSwitcher:
                 if mode or preferences.delegation_mode != mode_before
                 else ""
             )
+            if ended and not continued:
+                gesture = (
+                    f"press {Config.REACTION_TRIGGER_PTT} again"
+                    if spec.manual_turns
+                    else "press **Join**"
+                )
+                notice += f" The previous call ended. Say Alexa with 👂 or {gesture} to start another."
             await ctx.send(
                 f"AI provider switched to '{provider_name.upper()}'.{notice}"
             )
@@ -229,22 +216,26 @@ class ProviderSwitcher:
         self,
         candidate: LiveProvider,
         dispose: LiveProvider | None,
+        continued: bool,
     ) -> bool | None:
         try:
             await self._deps.coordinator.dispose_manager(dispose)
-            # Teardown may start during any await below: `start_cleanup()`
-            # sets `flags.closed` synchronously, so every object is built only
-            # right after a `flags.closed` checkpoint and cleanup tears it down.
-            await self._live.teardown_live_mode()
             if self._flags.closed:
                 return None
-            capture_ok = await self._live.start_live_mode(candidate)
-            if self._flags.closed:
-                # Idempotent; cleanup may already have passed its teardown.
+            if continued:
+                assert self._live.desk is not None
+                self._live.desk.call.provider_ready()
+                capture_ok = self._live.desk.call.has_capture
+            else:
                 await self._live.teardown_live_mode()
-                return None
-            if capture_ok:
-                self._deps.restore_detectors()
+                if self._flags.closed:
+                    return None
+                capture_ok = await self._live.start_live_mode(candidate)
+                if self._flags.closed:
+                    await self._live.teardown_live_mode()
+                    return None
+                if capture_ok:
+                    self._deps.restore_detectors()
             async with self._deps.lock:
                 if not capture_ok:
                     self._flags.reader_ok = False

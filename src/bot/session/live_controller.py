@@ -405,9 +405,30 @@ class LiveModeController:
                 reader_epoch=self._flags.reader_epoch,
             )
 
+    def change_provider(self, provider: LiveProvider) -> bool:
+        """Fence the old model synchronously. Only a shared call can carry on."""
+        if (
+            self.desk is not None
+            and not provider.capabilities.manual_turns
+            and self._flags.reader_ok
+            and self.desk.call.has_capture
+        ):
+            launch = self._deps.coordinator.active_pi_launch
+            self._board.runner = PiSupervisor(launch) if launch else None
+            self.desk.call.change_provider(
+                provider, self._shared_tool if launch else None
+            )
+            return True
+        if self.runtime is not None:
+            self.runtime.hangup("handoff")
+        # A press ends with this turn. Neither Join nor a new press is implied.
+        for uid in tuple(self._deps.consent.snapshot.permits):
+            self.abort_push_to_talk(uid)
+        return False
+
     async def start_live_mode(self, provider: LiveProvider) -> bool:
         """Activate Live capture without `_action_lock`: only from connect (no status card
-        yet) or switch phase 2 (`flags.switching_provider` blocks grants and PTT)."""
+        yet) or switch phase 2 (`flags.switching_provider` blocks new calls)."""
         if self._flags.closed:
             return False
         self._deps.voice.audio_playback_manager.start()

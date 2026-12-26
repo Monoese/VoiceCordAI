@@ -171,6 +171,7 @@ async def _run_fuzz_seed(
     status_msg.edit = AsyncMock()
     status_msg.delete = AsyncMock()
     status_msg.add_reaction = AsyncMock()
+    status_msg.remove_reaction = AsyncMock()
     session.ui_manager.standby_message = status_msg
 
     session.ui_manager.restore_reactions = AsyncMock()

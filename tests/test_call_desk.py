@@ -48,7 +48,13 @@ async def local(room, monkeypatch):
     room.clock.now = time.monotonic()
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
     monkeypatch.setattr(
-        session.ai_coordinator, "preflight", AsyncMock(return_value=object())
+        session.ai_coordinator,
+        "preflight",
+        AsyncMock(
+            side_effect=lambda prefs: (
+                object() if prefs.delegation_mode == "local" else None
+            )
+        ),
     )
     monkeypatch.setattr(live_controller, "PiSupervisor", lambda _: FakeRunner())
     old = room.cards[-1]
@@ -58,7 +64,9 @@ async def local(room, monkeypatch):
     )
     assert "local" in notice and not old.view.is_finished()
     assert ALICE in session.consent_registry.snapshot.grants
-    assert "Pi can execute commands on the host" in room.card
+    assert (
+        "Pi can execute commands on the host" in room.card and "(now on)" in room.card
+    )
     assert "aloud" in room.card and "this channel" in room.card
     assert "You're in" in (await room.click(ALICE)).answer
     await room.talk(ALICE, frames=24)
@@ -463,7 +471,9 @@ async def test_unfamiliar_errors_get_the_same_three_tries(room, code, caplog):
     assert "secret" not in caplog.text + room.card + room.told[-1]
 
 
-async def test_reconnecting_is_visible_and_audible_and_blocks_switching(room):
+async def test_switching_during_reconnect_keeps_the_retry_delay_and_the_participants(
+    room,
+):
     await room.click(ALICE)
     room.vendor.sessions[-1].hang_up("disconnect")
     await room.settle()
@@ -472,13 +482,29 @@ async def test_reconnecting_is_visible_and_audible_and_blocks_switching(room):
     message = await room.command(
         ALICE, lambda ctx: room.session.set_provider(ctx, "gemini-live")
     )
-    assert "Finish the current call" in message
+    assert "GEMINI-LIVE" in message and room.inside == {ALICE}
     await room.ear(BOB)
     await room.say_alexa(BOB)
-    assert room.cues == ["live_end"] and len(room.vendor.sessions) == 1
+    assert room.cues == ["live_end"] and not room.vendor.sessions
     await room.let(1)
     assert room.inside == {ALICE, BOB} and room.cues == ["live_end", "live_start"]
     assert "🟢 Connected" in room.card and "Reconnecting" not in room.card
+
+
+async def test_switching_models_does_not_buy_another_retry(room):
+    await room.click(ALICE)
+    for delay in (1, 2, 4):
+        room.vendor.sessions[-1].hang_up("disconnect")
+        await room.settle()
+        target = "gemini-live" if delay != 2 else "openai-live"
+        await room.session.set_provider(room.ctx, target)
+        await room.settle()
+        assert not room.vendor.sessions and room.inside == {ALICE}
+        await room.let(delay)
+        assert room.vendor.connected
+    room.vendor.sessions[-1].hang_up("disconnect")
+    await room.settle()
+    assert not room.inside and "3 tries" in room.card
 
 
 async def test_three_failed_retries_leave_a_reason_and_join_works_again(room):
@@ -580,7 +606,7 @@ async def test_a_lost_gateway_ends_the_call_and_says_how_to_go_on(room, monkeypa
 
 
 @pytest.mark.parametrize("target", ["gemini-live", "openai"])
-async def test_an_idle_switch_keeps_the_card_and_updates_its_controls(room, target):
+async def test_a_switch_keeps_the_card_and_only_a_shared_call_stays_open(room, target):
     def turn_based(**_):
         provider = FakeProvider(room.session.consent_registry)
         provider.capabilities = MANUAL_CAPS
@@ -589,19 +615,122 @@ async def test_an_idle_switch_keeps_the_card_and_updates_its_controls(room, targ
     session, old = room.session, room.cards[-1]
     session.ai_coordinator.provider_specs["openai"] = spec("openai", turn_based)
     await room.click(ALICE)
-    await room.command(ALICE, lambda ctx: session.set_provider(ctx, target))
-    assert room.inside == {ALICE}  # Refused during a call.
-    await room.click(ALICE, "Leave")
-    await room.settle()
     await room.ear(BOB)
+    await room.say_alexa(BOB)
+    previous = room.vendor.sessions[-1]
+    await room.talk(BOB)
+    previous.say("user", "Bob spoke")
+    old_view = old.view
+    room.cues.clear()
     said = await room.command(ALICE, lambda ctx: session.set_provider(ctx, target))
     assert target.upper() in said
     await room.settle()
     assert BOB in session.consent_registry.snapshot.grants
     assert room.cards == [old]
     assert (old.view is None) is (target == "openai")
+    assert not previous.open
     if target == "gemini-live":
-        assert "You're in" in (await room.click(ALICE)).answer
+        assert room.inside == {ALICE, BOB}
+        assert room.cues == ["live_end", "live_start"]
+        current = room.vendor.sessions[-1]
+        assert [m.text for m in current.history] == ["Bob spoke"]
+        await room.ear(BOB, False)
+        await room.talk(ALICE, BOB)
+        assert room.inside == {ALICE} and current.voices == {ALICE}
+    else:
+        assert "ended" in said and "Alexa" in said
+        assert not session.consent_registry.snapshot.calls
+        assert old_view.is_finished() and not session.live.runtime.provider.calls
+        await open_call(session, session.live.runtime.provider, uid=ALICE)
+        answer = await room.command(
+            BOB, lambda ctx: session.set_provider(ctx, "openai-live")
+        )
+        await room.settle()
+        assert "ended" in answer and "Join" in answer
+        assert not room.inside and not room.vendor.sessions
+        assert not session.consent_registry.snapshot.permits
+        assert BOB in session.consent_registry.snapshot.grants
+        late = Click(room.people[ALICE])
+        await old_view.children[0].callback(late)
+        assert not room.inside
+        await room.say_alexa(BOB)
+        assert room.inside == {BOB}
+
+
+async def test_switch_while_opening_finishes_the_join_on_the_next_model(room):
+    old = room.vendor
+    old.may_open.clear()
+    click = await room.click(ALICE)
+    assert old.opening and not click.task.done()
+    await room.session.set_provider(room.ctx, "gemini-live")
+    await room.settle()
+    assert room.vendor is not old and not old.connected and not old.opening
+    assert "I hear you" in click.answer and room.inside == {ALICE}
+
+
+async def test_switch_cancellation_and_regrant_during_dispose_cannot_revive_a_lane(
+    room,
+):
+    await room.click(ALICE)
+    await room.ear(BOB)
+    await room.say_alexa(BOB)
+    old = room.vendor
+    old.may_close.clear()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def closing():
+        entered.set()
+        await release.wait()
+        old.may_close.set()
+
+    old.aclose = closing
+    switch = asyncio.create_task(room.session.set_provider(room.ctx, "gemini-live"))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        switch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await switch
+        await room.talk(ALICE, BOB)
+        await room.ear(BOB, False)
+        await room.ear(BOB)
+        assert room.inside == {ALICE} and not room.vendor.sessions
+        assert BOB in room.session.consent_registry.snapshot.grants
+        assert "in progress" in await room.command(
+            ALICE, lambda ctx: room.session.set_provider(ctx, "openai-live")
+        )
+    finally:
+        release.set()
+    await room.session.wait_quiescent()
+    await room.talk(ALICE, BOB)
+    assert room.vendor.sessions[-1].voices == {ALICE} and not old.connected
+    assert not room.vendor.violations
+
+
+async def test_unready_replacement_leaves_the_call_untouched(room):
+    await room.click(ALICE)
+    current = room.vendor.sessions[-1]
+
+    def broken(**_):
+        raise RuntimeError("not ready")
+
+    room.session.ai_coordinator.provider_specs["gemini-live"] = spec(
+        "gemini-live", broken
+    )
+    await room.session.set_provider(room.ctx, "gemini-live")
+    assert "Finish the current call" not in room.ctx.send.await_args.args[0]
+    await room.talk(ALICE)
+    assert current.open and current.voices == {ALICE} and room.inside == {ALICE}
+
+
+async def test_brain_cloud_reconnects_without_ending_the_task_or_the_call(room, local):
+    old, job = local
+    await room.session.switcher.set_brain(room.ctx, "cloud")
+    await room.settle()
+    assert not job.abort and not old.open and room.inside == {ALICE}
+    assert room.session.board.runner is None and "(now off)" in room.card
+    job.finish()
+    await room.session.board.wait_settled()
+    assert "Done" in room.session.conversation_memory.current.lines[-1].text
 
 
 async def test_a_deleted_card_ends_everything_at_once(room):
@@ -640,7 +769,7 @@ async def test_the_card_of_a_shared_call_is_plain_and_fits(name, monkeypatch):
 
 
 async def test_the_buttons_reach_the_call_that_there_is_now(room):
-    """After a restart with the same terms the card stays, but the call is a new one."""
+    """Repairing a dead reader replaces the call but not the controls."""
     session, card = room.session, room.cards[-1]
     session.deps.on_reader_stopped()
     await room.settle()

@@ -157,11 +157,11 @@ async def test_b3_consent_reaction_during_handoff(monkeypatch):
         await entered_gap.wait()
         assert session.ui_manager.get_message_id() == old_msg_id
         await session.handle_consent_reaction(member.id, True)
-        assert session.consent_registry.snapshot.grants == {}
-        assert session.bot_state.get_consented_user_ids() == set()
+        grant = session.consent_registry.snapshot.grants[member.id]
+        assert session.bot_state.get_consented_user_ids() == {member.id}
         release_gap.set()
         await switch_task
-        assert session.consent_registry.snapshot.grants == {}
+        assert session.consent_registry.snapshot.grants[member.id] is grant
     finally:
         await session.cleanup()
 
@@ -379,11 +379,7 @@ async def test_cross_vendor_live_switch_keeps_consent_and_the_conversation(
                 }
             )
             await _wait_until(lambda: bool(session.conversation_memory.current))
-            await session.live.hangup_live_window(ctx)
-            assert session.consent_registry.snapshot.grants == {}
-            assert session.consent_registry.snapshot.calls == {}
-            await session.wait_quiescent()
-
+            permit = session.consent_registry.snapshot.calls[member.id]
             # Switch openai-live -> gemini-live!
             await session.set_provider(ctx, "gemini-live")
             assert session.live.mixer is not None
@@ -393,8 +389,8 @@ async def test_cross_vendor_live_switch_keeps_consent_and_the_conversation(
             assert msg2 is msg1
             assert "Google Gemini" in session.ui_manager.get_message_content()
 
-            assert not gemini_server.creates
-            await Click(member).press(msg2, "Join")
+            assert session.consent_registry.snapshot.calls[member.id] is permit
+            await _wait_until(lambda: bool(gemini_server.creates))
             assert "User: OpenAI private note" in gemini_server.creates[0]["input"]
             await session.live.hangup_live_window(ctx)
             await session.wait_quiescent()

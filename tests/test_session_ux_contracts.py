@@ -22,6 +22,26 @@ from tests.support.providers import spec
 
 
 @pytest.mark.asyncio
+async def test_card_names_only_configured_companies_and_the_task_destination(
+    monkeypatch,
+):
+    session, _ = await live_session()
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {1})
+    monkeypatch.setattr(Config, "TASK_CARD_CHANNEL", 123456)
+    specs = session.ai_coordinator.provider_specs
+    specs["openai"] = spec("openai", api_key=lambda: "offline")
+    specs["gemini-live"] = spec("gemini-live", api_key=lambda: None)
+    try:
+        card = session.ui_manager.get_message_content()
+        assert "OpenAI" in card and "Google" not in card
+        assert "channel 123456" in card and "(now off)" in card
+        specs["gemini-live"] = spec("gemini-live", api_key=lambda: "offline")
+        assert "OpenAI and Google Gemini" in session.ui_manager.get_message_content()
+    finally:
+        await session.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_set_provider_keeps_one_status_message(monkeypatch):
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
 

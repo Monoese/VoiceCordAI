@@ -218,11 +218,13 @@ async def test_a_lost_gateway_stops_listening_until_the_reactions_are_read(
         await bot.ask("another question")
 
 
-async def test_a_call_cannot_be_switched_away(model, trigger, monkeypatch):
+async def test_selecting_the_current_model_leaves_a_healthy_call_alone(
+    model, trigger, monkeypatch
+):
     async with stack(model, trigger, monkeypatch) as bot:
         await bot.open()
         await bot.session.set_provider(bot.ctx, model.name)
-        assert "Finish the current call" in bot.ctx.send.await_args.args[0]
+        assert "already set" in bot.ctx.send.await_args.args[0]
         await bot.ask()
 
 

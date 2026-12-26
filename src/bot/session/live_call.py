@@ -320,6 +320,7 @@ class LiveCall:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._notices: deque[CallNotice] = deque()
         self._publishing = False
+        self._changing_provider = False  # Wait for disposal, including pending creates.
         self._stopping = False  # Nothing new begins.
         self._closed = False
         self._shutdown_task: asyncio.Task[None] | None = None
@@ -331,7 +332,7 @@ class LiveCall:
         conn = self._conn
         if conn is not None:
             return conn.state
-        # Between attempts there is still a call. In particular /set is busy.
+        # Between attempts there is still a call.
         return LiveWindowState.OPENING if self._roster else LiveWindowState.STANDBY
 
     @property
@@ -347,7 +348,11 @@ class LiveCall:
             self._epoch,
             bool(self._roster)
             and not active
-            and (self._retry_at is not None or self._tries > 0),
+            and (
+                self._retry_at is not None
+                or self._tries > 0
+                or any(p.connected for p in self._roster)
+            ),
         )
 
     def hears(self, user_id: int) -> bool:
@@ -657,7 +662,12 @@ class LiveCall:
 
     def _ensure_connection(self) -> None:
         """Open one if somebody is in the call. The last one closes completely first."""
-        if self._stopping or not self._roster or self._conn is not None:
+        if (
+            self._changing_provider
+            or self._stopping
+            or not self._roster
+            or self._conn is not None
+        ):
             return
         if self._retry_at is not None and self._clock() < self._retry_at:
             return
@@ -667,6 +677,9 @@ class LiveCall:
         self._spawn(self._open(conn), "call-open")
 
     async def _open_session(self, conn: _Connection) -> None:
+        if conn.closing:
+            self._gone(conn)
+            return
         session = await self.provider.open_window(
             window_epoch=conn.epoch,
             history=conn.history,
@@ -1029,6 +1042,30 @@ class LiveCall:
         self._replace(reason, CallFailed(category, True))
 
     # ================================================================ whole
+    def change_provider(
+        self, provider: LiveProvider, submit_tool: SubmitTool | None
+    ) -> None:
+        """Keep the roster and retry budget. Never send PCM at the wrong rate."""
+        self._changing_provider = True
+        self._replace("handoff")
+        capture = self._capture
+        rate = provider.processing_audio_format[0]
+        if capture is not None and capture.mixer.target_rate != rate:
+            if not self._lost_speech and any(chunk.voices for chunk in self._kept):
+                self._notify(SpeechLost())
+            self._kept.clear()
+            capture.mixer.forget_sync(target_rate=rate)
+            self._anybody_speaks = False
+            self._output.reset_owner_vad()
+        self.provider = provider
+        self._submit_tool = submit_tool
+
+    def provider_ready(self) -> None:
+        """The old provider is disposed. The closing connection still owns its slot."""
+        self._changing_provider = False
+        self._ensure_connection()
+        self._emit_status()
+
     def forget(self) -> tuple[bool, bool]:
         """``/clear``: start over. Whoever is in the call stays in it.
 
