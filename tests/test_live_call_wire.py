@@ -199,12 +199,16 @@ async def test_openai_renews_in_a_pause_or_just_before_expiry(quiet):
         await h.let(6)
         assert h.call.state is S.ACTIVE  # Within the margin, but Alice is talking.
         if quiet:
-            h.output.state = "playing"
             h.speak(frames=40)
             await h.settle()
             await h.let(1)
+            assert h.call.state is S.ACTIVE  # The model is still thinking.
+            h.output.state = "playing"
+            await h.let(1)
             assert h.call.state is S.ACTIVE  # The answer is playing.
             h.output.state = "idle"
+            await h.let(2)
+            assert h.call.state is S.ACTIVE
             await h.let(1)
         else:
             await h.let(12)

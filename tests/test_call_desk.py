@@ -141,6 +141,22 @@ async def test_the_wake_word_is_answered_by_a_sound_once_they_are_heard(room):
     assert not room.told
 
 
+async def test_only_one_ready_sound_if_the_first_connection_dies_before_join(room):
+    open_window = room.vendor.open_window
+
+    async def drop_first(**kwargs):
+        session = await open_window(**kwargs)
+        if len(room.vendor.sessions) == 1:
+            session.hang_up("disconnect")
+        return session
+
+    room.vendor.open_window = drop_first
+    await room.ear(ALICE)
+    await room.say_alexa(ALICE)
+    await room.let(1)
+    assert room.cues == ["live_end", "live_start"]
+
+
 async def test_no_sound_for_somebody_who_left_before_the_call_was_ready(room):
     await room.click(BOB)
     await room.click(BOB, "Leave")
@@ -258,10 +274,12 @@ async def test_a_call_by_word_ends_quietly_after_30_s(room):
         ("disconnect", "invalid_request_error", "rejected a command"),
         ("error", "insufficient_quota", "out of quota"),
         ("disconnect", "insufficient_quota", "out of quota"),  # As the readers end.
-        ("error", "secret words!", "gave no error code"),
+        ("error", "INVALID_ARGUMENT", "INVALID_ARGUMENT"),
+        ("disconnect", "PERMISSION_DENIED", "PERMISSION_DENIED"),
+        ("disconnect", "RESOURCE_EXHAUSTED", "RESOURCE_EXHAUSTED"),
     ],
 )
-async def test_a_refusal_ends_the_call_for_everybody(room, caplog, reason, code, text):
+async def test_a_refusal_ends_the_call_for_everybody(room, reason, code, text):
     await room.click(ALICE)
     await room.click(BOB)
     session = room.vendor.sessions[-1]
@@ -270,10 +288,24 @@ async def test_a_refusal_ends_the_call_for_everybody(room, caplog, reason, code,
     session.hang_up(reason)
     await room.settle()
     (told,) = room.told
-    assert "ended for everybody" in told and text in told and "secret" not in told
+    assert "ended for everybody" in told and text in told
     assert not room.inside and text in room.card
-    assert "secret" not in caplog.text + room.card
     assert "You're in" in (await room.click(ALICE)).answer
+
+
+@pytest.mark.parametrize(
+    "code", ["INTERNAL", "UNAVAILABLE", "deadline_exceeded", "secret words!"]
+)
+async def test_unfamiliar_errors_get_the_same_three_tries(room, code, caplog):
+    await room.click(ALICE)
+    for delay in (1, 2, 4, 8):
+        session = room.vendor.sessions[-1]
+        session.events(WindowHealthEvent(session.window_epoch, 1, "error", code))
+        session.hang_up("disconnect")
+        await room.let(delay)
+    assert len(room.vendor.sessions) == 4 and not room.inside
+    assert "3 tries" in room.card
+    assert "secret" not in caplog.text + room.card + room.told[-1]
 
 
 async def test_reconnecting_is_visible_and_audible_and_blocks_switching(room):
@@ -363,15 +395,16 @@ async def test_a_mixer_lost_after_reconnecting_cannot_confirm_a_delayed_click(ro
     assert "I hear you" not in click.answer
 
 
-async def test_lost_speech_while_reconnecting_is_reported_once(room):
+async def test_lost_speech_is_reported_once_per_outage(room):
     await room.click(ALICE)
-    room.vendor.sessions[-1].hang_up("disconnect")
-    await room.settle()
-    for _ in range(20):
-        await room.talk(ALICE)
-    await room.let(1)
-    assert sum("missed" in text for text in room.told) == 1
-    assert len(room.vendor.sessions[-1].queue) <= Config.LIVE_PREROLL_MAX_MS // 40
+    for outage in (1, 2):
+        room.vendor.sessions[-1].hang_up("disconnect")
+        await room.settle()
+        for _ in range(20):
+            await room.talk(ALICE)
+        await room.let(1)
+        assert sum("missed" in text for text in room.told) == outage
+        assert len(room.vendor.sessions[-1].queue) <= Config.LIVE_PREROLL_MAX_MS // 40
 
 
 async def test_a_lost_gateway_ends_the_call_and_says_how_to_go_on(room, monkeypatch):

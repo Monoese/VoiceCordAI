@@ -541,20 +541,68 @@ async def test_a_refused_replacement_is_not_retried(failure, category):
         assert h.notices[-1].category == category
 
 
-async def test_clearing_while_a_retry_opens_never_buys_an_extra_attempt():
+async def test_a_failed_connection_after_clear_retries_and_can_be_cleared_again():
+    async with call() as h:
+        await h.joined(ALICE)
+        h.vendor.error = OSError()
+        h.call.forget()
+        await h.settle()
+        for delay in (1, 2):
+            await h.let(delay)
+        h.vendor.error = None
+        h.vendor.may_open.clear()
+        await h.let(4)
+        assert h.vendor.opening == 1  # Last retry.
+        h.call.forget()
+        h.vendor.may_open.set()
+        await h.settle()
+        assert h.call.hears(ALICE) and not h.notices
+
+
+async def test_leaving_during_backoff_gives_the_next_call_its_own_retries():
     async with call() as h:
         session = await h.joined(ALICE)
-        h.vendor.may_open.clear()
         session.hang_up("disconnect")
-        for delay in (1, 2, 4):
-            await h.let(delay)
-            assert h.vendor.opening == 1
-            h.call.forget()
-            await h.settle()
-            assert not h.vendor.opening
+        h.vendor.error = OSError()
+        await h.let(1)
+        await h.let(2)
+        assert h.call.leave(ALICE)
+        h.vendor.error = None
+        fresh = await h.joined(BOB)
+        fresh.hang_up("disconnect")
+        await h.let(1)
+        assert h.call.hears(BOB) and h.session is not fresh
+
+
+async def test_silence_does_not_push_words_out_of_a_full_queue():
+    async with call(preroll_max_ms=320) as h:
+        session = await h.joined(ALICE)
+        session.hang_up("disconnect")
+        await h.talk(ALICE, frames=8)
+        await h.let(1)
+        assert h.session.voices == {ALICE} and not h.notices
+
+
+async def test_do_not_pay_for_a_retry_if_the_channel_emptied_during_the_pause():
+    async with call() as h:
+        session = await h.joined(ALICE)
+        session.hang_up("disconnect")
+        h.present.clear()
+        await h.let(1)
+        assert not h.people and len(h.vendor.sessions) == 1
+
+
+async def test_do_not_send_kept_speech_if_someone_left_while_opening():
+    async with call() as h:
+        session = await h.joined(ALICE, BOB)
+        session.hang_up("disconnect")
+        h.vendor.may_open.clear()
+        await h.let(1)
+        await h.talk(ALICE, BOB)
+        h.present.remove(ALICE)
         h.vendor.may_open.set()
-        await h.let(10)
-        assert h.call.status.window_epoch == 4 and not h.people
+        await h.settle()
+        assert h.people == h.session.voices == {BOB}
 
 
 async def test_a_refusal_is_not_hidden_by_the_socket_breaking_after_it():
@@ -568,7 +616,7 @@ async def test_a_refusal_is_not_hidden_by_the_socket_breaking_after_it():
         assert h.notices[-1].category == "insufficient_quota"
 
 
-async def test_a_stalled_uplink_keeps_the_rejected_chunk_for_its_replacement():
+async def test_a_stalled_uplink_recovers_and_keeps_the_following_speech():
     async with call() as h:
         session = await h.joined(ALICE)
         session.accepts = False

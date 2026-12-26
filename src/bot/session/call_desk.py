@@ -237,7 +237,6 @@ class CallDesk:
     def said_wake_word(self, user_id: int, grant_token: int, after_seq: int) -> None:
         """The cue means: I hear you now. So it comes only when that is true."""
         name = member_display_name(self._deps.guild, user_id)
-        reconnecting = self.call.status.reconnecting
         outcome = self.call.join(user_id, name, WakeWord(grant_token, after_seq))
         permit = self._permit(user_id)
 
@@ -248,7 +247,7 @@ class CallDesk:
                 self._deps.notices.ignored(user_id, "word", "voice")
             elif done.result() == "ending":
                 self._deps.notices.ignored(user_id, "word", "ending")
-            elif done.result() in ("joined", "again") and not reconnecting:
+            elif done.result() in ("joined", "again") and not self._reconnecting:
                 still = self._permit(user_id) is permit and self.call.hears(user_id)
                 if still and not self._flags.deafened and not self._cue():
                     self._deps.notices.spawn_notice(
@@ -259,7 +258,7 @@ class CallDesk:
 
     def _cue(self, sound: str = "live_start") -> bool:
         """False if it should have played, and did not."""
-        if not Config.LIVE_READY_CUE or not self._link_ok():
+        if not Config.LIVE_READY_CUE or self._flags.closed or self._flags.control_lost:
             return True
         try:
             return self._deps.voice.audio_playback_manager.overlay_cue(sound)

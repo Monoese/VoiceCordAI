@@ -64,7 +64,7 @@ Fence a stop before awaiting a menu acknowledgement.
   never a second one. A vendor drop keeps people, history and bounded unsent
   speech. Only `LiveCall` replaces the connection, at most three tries until
   30 s of stable service. `/clear` forgets history and speech, not the retry
-  count. Renew near a known expiry when quiet, or just before it if not.
+  count. Renew near a known expiry after 3 s of quiet, or just before it if not.
   A provider restart without a deadline is immediate. A Discord outage still
   ends the call. `LiveCall` runs on the event loop only, its callbacks are
   synchronous, and the card reads `CallStatus`, not `BotState`.

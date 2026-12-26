@@ -70,28 +70,31 @@ RETRY_DELAYS_S = (1.0, 2.0, 4.0)
 STABLE_S = 30.0
 RENEW_BY_S = 2.0  # Stop waiting for quiet this far ahead of a known expiry.
 
-# A vendor refusal is final unless we know it's temporary. Readers and writers
-# also report the type of a transport exception through the same health event.
-_TRANSIENT = {
-    "connection",
-    "timeout",
-    "disconnect",
-    "expired",
-    "stalled",
-    "server_error",
-    "server_is_overloaded",
-    "internal_error",
-    "unavailable",
-    "ConnectionClosed",
-    "ConnectionClosedError",
-    "ConnectionClosedOK",
-    "ConnectionError",
-    "ConnectionResetError",
-    "BrokenPipeError",
-    "OSError",
-    "TimeoutError",
-    "ClientConnectionResetError",
-    "ServerDisconnectedError",
+# A known refusal ends the call. Unknown codes get the same three tries as a drop.
+_FINAL = {
+    "auth",
+    "unauthenticated",
+    "authentication_error",
+    "invalid_api_key",
+    "permission_denied",
+    "not_found",
+    "model_not_found",
+    "resource_exhausted",
+    "insufficient_quota",
+    "credit_balance_exhausted",
+    "rate_limited",
+    "rate_limit_exceeded",
+    "slow_down",
+    "config",
+    "invalid_argument",
+    "failed_precondition",
+    "responses_validation_failed",
+    "storage",
+    "content",
+    "content_policy_violation",
+    "invalid_request_error",
+    "unknown_parameter",
+    "immutable_field_update",
 }
 
 # How joining went. Everything but "joined" and "again" means: not in the call.
@@ -390,12 +393,13 @@ class LiveCall:
             # The VAD goes on for a while after a click. Sound must be there too.
             sounding = {permits[token] for token, _ in chunk.voices}
             self._roster.heard(speaking & sounding, CHUNK_MS / 1000, now)
-            active = conn if conn and conn.state is LiveWindowState.ACTIVE else None
-            sent = active is not None and self._send(active, chunk)
-            if not sent:
+            if conn is not None and conn.state is LiveWindowState.ACTIVE:
+                sent = self._send(conn, chunk)
+            else:
                 self._keep(chunk)
+                sent = True
         self._note_speech(speaking, now)
-        if active is not None and not sent:
+        if not sent:
             self._replace("error", CallFailed("stalled", True))
 
     def _keep(self, chunk: CallChunk) -> None:
@@ -590,8 +594,7 @@ class LiveCall:
     def _replace(self, reason: CloseReason, failure: CallFailed | None = None) -> None:
         """Retire this connection. Only _ensure_connection can open the next.
 
-        Clearing discards history but never buys another attempt or shortens
-        a pause. An interrupted retry is still a try.
+        Clearing forgets history without changing the retry count or delay.
         """
         now, conn = self._clock(), self._conn
         if (
@@ -601,18 +604,11 @@ class LiveCall:
             and now - conn.active_since >= STABLE_S
         ):
             self._tries = 0
-        if (
-            reason == "cleared"
-            and self._tries
-            and self._retry_at is None
-            and self.state is LiveWindowState.OPENING
-        ):
-            failure = CallFailed("connection", False)
         if failure is not None:
             cause = failure.category
             if cause == "connection" and failure.code:
-                cause = failure.code
-            if cause not in _TRANSIENT or self._tries >= len(RETRY_DELAYS_S):
+                cause = safe_code(failure.code, "error")
+            if cause.lower() in _FINAL or self._tries >= len(RETRY_DELAYS_S):
                 self._fail(failure)
                 return
             delay = RETRY_DELAYS_S[self._tries]
@@ -622,7 +618,6 @@ class LiveCall:
             logger.info(
                 "Shared call: reconnecting after %s, try %d.", cause, self._tries + 1
             )
-        self._roster.tick(now, paused=True)
         self._close(reason, quarantine=reason == "cleared")
         self._ensure_connection()
         self._emit_status()
@@ -880,12 +875,8 @@ class LiveCall:
                 elif event.kind == "error":
                     now, code = self._clock(), detail or "error"
                     # A socket error after a refusal must not make us retry it.
-                    previous = conn.recent_error(now)
-                    if (
-                        code not in _TRANSIENT
-                        or previous is None
-                        or previous in _TRANSIENT
-                    ):
+                    previous = conn.recent_error(now) or ""
+                    if code.lower() in _FINAL or previous.lower() not in _FINAL:
                         conn.error = code, now
                     if len(conn.troubles) < 5:  # Enough to tell in one call.
                         conn.troubles.setdefault(code, now)
@@ -997,9 +988,7 @@ class LiveCall:
         now, conn = self._clock(), self._conn
         if conn is None:
             self._ensure_connection()
-            if not self._roster and self._memory.current.expired(
-                now, self.settings.context_ttl_s
-            ):
+            if self._memory.current.expired(now, self.settings.context_ttl_s):
                 self._memory.forget()
         else:
             for key, (since, _) in tuple(conn.waits.items()):
@@ -1022,7 +1011,7 @@ class LiveCall:
             and conn.expires_at is not None
         ):
             left = conn.expires_at - now
-            quiet = not paused and not self._anybody_speaks
+            quiet = not paused and self._roster.quiet_s >= 3.0
             if left <= RENEW_BY_S or (quiet and left <= self.settings.expiry_margin_s):
                 self._replace("expired", CallFailed("expired", True))
                 return
