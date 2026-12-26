@@ -32,6 +32,7 @@ _REMOVED = (
     "AUDIO_OUTPUT_BACKEND",
     "GEMINI_REQUEST_TIMEOUT",
     "GEMINI_SESSION_SETUP_TIMEOUT",
+    "LIVE_CONTEXT_TTL_S",
     "LIVE_FORK_TIMEOUT_MS",
     "LIVE_HANDOFF_IDLE_S",
     "LIVE_STORE_SESSIONS",
@@ -327,9 +328,6 @@ class Config:
     )
     LIVE_PREROLL_MAX_MS: int = parse_positive_int_env(
         "LIVE_PREROLL_MAX_MS", "10000", max_value=10000
-    )
-    LIVE_CONTEXT_TTL_S: float = parse_positive_float_env(
-        "LIVE_CONTEXT_TTL_S", "1800", max_value=86400.0
     )
     # Interruption: duck playback, then drop it if the owner keeps talking.
     LIVE_BARGE_MIN_SPEECH_MS: int = 120

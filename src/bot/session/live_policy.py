@@ -52,7 +52,6 @@ class LiveWindowSettings:
     expiry_margin_s: float = 15.0
     open_timeout_s: float = 30.0
     close_timeout_s: float = 20.0
-    context_ttl_s: float = 1800.0
     answer_timeout_s: float = 30.0
     min_speech_s: float = 0.2  # A shorter sound may be a click or a key.
 
@@ -63,7 +62,6 @@ class LiveWindowSettings:
             button_idle_s=Config.LIVE_BUTTON_IDLE_SECONDS,
             delegation_max_wait_s=Config.LIVE_DELEGATION_MAX_WAIT_S,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
-            context_ttl_s=Config.LIVE_CONTEXT_TTL_S,
         )
 
 
@@ -165,7 +163,7 @@ class LiveWindowPolicy:
     def _reset_speech(self, now: float) -> None:
         self.owner_speaking = False
         self.speech_started_at = self.last_spoke_at = now
-        self.speech_turns = 0
+        self.heard_speech = False
         self.awaiting_since: float | None = None  # Starts when the press is sealed.
         self.waiting_for_reply = False
 
@@ -233,7 +231,7 @@ class LiveWindowPolicy:
         if self.awaiting_since is not None:
             return False
         self.awaiting_since = now
-        self.waiting_for_reply = not automatic or self.speech_turns > 0
+        self.waiting_for_reply = not automatic or self.heard_speech
         self.owner_speaking = False
         return True
 
@@ -392,7 +390,7 @@ class LiveWindowPolicy:
             self.speech_started_at = heard_at
         elif self.owner_speaking and not speaking:
             if self._speaking_long_enough(heard_at):
-                self.speech_turns += 1
+                self.heard_speech = True
                 self.waiting_for_reply = True
         self.owner_speaking = speaking
         self._touch(now)
@@ -404,9 +402,8 @@ class LiveWindowPolicy:
             and now - self.speech_started_at >= self.settings.min_speech_s
         )
 
-    def utterance(self, now: float) -> int:
-        """The current stretch of wake-word speech, or the last one heard."""
-        return self.speech_turns + self._speaking_long_enough(now)
+    def has_speech(self, now: float) -> bool:
+        return self.heard_speech or self._speaking_long_enough(now)
 
     def observe_output(self, output_state: str, playing_cue: bool, now: float) -> None:
         """Record output activity. Playback keeps the window alive."""

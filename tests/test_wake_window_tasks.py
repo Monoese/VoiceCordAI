@@ -5,6 +5,8 @@ from functools import partial
 import pytest
 
 from src.ai_services.local_tools import RUN_LOCAL_TASK
+from src.audio.contracts import PlaybackStreamHandle
+from tests.support.live_harness import FakeOutput
 from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
 from src.bot.session.live_policy import LiveWindowState as S
 from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
@@ -52,13 +54,37 @@ class Call:
         return [frame["result"] for frame in self.server.of_type("function_result")]
 
 
-async def test_a_wake_call_needs_speech_but_no_transcript_or_job_result():
+@pytest.mark.parametrize("speaks_between", [False, True])
+async def test_one_question_can_start_two_jobs_even_if_gemini_speaks_between_them(
+    monkeypatch, speaks_between
+):
+    def begin(self, stream, fmt, *, profile):
+        return PlaybackStreamHandle(stream, 1, fmt, profile)
+
+    monkeypatch.setattr(FakeOutput, "begin", begin)
+    monkeypatch.setattr(FakeOutput, "get_played_ms", lambda self, stream: 40)
     async with Call() as call:
         await call.request("early", "early")
         await wait_until(lambda: call.outputs)
         assert "speech" in call.outputs[0]
         await call.sound()
         await call.request("a", "tidy up")
+        await wait_until(lambda: len(call.outputs) == 2)
+        if speaks_between:
+            await call.server.send(
+                {"event_type": "output.audio.append", "stream_id": "s", "data": "AQI="}
+            )
+            await call.server.send(
+                {"event_type": "output.transcript.delta", "text": "Sure, I'll do both."}
+            )
+            await call.server.send(
+                {
+                    "event_type": "interaction.status_update",
+                    "interaction_id": "int_1",
+                    "status": "idle",
+                }
+            )
+            await wait_until(lambda: call.h.session.conversation_memory.current.lines)
         await call.request("b", "count files")
         await wait_until(lambda: len(call.outputs) == 3)
         assert all("Accepted" in out for out in call.outputs[1:])

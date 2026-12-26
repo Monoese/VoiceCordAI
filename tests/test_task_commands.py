@@ -16,7 +16,7 @@ from tests.support import probe
 from tests.support.call_only_provider import FunctionCall
 from tests.support.commands import Menu, command_bot, text_command
 from tests.support.fake_runner import TaskHarness
-from tests.support.sessions import wait_until
+from tests.support.sessions import Click, wait_until
 from tests.support.providers import spec
 from tests.support.live_harness import MANUAL_CAPS, FakeProvider
 
@@ -163,7 +163,7 @@ async def test_result_after_switch_waits_for_everyones_new_agreement():
         h.consent.grant(43)
         assert [m.text for m in talk.begin(h.consent.snapshot.agreed)] == [
             "the list",
-            "Result of task 1: Done",
+            'Result of task 1 ("List changes"): Done',
         ]
     finally:
         await s.ai_coordinator.shutdown()
@@ -193,20 +193,25 @@ async def test_two_people_can_stop_each_others_tasks(menu, monkeypatch):
         monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {42})
         denied = await text_command(bot, h.session.guild, bob, "cancel", "1")
         denied.assert_not_awaited()
-        assert not h.runner.jobs[0].abort
+        monkeypatch.setattr(type(select), "values", ["2"])
+        await select.callback(Click(bob))
+        assert not any(job.abort for job in h.runner.jobs)
         monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {42, 43})
         if menu:
             request = Menu(bob)
             await request.invoke(bot, h.session.guild, "cancel", number=1)
             assert "Stopping task 1" in request.answer
         else:
-            await text_command(bot, h.session.guild, bob, "cancel", "1")
-        assert h.runner.jobs[0].abort == "user_cancel"
+            await select.callback(Click(h.member))
+        chosen, other = (1, 2) if menu else (2, 1)
+        assert h.runner.jobs[chosen - 1].abort and not h.runner.jobs[other - 1].abort
         await wait_until(lambda: h.board.running_count == 1)
-        response = await text_command(bot, h.session.guild, h.member, "cancel")
-        assert "Stopping task 2" in response.await_args.args[0]
+        response = await text_command(
+            bot, h.session.guild, h.member if menu else bob, "cancel"
+        )
+        assert f"Stopping task {other}" in response.await_args.args[0]
         await h.board.wait_settled()
-        assert all(job.abort == "user_cancel" for job in h.runner.jobs)
+        assert all(job.abort for job in h.runner.jobs)
     finally:
         await h.close()
 
@@ -216,18 +221,16 @@ async def test_setup_uses_only_the_application_or_team_owner(monkeypatch, owner)
     monkeypatch.setattr(Config, "TASK_APPROVAL", "off" if owner == "off" else "owner")
     bot = await command_bot()
     bot.tree.sync = AsyncMock()
-    bot.application_info = AsyncMock(
-        return_value=SimpleNamespace(
-            team=SimpleNamespace(owner_id=24) if owner == "team" else None,
-            owner=SimpleNamespace(id=42),
-        )
+    bot.application_info = AsyncMock()
+    app = SimpleNamespace(
+        team=SimpleNamespace(owner_id=24) if owner == "team" else None,
+        owner=SimpleNamespace(id=42),
     )
-    if owner == "unknown":
-        bot.application_info.side_effect = RuntimeError
+    monkeypatch.setattr(type(bot), "application", None if owner == "unknown" else app)
     await bot.setup_hook()
     cog = bot.get_cog("VoiceCog")
     assert cog.task_owner_id == {"team": 24, "user": 42}.get(owner)
-    assert bot.application_info.await_count == int(owner != "off")
+    bot.application_info.assert_not_awaited()
     bot.tree.sync.assert_awaited_once()
 
 
@@ -262,7 +265,8 @@ async def test_empty_countdown_restarts_when_running_jobs_finish(monkeypatch, re
         await h.close()
 
 
-async def test_disconnect_stops_jobs_before_teardown():
+@pytest.mark.parametrize("unload", [True, False])
+async def test_session_end_stops_jobs_before_teardown(unload):
     h = TaskHarness()
     bot = await command_bot(PROVIDERS, h.session)
     try:
@@ -270,10 +274,16 @@ async def test_disconnect_stops_jobs_before_teardown():
         window.request(FunctionCall("one", "run_task", {"text": "tidy"}))
         job = await h.runner.started()
         h.session.ui_manager.cleanup = AsyncMock()
-        response = await text_command(bot, h.session.guild, h.member, "disconnect")
-        assert job.abort == "session_ended" and job.closed
+        if unload:
+            ending = asyncio.create_task(bot.get_cog("VoiceCog").cog_unload())
+            await asyncio.sleep(0)  # Fence before the cog waits for cleanup.
+            assert job.abort
+            await ending
+        else:
+            response = await text_command(bot, h.session.guild, h.member, "disconnect")
+            assert "All tasks stopped" in response.await_args.args[0]
+        assert job.abort and job.closed
         assert not h.board.jobs() and h.runner.closed
-        assert "All tasks stopped" in response.await_args.args[0]
     finally:
         await h.close()
 

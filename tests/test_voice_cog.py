@@ -40,8 +40,6 @@ def _in_session(mode, provider="openai"):
     session.ai_coordinator = MagicMock(active_spec=PROVIDERS[provider])
     session.ai_coordinator.preferences.delegation_mode = mode
     session.live = MagicMock()
-    manager = session.ai_coordinator.active_ai_service_manager
-    manager.capabilities.tool_wait_s = None
     cog = VoiceCog(MagicMock(), PROVIDERS)
     probe.cog_sessions(cog)[789] = session
     ctx = AsyncMock(guild=SimpleNamespace(id=789), author=SimpleNamespace(id=1))
@@ -303,6 +301,7 @@ class TestVoiceCogSessionManagement:
         """Test that _get_or_create_session creates a new session when none exists."""
         mock_session = MagicMock()
         mock_guild_session_class.return_value = mock_session
+        voice_cog.task_owner_id = 12345
 
         result = voice_cog._get_or_create_session(mock_guild)
 
@@ -312,7 +311,7 @@ class TestVoiceCogSessionManagement:
             guild=mock_guild,
             bot=voice_cog.bot,
             provider_specs=voice_cog.provider_specs,
-            task_owner_id=None,
+            task_owner_id=12345,
         )
 
 

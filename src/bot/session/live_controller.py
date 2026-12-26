@@ -424,7 +424,6 @@ class LiveModeController:
             )
         self._deps.ui.make_buttons = self._make_buttons if self.desk else None
         if not self._start_live_capture():
-            self._deps.memory.forget()  # Without a runtime it would never expire.
             await self.teardown_live_mode()
             return False
         return True

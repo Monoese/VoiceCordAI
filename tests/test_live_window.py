@@ -30,7 +30,6 @@ from src.bot.session.live_policy import (
     OpenWindowAction,
     BusyNotice,
 )
-from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.live_window import LiveHealthNotice
 from src.bot.session.open_errors import classify_open_error
 from src.exceptions import ConfigurationError
@@ -623,31 +622,16 @@ async def test_a_caller_who_leaves_ends_only_their_own_call():
 
 
 @pytest.mark.asyncio
-async def test_an_old_conversation_expires_even_if_nobody_calls():
-    memory = ConversationMemory()
-    memory.current.record("user", "earlier", speakers=[ALICE], now=0.0)
-    h = await make_harness(memory=memory, tick_interval_s=0.0)
-    assert memory.current
-    h.clock.advance(SETTINGS.context_ttl_s + h.clock.now + 1)
-    for _ in range(5):
-        await asyncio.sleep(0)
-    assert not memory.current
-    await h.rt.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_a_long_pause_ends_the_conversation_but_a_call_keeps_it():
-    h = await make_harness(settings=dataclasses.replace(SETTINGS, context_ttl_s=5))
+async def test_a_long_pause_does_not_forget_the_conversation():
+    h = await make_harness()
     await h.open_active(ALICE)
     h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "keep", None, None))
-    h.clock.advance(6)
-    h.rt.tick()
-    assert h.memory.current
     h.rt.hangup()
     await h.settle()
-    h.clock.advance(6)
+    h.clock.advance(86400)
     h.rt.tick()
-    assert not h.memory.current
+    await h.open_active(ALICE)
+    assert [m.text for m in h.provider.calls[-1]["history"]] == ["keep"]
     await h.rt.shutdown()
 
 
@@ -1189,8 +1173,7 @@ async def test_shutdown_during_opening_cancels_attempt():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("expire_before_shutdown", [True, False])
-async def test_background_ticker_drives_idle_close(expire_before_shutdown):
+async def test_background_ticker_drives_idle_close_and_parks():
     h = await make_harness()
     h.rt._tick_interval_s = 0.0  # Ticks on every loop pass; no wall-clock waits.
     session = await h.open_active(ALICE)
@@ -1204,13 +1187,7 @@ async def test_background_ticker_drives_idle_close(expire_before_shutdown):
     assert session.close_calls == [("idle", False)]
     assert h.rt.state is S.STANDBY
     assert h.memory.current
-    assert not ticker.done()
-    if expire_before_shutdown:
-        h.clock.advance(SETTINGS.context_ttl_s + 1)
-        for _ in range(3):
-            await asyncio.sleep(0)
-        assert not h.memory.current
-        assert ticker.done()  # Park only once standby history is empty.
+    assert ticker.done()
     await h.rt.shutdown()
     assert ticker.done()
 

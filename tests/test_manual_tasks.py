@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from src.ai_services.events import ReplyFinishedEvent, TranscriptDeltaEvent
+from src.ai_services.events import ReplyFinishedEvent
 from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
 from src.ai_services.providers.openai_realtime.provider import OpenAIRealtimeProvider
 from src.ai_services.local_tools import RUN_LOCAL_TASK
@@ -276,40 +276,6 @@ async def test_no_work_before_release_or_after_withdrawal_even_after_regrant():
 
 
 @pytest.mark.asyncio
-async def test_new_answer_needs_new_speech_but_a_refusal_does_not_consume_it():
-    h = TaskHarness()
-    try:
-        window = await h.open(wake=True)
-
-        async def speak():
-            assert h.pump.vad(True, h.clock())
-            await wait_until(lambda: h.rt.policy.owner_speaking)
-            h.clock.advance(1)
-            assert h.pump.vad(False, h.clock())
-            await wait_until(lambda: not h.rt.policy.owner_speaking)
-
-        async def request(text):
-            window.request(FunctionCall(text, "run_task", {"text": text}))
-            await h.session.wait_quiescent()
-            window.emit(
-                TranscriptDeltaEvent(
-                    window.window_epoch, 1, "assistant", "OK", None, None
-                )
-            )
-            return window.responses[-1][0].output
-
-        await speak()
-        assert "Pi command" in await request("/skill:move")
-        assert "Accepted" in await request("first")
-        assert "speech" in await request("no question")
-        await speak()
-        assert "Accepted" in await request("second")
-        assert len(h.board.jobs()) == 2
-    finally:
-        await h.close()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("clear", [False, True])
 async def test_a_late_result_goes_to_the_card_and_only_the_original_conversation(
     clear, monkeypatch
@@ -329,21 +295,23 @@ async def test_a_late_result_goes_to_the_card_and_only_the_original_conversation
         else:
             h.rt.hangup()
         await h.session.wait_quiescent()
-        job.result = TaskResult(
-            job.job_id, "completed", "Two changes. private-value\n\nFull list."
-        )
+        job.result = TaskResult(job.job_id, "Two changes. private-value\n\nFull list.")
         job.finish()
         await h.board.wait_settled()
         card = h.cards[0].edit.await_args.kwargs["content"]
         assert "Full list." in card and "private-value" not in card
         assert len(window.responses) == len(h.provider.calls) == 1
         assert "Two changes" not in repr(window.responses)
+        h.clock.advance(3600)  # After a long job, even a late follow-up should work.
         await h.open(43, wake=True)
         replay = [line.text for line in h.provider.calls[-1]["history"]]
         if clear:
             assert talk.forgotten and not talk and not replay
         else:
-            assert replay == ["notes", "Result of task 1: Two changes. [redacted]"]
+            assert replay == [
+                "notes",
+                'Result of task 1 ("count changes"): Two changes. [redacted]',
+            ]
             assert talk.lines[-1].people == {42, 43}
     finally:
         await h.close()
@@ -355,6 +323,7 @@ async def _seed(seed):
     provider.capabilities = MANUAL_CAPS
     h = TaskHarness(provider=provider)
     provider.consent = h.consent
+    cancelled = set()
     silenced = {}  # Windows whose owner withdrew -> outputs until then.
 
     def said(window):
@@ -368,7 +337,7 @@ async def _seed(seed):
                 assert len(window.responses) == silenced[window], (seed, step)
             assert all(not text.startswith("task ") for text in said(window))
         assert len(h.board.jobs()) <= Config.PI_MAX_JOBS_PER_GUILD
-        assert all(not j.abort or j.abort == "user_cancel" for j in h.runner.jobs)
+        assert all(not j.abort or j.request.text in cancelled for j in h.runner.jobs)
 
     async def withdraw(uid):
         for window in provider.sessions:
@@ -405,7 +374,7 @@ async def _seed(seed):
                 case 5 | 6 if running:
                     job = rng.choice(running)
                     text = job.request.text
-                    job.result = TaskResult(job.job_id, "completed", text)
+                    job.result = TaskResult(job.job_id, text)
                     job.finish()
                 case 7 if window and window.ended_after is not None:
                     if not window.batches:
@@ -415,7 +384,9 @@ async def _seed(seed):
                     h.rt.tick()
                 case 9:
                     if jobs := h.board.jobs():
-                        h.board.cancel(rng.choice(jobs)[0], h.member)
+                        number, text, _ = rng.choice(jobs)
+                        if h.board.cancel(number, h.member):
+                            cancelled.add(text)
                 case 10 if rng.random() < 0.4:
                     await withdraw(uid)
                 case 11:

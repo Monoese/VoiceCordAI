@@ -7,8 +7,6 @@ from src.exceptions import ConfigurationError
 
 type DelegationMode = Literal["cloud", "local"]
 DELEGATION_MODES: tuple[DelegationMode, ...] = ("cloud", "local")
-type TaskStatus = Literal["completed", "failed", "timed_out", "cancelled"]
-type CancelCause = Literal["user_cancel", "session_ended", "timeout", "runner_lost"]
 
 
 def parse_delegation_mode(value: str) -> DelegationMode:
@@ -27,6 +25,5 @@ OUTCOME_UNKNOWN = "outcome_unknown"
 @dataclass(frozen=True, slots=True)
 class TaskResult:
     job_id: str
-    status: TaskStatus
     card_md: str = field(repr=False)
     detail: str = field(default="", repr=False)

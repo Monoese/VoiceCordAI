@@ -13,16 +13,10 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
 
 from src.ai_services.interface import PublishCheck
 from src.config.config import Config
-from src.core.tasks import (
-    NOT_STARTED,
-    OUTCOME_UNKNOWN,
-    CancelCause,
-    TaskResult,
-)
+from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN, TaskResult
 
 MAX_RECORD = 8 * 1024 * 1024
 ACK_TIMEOUT_S = 15.0
@@ -140,18 +134,17 @@ class PiSupervisor:
         request: PiJob,
         *,
         can_send: PublishCheck,
-        can_prompt: PublishCheck | None = None,
     ) -> "PiProcess":
         if self.closed or any(j.job_id == request.job_id for j in self.jobs):
             raise RuntimeError("Job unavailable")
-        job = PiProcess(self.launch, request, can_send, self.jobs.discard, can_prompt)
+        job = PiProcess(self.launch, request, can_send, self.jobs.discard)
         self.jobs.add(job)
         return job
 
     async def aclose(self) -> None:
         self.closed = True
         for job in self.jobs:
-            job.abort_sync("session_ended")
+            job.abort_sync()
         await asyncio.gather(*(job.aclose() for job in self.jobs))
 
 
@@ -183,14 +176,12 @@ class PiProcess:
         req: PiJob,
         can_send: PublishCheck,
         release: Callable[["PiProcess"], None],
-        can_prompt: PublishCheck | None,
     ):
         self.job_id = req.job_id
         self.request = req
         self.launch = launch
         self._release = release
         self._can_send = can_send
-        self._can_prompt = can_prompt
         self._loop = asyncio.get_running_loop()
         self._enqueue = threading.Lock()
         self._aborted = threading.Event()
@@ -293,7 +284,7 @@ class PiProcess:
                     if self.streaming or self._done.is_set():
                         self._ready.set()
         except (KeyError, ValueError, TypeError, RecursionError, OSError):
-            self.abort_sync("runner_lost")
+            self.abort_sync()
         finally:
             self._done.set()
             self._ready.set()
@@ -307,8 +298,6 @@ class PiProcess:
         payload = _frame(data)
         child = self._child
         if not child or not child.stdin or not self._can_send():
-            raise BrokenPipeError
-        if data["type"] == "prompt" and self._can_prompt and not self._can_prompt():
             raise BrokenPipeError
         with self._enqueue:
             if self._aborted.is_set():
@@ -386,7 +375,7 @@ class PiProcess:
         if self._spawn or self._reaper:
             raise RuntimeError("Job already consumed")
         if self._aborted.is_set():
-            return TaskResult(self.job_id, "cancelled", "", detail=NOT_STARTED)
+            return TaskResult(self.job_id, "", detail=NOT_STARTED)
         self._spawn = asyncio.create_task(self._start())
         try:
             async with asyncio.timeout(self.launch.timeout_s):
@@ -400,36 +389,31 @@ class PiProcess:
                         and self._answer
                         and not self._aborted.is_set()
                     ):
-                        return TaskResult(
-                            self.job_id,
-                            "completed",
-                            self._answer,
-                        )
+                        return TaskResult(self.job_id, self._answer)
         except asyncio.CancelledError:
-            self.abort_sync("runner_lost")
+            self.abort_sync()
             await self.aclose()
             raise
         except TimeoutError:
-            self.abort_sync("timeout")
-            return self._unfinished("timed_out")
+            self.abort_sync()
+            return self._unfinished(timed_out=True)
         except (OSError, ValueError):
             pass
         if not self._settled:
-            self.abort_sync("runner_lost")
-        return self._unfinished("failed")
+            self.abort_sync()
+        return self._unfinished()
 
-    def _unfinished(self, status: Literal["failed", "timed_out"]) -> TaskResult:
+    def _unfinished(self, *, timed_out: bool = False) -> TaskResult:
         text = _UNKNOWN if self._sent else _NOT_STARTED
-        if status == "timed_out":
+        if timed_out:
             text = f"Task timed out. / 任务超时。\n{text}"
         return TaskResult(
             self.job_id,
-            status,
             text,
             detail=OUTCOME_UNKNOWN if self._sent else NOT_STARTED,
         )
 
-    def abort_sync(self, cause: CancelCause) -> None:
+    def abort_sync(self) -> None:
         with self._enqueue:
             if self._aborted.is_set():
                 return
@@ -490,7 +474,7 @@ class PiProcess:
                 deadline = self._loop.time() + 5.0
                 while child.returncode is None and not self._aborted.is_set():
                     if self._loop.time() >= deadline:
-                        self.abort_sync("runner_lost")
+                        self.abort_sync()
                         self._abort()
                         break
                     await asyncio.sleep(0.01)

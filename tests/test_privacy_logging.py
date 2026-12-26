@@ -60,7 +60,7 @@ async def test_task_privacy_matrix(fault, caplog):
             job = await h.runner.started()
             if fault == "edit":
                 h.cards[0].edit.side_effect = RuntimeError(MARKER)
-            job.result = TaskResult(job.job_id, "completed", MARKER)
+            job.result = TaskResult(job.job_id, MARKER)
             job.finish()
         await h.board.wait_settled()
         if fault != "result":

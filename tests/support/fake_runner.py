@@ -26,7 +26,7 @@ class FakeHandle:
         self.request = request
         self.can_send = can_send
         self.streaming = False
-        self.abort = None
+        self.abort = False
         self.closed = False
         self.done = asyncio.Event()
         self.ready = asyncio.Event()
@@ -37,7 +37,7 @@ class FakeHandle:
         self.closing = asyncio.Event()
         self.close_allowed = asyncio.Event()
         self.close_allowed.set()
-        self.result = TaskResult(self.job_id, "completed", "Done")
+        self.result = TaskResult(self.job_id, "Done")
 
     async def wait_streaming(self):
         await self.ready.wait()
@@ -58,8 +58,8 @@ class FakeHandle:
         self.done.set()
         self.ready.set()
 
-    def abort_sync(self, cause):
-        self.abort = cause
+    def abort_sync(self):
+        self.abort = True
         self.on_abort()
         self.start.set()
         self.finish()
@@ -76,10 +76,9 @@ class FakeRunner:
         self.configure = lambda job: None
         self.closed = False
 
-    def reserve(self, request, *, can_send, can_prompt):
+    def reserve(self, request, *, can_send):
         job = FakeHandle(request, can_send)
-        # This fake's start gate models the wait *after* prompt enqueue.
-        assert can_prompt()
+        assert can_send()
         self.configure(job)
         self.jobs.append(job)
         return job

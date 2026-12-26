@@ -868,8 +868,7 @@ async def test_agreeing_during_a_switch_never_counts_for_the_next_vendor(step, t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restarts", [True, False])
-async def test_a_switch_that_cannot_listen_again_keeps_no_conversation(restarts):
-    """Nobody would end it after the long pause."""
+async def test_a_switch_keeps_the_conversation_even_if_capture_cannot_restart(restarts):
     session, _provider = await live_session()
     session.ai_coordinator.provider_specs["gemini"] = spec(
         "gemini", factory=lambda **_: FakeLive()
@@ -880,5 +879,5 @@ async def test_a_switch_that_cannot_listen_again_keeps_no_conversation(restarts)
     await session.set_provider(_ctx(), "gemini")
     assert session.ai_coordinator.active_spec.name == "gemini"
     assert (session.live.runtime is not None) is restarts
-    assert bool(memory.current) is restarts
+    assert memory.current
     await session.cleanup()

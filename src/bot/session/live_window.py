@@ -194,8 +194,6 @@ class _WindowContext:
     gate_level: bool | None = None  # None: not gated; else quarantine flag applied.
     session_gate_level: bool | None = None
     early: list[ControlEvent] = field(default_factory=list)
-    task_speech: int = 0
-    answered_speech: int = 0
     early_size: int = 0
 
     @property
@@ -359,8 +357,6 @@ class LiveWindowRuntime:
             ),
         ]
         self._capture = binding
-        if self._memory.current:  # From the last model. It expires here as well.
-            self._ensure_ticker()
 
     def detach_capture(self) -> None:
         """Unbind the pump. Closes a window that was using it (``voice_lost``)."""
@@ -757,10 +753,6 @@ class LiveWindowRuntime:
         snapshot = self._output.snapshot()
         cue = self._output.is_playing_cue()
         now = self._clock()
-        if self._ctx is None and self._memory.current.expired(
-            now, self.settings.context_ttl_s
-        ):
-            self._memory.forget()
         with self._consent.publication_lock:
             with self._lock:
                 self._policy.observe_output(snapshot.speech_state, cue, now)
@@ -784,10 +776,7 @@ class LiveWindowRuntime:
         while not self._closed:
             await asyncio.sleep(interval)
             self.tick()
-            if (
-                self._policy.state is LiveWindowState.STANDBY
-                and not self._memory.current
-            ):
+            if self._policy.state is LiveWindowState.STANDBY:
                 return
 
     # ========================================================== dispatch
@@ -870,7 +859,6 @@ class LiveWindowRuntime:
 
     def _start_open(self, action: OpenWindowAction) -> None:
         owner = action.owner
-        now = self._clock()
         with self._consent.publication_lock:
             snap = self._consent.snapshot
             rec = self._recording
@@ -887,8 +875,6 @@ class LiveWindowRuntime:
             ):
                 self._fail_open_sync(action.window_epoch)
                 return
-            if self._memory.current.expired(now, self.settings.context_ttl_s):
-                self._memory.forget()
             conversation = self._memory.current
             history = conversation.begin(snap.agreed)
             conversation.heard((owner.user_id,))
@@ -1147,7 +1133,7 @@ class LiveWindowRuntime:
                 self._notify_health(
                     LiveHealthNotice(ctx.epoch, "expired", user_id=ctx.owner.user_id)
                 )
-            ctx.conversation.settle(result, now=now)
+            ctx.conversation.settle(result)
             self._teardown_publication_fenced(ctx)
         self._reset_output_owner_vad()
         gated = ctx.gated_at if ctx.gated_at is not None else now
@@ -1178,7 +1164,7 @@ class LiveWindowRuntime:
             self._loop.call_soon_threadsafe(self._handle_event, event)
 
     def _tools(
-        self, ctx: _WindowContext, batch: ToolBatchRequestedEvent, speech: int
+        self, ctx: _WindowContext, batch: ToolBatchRequestedEvent, speech: bool
     ) -> None:
         """Admit on this exact grant, then deliver just the acknowledgement."""
         session = ctx.session
@@ -1204,13 +1190,11 @@ class LiveWindowRuntime:
         for call in batch.calls:
             reply = NOT_AVAILABLE
             if self._board and available:
-                accepted, reply = self._board.submit_tool(
+                _, reply = self._board.submit_tool(
                     call,
-                    fresh_speech=speech > ctx.answered_speech,
+                    fresh_speech=speech,
                     on_result=ctx.conversation.task_result_sink(),
                 )
-                if accepted:
-                    ctx.task_speech = speech
             outputs.append(ToolOutput(call.call_id, reply))
 
         async def respond() -> None:
@@ -1262,18 +1246,11 @@ class LiveWindowRuntime:
                 accepted = self._policy.on_event(event, now)
                 if accepted and isinstance(event, ToolBatchRequestedEvent):
                     speech = (
-                        int(ctx.recording.end is not None)
+                        ctx.recording.end is not None
                         if ctx.owner.manual
-                        else self._policy.utterance(now)
+                        else self._policy.has_speech(now)
                     )
                     self._tools(ctx, event, speech)
-                elif (
-                    accepted
-                    and isinstance(event, TranscriptDeltaEvent)
-                    and event.role == "assistant"
-                    and not ctx.owner.manual
-                ):
-                    ctx.answered_speech = ctx.task_speech
         if not accepted or ctx is None or ctx.epoch != event.window_epoch:
             return  # Stale window epoch: silently discarded.
         match event:

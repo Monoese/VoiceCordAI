@@ -44,17 +44,17 @@ async def test_rpc(tmp_path, scenario, caplog):
     try:
         result = await asyncio.wait_for(job.run(), 4)
         if scenario in {"handled", "crash"}:
-            assert result.status == "failed" and result.detail == OUTCOME_UNKNOWN
+            assert result.detail == OUTCOME_UNKNOWN
             assert "Check before repeating" in result.card_md
             assert "Please retry" not in result.card_md
         else:
-            assert result.status == "completed"
+            assert not result.detail
             assert result.card_md.startswith("好了。")
             assert result.card_md.endswith("A\u2028B\u2029C")
         await job.aclose()
         assert not runner.jobs and not (tmp_path / "jobs" / "testjob").exists()
         assert "MARKER" not in caplog.text + repr(req) + repr(result)
-        if result.status == "completed":
+        if scenario in {"normal", "frames"}:
             assert log.read_text().endswith("EOF\n")
     finally:
         await runner.aclose()
@@ -73,11 +73,11 @@ async def test_abort_ladder(tmp_path, error, monkeypatch):
         task = asyncio.create_task(job.run())
         assert await asyncio.wait_for(job.wait_streaming(), 3)
         start = time.monotonic()
-        await asyncio.to_thread(job.abort_sync, "user_cancel")
+        await asyncio.to_thread(job.abort_sync)
         assert not job.streaming
         await job.aclose()
         assert time.monotonic() - start < 1
-        assert (await task).status != "completed"
+        assert (await task).detail == OUTCOME_UNKNOWN
         assert "clear_queue\nabort\nTERM" in log.read_text()
     finally:
         await runner.aclose()
@@ -85,7 +85,7 @@ async def test_abort_ladder(tmp_path, error, monkeypatch):
 
 async def test_timeout(tmp_path):
     runner, job, *_ = build(tmp_path, "stubborn", 0.2)
-    assert (await job.run()).status == "timed_out"
+    assert "timed out" in (await job.run()).card_md
     await runner.aclose()
     assert not runner.jobs
 
@@ -157,7 +157,7 @@ async def test_abort_while_encoding_prevents_write(tmp_path, monkeypatch):
 
     def abort():
         if entered.wait(3):
-            job.abort_sync("user_cancel")
+            job.abort_sync()
             revoked.set()
 
     monkeypatch.setattr(pi_rpc, "_frame", frame)
@@ -165,7 +165,7 @@ async def test_abort_while_encoding_prevents_write(tmp_path, monkeypatch):
     thread.start()
     try:
         task = asyncio.create_task(job.run())
-        assert (await task).status != "completed"
+        assert (await task).detail == NOT_STARTED
         await job.aclose()
         assert revoked.is_set()
         writes = log.read_text().splitlines()
@@ -181,19 +181,19 @@ async def test_inherited_pipe_does_not_hold_reaper(tmp_path):
     try:
         assert await asyncio.wait_for(job.wait_streaming(), 2)
         pid = int(log.read_text().split("pid:")[1].splitlines()[0])
-        job.abort_sync("user_cancel")
+        job.abort_sync()
         await asyncio.wait_for(job.aclose(), 1)
         assert not runner.jobs and not (tmp_path / "jobs/testjob").exists()
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
-        assert (await task).status != "completed"
+        assert (await task).detail == OUTCOME_UNKNOWN
     finally:
         await runner.aclose()
 
 
 async def test_readonly_job_tree(tmp_path, monkeypatch):
     runner, job, *_ = build(tmp_path, "readonly")
-    assert (await job.run()).status == "completed"
+    assert not (await job.run()).detail
     chmod = os.chmod
 
     def linux_chmod(path, mode, **kwargs):
@@ -211,11 +211,11 @@ async def test_readonly_job_tree(tmp_path, monkeypatch):
 async def test_eof_grace_and_abort_preemption(tmp_path, abort):
     runner, job, _, log = build(tmp_path, "slow_eof")
     try:
-        assert (await job.run()).status == "completed"
+        assert not (await job.run()).detail
         closing = asyncio.create_task(job.aclose())
         await wait_until(lambda: "EOF" in log.read_text(), limit_s=2)
         if abort:
-            job.abort_sync("session_ended")
+            job.abort_sync()
             await asyncio.wait_for(closing, 1)
             assert "cleanup finished" not in log.read_text()
         else:
@@ -231,7 +231,8 @@ async def test_prompt_ack_timeout_is_not_job_deadline(tmp_path, monkeypatch):
     runner, job, *_ = build(tmp_path, "silent")
     result = await job.run()
     await runner.aclose()
-    assert result.status == "failed" and result.detail == OUTCOME_UNKNOWN
+    assert result.detail == OUTCOME_UNKNOWN
+    assert "timed out" not in result.card_md
 
 
 @pytest.mark.parametrize("case", ["refused", "never_sent"])
@@ -240,15 +241,11 @@ async def test_only_a_prompt_that_never_left_invites_a_retry(tmp_path, case):
     runner, job, req, *_ = build(tmp_path, case)
     if case == "never_sent":
         await job.aclose()
-        job = runner.reserve(
-            req,
-            can_send=lambda: True,
-            can_prompt=lambda: False,
-        )
+        checks = iter((True, False))  # May spawn, but no longer send the prompt.
+        job = runner.reserve(req, can_send=lambda: next(checks))
     result = await asyncio.wait_for(job.run(), 5)
     await runner.aclose()
     sent = case == "refused"
-    assert result.status == "failed"
     assert result.detail == (OUTCOME_UNKNOWN if sent else NOT_STARTED)
     assert ("Please retry" in result.card_md) is not sent
     assert ("may have run" in result.card_md) is sent

@@ -136,9 +136,7 @@ class SessionUIManager:
             "- **Memory**: Everyone here shares one conversation. It is never saved, and "
             f"each call starts with its text. With {Config.REACTION_GRANT_CONSENT} or {agree} "
             f"you let {vendor} have what you said here earlier too, in anybody's call. It "
-            "stays when you stop, until "
-            f"`{Config.COMMAND_PREFIX}clear`, {int(Config.LIVE_CONTEXT_TTL_S // 60)} min "
-            "without a call, or I leave.\n"
+            f"stays when you stop, until `{Config.COMMAND_PREFIX}clear` or until I leave.\n"
         )
 
         if is_local_disclosure(self.disclosure_version):

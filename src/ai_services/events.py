@@ -43,8 +43,6 @@ class ProviderCapabilities(NamedTuple):
     # Push-to-talk ends the utterance and the reply follows; see ManualTurnSession.
     # Without them the model holds one call that everybody shares.
     manual_turns: bool = False
-    # How long the model can wait for a task before it makes up a result.
-    tool_wait_s: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
