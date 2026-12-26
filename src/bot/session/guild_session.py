@@ -61,7 +61,12 @@ class GuildSession:
             self.guild,
             self.bot_state,
             spec_lookup=lambda: self.ai_coordinator.active_spec,
-            provider_names=lambda: self.ai_coordinator.provider_specs.keys(),
+            local_tasks_on=lambda: self.ai_coordinator.active_pi_launch is not None,
+            providers=lambda: (
+                spec
+                for spec in self.ai_coordinator.provider_specs.values()
+                if spec is self.ai_coordinator.active_spec or spec.is_usable()
+            ),
         )
         self.ui_manager.on_control_lost = self._on_ui_control_lost
         self.notices = SessionNotices(
@@ -99,9 +104,7 @@ class GuildSession:
             self.live,
             request_end=self._request_end,
         )
-        self.switcher = ProviderSwitcher(
-            self.deps, self.flags, self.live, revoke_sync=self._revoke_sync
-        )
+        self.switcher = ProviderSwitcher(self.deps, self.flags, self.live)
         self.interaction_handler = InteractionHandler(
             guild.id, bot, self.ui_manager, self
         )
@@ -332,8 +335,8 @@ class GuildSession:
         if flags.closed or flags.control_lost:
             return
         if added:
-            if why := context.refusal(flags, self.guild, user_id, member):
-                self.notices.ignored(user_id, "ear", why, member)
+            if not context.may_interact(self.guild, user_id, member):
+                self.notices.ignored(user_id, "ear", "access", member)
                 return
             self.consent_registry.grant(user_id)
             self.links.reaction_seen(user_id, "wake_word")

@@ -118,6 +118,7 @@ def make_guild_and_channel(
         msg.view = view
         msg.channel = text_channel
         msg.add_reaction = AsyncMock()
+        msg.remove_reaction = AsyncMock()
         msg.edit = AsyncMock()
         msg.delete = AsyncMock()
         return msg

@@ -166,7 +166,6 @@ class CallStatus:
     state: LiveWindowState
     people: tuple[Participant, ...]
     window_epoch: int
-    disclosure_version: str
     reconnecting: bool = False
 
 
@@ -220,7 +219,6 @@ class _Connection:
     # Since when each code came up, None once it was told.
     troubles: dict[str, float | None] = field(default_factory=dict)
     overdue: bool = False  # It should be gone by now, and is not.
-    heard: set[int] = field(default_factory=set)  # Whose voice was sent.
     waits: dict[str, _Delegation] = field(default_factory=dict)
     posts: PendingPosts = field(default_factory=PendingPosts)
     # Only speech sent on this connection counts. Neither history nor the
@@ -249,8 +247,6 @@ class _Connection:
 @dataclass(slots=True, eq=False)
 class _Capture:
     mixer: CallMixer
-    guild_session_id: int
-    voice_epoch: int
     reader_epoch: int
     task: asyncio.Task[None] | None = None
 
@@ -328,6 +324,7 @@ class LiveCall:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._notices: deque[CallNotice] = deque()
         self._publishing = False
+        self._changing_provider = False  # Wait for disposal, including pending creates.
         self._stopping = False  # Nothing new begins.
         self._closed = False
         self._shutdown_task: asyncio.Task[None] | None = None
@@ -339,7 +336,7 @@ class LiveCall:
         conn = self._conn
         if conn is not None:
             return conn.state
-        # Between attempts there is still a call. In particular /set is busy.
+        # Between attempts there is still a call.
         return LiveWindowState.OPENING if self._roster else LiveWindowState.STANDBY
 
     @property
@@ -348,16 +345,18 @@ class LiveCall:
 
     @property
     def status(self) -> CallStatus:
-        snap = self._consent.snapshot
         active = self.state is LiveWindowState.ACTIVE
         return CallStatus(
             self.state,
             tuple(_participant(p, self.hears(p.user_id)) for p in self._roster),
             self._epoch,
-            snap.disclosure_version,
             bool(self._roster)
             and not active
-            and (self._retry_at is not None or self._tries > 0),
+            and (
+                self._retry_at is not None
+                or self._tries > 0
+                or any(p.connected for p in self._roster)
+            ),
         )
 
     def hears(self, user_id: int) -> bool:
@@ -381,15 +380,13 @@ class LiveCall:
         self,
         mixer: CallMixer,
         *,
-        guild_session_id: int,
-        voice_epoch: int,
         reader_epoch: int,
     ) -> None:
         """Use this reader's mixer. Its owner closes it."""
         self.detach_capture()
         if self._stopping:
             return
-        capture = _Capture(mixer, guild_session_id, voice_epoch, reader_epoch)
+        capture = _Capture(mixer, reader_epoch)
         capture.task = self._loop.create_task(self._consume(capture))
         self._capture = capture
         if self._ticker is None and self._tick_interval_s is not None:
@@ -459,14 +456,11 @@ class LiveCall:
     def _send(self, conn: _Connection, chunk: CallChunk) -> bool:
         """The only path to the vendor. The caller holds `publication_lock`."""
         assert conn.session is not None
-        chunk, permits = self._permitted(chunk)
+        chunk, _ = self._permitted(chunk)
         if not conn.session.push(chunk):
             return False
-        people = {permits[token] for token, _ in chunk.voices}
         if any(token in chunk.speaking for token, _ in chunk.voices):
             conn.speech_ms += CHUNK_MS
-        conn.heard |= people
-        conn.conversation.heard(people)
         return True
 
     def _note_speech(self, speaking: set[int], now: float) -> None:
@@ -547,13 +541,10 @@ class LiveCall:
 
     def _identity(self, capture: _Capture, permit: ConsentGrant) -> CaptureIdentity:
         return CaptureIdentity(
-            guild_session_id=capture.guild_session_id,
-            voice_epoch=capture.voice_epoch,
             reader_epoch=capture.reader_epoch,
             user_id=permit.user_id,
             consent_source="call",
             grant_token=permit.token,
-            disclosure_epoch=permit.disclosure_epoch,
             captured_at=time.monotonic(),
             seq=0,
         )
@@ -665,19 +656,24 @@ class LiveCall:
 
     def _ensure_connection(self) -> None:
         """Open one if somebody is in the call. The last one closes completely first."""
-        if self._stopping or not self._roster or self._conn is not None:
+        if (
+            self._changing_provider
+            or self._stopping
+            or not self._roster
+            or self._conn is not None
+        ):
             return
         if self._retry_at is not None and self._clock() < self._retry_at:
             return
-        snap = self._consent.snapshot
         conversation = self._memory.current
         self._epoch += 1
-        self._conn = conn = _Connection(
-            self._epoch, conversation, conversation.begin(snap.agreed)
-        )
+        self._conn = conn = _Connection(self._epoch, conversation, conversation.begin())
         self._spawn(self._open(conn), "call-open")
 
     async def _open_session(self, conn: _Connection) -> None:
+        if conn.closing:
+            self._gone(conn)
+            return
         session = await self.provider.open_window(
             window_epoch=conn.epoch,
             history=conn.history,
@@ -1009,6 +1005,7 @@ class LiveCall:
                 self._conn is conn
                 and not conn.closing
                 and queue is self._results
+                and not conn.conversation.forgotten
                 and now >= conn.next_announcement
                 and (quiet() or now - result.ready_at >= WAIT_FOR_QUIET_S)
                 and not conn.waits
@@ -1023,7 +1020,6 @@ class LiveCall:
             # announcement during a new question must not consume its speech.
             if quiet():
                 conn.used_ms = conn.speech_ms
-            conn.conversation.heard(result.line.people)
             return True
 
         async def send() -> None:
@@ -1049,12 +1045,8 @@ class LiveCall:
             self._spawn(send(), "call-announce")
 
     def _record(self, conn: _Connection, event: TranscriptDeltaEvent) -> None:
-        """Anybody whose voice was sent may have said it: the vendor does not know."""
         if event.role == "user":
-            if conn.heard:
-                conn.conversation.record(
-                    "user", event.delta, speakers=conn.heard, now=self._clock()
-                )
+            conn.conversation.record("user", event.delta, now=self._clock())
         elif not conn.closing:
             conn.conversation.record("assistant", event.delta, now=self._clock())
 
@@ -1066,6 +1058,30 @@ class LiveCall:
         self._replace(reason, CallFailed(category, True))
 
     # ================================================================ whole
+    def change_provider(
+        self, provider: LiveProvider, submit_tool: SubmitTool | None
+    ) -> None:
+        """Keep the roster and retry budget. Never send PCM at the wrong rate."""
+        self._changing_provider = True
+        self._replace("handoff")
+        capture = self._capture
+        rate = provider.processing_audio_format[0]
+        if capture is not None and capture.mixer.target_rate != rate:
+            if not self._lost_speech and any(chunk.voices for chunk in self._kept):
+                self._notify(SpeechLost())
+            self._kept.clear()
+            capture.mixer.forget_sync(target_rate=rate)
+            self._anybody_speaks = False
+            self._output.reset_owner_vad()
+        self.provider = provider
+        self._submit_tool = submit_tool
+
+    def provider_ready(self) -> None:
+        """The old provider is disposed. The closing connection still owns its slot."""
+        self._changing_provider = False
+        self._ensure_connection()
+        self._emit_status()
+
     def forget(self) -> tuple[bool, bool]:
         """``/clear``: start over. Whoever is in the call stays in it.
 

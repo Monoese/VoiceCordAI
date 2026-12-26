@@ -109,7 +109,7 @@ async def _run_fuzz_seed(
     voice_channel = SimpleNamespace(id=7, voice_states={uid: None for uid in USERS})
     model_ear: set[int] = set()
     model_mic: set[int] = set()
-    known_words: dict[str, frozenset[int]] = {}  # Every line, and who said it.
+    known_words: set[str] = set()
     forgotten_words: set[str] = set()
     leaks: list[str] = []
     stale_tokens: dict[int, int] = {}
@@ -130,10 +130,9 @@ async def _run_fuzz_seed(
         async def open_window(self, **kwargs):
             opened = await super().open_window(**kwargs)
             if not kwargs["cancel_signal"].cancelled:
-                agreed = consent.snapshot.agreed
                 for message in kwargs["history"]:
                     for word in message.text.split():
-                        if word in forgotten_words or not known_words[word] <= agreed:
+                        if word in forgotten_words or word not in known_words:
                             leaks.append(word)
                     coverage["told"] += 1
             return opened
@@ -172,22 +171,10 @@ async def _run_fuzz_seed(
     status_msg.edit = AsyncMock()
     status_msg.delete = AsyncMock()
     status_msg.add_reaction = AsyncMock()
+    status_msg.remove_reaction = AsyncMock()
     session.ui_manager.standby_message = status_msg
 
-    async def _rebuild(*_args):
-        session.ui_manager.standby_message = status_msg
-        return True
-
-    session.ui_manager.finish_disclosure_rebuild = _rebuild
     session.ui_manager.restore_reactions = AsyncMock()
-    orig_detach = session.ui_manager.detach_for_disclosure
-
-    def _tracked_detach(new_version: str):
-        model_ear.clear()
-        model_mic.clear()
-        return orig_detach(new_version)
-
-    session.ui_manager.detach_for_disclosure = _tracked_detach
 
     async def _fetch_status():
         if reconcile_fail_next[0]:
@@ -317,7 +304,7 @@ async def _run_fuzz_seed(
                 f"{tag}: quiescent grants {set(snap.grants)} > {model_ear}"
             )
 
-        # 6. A vendor is told only what its speakers agreed to, and nothing forgotten.
+        # 6. Only recorded words go to a vendor, and nothing forgotten.
         assert not leaks, f"{tag}: told without consent: {leaks}"
 
     consent.subscribe(_on_revoke)
@@ -362,27 +349,19 @@ async def _run_fuzz_seed(
             member = members[uid]
 
             if op == "consent_add":
-                card_epoch = session.ui_manager.message_epoch
                 model_ear.add(uid)
 
-                async def _do_consent_add(u: int = uid, ep: int = card_epoch) -> None:
-                    if session.ui_manager.message_epoch != ep:
-                        return
+                async def _do_consent_add(u: int = uid) -> None:
                     await session.handle_consent_reaction(u, True)
 
                 _spawn(_do_consent_add())
 
             elif op == "consent_remove":
-                card_epoch = session.ui_manager.message_epoch
                 model_ear.discard(uid)
                 inflight_ear_removals[uid] += 1
 
-                async def _do_consent_remove(
-                    u: int = uid, ep: int = card_epoch
-                ) -> None:
+                async def _do_consent_remove(u: int = uid) -> None:
                     try:
-                        if session.ui_manager.message_epoch != ep:
-                            return
                         await session.handle_consent_reaction(u, False)
                     finally:
                         inflight_ear_removals[u] -= 1
@@ -390,29 +369,19 @@ async def _run_fuzz_seed(
                 _spawn(_do_consent_remove())
 
             elif op == "ptt_add":
-                card_epoch = session.ui_manager.message_epoch
                 model_mic.add(uid)
 
-                async def _do_ptt_add(
-                    u: int = uid, m=member, ep: int = card_epoch
-                ) -> None:
-                    if session.ui_manager.message_epoch != ep:
-                        return
+                async def _do_ptt_add(u: int = uid, m=member) -> None:
                     await session.handle_pushtotalk_reaction(u, True, m)
 
                 _spawn(_do_ptt_add())
 
             elif op == "ptt_remove":
-                card_epoch = session.ui_manager.message_epoch
                 model_mic.discard(uid)
                 inflight_mic_removals[uid] += 1
 
-                async def _do_ptt_remove(
-                    u: int = uid, m=member, ep: int = card_epoch
-                ) -> None:
+                async def _do_ptt_remove(u: int = uid, m=member) -> None:
                     try:
-                        if session.ui_manager.message_epoch != ep:
-                            return
                         await session.handle_pushtotalk_reaction(u, False, m)
                     finally:
                         inflight_mic_removals[u] -= 1
@@ -420,7 +389,6 @@ async def _run_fuzz_seed(
                 _spawn(_do_ptt_remove())
 
             elif op == "reactions_cleared":
-                card_epoch = session.ui_manager.message_epoch
                 kind = rng.choice([None, "consent", "ptt"])
                 cleared_ear = set(model_ear) if kind in (None, "consent") else set()
                 cleared_mic = set(model_mic) if kind in (None, "ptt") else set()
@@ -433,12 +401,8 @@ async def _run_fuzz_seed(
                     for u in cleared_mic:
                         inflight_mic_removals[u] += 1
 
-                async def _do_clear(
-                    k=kind, ce=cleared_ear, cm=cleared_mic, ep: int = card_epoch
-                ) -> None:
+                async def _do_clear(k=kind, ce=cleared_ear, cm=cleared_mic) -> None:
                     try:
-                        if session.ui_manager.message_epoch != ep:
-                            return
                         await session.handle_reactions_cleared(k)
                     finally:
                         for u in ce:
@@ -545,7 +509,7 @@ async def _run_fuzz_seed(
                                     )
                                 )
                                 word = f"w{len(known_words)}"
-                                known_words[word] = frozenset({last_sess.owner.user_id})
+                                known_words.add(word)
                                 p.sink()(
                                     TranscriptDeltaEvent(
                                         window_epoch=last_sess.window_epoch,
@@ -728,9 +692,7 @@ def test_push_oracle_reports_audio_without_a_grant():
     consent = ConsentRegistry()
     provider = FakeProvider(consent)
     grant = consent.grant(1)
-    owner = WindowOwner(
-        1, 1, "Ada", "wake_word", grant.token, grant.disclosure_epoch, "live.v1"
-    )
+    owner = WindowOwner(1, 1, "Ada", "wake_word", grant.token)
     session = FakeSession(provider, window_epoch=1, session_id="s", owner=owner)
     assert session.push(b"") and not provider.violations
     consent.revoke_sync(1)

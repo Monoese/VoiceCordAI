@@ -62,7 +62,7 @@ def session_on_fakes(guild, bot, *names) -> GuildSession:
             provider.capabilities = capabilities(manual_turns=manual)
             return provider
 
-        return spec(name, factory=factory)
+        return spec(name, factory=factory, api_key=lambda: "offline")
 
     session = GuildSession(
         guild=guild,

@@ -135,7 +135,7 @@ async def test_a_silent_press_asks_nothing_and_says_so(slow_connect):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["opening", "held", "draining", "answering"])
 @pytest.mark.parametrize(
-    "stop", ["abort", "clear", "disclosure", "hangup", "left", "voice", "disconnect"]
+    "stop", ["abort", "clear", "all", "hangup", "left", "voice", "disconnect"]
 )
 async def test_a_stop_in_any_phase_asks_for_nothing_more(phase, stop):
     h = await make_harness()
@@ -153,8 +153,8 @@ async def test_a_stop_in_any_phase_asks_for_nothing_more(phase, stop):
             h.consent.revoke_ptt_permit_sync(ALICE)
         case "clear":
             h.rt.forget()
-        case "disclosure":
-            h.consent.advance_disclosure_epoch("live_local.v1")
+        case "all":
+            h.consent.revoke_all_sync()
         case "hangup":
             h.rt.hangup()
         case "left":
@@ -521,9 +521,7 @@ async def test_one_frame_60_ms_late_still_asks_the_model():
     h = await make_harness()
     ingress = VoiceIngress(h.consent)
     pump = OwnerStreamPump(ingress)
-    h.rt.attach_capture(
-        pump, guild_session_id=7, voice_epoch=1, reader_epoch=ingress.reader_epoch
-    )
+    h.rt.attach_capture(pump, voice_epoch=1, reader_epoch=ingress.reader_epoch)
     try:
         session = await h.open_active(ALICE, via="ptt")
         for seq, frame in enumerate(VOICE * 2):
@@ -847,7 +845,6 @@ async def test_a_reader_replaced_during_the_close_ends_the_waiting_press():
     assert h.rt.on_ptt_released(ALICE)
     h.rt.attach_capture(
         FakePump(asyncio.get_running_loop()),
-        guild_session_id=7,
         voice_epoch=1,
         reader_epoch=2,
     )
@@ -1075,8 +1072,6 @@ async def test_random_interleavings_never_send_without_permission():
 async def test_the_card_says_what_removing_the_reaction_does():
     session, _provider = await manual_session()
     session.ai_coordinator.provider_specs["openai"] = spec("openai", manual_turns=True)
-    session.consent_registry.advance_disclosure_epoch("live.v1")
-    session.ui_manager.disclosure_version = "live.v1"
     card = session.ui_manager.get_message_content
     assert "remove it to get the answer" in card() and "keep it on" not in card()
 

@@ -111,6 +111,7 @@ class Room:
     def vendor_of(self, **_) -> Vendor:
         vendor = Vendor(self.session.consent_registry)
         self.vendors.append(vendor)
+        self._remember()
         return vendor
 
     async def post(self, content, *, view=None, **kwargs):
@@ -119,11 +120,16 @@ class Room:
 
         async def edit(*, content, **_):
             card.content = content
+            if "view" in _:
+                card.view = _["view"]
 
         card.edit = AsyncMock(side_effect=edit)
         card.delete = AsyncMock()
         card.reactions = []
         card.add_reaction = AsyncMock(side_effect=card.reactions.append)
+        card.remove_reaction = AsyncMock(
+            side_effect=lambda emoji, _: card.reactions.remove(emoji)
+        )
         (self.tasks if "allowed_mentions" in kwargs else self.cards).append(card)
         return card
 
@@ -207,7 +213,7 @@ class Room:
         if pool is not None and pool.has_user(uid):
             scan = pool.scans[uid]
             grant = scan.grant
-            live.on_wake_detected(uid, grant.token, grant.disclosure_epoch, scan.serial)
+            live.on_wake_detected(uid, grant.token, scan.serial)
         self._remember()
         await self.settle()
 

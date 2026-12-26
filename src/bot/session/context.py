@@ -31,7 +31,6 @@ class SessionFlags:
     # Temporary: reactions cannot reach us, so nothing may be captured.
     control_link_down: bool = False
     switching_provider: bool = False
-    provider_epoch: int = 0
     voice_epoch: int = 0
     reader_epoch: int = 0
     voice_ok: bool = True
@@ -136,7 +135,7 @@ def refusal(
     user_id: int,
     member: discord.Member | discord.User | None = None,
 ) -> Literal["access", "switching"] | None:
-    """Why a new grant or permit is refused. A removal never is."""
+    """Why a new call or press is refused. An ear alone starts neither."""
     if not may_interact(guild, user_id, member):
         return "access"
     return "switching" if flags.switching_provider else None

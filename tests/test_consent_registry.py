@@ -32,48 +32,6 @@ def test_monotonic_tokens_and_independent_ptt(monkeypatch):
     assert wake.source == "wake_word"
 
 
-def test_disclosure_epoch_atomically_replaces_both_maps():
-    registry = ConsentRegistry()
-    revoked = []
-    registry.subscribe(revoked.append)
-    for epoch, version in enumerate(
-        ("live.v1", "shared.v1", "live.v1", "live_local.v1"), 1
-    ):
-        wake = registry.grant(9)
-        ptt = registry.issue_ptt_permit(9)
-        old = registry.snapshot
-        assert registry.advance_disclosure_epoch(version) == epoch
-        assert registry.snapshot.disclosure_version == version
-        assert not registry.snapshot.grants and not registry.snapshot.permits
-        assert revoked[-2:] == [wake, ptt]
-        assert old.get(9) is wake and old.get(9, "ptt") is ptt
-        assert wake.disclosure_epoch == ptt.disclosure_epoch == epoch - 1
-        assert (
-            wake.disclosure_version == ptt.disclosure_version == old.disclosure_version
-        )
-        assert ptt.token == 2 * epoch
-    with pytest.raises(ValueError):
-        registry.advance_disclosure_epoch("unknown")
-    assert registry.disclosure_epoch == 4
-
-
-def test_who_agreed_outlives_the_listening_but_not_the_terms():
-    registry = ConsentRegistry()
-    registry.grant(1)
-    registry.issue_ptt_permit(2)
-    registry.join_call(3)
-    registry.revoke_sync(1)
-    registry.revoke_ptt_permit_sync(2)
-    registry.leave_call_sync(3)
-    assert registry.snapshot.agreed == {1, 2, 3}
-    registry.revoke_all_sync()
-    assert registry.snapshot.agreed == {1, 2, 3}
-    registry.advance_disclosure_epoch("live.v1")
-    assert not registry.snapshot.agreed
-    registry.grant(2)
-    assert registry.snapshot.agreed == {2}
-
-
 def test_cow_old_snapshot_is_immutable_and_reader_never_waits_for_writer():
     registry = ConsentRegistry()
     original = registry.grant(1)
@@ -104,35 +62,11 @@ def test_cow_old_snapshot_is_immutable_and_reader_never_waits_for_writer():
     assert registry.grant(1).token > original.token
 
 
-def test_concurrent_disclosure_snapshots_are_self_consistent():
+def test_revoke_all_grants_sync_keeps_permits():
     registry = ConsentRegistry()
-    barrier = threading.Barrier(2)
-
-    def write():
-        barrier.wait()
-        for i in range(500):
-            registry.grant(4)
-            registry.issue_ptt_permit(4)
-            registry.advance_disclosure_epoch("live.v1" if i % 2 else "shared.v1")
-
-    writer = threading.Thread(target=write)
-    writer.start()
-    barrier.wait()
-    while writer.is_alive():
-        snap = registry.snapshot
-        for grant in (*snap.grants.values(), *snap.permits.values()):
-            assert grant.disclosure_epoch == snap.disclosure_epoch
-            assert grant.disclosure_version == snap.disclosure_version
-    writer.join()
-    assert registry.disclosure_epoch == 500
-
-
-def test_revoke_all_grants_sync_keeps_permits_and_epoch():
-    registry = ConsentRegistry(disclosure_version="live.v1")
     g1 = registry.grant(1)
     g2 = registry.grant(2)
     p1 = registry.issue_ptt_permit(1)
-    epoch_before = registry.disclosure_epoch
     revoked = []
     registry.subscribe(revoked.append)
 
@@ -142,7 +76,6 @@ def test_revoke_all_grants_sync_keeps_permits_and_epoch():
     assert set(revoked) == {g1, g2}
     assert registry.snapshot.grants == {}
     assert registry.snapshot.permits == {1: p1}
-    assert registry.disclosure_epoch == epoch_before
     # Idempotent when empty
     assert registry.revoke_all_grants_sync() == ()
 
@@ -248,12 +181,12 @@ def test_a_wake_word_of_an_older_ear_admits_nobody():
     assert not registry.snapshot.calls
 
 
-def test_a_new_disclosure_ends_every_call_permit():
+def test_revoking_everything_ends_every_call_permit():
     registry = ConsentRegistry()
     ended = []
     registry.subscribe(ended.append)
     permit = registry.join_call(1)
-    registry.advance_disclosure_epoch("live_local.v1")
+    registry.revoke_all_sync()
     assert ended == [permit] and not registry.snapshot.calls
     # A tie to an ear must not survive either.
     registry.join_call(1)

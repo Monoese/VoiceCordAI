@@ -23,7 +23,6 @@ from src.bot.session.live_policy import LiveWindowState
 from src.bot.session.live_window import LiveWindowStatus
 from src.bot.session.notices import code_span_safe, escape_inline, wake_word_name
 from src.config.config import Config
-from src.core.consent import DISCLOSURE_LIVE, is_local_disclosure
 from src.bot.state import BotState, BotStateEnum
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -33,14 +32,12 @@ logger = get_logger(__name__)
 EDIT_RETRY_S = 2.0
 EDIT_RETRY_MAX_S = 60.0
 DELETE_TIMEOUT_S = 3.0
-CREATE_TIMEOUT_S = 10.0  # Leaving voice waits for a card that `/set` is posting.
+CREATE_TIMEOUT_S = 10.0
 
 
 class SessionUIManager:
     """Manages the UI components of a GuildSession, primarily the standby message."""
 
-    disclosure_version: str = DISCLOSURE_LIVE
-    message_epoch: int = 0
     live_status: LiveWindowStatus | None = None
     call_card: CallCard | None = None
     # What put the card in CONNECTION_ERROR; None means unknown.
@@ -52,22 +49,23 @@ class SessionUIManager:
         bot_state: BotState,
         *,
         spec_lookup: Callable[[], ProviderSpec | None] = lambda: None,
-        provider_names: Callable[[], Iterable[str]] = lambda: (),
+        providers: Callable[[], Iterable[ProviderSpec]] = lambda: (),
+        local_tasks_on: Callable[[], bool] = lambda: False,
     ):
         self.guild = guild
         self._spec_lookup = spec_lookup
-        self._provider_names = provider_names
+        self._providers = providers
+        self._local_tasks_on = local_tasks_on
         self.guild_id = guild.id
         self.bot_state = bot_state
         self.standby_message: discord.Message | None = None
-        self.disclosure_version: str = DISCLOSURE_LIVE
-        self.message_epoch: int = 0
         self.live_status: LiveWindowStatus | None = None
         self.call_card: CallCard | None = None  # Of a call that everybody shares.
         self.connection_issue: ConnectionIssue | None = None
         self.deafened = False  # By a moderator.
         self.make_buttons: Callable[[], discord.ui.View] | None = None
         self._buttons: discord.ui.View | None = None
+        self._controls_changed = False
         self._posted = ""  # What the last card said when it was sent.
         self._dirty = asyncio.Event()
         self.on_control_lost: Callable[[], None] | None = None
@@ -129,18 +127,24 @@ class SessionUIManager:
             if self._shared
             else f"Your audio goes to {vendor} only during a call"
         )
-        agree = f"**{JOIN}**" if self._shared else Config.REACTION_TRIGGER_PTT
+        models = tuple(self._providers()) or ((spec,) if spec else ())
+        companies = " and ".join(dict.fromkeys(m.vendor_label for m in models))
         lines = (
-            f"- **Privacy**: The wake word is detected on the bot's own machine. "
-            f"{during}.\n"
+            f"- **Privacy**: I detect “{wake_word_name()}” locally. {during}.\n"
             "- **Text**: I can post details here for everyone to read. Clearing my memory leaves those posts.\n"
-            "- **Memory**: Everyone here shares one conversation. It is never saved, and "
-            f"each call starts with its text. With {Config.REACTION_GRANT_CONSENT} or {agree} "
-            f"you let {vendor} have what you said here earlier too, in anybody's call. It "
-            f"stays when you stop, until `{Config.COMMAND_PREFIX}clear` or until I leave.\n"
+            f"- **Memory**: {Config.REACTION_GRANT_CONSENT}, {Config.REACTION_TRIGGER_PTT} or **{JOIN}** means you agree for this session "
+            f"to share one conversation with {companies or vendor}, including after a switch. "
+            "If you withdraw or leave, I stop listening. What you said before stays "
+            f"until `{Config.COMMAND_PREFIX}clear` or I leave.\n"
         )
-
-        if is_local_disclosure(self.disclosure_version):
+        if any(m.local_tasks for m in models) and (
+            Config.ALLOWED_USER_IDS or Config.ALLOWED_ROLE_IDS
+        ):
+            if not self._local_tasks_on():
+                return lines + (
+                    "- **Local tasks** (off): if somebody turns them on, Pi runs commands "
+                    "on the host, and you agree to that too.\n"
+                )
             destination = (
                 f"channel {Config.TASK_CARD_CHANNEL}"
                 if Config.TASK_CARD_CHANNEL
@@ -151,15 +155,12 @@ class SessionUIManager:
                 if Config.TASK_APPROVAL == "owner"
                 else "without approval"
             )
-            summary = (
-                f"{vendor} gets the summary to say aloud. " if self._shared else ""
-            )
             lines += (
-                f"- **Local tasks**: Pi can execute commands on the host {approval}. "
-                "Anyone's words can influence a task. "
-                f"Requests and results appear in {destination}. Pi and its services get the request. "
-                f"{summary}Later models may see the summary. "
-                f"Tasks continue after you leave. Use Cancel or `{Config.COMMAND_PREFIX}cancel` to stop them.\n"
+                "- **Local tasks** (now on): You also agree that "
+                f"Pi can execute commands on the host {approval}. "
+                "Anyone's words may influence tasks. Pi and its services get requests. "
+                f"Requests and results appear in {destination}; models may read summaries aloud. "
+                f"Tasks continue after you leave. Use `{Config.COMMAND_PREFIX}cancel` to stop them.\n"
             )
         return lines
 
@@ -326,7 +327,7 @@ class SessionUIManager:
             self._get_call_content() if self._shared else self._get_status_content()
         )
 
-        names = ", ".join(self._provider_names())
+        names = ", ".join(spec.name for spec in self._providers())
         examples = f" (e.g., {names})" if names else ""
         shared_content = (
             f"---\n"
@@ -360,15 +361,19 @@ class SessionUIManager:
             await self._dirty.wait()
             self._dirty.clear()
             message = self.standby_message
-            epoch = self.message_epoch
             if message is None:
                 continue
             try:
-                await message.edit(content=self.get_message_content())
+                if self._controls_changed:
+                    buttons = self._buttons
+                    await message.edit(content=self.get_message_content(), view=buttons)
+                    self._controls_changed = buttons is not self._buttons
+                else:
+                    await message.edit(content=self.get_message_content())
                 forbidden = False
                 failures = 0
             except (discord.Forbidden, discord.NotFound) as exc:
-                if message is not self.standby_message or epoch != self.message_epoch:
+                if message is not self.standby_message:
                     continue
                 if isinstance(exc, discord.Forbidden) and not forbidden:
                     forbidden = True
@@ -414,40 +419,20 @@ class SessionUIManager:
     async def create(
         self,
         channel: discord.abc.MessageableChannel,
-        on_posted: Callable[[], None] | None = None,
-        wanted: Callable[[], bool] = lambda: True,
     ) -> bool:
-        """Post the status message, then its reactions, within one deadline.
-
-        `on_posted` runs as soon as the message is current. A reaction may arrive
-        from then on, before the second one has been added. A message that `/set`
-        overtook names the wrong provider and must never become current. Once
-        `wanted` turns false the session is ending and deletes what was posted.
-        """
+        """Post one card and seed its reactions within one deadline."""
         self.channel_id = channel.id
         self.parent_channel_id = getattr(channel, "parent_id", None)
-        epoch = self.message_epoch
-        posted = False
         try:
             async with asyncio.timeout(CREATE_TIMEOUT_S):
                 message = await self._post(channel)
-                while epoch != self.message_epoch:
-                    epoch = self.message_epoch
-                    await self._delete_card(message)
-                    message = await self._post(channel)
                 self.standby_message = message
-                posted = True
                 if self.get_message_content() != self._posted:
                     self.schedule_update()  # Nobody could edit it until now.
-                if on_posted is not None:
-                    on_posted()
                 for emoji in self._reactions():
-                    if wanted():
-                        await message.add_reaction(emoji)
+                    await message.add_reaction(emoji)
             return True
         except (TimeoutError, discord.DiscordException) as e:
-            if posted and epoch != self.message_epoch:
-                return True  # `/set` replaced the card and answers for the new one.
             log_unexpected(
                 logger,
                 "Failed to create standby message for guild %s",
@@ -510,55 +495,44 @@ class SessionUIManager:
         """Returns the ID of the standby message, if it exists."""
         return self.standby_message.id if self.standby_message else None
 
-    def status_jump_url(self) -> str | None:
-        """Returns the Discord jump_url for the standby message when available."""
-        url = getattr(self.standby_message, "jump_url", None)
-        return url if isinstance(url, str) and url else None
-
     def forget_message(self) -> None:
         """Drops the reference to a status message that was deleted externally."""
         self._stop_buttons()
         self.standby_message = None
 
-    def detach_for_disclosure(
-        self, new_version: str
-    ) -> tuple[discord.Message | None, discord.abc.MessageableChannel | None]:
-        """Synchronously detach the old status message under the session lock."""
-        old_message = self.standby_message
-        channel = getattr(old_message, "channel", None)
-        self.message_epoch += 1
-        self.disclosure_version = new_version
-        self.standby_message = None
+    async def refresh_controls(self) -> None:
+        """Keep the same card and ear reactions across a change of model."""
+        self.schedule_update()
+        if (self._buttons is None) == (self.make_buttons is None):
+            return
         self._stop_buttons()
-        return old_message, channel
-
-    async def finish_disclosure_rebuild(
-        self,
-        old_message: discord.Message | None,
-        channel: discord.abc.MessageableChannel | None,
-        on_posted: Callable[[], None] | None = None,
-        wanted: Callable[[], bool] = lambda: True,
-    ) -> bool:
-        """Delete the detached message and post a fresh one with the new disclosure.
-
-        Nothing is posted if `wanted` turned false meanwhile: shutdown waits here.
-        """
-        await self._delete_card(old_message)
-        if channel is None or not wanted():
-            return True
-        return await self.create(channel, on_posted, wanted)
+        self._buttons = self.make_buttons() if self.make_buttons else None
+        self._controls_changed = True
+        message = self.standby_message
+        if message is not None:
+            # Change only our own mic reaction, never anybody else's or the ears.
+            mic = Config.REACTION_TRIGGER_PTT
+            try:
+                async with asyncio.timeout(CREATE_TIMEOUT_S):
+                    if self._shared:
+                        await message.remove_reaction(mic, message.author)
+                    else:
+                        await message.add_reaction(mic)
+            except (TimeoutError, discord.DiscordException):
+                logger.warning(
+                    "Could not update mic reaction in guild %s", self.guild_id
+                )
 
     async def fetch_status_message(self) -> discord.Message | None:
         """Re-fetches the live standby message from Discord for gateway reconciliation."""
         message = self.standby_message
-        epoch = self.message_epoch
         if message is None:
             return None
         channel = getattr(message, "channel", None)
         if channel is None:
             return None
         fetched = await channel.fetch_message(message.id)
-        if self.message_epoch != epoch:
+        if self.standby_message is None:
             return None
         self.standby_message = fetched
         return fetched

@@ -403,7 +403,6 @@ class Harness:
 
 async def make_harness(
     *,
-    disclosure: str = "live.v1",
     settings: LiveWindowSettings = SETTINGS,
     status_hook: Callable[[LiveWindowStatus], Awaitable[None]] | None = None,
     health_hook: Callable[[LiveHealthNotice], Awaitable[None]] | None = None,
@@ -412,7 +411,7 @@ async def make_harness(
     tick_interval_s: float | None = None,
 ) -> Harness:
     loop = asyncio.get_running_loop()
-    consent = ConsentRegistry(disclosure)
+    consent = ConsentRegistry()
     memory = memory or ConversationMemory()
     clock = FakeClock()
     output = FakeOutput()
@@ -456,7 +455,7 @@ async def make_harness(
         on_health=on_health,
         is_member_present=is_member_present,
     )
-    h.rt.attach_capture(pump, guild_session_id=7, voice_epoch=1, reader_epoch=1)
+    h.rt.attach_capture(pump, voice_epoch=1, reader_epoch=1)
     return h
 
 
@@ -464,23 +463,19 @@ def chunk(i: int) -> bytes:
     return bytes([i % 256]) * CHUNK_BYTES
 
 
-def owner(
-    user_id: int = ALICE, *, source: str = "wake_word", token: int = 11, epoch: int = 0
-):
+def owner(user_id: int = ALICE, *, source: str = "wake_word", token: int = 11):
     return WindowOwner(
         guild_id=GUILD,
         user_id=user_id,
         user_name=f"u{user_id}",
         consent_source=source,  # type: ignore[arg-type]
         grant_token=token,
-        disclosure_epoch=epoch,
-        disclosure_version="live.v1",
     )
 
 
 def identity_for(o: WindowOwner) -> CaptureIdentity:
     return CaptureIdentity(
-        7, 1, 1, o.user_id, o.consent_source, o.grant_token, o.disclosure_epoch, 0.0, 0
+        1, o.user_id, o.consent_source, o.grant_token, 0.0, 0, voice_epoch=1
     )
 
 

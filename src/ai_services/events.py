@@ -54,8 +54,6 @@ class WindowOwner:
     user_name: str
     consent_source: Literal["wake_word", "ptt"]
     grant_token: int
-    disclosure_epoch: int
-    disclosure_version: str
 
     @property
     def manual(self) -> bool:

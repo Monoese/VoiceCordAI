@@ -1,6 +1,5 @@
 """One conversation per session: what is kept, for whom, and what starts a call."""
 
-import random
 from dataclasses import replace
 
 import pytest
@@ -17,7 +16,6 @@ from src.bot.session.conversation_memory import (
     estimate_tokens,
 )
 
-ALICE, BOB, CAROL = 1, 2, 3
 CLOSED = WindowCloseResult(
     session_id="sess_1",
     local_reason="idle",
@@ -36,19 +34,13 @@ def texts(talk):
     return [line.text for line in talk.lines]
 
 
-def sent(talk, agreed):
-    return [message.text for message in talk.begin(agreed)]
-
-
 # --------------------------------------------------------------- lines
 def test_a_line_ends_with_a_pause_or_another_voice():
     talk = Conversation()
-    talk.record("user", "Hello", speakers=[ALICE], now=0.0)
-    talk.record("user", " there,", speakers=[ALICE], now=0.5)
-    talk.record("user", " ", speakers=[ALICE], now=1.0)
-    talk.record(
-        "user", "friend", speakers=[ALICE], now=1.0 + SEGMENT_GAP_S
-    )  # Exactly on the limit.
+    talk.record("user", "Hello", now=0.0)
+    talk.record("user", " there,", now=0.5)
+    talk.record("user", " ", now=1.0)
+    talk.record("user", "friend", now=1.0 + SEGMENT_GAP_S)  # Exactly on the limit.
     talk.record("assistant", "Hi.", now=2.3)
     talk.record("assistant", " Yes?", now=2.3 + SEGMENT_GAP_S + 0.001)
     assert [(line.role, line.text) for line in talk.lines] == [
@@ -60,12 +52,12 @@ def test_a_line_ends_with_a_pause_or_another_voice():
 
 def test_spaces_alone_never_start_a_line():
     talk = Conversation()
-    talk.record("user", "   ", speakers=[ALICE], now=0.0)
-    talk.record("user", "", speakers=[ALICE], now=0.1)
+    talk.record("user", "   ", now=0.0)
+    talk.record("user", "", now=0.1)
     assert not talk
-    talk.record("user", "hi", speakers=[ALICE], now=0.2)
+    talk.record("user", "hi", now=0.2)
     talk.record("assistant", "  \n", now=0.3)
-    talk.record("user", " again", speakers=[ALICE], now=0.4)
+    talk.record("user", " again", now=0.4)
     assert texts(talk) == ["hi again"]
 
 
@@ -78,7 +70,7 @@ def test_the_oldest_lines_go_first():
     talk = Conversation()
     for i in range(MAX_CONTINUITY_MESSAGES + 40):
         role = "user" if i % 2 == 0 else "assistant"
-        talk.record(role, f"m{i}", speakers=[ALICE], now=i * 0.01)
+        talk.record(role, f"m{i}", now=i * 0.01)
     settle(talk)
     assert len(talk.lines) == MAX_CONTINUITY_MESSAGES
     assert texts(talk)[0] == "m40"
@@ -90,7 +82,7 @@ def test_the_token_limit_holds(unit):
     talk = Conversation()
     for i in range(60):
         role = "user" if i % 2 == 0 else "assistant"
-        talk.record(role, f"{i}:" + unit * 300, speakers=[ALICE], now=i * 0.01)
+        talk.record(role, f"{i}:" + unit * 300, now=i * 0.01)
     kept = texts(talk)
     assert sum(map(estimate_tokens, kept)) <= MAX_CONTINUITY_TOKENS + 400  # Open line.
     settle(talk)
@@ -99,11 +91,10 @@ def test_the_token_limit_holds(unit):
     assert kept[-1].startswith("59:") and not any(t.startswith("0:") for t in kept)
 
 
-def test_one_line_over_the_limit_keeps_its_end_and_its_people():
-    people = frozenset({ALICE})
+def test_one_line_over_the_limit_keeps_its_end():
     giant = "x" * 30000 + "TAIL"
-    (kept,) = bound_lines([Line("user", "a" * 9000), Line("assistant", giant, people)])
-    assert kept.text.endswith("TAIL") and kept.people == people
+    (kept,) = bound_lines([Line("user", "a" * 9000), Line("assistant", giant)])
+    assert kept.text.endswith("TAIL")
     assert estimate_tokens(kept.text) <= MAX_CONTINUITY_TOKENS
 
 
@@ -115,137 +106,37 @@ def test_a_line_that_never_ends_stays_bounded(delta):
     assert estimate_tokens(texts(talk)[0]) <= MAX_CONTINUITY_TOKENS
 
 
-# --------------------------------------------------------------- whose words
-def test_an_answer_depends_on_everybody_the_model_heard():
+def test_a_result_is_separate_from_speech():
     talk = Conversation()
-    talk.heard([CAROL])  # Her words were sent, but not transcribed yet.
-    talk.record("user", "I am ill", speakers=[ALICE], now=0)
-    talk.record("assistant", "Get well.", now=1)
-    talk.record("user", "Both", speakers=[ALICE, BOB], now=2)
-    talk.record("assistant", "Sure.", now=3)
-    assert [line.people for line in talk.lines] == [
-        {ALICE},
-        {ALICE, CAROL},
-        {ALICE, BOB},
-        {ALICE, BOB, CAROL},
-    ]
-
-
-def test_a_result_is_separate_from_speech_and_keeps_the_original_dependencies():
-    talk = Conversation()
-    talk.record("user", "ideas", speakers=[ALICE], now=0)
-    talk.heard([BOB])  # No transcript yet.
+    talk.record("user", "ideas", now=0)
     finish = talk.task_result_sink()
     settle(talk)
-    talk.begin({CAROL})
-    talk.heard([CAROL])
+    talk.begin()
     talk.record("assistant", "It is sunny", now=101)
     summary = 'Result of task 3 ("Count files"): Four files.'
     finish(summary)
     talk.record("assistant", " and warm.", now=101.1)
-    assert talk.lines[-2] == Line("assistant", summary, frozenset({ALICE, BOB}))
-    assert sent(talk, {CAROL}) == ["It is sunny and warm."]
-    assert sent(talk, {ALICE}) == ["ideas"]
-    assert sent(talk, {BOB}) == []
-    assert sent(talk, {ALICE, BOB}) == ["ideas", summary]
-
-
-def test_a_line_goes_to_a_vendor_only_with_the_consent_of_all_it_depends_on():
-    talk = Conversation()
-    talk.record("user", "from alice", speakers=[ALICE], now=0)
-    talk.record("assistant", "to alice", now=1)
-    settle(talk)
-    talk.begin({ALICE, BOB, CAROL})
-    talk.record("user", "from bob", speakers=[BOB], now=3)
-    talk.record("assistant", "to both", now=4)
-    settle(talk)
-    # Another vendor: everybody has to agree again.
-    assert not talk.begin(set())
-    assert sent(talk, {BOB}) == ["from bob"]
-    assert sent(talk, {ALICE}) == ["from alice", "to alice"]
-    # What waited is not lost, and nothing was reordered.
-    everything = ["from alice", "to alice", "from bob", "to both"]
-    assert sent(talk, {ALICE, BOB}) == everything
-
-
-def test_an_answer_that_knows_the_earlier_lines_depends_on_their_people():
-    talk = Conversation()
-    talk.record("user", "secret", speakers=[ALICE], now=0)
-    settle(talk)
-    talk.begin({ALICE, BOB})
-    talk.record("user", "what did she say?", speakers=[BOB], now=2)
-    talk.record("assistant", "secret", now=3)
-    assert talk.lines[-1].people == {ALICE, BOB}
-    settle(talk)
-    # A connection that never got her words does not depend on her.
-    talk.begin({BOB})
-    talk.record("assistant", "hello", now=5)
-    assert talk.lines[-1].people == {BOB}
+    assert talk.lines[-2] == Line("assistant", summary)
+    assert [m.text for m in talk.begin()] == ["ideas", summary, "It is sunny and warm."]
 
 
 @pytest.mark.parametrize("finalized", [False, True])
 def test_a_connection_starts_with_only_the_text_even_after_an_unclean_end(finalized):
     talk = Conversation()
-    talk.heard([CAROL])  # No transcript came back from her audio.
-    talk.record("user", "hello", speakers=[ALICE], now=50)
+    talk.record("user", "hello", now=50)
     settle(talk, finalized=finalized)
-    assert talk.begin({ALICE, BOB, CAROL}) == (ContinuityMessage("user", "hello"),)
-    talk.record("assistant", "Hello!", now=101)
-    assert talk.lines[-1].people == {ALICE}
-
-
-def test_a_line_always_has_a_speaker():
-    talk = Conversation()
-    with pytest.raises(ValueError):
-        talk.record("user", "from nobody")
-    talk.record("user", "from alice", speakers=iter([ALICE]))
-    settle(talk)
-    assert not sent(talk, {BOB})
-
-
-@pytest.mark.parametrize("seed", range(20))
-def test_no_vendor_ever_gets_words_without_consent(seed):
-    """Track what each connection really knows, independently of the ledger."""
-    rng = random.Random(seed)
-    people = (ALICE, BOB, CAROL)
-    memory = ConversationMemory()
-    agreed = set()
-    whose: dict[str, set[int]] = {}  # Every line, and whose words it really holds.
-    for call in range(120):
-        now = call * 100.0
-        match rng.randrange(8):
-            case 0:
-                agreed.clear()
-            case 1:
-                memory.forget()
-                whose.clear()
-        speaker = rng.choice(people)
-        agreed.add(speaker)
-        talk = memory.current
-        told = sent(talk, agreed)
-        assert told == [t for t in texts(talk) if whose[t] <= agreed]
-        knows = {person for t in told for person in whose[t]}
-        assert knows <= agreed
-        talk.heard([speaker])
-        knows.add(speaker)
-        if rng.random() < 0.7:  # Otherwise no transcript came.
-            whose[f"u{call}"] = {speaker}
-            talk.record("user", f"u{call}", speakers=[speaker], now=now)
-        if rng.random() < 0.8:
-            whose[f"a{call}"] = set(knows)
-            talk.record("assistant", f"a{call}", now=now + 1)
-        settle(talk)
+    assert talk.begin() == (ContinuityMessage("user", "hello"),)
 
 
 # --------------------------------------------------------------- forgetting
 def test_nobody_can_write_into_a_forgotten_conversation():
     memory = ConversationMemory()
     old = memory.current
-    old.record("user", "secret", speakers=[ALICE], now=0)
+    old.record("user", "secret", now=0)
     assert memory.forget() and not memory.forget()
     old.record("assistant", "late", now=1)  # Its connection still closes.
     settle(old)
-    assert not old and not old.begin({ALICE})
+    assert not old and not old.begin()
     assert memory.current is not old and not memory.current
 
 
@@ -253,6 +144,6 @@ def test_nobody_can_write_into_a_forgotten_conversation():
 def test_what_the_vendor_refused_for_its_content_is_not_sent_again(field):
     memory = ConversationMemory()
     talk = memory.current
-    talk.record("user", "hello", speakers=[ALICE], now=0)
+    talk.record("user", "hello", now=0)
     settle(talk, **{field: "content"})
     assert not memory.current

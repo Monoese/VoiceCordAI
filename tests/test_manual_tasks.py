@@ -170,9 +170,7 @@ async def test_a_task_can_follow_somebody_elses_words(peer):
         h = TaskHarness(provider=server.provider())
         try:
             h.consent.grant(43)
-            h.session.deps.memory.current.record(
-                "user", "the notes", speakers=(43,), now=0
-            )
+            h.session.deps.memory.current.record("user", "the notes", now=0)
             await press_and_ask(h, server, "tidy up")
             job = await h.runner.started()
             assert job.request.text == "tidy up"
@@ -284,7 +282,7 @@ async def test_a_late_result_goes_to_the_card_and_only_the_original_conversation
     try:
         monkeypatch.setattr(Config, "OPENAI_API_KEY", "private-value")
         talk = h.session.conversation_memory.current
-        talk.record("user", "notes", speakers=(43,), now=h.clock())
+        talk.record("user", "notes", now=h.clock())
         h.consent.grant(43)
         window = await h.ask()
         window.request(FunctionCall("a", "run_task", {"text": "count changes"}))
@@ -312,7 +310,6 @@ async def test_a_late_result_goes_to_the_card_and_only_the_original_conversation
                 "notes",
                 'Result of task 1 ("count changes"): Two changes. [redacted]',
             ]
-            assert talk.lines[-1].people == {42, 43}
     finally:
         await h.close()
 

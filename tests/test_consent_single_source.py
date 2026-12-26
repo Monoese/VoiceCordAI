@@ -5,8 +5,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from src.bot.state import BotStateEnum
-from tests.support.providers import spec
-from tests.support.live_harness import FakeProvider
 from tests.support.sessions import make_session
 
 
@@ -43,22 +41,6 @@ async def _bot_state_idle(session):
     await session.bot_state.set_state(BotStateEnum.IDLE)
 
 
-async def _disclosure_changing_set(session):
-    live = FakeProvider(session.consent_registry)
-    session.ai_coordinator.provider_specs.update(
-        {"gemini-live": spec("gemini-live", factory=lambda **_kw: live)}
-    )
-    session.live.start_live_mode = AsyncMock(return_value=True)
-    session.ui_manager.detach_for_disclosure = MagicMock(return_value=(None, None))
-    session.ui_manager.finish_disclosure_rebuild = AsyncMock(return_value=True)
-    epoch = session.consent_registry.disclosure_epoch
-    ctx = MagicMock()
-    ctx.send = AsyncMock()
-    await session.set_provider(ctx, "gemini-live")
-    assert session.ai_coordinator.active_ai_service_manager is live
-    assert session.consent_registry.disclosure_epoch == epoch + 1
-
-
 REVOKE_ENTRY_POINTS = [
     _consent_reaction_removed,
     _all_reactions_cleared,
@@ -67,7 +49,6 @@ REVOKE_ENTRY_POINTS = [
     _control_lost,
     _gateway_reconcile_fetch_failure,
     _bot_state_idle,
-    _disclosure_changing_set,
 ]
 
 

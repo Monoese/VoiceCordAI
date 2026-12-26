@@ -18,7 +18,7 @@ TESTS = ROOT / "tests"
 SESSION_DIR = ROOT / "src/bot/session"
 
 TESTS_PRIVATE_MAX = 119
-SESSION_GETATTR_MAX = 25
+SESSION_GETATTR_MAX = 23
 
 TEST_MODULE_IMPORT = re.compile(r"^tests(\.\w+)*\.test_\w+$")
 PHASE_NAMED = re.compile(r"^test_(wave|phase)\d*")

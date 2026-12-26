@@ -4,18 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Callable
 
-import discord
 from discord.ext import commands
 
 from src.ai_services.interface import LiveProvider
 from src.bot.session.context import SessionDeps, SessionFlags
 from src.bot.session.live_controller import LiveModeController
-from src.bot.state import BotStateEnum
+from src.bot.session.notices import wake_word_name
 from src.config.config import Config
-from src.core.consent import live_disclosure
-from src.core.preferences import SessionPreferences
 from src.core.tasks import DELEGATION_MODES
 from src.ai_services.registry import NO_LOCAL_TASKS, resolve_preferences
 from src.exceptions import ConfigurationError
@@ -25,26 +21,25 @@ from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
+SWITCH_CLOSE_S = 5.0  # Allow final transcripts through the adapters’ 3 s close.
+
 
 class ProviderSwitcher:
-    """Serialize staged switches and preserve the disclosure and cleanup fences."""
+    """Serialize staged switches and finish committed handoffs despite cancellation."""
 
     def __init__(
         self,
         deps: SessionDeps,
         flags: SessionFlags,
         live: LiveModeController,
-        *,
-        revoke_sync: Callable[[], object],
     ) -> None:
         self._deps = deps
         self._flags = flags
         self._live = live
-        self._revoke_sync = revoke_sync
         # Reserved for the whole of one `/set` (staging through Phase 2), so a
         # concurrent `/set` is refused instead of racing the first one.
         self._switch_ticket: object | None = None
-        self._handoff: asyncio.Task[tuple[bool, bool] | None] | None = None
+        self._handoff: asyncio.Task[bool | None] | None = None
 
     async def wait_for_handoff(self) -> None:
         """Cleanup joins any committed switch before tearing down capture."""
@@ -55,26 +50,11 @@ class ProviderSwitcher:
     def switch_ticket(self) -> object | None:
         return self._switch_ticket
 
-    @staticmethod
-    def _target_disclosure_version(
-        provider: LiveProvider, preferences: SessionPreferences
-    ) -> str:
-        return live_disclosure(
-            local=preferences.delegation_mode == "local",
-            shared=not provider.capabilities.manual_turns,
-        )
-
     async def initialize_capture(self, ctx: commands.Context) -> bool:
-        """Apply the initial disclosure and activate capture after voice connects."""
+        """Activate capture after voice connects."""
         provider = self._deps.coordinator.active_ai_service_manager
         if provider is None:
             return False
-        version = self._target_disclosure_version(
-            provider, self._deps.coordinator.preferences
-        )
-        self._deps.ui.disclosure_version = version
-        if version != self._deps.consent.disclosure_version:
-            self._deps.consent.advance_disclosure_epoch(version)
         if self._flags.closed or not await self._live.start_live_mode(provider):
             await ctx.send("Failed to start listening in the voice channel.")
             return False
@@ -84,20 +64,10 @@ class ProviderSwitcher:
     async def set_brain(self, ctx: commands.Context, mode: str) -> None:
         await self.set_provider(ctx, self._deps.bot_state.active_ai_provider_name, mode)
 
-    def _busy(self) -> bool:
-        rt = self._live.runtime
-        return (
-            rt is not None and rt.state is not LiveWindowState.STANDBY
-        ) or self._deps.bot_state.current_state in (
-            BotStateEnum.LIVE_OPENING,
-            BotStateEnum.LIVE_ACTIVE,
-            BotStateEnum.LIVE_CLOSING,
-        )
-
     async def set_provider(
         self, ctx: commands.Context, provider_name: str, mode: str | None = None
     ) -> None:
-        """Stage a candidate off-lock and promote only into the same idle voice session."""
+        """Stage a candidate off-lock and promote only into the same voice session."""
         provider_name = provider_name.lower()
         coord = self._deps.coordinator
         if provider_name not in coord.provider_specs:
@@ -120,24 +90,14 @@ class ProviderSwitcher:
             in_progress = (
                 self._switch_ticket is not None or self._flags.switching_provider
             )
-            busy = False
             if not in_progress:
-                busy = self._busy()
-                if not busy:
-                    self._switch_ticket = ticket
-            epochs = (
-                self._flags.provider_epoch,
-                self._flags.voice_epoch,
-                self._deps.consent.disclosure_epoch,
-            )
+                self._switch_ticket = ticket
+            voice_epoch = self._flags.voice_epoch
             voice_connected = self._flags.voice_ok and self._deps.voice.is_connected()
         if in_progress:
             await ctx.send(
                 "A provider switch is already in progress. Try again in a moment."
             )
-            return
-        if busy:
-            await ctx.send("Finish the current call before switching providers.")
             return
         try:
             try:
@@ -170,70 +130,39 @@ class ProviderSwitcher:
                 return
             dispose = candidate
             cancel_reason: str | None = None
-            new_version = self._target_disclosure_version(candidate, preferences)
-            disclosure_changed = False
-            old_status_msg: discord.Message | None = None
-            rebuild_channel: discord.abc.MessageableChannel | None = None
-            promoted = False
+            promoted = continued = in_call = False
             try:
                 async with self._deps.lock:
                     if self._flags.closed or self._flags.control_lost:
                         return
-                    if self._busy():
-                        cancel_reason = "a call started meanwhile"
-                    elif (
-                        not self._flags.voice_ok or not self._deps.voice.is_connected()
-                    ):
+                    if not self._flags.voice_ok or not self._deps.voice.is_connected():
                         cancel_reason = "the voice connection dropped"
-                    elif epochs != (
-                        self._flags.provider_epoch,
-                        self._flags.voice_epoch,
-                        self._deps.consent.disclosure_epoch,
-                    ):
+                    elif voice_epoch != self._flags.voice_epoch:
                         cancel_reason = "the session changed meanwhile"
                     else:
-                        previous = coord.active_spec
-                        vendor_changed = (
-                            previous is None
-                            or previous.vendor_label
-                            != coord.provider_specs[provider_name].vendor_label
+                        rt = self._live.runtime
+                        in_call = (
+                            rt is not None and rt.state is not LiveWindowState.STANDBY
                         )
-                        disclosure_changed = (
-                            new_version != self._deps.consent.disclosure_version
-                            or vendor_changed
-                        )
-                        self._flags.provider_epoch += 1
-                        # From here a grant would be for the provider being replaced.
                         self._flags.switching_provider = True
-                        if disclosure_changed:
-                            self._revoke_sync()
-                            self._deps.consent.advance_disclosure_epoch(new_version)
-                            old_status_msg, rebuild_channel = (
-                                self._deps.ui.detach_for_disclosure(new_version)
-                            )
                         dispose = await coord.promote_candidate_provider(
                             provider_name, candidate, preferences, launch
                         )
                         promoted = True
+                        continued = self._live.change_provider(candidate)
                         await self._deps.reconcile_under_lock()
             finally:
                 if promoted:
                     # Transfer ticket and disposal ownership before the first off-lock
                     # await. Cancelling /set must not interrupt a committed handoff.
                     handoff = asyncio.create_task(
-                        self._finish_handoff(
-                            candidate,
-                            dispose,
-                            disclosure_changed=disclosure_changed,
-                            old_status_msg=old_status_msg,
-                            rebuild_channel=rebuild_channel,
-                        )
+                        self._finish_handoff(candidate, dispose, continued)
                     )
                     self._handoff = handoff
                     self._deps.tasks.track_control(handoff)
                 else:
                     if self._flags.switching_provider:
-                        # Consent and the card are already gone; there is no way back.
+                        # The candidate may already be visible.
                         self._flags.switching_provider = False
                         self._deps.on_ui_control_lost()
                     if dispose is not None:
@@ -254,13 +183,7 @@ class ProviderSwitcher:
             result = await asyncio.shield(handoff)
             if result is None:
                 return
-            capture_ok, rebuild_ok = result
-            if not rebuild_ok:
-                await ctx.send(
-                    "Failed to update the status message for the new provider. Ending session."
-                )
-                return
-            if not capture_ok:
+            if not result:
                 await ctx.send(
                     f"Switched to '{provider_name.upper()}', but voice listening failed to restart. "
                     f"Try `{Config.COMMAND_PREFIX}disconnect` and `{Config.COMMAND_PREFIX}connect`."
@@ -271,87 +194,71 @@ class ProviderSwitcher:
                 if mode or preferences.delegation_mode != mode_before
                 else ""
             )
-            agree = (
-                Config.REACTION_TRIGGER_PTT if spec.manual_turns else "press **Join**"
+            if continued and self._deps.consent.snapshot.calls:
+                notice += " Everybody stays in the call, and I'm connecting again."
+            elif in_call and not continued:
+                gesture = (
+                    f"press {Config.REACTION_TRIGGER_PTT} again"
+                    if spec.manual_turns
+                    else "press **Join**"
+                )
+                notice += f" The previous call ended. Say '{wake_word_name()}' with {Config.REACTION_GRANT_CONSENT} or {gesture} to start another."
+            await ctx.send(
+                f"AI provider switched to '{provider_name.upper()}'.{notice}"
             )
-            if disclosure_changed:
-                url = self._deps.ui.status_jump_url()
-                again = f"add {Config.REACTION_GRANT_CONSENT}"
-                if not spec.manual_turns:
-                    again += " or press **Join**"
-                where = f": {url}\n" if url else ". "
-                await ctx.send(
-                    f"Switched to '{provider_name.upper()}'. Privacy terms changed, so all "
-                    f"earlier permissions were cleared. If you haven't yet, {again} on the new status message"
-                    f"{where}What was said before goes to the new provider only after "
-                    f"the people who said it add {Config.REACTION_GRANT_CONSENT} or "
-                    f"{agree} there.{notice}"
-                )
-            else:
-                await ctx.send(
-                    f"AI provider switched to '{provider_name.upper()}'.{notice}"
-                )
         finally:
             if self._switch_ticket is ticket and self._handoff is None:
                 self._switch_ticket = None
-
-    def _open_gate(self) -> None:
-        """Accept reactions again. The ticket still blocks another `/set`."""
-        if not self._flags.closed and not self._flags.control_lost:
-            self._flags.switching_provider = False
 
     async def _finish_handoff(
         self,
         candidate: LiveProvider,
         dispose: LiveProvider | None,
-        *,
-        disclosure_changed: bool,
-        old_status_msg: discord.Message | None,
-        rebuild_channel: discord.abc.MessageableChannel | None,
-    ) -> tuple[bool, bool] | None:
-        capture_ok = rebuild_ok = True
+        continued: bool,
+    ) -> bool | None:
         try:
+            # The old connection is gated, but its last transcript can still arrive.
+            # Time out only this waiter; disposal and the connection slot still
+            # prevent another opening while the old one could be in use.
+            runtime = self._live.runtime
+            if runtime is not None and runtime.state is LiveWindowState.CLOSING:
+                try:
+                    async with asyncio.timeout(SWITCH_CLOSE_S):
+                        await runtime.wait_idle()
+                except TimeoutError:
+                    logger.warning(
+                        "Provider switch: final transcript wait timed out in guild %s",
+                        self._deps.guild.id,
+                    )
             await self._deps.coordinator.dispose_manager(dispose)
-            # Teardown may start during any await below: `start_cleanup()`
-            # sets `flags.closed` synchronously, so every object is built only
-            # right after a `flags.closed` checkpoint and cleanup tears it down.
-            await self._live.teardown_live_mode()
             if self._flags.closed:
                 return None
-            capture_ok = await self._live.start_live_mode(candidate)
-            if self._flags.closed:
-                # Idempotent; cleanup may already have passed its teardown.
+            if continued:
+                assert self._live.desk is not None
+                self._live.desk.call.provider_ready()
+                capture_ok = self._live.desk.call.has_capture
+            else:
                 await self._live.teardown_live_mode()
-                return None
-            if capture_ok and not disclosure_changed:
-                self._deps.restore_detectors()
+                if self._flags.closed:
+                    return None
+                capture_ok = await self._live.start_live_mode(candidate)
+                if self._flags.closed:
+                    await self._live.teardown_live_mode()
+                    return None
+                if capture_ok:
+                    self._deps.restore_detectors()
             async with self._deps.lock:
                 if not capture_ok:
                     self._flags.reader_ok = False
                 await self._deps.reconcile_under_lock()
-            if disclosure_changed:
-                # Everything is ready, so a click on the new card counts at once.
-                rebuild_ok = await self._deps.ui.finish_disclosure_rebuild(
-                    old_status_msg,
-                    rebuild_channel,
-                    self._open_gate,
-                    lambda: not self._flags.closed,
-                )
-            if self._flags.closed:
-                return None
-            if not rebuild_ok:
-                self._deps.on_ui_control_lost()
+            await self._deps.ui.refresh_controls()
             logger.info(
-                "Provider switched to %s in guild %s: disclosure_changed=%s "
-                "capture_ok=%s card_ok=%s.",
+                "Provider switched to %s in guild %s: capture_ok=%s.",
                 self._deps.bot_state.active_ai_provider_name,
                 self._deps.guild.id,
-                disclosure_changed,
                 capture_ok,
-                rebuild_ok,
             )
-            # The reader may have stopped again while the card was being posted.
-            return capture_ok and self._flags.reader_ok, rebuild_ok
+            return capture_ok and self._flags.reader_ok
         except asyncio.CancelledError:
             # Cancellation from inside a dependency, not the shielded command.
             self._deps.on_ui_control_lost()

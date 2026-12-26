@@ -127,7 +127,8 @@ def test_leaving_while_a_frame_is_converted_drops_that_frame(sink, mixer, monkey
     assert permit.token not in tokens(drain(mixer.chunks))
 
 
-def test_forgetting_drops_the_past_and_keeps_the_person(sink, mixer, monkeypatch):
+@pytest.mark.parametrize("rate", [None, 16000])
+def test_forgetting_drops_the_past_and_keeps_the_person(sink, mixer, monkeypatch, rate):
     permit = join(sink, mixer, 1)
     mixer.set_running(True)
     say(sink, 1, 9000, range(1, 20))
@@ -135,7 +136,7 @@ def test_forgetting_drops_the_past_and_keeps_the_person(sink, mixer, monkeypatch
 
     def forget_meanwhile(lane, *args):
         frame = decode(lane, *args)
-        mixer.forget_sync()
+        mixer.forget_sync(target_rate=rate)
         return frame
 
     tick(mixer, 6)
@@ -148,7 +149,9 @@ def test_forgetting_drops_the_past_and_keeps_the_person(sink, mixer, monkeypatch
     assert not tokens(drain(mixer.chunks))
     say(sink, 1, 500, range(60, 70))
     tick(mixer, 14)
-    assert levels(drain(mixer.chunks)) == {permit.token: pytest.approx(500, rel=0.1)}
+    chunks = drain(mixer.chunks)
+    assert levels(chunks) == {permit.token: pytest.approx(500, rel=0.1)}
+    assert {c.size for c in chunks} == {(rate or 24000) * 2 * 40 // 1000}
 
 
 def test_a_clock_that_fails_says_that_nobody_is_heard(sink, monkeypatch):

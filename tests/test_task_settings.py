@@ -64,15 +64,6 @@ def test_vad_aggressiveness(monkeypatch):
     assert parse_int_range_env("VAD_AGGRESSIVENESS", 1, lo=0, hi=3) == 0
 
 
-def test_only_consent_owns_versions():
-    for path in Path("src").rglob("*.py"):
-        if path.name != "consent.py":
-            assert not any(
-                s in path.read_text()
-                for s in ("live.v1", "live_local.v1", "shared.v1", "shared_local.v1")
-            )
-
-
 def test_task_defaults():
     assert Config.PI_JOB_TIMEOUT_S == 1800
     assert Config.PI_MAX_JOBS_PER_GUILD == 3

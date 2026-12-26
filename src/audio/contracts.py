@@ -51,15 +51,13 @@ class OutputStateSnapshot:
 class CaptureIdentity:
     """Immutable identity stamped on captured audio and VAD events."""
 
-    guild_session_id: int
-    voice_epoch: int
     reader_epoch: int
     user_id: int
     consent_source: Literal["wake_word", "ptt", "call"]
     grant_token: int
-    disclosure_epoch: int
     captured_at: float
     seq: int
+    voice_epoch: int | None = None  # Checked on manual capture bindings.
 
 
 @dataclass(frozen=True, slots=True)

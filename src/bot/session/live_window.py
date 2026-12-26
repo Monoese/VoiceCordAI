@@ -4,7 +4,7 @@
 against `LiveProvider`, `OutputPort`, an `OwnerStreamPump`-like capture,
 `ConsentRegistry` and `ConversationMemory`. It exposes synchronous hooks for
 `GuildSession`: wake word, PTT add/remove, hangup, voice lost, channel move,
-disconnect, disclosure change and shutdown. It also exposes a
+disconnect and shutdown. It also exposes a
 `LiveWindowStatus` snapshot for the UI.
 
 Privacy invariants the runtime maintains:
@@ -13,7 +13,7 @@ Privacy invariants the runtime maintains:
   policy is ``ACTIVE``, and the owner's exact grant is still live in the
   registry snapshot. Capture starts on admission, even when the previous
   connection is still closing. Its audio is discarded if the attempt is aborted.
-* Revoking the owner's grant (or advancing the disclosure epoch) fences
+* Revoking the owner's grant fences
   synchronously inside the registry's revoke callback, with zero awaits. That
   fence cancels the opening attempt, or closes the session's ingress gate, gates
   the pump and flushes output. No chunk is pushed afterwards. What was said until
@@ -103,7 +103,6 @@ class LiveWindowStatus:
     consent_source: ConsentSource | None
     session_id: str | None
     usage_seconds: float | None
-    disclosure_version: str
     stale_ptt_hint: bool
     window_epoch: int = 0
     close_reason: CloseReason | None = None
@@ -152,7 +151,6 @@ type HealthCallback = Callable[[LiveHealthNotice], Coroutine[Any, Any, None]]
 @dataclass(slots=True)
 class _CaptureBinding:
     pump: OwnerPumpPort
-    guild_session_id: int
     voice_epoch: int
     reader_epoch: int
     tasks: list[asyncio.Task[None]] = field(default_factory=list)
@@ -324,7 +322,6 @@ class LiveWindowRuntime:
                 consent_source=owner.consent_source if owner else None,
                 session_id=p.session_id,
                 usage_seconds=p.usage_seconds,
-                disclosure_version=snap.disclosure_version,
                 stale_ptt_hint=stale_hint,
                 window_epoch=p.window_epoch,
                 close_reason=p.close_reason,
@@ -339,7 +336,6 @@ class LiveWindowRuntime:
         self,
         pump: OwnerPumpPort,
         *,
-        guild_session_id: int,
         voice_epoch: int,
         reader_epoch: int,
     ) -> None:
@@ -351,7 +347,7 @@ class LiveWindowRuntime:
         self.detach_capture()
         if self._closed:
             return
-        binding = _CaptureBinding(pump, guild_session_id, voice_epoch, reader_epoch)
+        binding = _CaptureBinding(pump, voice_epoch, reader_epoch)
         binding.tasks = [
             self._loop.create_task(
                 self._consume_chunks(binding), name=f"live-chunks-{self.guild_id}"
@@ -399,7 +395,6 @@ class LiveWindowRuntime:
         if (
             identity.user_id == owner.user_id
             and identity.grant_token == owner.grant_token
-            and identity.disclosure_epoch == owner.disclosure_epoch
             and identity.consent_source == owner.consent_source
             and identity.voice_epoch == binding.voice_epoch
             and identity.reader_epoch == binding.reader_epoch
@@ -480,11 +475,7 @@ class LiveWindowRuntime:
     @staticmethod
     def _grant_matches(snap: ConsentSnapshot, owner: WindowOwner) -> bool:
         grant = snap.get(owner.user_id, owner.consent_source)
-        return (
-            grant is not None
-            and grant.token == owner.grant_token
-            and snap.disclosure_epoch == owner.disclosure_epoch
-        )
+        return grant is not None and grant.token == owner.grant_token
 
     def _grant_valid(self, owner: WindowOwner) -> bool:
         return self._grant_matches(self._consent.snapshot, owner)
@@ -497,26 +488,13 @@ class LiveWindowRuntime:
                 return False
             if not self._grant_valid(ctx.owner):
                 # The revoke callback should already have fenced us. Fail closed.
-                self._revoke_window_sync(
-                    ctx, *self._revocation_kind(ctx, ctx.owner.consent_source)
-                )
+                self._revoke_window_sync(ctx)
                 return False
             if session.push(pcm):
                 ctx.pushed_chunks += 1
                 ctx.pushed_bytes += len(pcm)
                 return True
             return False
-
-    def _revocation_kind(
-        self, ctx: _WindowContext, source: ConsentSource
-    ) -> tuple[CloseReason, bool]:
-        stale_epoch = (
-            self._consent.snapshot.disclosure_epoch != ctx.owner.disclosure_epoch
-        )
-        # A change of terms ends the call, even for a held mic.
-        if stale_epoch or source == "wake_word":
-            return "consent_revoked", stale_epoch
-        return "ptt_released", False
 
     def _on_consent_revoked_sync(self, grant: ConsentGrant) -> None:
         """Registry revoke listener: a fence without awaits, under its lock.
@@ -532,14 +510,18 @@ class LiveWindowRuntime:
         if rec is not None and rec.owner.grant_token == grant.token:
             ctx = self._ctx
             if ctx is not None and ctx.recording is rec:
-                self._revoke_window_sync(ctx, *self._revocation_kind(ctx, grant.source))
+                self._revoke_window_sync(ctx)
             else:
                 self._request_close("consent_revoked")
             self._drop_old_recording()
 
     def _revoke_window_sync(
-        self, ctx: _WindowContext, reason: CloseReason, quarantine: bool
+        self,
+        ctx: _WindowContext,
+        reason: CloseReason | None = None,
+        quarantine: bool = False,
     ) -> None:
+        reason = reason or ("ptt_released" if ctx.owner.manual else "consent_revoked")
         ctx.fenced = True
         with self._lock:
             actions: Actions = ()
@@ -564,7 +546,7 @@ class LiveWindowRuntime:
         grant = snap.grants.get(user_id)
         if grant is None or grant.token != grant_token:
             return "denied"
-        return self._admit(snap, grant, "wake_word", user_name, after_seq)
+        return self._admit(grant, "wake_word", user_name, after_seq)
 
     def mic_timed_out(self, user_id: int) -> bool:
         grant = self._consent.snapshot.permits.get(user_id)
@@ -576,11 +558,10 @@ class LiveWindowRuntime:
         grant = snap.permits.get(user_id)
         if grant is None or grant.token in self._idle_mics:
             return "denied"
-        return self._admit(snap, grant, "ptt", user_name, None)
+        return self._admit(grant, "ptt", user_name, None)
 
     def _admit(
         self,
-        snap: ConsentSnapshot,
         grant: ConsentGrant,
         source: ConsentSource,
         user_name: str,
@@ -588,8 +569,6 @@ class LiveWindowRuntime:
     ) -> Admission:
         if self._closed:
             return "closed"
-        if grant.disclosure_epoch != snap.disclosure_epoch:
-            return "denied"
         if self._capture is None:
             return "no_capture"
         owner = WindowOwner(
@@ -598,8 +577,6 @@ class LiveWindowRuntime:
             user_name=user_name,
             consent_source=source,
             grant_token=grant.token,
-            disclosure_epoch=grant.disclosure_epoch,
-            disclosure_version=snap.disclosure_version,
         )
         with self._consent.publication_lock:
             if not self._grant_valid(owner):
@@ -839,13 +816,11 @@ class LiveWindowRuntime:
         self, capture: _CaptureBinding, owner: WindowOwner
     ) -> CaptureIdentity:
         return CaptureIdentity(
-            guild_session_id=capture.guild_session_id,
             voice_epoch=capture.voice_epoch,
             reader_epoch=capture.reader_epoch,
             user_id=owner.user_id,
             consent_source=owner.consent_source,
             grant_token=owner.grant_token,
-            disclosure_epoch=owner.disclosure_epoch,
             captured_at=self._clock(),
             seq=0,
         )
@@ -880,8 +855,7 @@ class LiveWindowRuntime:
                 self._fail_open_sync(action.window_epoch)
                 return
             conversation = self._memory.current
-            history = conversation.begin(snap.agreed)
-            conversation.heard((owner.user_id,))
+            history = conversation.begin()
             ctx = self._ctx = _WindowContext(
                 action.window_epoch, rec, conversation, history, AttemptCancelSignal()
             )
@@ -959,9 +933,7 @@ class LiveWindowRuntime:
             self._dispatch(actions)
             return
         if ctx.fenced or not self._grant_valid(ctx.owner):
-            self._revoke_window_sync(
-                ctx, *self._revocation_kind(ctx, ctx.owner.consent_source)
-            )
+            self._revoke_window_sync(ctx)
             return
         with self._consent.publication_lock:
             early, ctx.early = ctx.early, []
@@ -1274,9 +1246,7 @@ class LiveWindowRuntime:
             return  # Stale window epoch: silently discarded.
         match event:
             case TranscriptDeltaEvent():
-                ctx.conversation.record(
-                    event.role, event.delta, speakers=(ctx.owner.user_id,), now=now
-                )
+                ctx.conversation.record(event.role, event.delta, now=now)
             case WindowHealthEvent():
                 if event.kind != "unknown_event":
                     ctx.health_errors += 1
@@ -1337,9 +1307,7 @@ class LiveWindowRuntime:
             and session is not None
             and session.socket_epoch == event.socket_epoch
         ):
-            ctx.conversation.record(
-                "user", event.delta, speakers=(ctx.owner.user_id,), now=now
-            )
+            ctx.conversation.record("user", event.delta, now=now)
 
     # ============================================================= status
     def _emit_status(self) -> None:

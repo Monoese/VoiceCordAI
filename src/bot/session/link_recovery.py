@@ -162,25 +162,23 @@ class LinkRecovery:
         """
         if generation is None:
             generation = self._generation
-        while not self._ended:
-            alive = await self._reread_card()
-            if alive is None:
-                continue  # `/set` replaced the card while we were reading it.
-            if alive:
-                await self._gateway_verified(generation)
-            return alive
-        return False
+        if self._ended:
+            return False
+        alive = await self._reread_card()
+        if alive:
+            await self._gateway_verified(generation)
+        return alive
 
     def reaction_seen(self, user_id: int, source: Source) -> None:
         """A repeated add keeps its old grant, but proves the reaction is lit now."""
         for read in self._reads:
             (read.ears if source == "wake_word" else read.mics).add(user_id)
 
-    async def _reread_card(self) -> bool | None:
+    async def _reread_card(self) -> bool:
         """Act only on grants and presses that existed before the read began.
 
         Reactions keep arriving while the REST calls run, so anything newer than
-        the read is already known to be right. None if the card was replaced.
+        the read is already known to be right.
         """
         if self._deps.ui.standby_message is None:
             return True
@@ -191,43 +189,32 @@ class LinkRecovery:
         finally:
             self._reads.discard(read)
 
-    async def _compare_card(self, read: _Read) -> bool | None:
+    async def _compare_card(self, read: _Read) -> bool:
         ui = self._deps.ui
-        card = ui.message_epoch
         before = self._deps.consent.snapshot
         try:
             message = await ui.fetch_status_message()
         except (discord.NotFound, discord.Forbidden):
-            if ui.message_epoch != card:
-                return None
             if read.number < self._newest_read:
                 return True
             await self._on_status_deleted()
             return False
         except Exception:
-            if ui.message_epoch != card:
-                return None
             logger.warning(
                 "Could not fetch the status message in guild %s; failing closed.",
                 self._deps.guild.id,
             )
             return await self._fail_closed(before, read)
-        if ui.message_epoch != card:
-            return None
         if message is None:
             return True
         try:
             consenting, holding = await self._read_reactions(message)
         except Exception:
-            if ui.message_epoch != card:
-                return None
             logger.warning(
                 "Could not read status reactions in guild %s; failing closed.",
                 self._deps.guild.id,
             )
             return await self._fail_closed(before, read)
-        if ui.message_epoch != card:
-            return None
         outcome = self._withdraw(
             before,
             read,

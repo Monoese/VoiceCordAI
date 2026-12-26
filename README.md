@@ -6,7 +6,7 @@ A self-hosted Discord voice bot that brings OpenAI and Google Gemini voice model
 
 ## Voice Modes
 
-Switch modes anytime while idle with `/set <provider>`, or set the startup default with `AI_SERVICE_PROVIDER` in `.env`:
+Switch with `/set <provider>`, or set the startup default with `AI_SERVICE_PROVIDER` in `.env`:
 
 | Mode (`AI_SERVICE_PROVIDER`) | Style | Default Model | Web Search | Notes |
 | --- | --- | --- | --- | --- |
@@ -114,25 +114,24 @@ yet or registration failed, the text commands still work.
 | --- | --- |
 | `/connect` | Joins your voice channel and posts the status card in standby (`$0` while idle). |
 | `/disconnect` | Stops all tasks, leaves voice and ends the session. |
-| `/set <provider> [cloud\|local]` | Switches between `openai-live`, `gemini-live`, `gemini`, `openai` while idle. Calling `/set <current>` reconnects an unhealthy provider. |
+| `/set <provider> [cloud\|local]` | Switch even during a call. Shared → shared reconnects everyone. Other changes end the call: say “Alexa”, press 🎙️ again or Join. Select the current model to repair a broken connection. |
 | `/hangup` | `openai-live`, `gemini-live`: takes only you out of the shared call. `openai`, `gemini`: stops only your own turn, including a waiting question or an "Alexa" still being recognized. Works even if you lost access. The bot stays in the channel. |
 | `/clear` | Forgets the shared conversation. In a shared call everybody stays and the bot connects again, because the old connection knows the conversation. In `openai` and `gemini` a running call ends, and a question that waits for its turn is dropped. Consent, running tasks and posted cards stay. |
-| `/brain [cloud\|local]` | Inspect or switch background tasks for this session. |
+| `/brain [cloud\|local]` | Inspect or switch task mode. Same call rules as `/set`. |
 | `/cancel [number]` | Stop a task by its card number, or choose one. Anyone with access can do this. |
 | `/settings` | Show effective session settings without secrets, paths or allowlists. |
 | `/help` | List providers, modes and commands, even before connecting. |
 
-All four models can speak the short answer and post details like steps, code or links in the status card’s channel. Ask for text any time. Everyone there can read it, even after `/clear`.
+All four models can speak a short answer and post details in the status channel. Everyone there can read them, even after `/clear`. Changing connections cancels pending posts, not tasks.
 
 ### Background tasks
 
 - **Cloud** (default): `openai-live` always needs `LIVE_BACKEND_MODEL` for text posts, even with web search off. Set `LIVE_ENABLE_WEB_SEARCH=1` to let it search the web too.
-- **Local** (`openai-live`, `openai`, `gemini`): install and authenticate Pi on a dedicated POSIX host. Set `ALLOWED_USER_IDS` or `ALLOWED_ROLE_IDS` to trusted people. Use `/brain local` while idle, or start with `DELEGATION_MODE=local`. Changing mode asks everybody for consent again. `gemini-live` stays cloud-only; switching back restores your preference.
+- **Local** (`openai-live`, `openai`, `gemini`): install and authenticate Pi on a dedicated POSIX host. Set `ALLOWED_USER_IDS` or `ALLOWED_ROLE_IDS` to trusted people. Use `/brain local`, or start with `DELEGATION_MODE=local`. `gemini-live` stays cloud-only; switching back restores your preference.
 - **Trust boundary:** anybody's words can influence what runs with the host account's privileges. This is **not a sandbox**. Pi can use its profile, credentials, extensions, tools, files and network. Its models may be remote and have their own retention policies.
 - You can ask for several tasks at once. The model answers briefly without waiting. **Everyone who can see the card channel** can read the request and result. Pi gets the exact request shown (up to 1,900 characters), not the conversation. `--append-system-prompt` keeps Pi's own instructions and tools and asks for plain text in the request's language, one or two short sentences suitable for reading aloud in the first paragraph, then details, and no credentials. In Pi 1.12.0 this option replaces the host’s `APPEND_SYSTEM.md` additions.
-- To hear a result in **`openai-live`**, use **Join**. If you join by saying "Alexa", 30 s of silence takes you out of the call.
-- In **`openai-live`**, ask for a task and keep talking. The bot sends OpenAI the short result to announce to the whole channel. It looks for a pause for up to 15 seconds, then lets the model pick its moment, always waiting for a pending or playing answer. Check the card if you miss it. The other models do not announce results.
-- The same short line, with the start of the request and the first paragraph of the result, checked for secrets, goes into the shared conversation. If everyone leaves, the bot will not open a call or announce the result on your return. You can ask “Is it done?” in a later call, even on another model, once everyone the request depended on has agreed. After `/clear`, only the card updates.
+- To hear a result in **`openai-live`**, use **Join**. With "Alexa", 30 s of silence takes you out of the call. The bot sends OpenAI the short result to announce to the whole channel. It looks for a pause for up to 15 seconds, then lets the model pick its moment, always waiting for a pending or playing answer. Check the card if you miss it. The other models do not announce results.
+- The same short line, with the start of the request and the first paragraph of the result, checked for secrets, goes into the shared conversation. If everyone leaves, the bot will not open a call or announce the result on your return. You can ask “Is it done?” in a later call, even on another model. After `/clear`, only the card updates.
 - `TASK_APPROVAL=off` (default) starts work after posting the card. With `owner`, only the application owner or team owner can press Run or Reject, within 15 minutes. If the owner is unknown, nothing runs. Waiting tasks reserve slots.
 - Hangup, leaving voice, withdrawing consent, connection loss, `/set` and `/brain cloud` do not stop existing work. Empty-room departure waits for running jobs, not approvals, then restarts its countdown. To change a task, cancel it and ask again. Cancellation and session end stop work but cannot undo actions or stop detached processes.
 - Operator settings in `.env.example`: `PI_COMMAND` is a bare executable or absolute path (no flags), `PI_MODEL` optionally selects `provider/model`. Unset any inherited unqualified `PI_MODEL` before using local mode. Cloud startup ignores Pi settings. `PI_ENV_ALLOWLIST` copies only variables inherited **before** dotenv, never bot credentials; include HOME and a PATH with Node. `PI_WORKDIR` defaults to `~/.voicecordai/pi-work` (created private); pre-create custom absolute directories outside the repo, owned by the service user, not group/world writable, without a .env file. Per-job subdirectories are deleted after exit. `PI_MAX_JOBS_PER_GUILD` defaults to 3 (1–4), `PI_JOB_TIMEOUT_S` to 1,800 seconds (30 minutes). `TASK_CARD_CHANNEL` defaults to the status channel/thread; an explicit ID is global and must be accessible in the same server, so it blocks tasks in other servers. There is no fallback. Pi starts only after the initial card is posted. If Discord accepts a send but times out before returning its ID, an inert working card may need manual removal. `VAD_AGGRESSIVENESS` accepts 0–3 (default 1).
@@ -161,8 +160,8 @@ All four models can speak the short answer and post details like steps, code or 
 ## Privacy, Access Control & Safety
 
 - **Opt-in consent (👂):** wake-word listening is off per user until they add 👂. Removing 👂 immediately stops the listening and ends a call that person started or joined with the wake word. Whoever pressed Join or 🎙️ goes on.
-- **One shared conversation:** everyone in the voice channel shares it, whichever model answers, and each call starts with its text. What somebody said with consent stays in it after they stop, until `/clear` or the end of the session. History stays in RAM and drops the oldest messages as it fills.
-- **Changing the vendor:** a switch between OpenAI and Gemini, between a shared call and a model for one person, or one that turns local tasks on or off, revokes consent and posts a fresh status card (re-add 👂 on the new card). The earlier conversation comes along line by line: a line is sent only after everybody it depends on has added 👂 or 🎙️, or pressed Join, on the new card. From then on it may be part of anybody's call.
+- **Agree once per session:** 👂, 🎙️ or Join covers every AI company on the status card and local tasks if enabled. `/set` and `/brain` keep the card and 👂 grants.
+- **One shared conversation:** any model may hear earlier words and task summaries, even after someone withdraws or leaves. History stays in RAM until `/clear` or session end, dropping the oldest lines as it fills.
 - **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — others get a private refusal in the menu, no reply to text commands and one short notice for reactions. You can still remove your reactions and use `/hangup` for yourself.
 - **Removing a role** counts from the next command, reaction or button press. It doesn't stop an open mic. Remove the person's 👂 or 🎙️ reaction to stop that input immediately. Join is separate: that person can press Leave or use `/hangup`. `/disconnect` stops everyone immediately.
 - **Fail-closed boundaries:** clearing status reactions revokes consent/PTT (Join is no reaction, use Leave); deleting the status message or moving the bot to another voice channel ends the session immediately.
@@ -204,7 +203,6 @@ See [`.env.example`](.env.example) for the complete annotated list, including:
 - **Reactions do nothing:** verify the bot has `Add Reactions` and `Read Message History` in that channel.
 - **After a restart** use `/connect` and the new card. Reactions on an old card do nothing.
 - **"Local tasks unavailable":** the log names the setting to check (`PI_COMMAND`, `PI_WORKDIR`, `PI_AGENT_DIR` or `PATH`/`HOME`).
-- **Wake word stopped working after `/set`:** switching vendor posts a new status card and resets consent — add 👂 on the new card.
 
 ---
 
