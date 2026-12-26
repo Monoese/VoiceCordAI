@@ -1103,7 +1103,7 @@ class LiveCall:
                 if now - wait.since >= self.settings.delegation_max_wait_s:
                     del conn.waits[key]
                     if isinstance(conn.session, TaskWindowSession):
-                        conn.session.finish_client_delegation(key)
+                        conn.session.finish_delegation(key)
             self._note_trouble(conn, now)
         paused = (
             self.state is not LiveWindowState.ACTIVE

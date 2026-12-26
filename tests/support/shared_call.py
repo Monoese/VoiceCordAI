@@ -145,7 +145,7 @@ class Session:
         self.outputs.append((batch_id, [output.call_id for output in outputs]))
         return True
 
-    def finish_client_delegation(self, delegation_id: str) -> None:
+    def finish_delegation(self, delegation_id: str) -> None:
         self.finished.append(delegation_id)
 
     def result(self, reason, **changes) -> WindowCloseResult:

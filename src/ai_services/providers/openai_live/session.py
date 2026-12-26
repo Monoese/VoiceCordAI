@@ -284,7 +284,7 @@ class OpenAILiveWindowSession:
                     raise
                 return False
 
-    def finish_client_delegation(self, delegation_id: str) -> None:
+    def finish_delegation(self, delegation_id: str) -> None:
         self._steps.expire(delegation_id)
 
     async def announce(self, text: str, *, can_publish: PublishCheck) -> bool:

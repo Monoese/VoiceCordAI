@@ -217,7 +217,7 @@ async def test_expired_delegation_cannot_start_a_late_task(window):
         }
     )
     await window.wait_for(DelegationStartedEvent)
-    session.finish_client_delegation("d")
+    session.finish_delegation("d")
     assert (await window.wait_for(DelegationFinishedEvent)).status == "expired"
     await server.parallel_cards(1)
     await server.send({"type": "session.usage.updated", "usage": {"seconds": 1}})
