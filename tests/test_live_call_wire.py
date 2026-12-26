@@ -5,15 +5,20 @@ import base64
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
 from google.genai.interactions import APIWebSocketError, InteractionWebSocketConnection
 
 from src.ai_services.registry import PROVIDERS
+from src.bot.session.task_board import TaskBoard
+from src.config.config import Config
 from src.bot.session.live_call import CallFailed
 from src.bot.session.live_policy import LiveWindowState as S
-from tests.support.sessions import wait_until
+from tests.support.fake_runner import FakeRunner
+from tests.support.sessions import make_session, wait_until
 from tests.support.shared_call import ALICE, BOB, CallHarness
 from tests.support.stack import Gemini, GeminiLive, OpenAILive, stack
 
@@ -22,15 +27,19 @@ BOTH = pytest.mark.parametrize("model", [OpenAILive, GeminiLive])
 
 
 @asynccontextmanager
-async def wire(model, *, provider_close_s=2.0, start_s=5.0, **settings):
+async def wire(
+    model, *, provider_close_s=2.0, start_s=5.0, submit_tool=None, **settings
+):
     async with model.Server() as server:
         config = replace(
             model(server).settings(),
             close_timeout_s=provider_close_s,
             start_timeout_s=start_s,
         )
+        if submit_tool:
+            config = replace(config, delegation_mode="local", enable_web_search=False)
         provider = PROVIDERS[model.name].factory(service_config=config)
-        h = CallHarness(provider=provider, **settings)
+        h = CallHarness(provider=provider, submit_tool=submit_tool, **settings)
         try:
             yield h, server
         finally:
@@ -104,6 +113,74 @@ async def test_openai_that_asks_for_a_tool_at_once_gets_an_answer():
         await wait_until(
             lambda: any(f["type"] == "response.create" for f in server.frames)
         )
+
+
+async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
+    monkeypatch,
+):
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
+    deps = (await make_session()).deps
+
+    async def post(content, **kwargs):
+        return SimpleNamespace(content=content, edit=AsyncMock())
+
+    deps.ui.standby_message = SimpleNamespace(channel=SimpleNamespace(send=post))
+    runner = FakeRunner()
+    board = TaskBoard(deps, runner, owner_id=ALICE)
+
+    try:
+        async with wire(OpenAILive, submit_tool=board.submit_tool) as (h, server):
+            assert await h.join(ALICE, "word") == "joined"
+            assert await h.join(BOB) == "joined"
+            await h.talk(ALICE)
+            await wait_until(lambda: any(sounds(server)))
+            await server.parallel_tools(
+                "run_task", [{"text": "Write my notes"}, {"text": "write my NOTES"}]
+            )
+            job = await runner.started()
+            await wait_until(
+                lambda: any(f["type"] == "response.create" for f in server.frames)
+            )
+            replies = [
+                f["item"]["output"]
+                for f in server.frames
+                if f["type"] == "response.item.create"
+            ]
+            assert (
+                len(replies) == 2
+                and "Accepted" in replies[0]
+                and "still running" in replies[1]
+            )
+            assert runner.jobs == [job]
+            h.consent.revoke_sync(ALICE)
+            assert h.people == {BOB} and not job.abort
+            job.finish()
+            await board.wait_settled()
+            await server.send(
+                {
+                    "type": "response.event",
+                    "delegation_id": "d",
+                    "event": {
+                        "type": "response.completed",
+                        "response": {"id": "next", "output": []},
+                    },
+                }
+            )
+            await h.settle()
+            await h.let(5)
+            await wait_until(
+                lambda: any(
+                    f["type"] == "session.commentary.append" for f in server.frames
+                )
+            )
+            assert [
+                f["content"]
+                for f in server.frames
+                if f["type"] == "session.commentary.append"
+            ] == [line.text for line in h.memory.current.lines]
+            assert "Done" in h.memory.current.lines[0].text
+    finally:
+        await board.aclose()
 
 
 async def test_openai_never_has_two_connections_even_if_one_does_not_close():

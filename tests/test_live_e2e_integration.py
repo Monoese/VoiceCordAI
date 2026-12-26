@@ -37,7 +37,7 @@ from tests.support.sessions import (
     wait_until as _wait_until,
 )
 from tests.support.providers import spec
-from tests.support.stack import VOICE, receive
+from tests.support.stack import VOICE, GeminiLive, receive, stack
 
 
 def _make_live_24k_pcm(samples: int = 960, value: int = 4000) -> bytes:
@@ -46,48 +46,14 @@ def _make_live_24k_pcm(samples: int = 960, value: int = 4000) -> bytes:
 
 
 @pytest.mark.asyncio
-async def test_a_shared_call_offers_no_local_tasks_whatever_is_configured(monkeypatch):
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
-    monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({42}))
-    guild, voice, channel, member, _ = _make_guild_and_channel()
-    member.roles = []
-    async with FakeLiveWSServer() as server:
-
-        def config(prefs):
-            return replace(
-                OpenAILiveSettings.from_config(prefs),
-                api_key="local-only",
-                websocket_base_url=server.base_url,
-                websocket_connection_options={"proxy": None},
-            )
-
-        session = GuildSession(
-            guild,
-            MagicMock(),
-            {"openai-live": spec("openai-live", build_config=config)},
-        )
-        session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
-        session.voice_connection.current_channel = lambda: voice
-        session.voice_connection.is_connected = lambda: True
-        session.voice_connection.start_listening = MagicMock(return_value=True)
-        session.voice_connection.disconnect = AsyncMock()
-        ctx = SimpleNamespace(
-            guild=guild, channel=channel, author=member, send=AsyncMock()
-        )
-        try:
-            assert await session.initialize_session(ctx)
-            assert "Pi can" not in session.ui_manager.get_message_content()
-            await Click(member).press(session.ui_manager.standby_message, "Join")
-            assert session.live.runtime.state is LiveWindowState.ACTIVE
-            started = server.frames[0]["session"]
-            assert (started.get("delegation") or {}).get("type") != "client"
-            assert "Delegate" not in started["instructions"]
-            await server.delegate("d1", "查天气", 100, late=True)
-            await session.wait_quiescent()
-            assert not session.board.jobs() and session.board.runner is None
-        finally:
-            await session.cleanup()
+async def test_a_model_without_local_tasks_keeps_its_shared_call_cloud_only(
+    monkeypatch,
+):
+    async with stack(GeminiLive, "press", monkeypatch, DELEGATION_MODE="local") as bot:
+        await bot.open()
+        assert "Pi can" not in bot.session.ui_manager.get_message_content()
+        assert bot.session.board.runner is None
+        assert bot.session.ai_coordinator.preferences.delegation_mode == "cloud"
 
 
 @pytest.mark.asyncio

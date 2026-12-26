@@ -96,6 +96,7 @@ class Room:
         output.overlay_cue = overlay_cue
         room.text = MagicMock(id=8, parent_id=None)
         room.cards = []
+        room.tasks = []
         room.text.send = AsyncMock(side_effect=room.post)
         room.ctx = SimpleNamespace(send=AsyncMock(), channel=room.text, author=None)
         coord.active_ai_service_manager = room.vendor_of()
@@ -112,18 +113,18 @@ class Room:
         self.vendors.append(vendor)
         return vendor
 
-    async def post(self, content, *, view=None):
+    async def post(self, content, *, view=None, **kwargs):
         card = MagicMock(id=100 + len(self.cards), content=content, view=view)
         card.channel = self.text
 
-        async def edit(*, content):
+        async def edit(*, content, **_):
             card.content = content
 
         card.edit = AsyncMock(side_effect=edit)
         card.delete = AsyncMock()
         card.reactions = []
         card.add_reaction = AsyncMock(side_effect=card.reactions.append)
-        self.cards.append(card)
+        (self.tasks if "allowed_mentions" in kwargs else self.cards).append(card)
         return card
 
     @property

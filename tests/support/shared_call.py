@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 
 from src.ai_services.events import (
     AttemptCancelSignal,
+    DelegationFinishedEvent,
+    DelegationStartedEvent,
     History,
+    ToolBatchRequestedEvent,
+    ToolCall,
     TranscriptDeltaEvent,
     WindowClosedEvent,
     WindowCloseResult,
@@ -57,6 +62,10 @@ class Session:
         self.settlement: asyncio.Task[WindowCloseResult] | None = None
         self.outputs: list[tuple] = []
         self.finished: list[str] = []
+        self.replies: list[str] = []
+        self.announcements: list[str] = []
+        self.may_announce = asyncio.Event()
+        self.may_announce.set()
 
     def _check(self, chunk: CallChunk) -> None:
         permits = self.vendor.consent.snapshot.calls.values()
@@ -107,8 +116,32 @@ class Session:
         self.events(WindowClosedEvent(self.window_epoch, self.socket_epoch, result))
         return result
 
+    def request(self, key, *tasks, batch=None):
+        ids = self.window_epoch, self.socket_epoch
+        if not batch:
+            self.events(DelegationStartedEvent(*ids, key, key, "responses", 0))
+        calls = tuple(ToolCall(t, "run_task", json.dumps({"text": t})) for t in tasks)
+        self.events(ToolBatchRequestedEvent(*ids, batch or key, key, key, calls))
+
+    def answered(self, key):
+        self.events(
+            DelegationFinishedEvent(
+                self.window_epoch, self.socket_epoch, key, key, "completed"
+            )
+        )
+
+    async def announce(self, text, *, can_publish):
+        await self.may_announce.wait()
+        if not can_publish():
+            return False
+        assert self.open
+        self.announcements.append(text)
+        return True
+
     async def submit_tool_outputs(self, batch_id, outputs, *, can_publish) -> bool:
-        assert can_publish()
+        if not can_publish():
+            return False
+        self.replies.extend(output.output for output in outputs)
         self.outputs.append((batch_id, [output.call_id for output in outputs]))
         return True
 
@@ -202,7 +235,7 @@ class Vendor:
 
 
 class CallHarness:
-    def __init__(self, *, provider=None, **settings) -> None:
+    def __init__(self, *, provider=None, submit_tool=None, **settings) -> None:
         self.consent = ConsentRegistry("shared.v1")
         self.memory = ConversationMemory()
         self.clock = FakeClock()
@@ -225,6 +258,7 @@ class CallHarness:
             clock=self.clock,
             tick_interval_s=None,
             on_notice=self.notices.append,
+            submit_tool=submit_tool,
             on_status_change=self.statuses.append,
         )
         self.ingresses: list[VoiceIngress] = []

@@ -11,8 +11,10 @@ from typing import Literal
 import discord
 from discord.ext import commands
 
+from src.ai_services.events import ToolCall
 from src.ai_services.harness import PiSupervisor
 from src.ai_services.interface import LiveProvider
+from src.ai_services.local_tools import NOT_AVAILABLE
 from src.audio.call_mixer import CallMixer
 from src.audio.ingress import VoiceIngress
 from src.audio.owner_pump import OwnerStreamPump
@@ -39,7 +41,7 @@ from src.bot.session.notices import (
     retry,
 )
 from src.bot.session.runtime import CallRuntime
-from src.bot.session.task_board import TaskBoard
+from src.bot.session.task_board import ResultCallback, TaskBoard
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from src.core.consent import is_local_disclosure
@@ -420,13 +422,30 @@ class LiveModeController:
             self._start_turns(provider)
         else:
             self.desk = CallDesk(
-                self._deps, self._flags, provider, self._on_capture_lost
+                self._deps,
+                self._flags,
+                provider,
+                self._on_capture_lost,
+                submit_tool=self._shared_tool if launch else None,
             )
         self._deps.ui.make_buttons = self._make_buttons if self.desk else None
         if not self._start_live_capture():
             await self.teardown_live_mode()
             return False
         return True
+
+    def _shared_tool(
+        self, call: ToolCall, *, fresh_speech: bool, on_result: ResultCallback
+    ) -> tuple[bool, str]:
+        # A mixed voice cannot tell us which participant made the request.
+        if not all(
+            may_interact(self._deps.guild, uid)
+            for uid in self._deps.consent.snapshot.calls
+        ):
+            return False, NOT_AVAILABLE
+        return self._board.submit_tool(
+            call, fresh_speech=fresh_speech, on_result=on_result
+        )
 
     def _start_turns(self, provider: LiveProvider) -> None:
         self.turns = LiveWindowRuntime(

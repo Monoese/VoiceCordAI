@@ -86,7 +86,7 @@ async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
         await cog.set_provider_command.callback(cog, ctx, "gemini")
         assert coord.preferences == SessionPreferences("gemini", "local")
         assert coord.active_pi_launch
-        # Switching to a shared call pauses local admission, not the job or preference.
+        # An unsupported model pauses local admission, not the job or preference.
         s.ui_manager.standby_message = SimpleNamespace(
             channel=h.channel, delete=AsyncMock()
         )
@@ -94,13 +94,24 @@ async def test_mode_reset_and_isolation(tmp_path, monkeypatch):
         assert s.board.submit("job", "Compare", fresh_speech=True)[0]
         job = await h.runner.started()
         await s.switcher.set_provider(ctx, "gemini-live", "local")
-        assert "everybody shares" in ctx.send.await_args.args[0]
+        assert "does not support local tasks" in ctx.send.await_args.args[0]
         assert coord.preferences.provider_name == "gemini"
         await s.switcher.set_provider(ctx, "gemini-live")
         assert "Background tasks: cloud." in ctx.send.await_args.args[0]
         assert not coord.active_pi_launch
         await s.switcher.set_brain(ctx, "local")
-        assert "everybody shares" in ctx.send.await_args.args[0]
+        assert "does not support local tasks" in ctx.send.await_args.args[0]
+        await cog.settings_command.callback(cog, ctx)
+        assert "no local tasks" in ctx.send.await_args.args[0]
+        await s.switcher.set_provider(ctx, "openai-live")
+        assert coord.active_pi_launch
+        await cog.brain_command.callback(cog, ctx)
+        assert "Available: cloud, local" in ctx.send.await_args.args[0]
+        await cog.settings_command.callback(cog, ctx)
+        assert (
+            "Pi: ready" in ctx.send.await_args.args[0]
+            and "aloud" in ctx.send.await_args.args[0]
+        )
         assert not job.abort
         await s.switcher.set_provider(ctx, "gemini")
         assert coord.active_pi_launch
@@ -295,4 +306,9 @@ async def test_help_before_connect():
     text = ctx.send.await_args.args[0]
     assert all(name in text for name in PROVIDERS)
     assert "/cancel [number]" in text
+    models = {
+        line.split("`")[1]: line for line in text.splitlines() if line.startswith("•")
+    }
+    assert "local tasks" in models["openai-live"] and "aloud" in models["openai-live"]
+    assert "no local tasks" in models["gemini-live"]
     assert "30s of silence" in text and "only your" in text

@@ -141,6 +141,12 @@ class FakeLiveWSServer:
             await self.send(frame)
 
     async def parallel_cards(self, n: int) -> None:
+        await self.parallel_tools(
+            "post_card", [{"title": "Card", "body": str(i)} for i in range(n)]
+        )
+
+    async def parallel_tools(self, name: str, arguments: list[dict[str, str]]) -> None:
+        """Granular SDK items in reverse order; the final snapshot is empty."""
         await self.send(
             {
                 "type": "session.delegation.created",
@@ -148,7 +154,7 @@ class FakeLiveWSServer:
                 "delegation": {"id": "d", "target": "responses", "response_id": "r"},
             }
         )
-        for index in reversed(range(n)):
+        for index in reversed(range(len(arguments))):
             await self.send(
                 {
                     "type": "response.event",
@@ -159,10 +165,8 @@ class FakeLiveWSServer:
                         "item": {
                             "type": "function_call",
                             "call_id": str(index),
-                            "name": "post_card",
-                            "arguments": json.dumps(
-                                {"title": "Card", "body": str(index)}
-                            ),
+                            "name": name,
+                            "arguments": json.dumps(arguments[index]),
                         },
                     },
                 }

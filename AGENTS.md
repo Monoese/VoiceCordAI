@@ -4,7 +4,7 @@ VoiceCordAI is a Python 3.13 Discord voice bot managed with `uv`. OpenAI and
 Gemini share one streaming pipeline. Manual models (`openai`, `gemini`) serve one
 person at a time: they ask on push-to-talk release, then play the answer, and can
 delegate background tasks to local Pi. `openai-live` and `gemini-live` hold one call
-that everybody shares, mixed into one stream, and have no local tasks.
+that everybody shares, mixed into one stream. `openai-live` can also delegate to Pi.
 Switch with `/set <provider>`. The same commands and access checks serve Discord's
 `/` menu and text messages (`COMMAND_PREFIX`, default `/`). Register once at login.
 Fence a stop before awaiting a menu acknowledgement.
@@ -94,13 +94,19 @@ Fence a stop before awaiting a menu acknowledgement.
 
 ## Local tasks
 
+- `ProviderSpec.local_tasks` determines whether `DELEGATION_MODE=local` can
+  enable Pi. Mixed audio and local execution are separate disclosure choices.
 - One `TaskBoard` per session. A call answers each tool request immediately,
   with one fresh-speech check per utterance. No connection waits for a job.
 - Require a user or role list. Pi runs unsandboxed with host privileges. Send
   only the request on the card, after posting and any required owner approval.
   Allowlist the environment; never log task content, bot credentials or raw RPC.
 - Bind `conversation.task_result_sink()` at admission. The board labels the
-  scrubbed first paragraph with the request. Keep the original dependencies.
+  scrubbed first paragraph with the request. Keep the original dependencies. Only
+  the original shared call may also send that line via `AnnouncingSession`, once.
+  Wait for quiet for 15 s, then let the model pick a gap even if people keep talking.
+  Never send over a pending or playing answer. A replacement socket can take
+  over delivery, but `/clear` and the last departure end it.
 - Anyone with access can cancel. A task outlives a call, withdrawal, a lost link
   and a provider or mode change. Never retry work Pi may have received.
 - Fence the board at session end and join `board.aclose()` in owned cleanup.
