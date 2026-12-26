@@ -126,6 +126,10 @@ def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
     monkeypatch.setattr(gs_mod.SessionNotices, "send_notice", AsyncMock())
 
 
+async def invoke_menu(bot, interaction):
+    await bot.tree._call(interaction)
+
+
 def cog_sessions(cog: VoiceCog) -> dict[int, GuildSession]:
     return cog._sessions
 

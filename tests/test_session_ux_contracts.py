@@ -268,7 +268,13 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
         np.ones(48000 * 2 * 40 // 1000, dtype=np.int16) * 1000
     ).tobytes()
 
-    ctx = MagicMock(guild=guild, channel=text_channel, author=member, send=AsyncMock())
+    ctx = MagicMock(
+        guild=guild,
+        channel=text_channel,
+        author=member,
+        send=AsyncMock(),
+        defer=AsyncMock(),
+    )
     try:
         assert await session.initialize_session(ctx) is True
         assert create_observed["wake_pool"] is not None

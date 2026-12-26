@@ -37,10 +37,15 @@ Google Search is off because Google wants its search suggestions shown to whoeve
    - Click **Reset Token** and save your `DISCORD_TOKEN`.
    - Disable **Public Bot** so strangers cannot invite your bot.
    - Enable **Message Content Intent** (required to read prefix commands).
-4. **OAuth2 → URL Generator:** select scope `bot` (`Guild Install`) and permissions:
+4. **OAuth2 → URL Generator:** select `bot` and `applications.commands` (`Guild Install`) and permissions:
    `View Channels`, `Send Messages`, `Add Reactions`, `Read Message History`, `Connect`, `Speak`.
    For `/connect` in a thread, grant `Send Messages in Threads` instead of `Send Messages`.
 5. Open the generated URL to invite the bot to your server.
+
+**Already installed?** Update and restart the bot. It registers commands for all
+servers at login. Discord normally includes `applications.commands` with `bot`,
+so you shouldn't need a new invite. If the installation lacks that scope,
+use the invite above to authorize it again.
 
 </details>
 
@@ -101,7 +106,9 @@ Update, as the account that owns the folder: `git pull && uv sync --locked --no-
 
 ### Commands
 
-> **Prefix commands, not Discord slash commands:** send `/connect` as a normal chat message. It will **not** appear in Discord's `/` autocomplete menu. (Change the prefix with `COMMAND_PREFIX` in `.env`; unknown commands are ignored.)
+Type `/` and choose a command from Discord's menu, or send it as a chat message.
+Only chat messages use `COMMAND_PREFIX` (default `/`). If the menu hasn't updated
+yet or registration failed, the text commands still work.
 
 | Command | What it does |
 | --- | --- |
@@ -149,7 +156,7 @@ Update, as the account that owns the folder: `git pull && uv sync --locked --no-
 - **One shared conversation:** everyone in the voice channel shares it, whichever model answers, and each call starts with its text. What somebody said with consent stays in it after they stop, until `/clear`, 30 minutes without a call (`LIVE_CONTEXT_TTL_S`), or the end of the session. It is kept in RAM only.
 - **Changing the vendor:** a switch between OpenAI and Gemini, between a shared call and a model for one person, or one that changes what is stored or run locally, revokes consent and posts a fresh status card (re-add 👂 on the new card). The earlier conversation comes along line by line: a line is sent only after everybody it depends on has added 👂 or 🎙️, or pressed Join, on the new card. From then on it may be part of anybody's call.
 - **No server audio storage by default:** with `LIVE_STORE_SESSIONS=1`, OpenAI keeps the audio and transcripts of `openai-live` calls. `/clear` cannot delete such a copy.
-- **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — commands from anyone else get no reply, because other bots may share the prefix, and their reactions get one short notice (removing an existing reaction and cancelling your own task always work).
+- **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — others get a private refusal in the menu, no reply to text commands and one short notice for reactions. You can still remove your reactions, leave a shared call and cancel your own task.
 - **Fail-closed boundaries:** clearing status reactions revokes consent/PTT (Join is no reaction, use Leave); deleting the status message or moving the bot to another voice channel ends the session immediately.
 
 ---
@@ -183,7 +190,8 @@ See [`.env.example`](.env.example) for the complete annotated list, including:
 ## Troubleshooting
 
 - **Exits with status 78:** a setting is wrong or missing, the Discord token was rejected, or **Message Content Intent** is off. The last line says which. The systemd unit does not restart it then.
-- **Bot ignores `/connect`:** verify **Message Content Intent** is enabled in the Discord Developer Portal, check `COMMAND_PREFIX`, and check `ALLOWED_ROLE_IDS` / `ALLOWED_USER_IDS` (commands from people who are not on the list get no reply).
+- **Commands missing from the menu:** check the startup log for registration errors and your **Use Application Commands** permission in that channel.
+- **Bot ignores text commands:** check **Message Content Intent** in the Discord Developer Portal, `COMMAND_PREFIX`, and `ALLOWED_ROLE_IDS` / `ALLOWED_USER_IDS`.
 - **No sound / `libopus` errors:** install it (`brew install opus` on macOS, `libopus0` on Debian and Ubuntu), or use Docker.
 - **"API key is missing" with Gemini only:** set `AI_SERVICE_PROVIDER=gemini-live` (or `gemini`) in `.env` and restart.
 - **Reactions do nothing:** verify the bot has `Add Reactions` and `Read Message History` in that channel.
