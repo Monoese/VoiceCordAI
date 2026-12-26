@@ -31,6 +31,7 @@ from src.ai_services.interface import (
     ManualTurnSession,
     TaskWindowSession,
 )
+from src.ai_services.group_prompt import VOICE
 from src.ai_services.local_tools import NO_RESULT
 from src.ai_services.providers.window_provider import WindowOpenCancelledError
 from src.ai_services.providers.gemini_live.config import (
@@ -224,7 +225,7 @@ async def test_settings_capabilities_and_sdk_schema(window, monkeypatch):
     assert settings.model == "gemini-live-1"
     assert settings.voice == "Aoede"
     assert settings.enable_google_search is False
-    assert settings.instructions == "Stay brief."
+    assert settings.instructions == "Stay brief.\n\n" + VOICE
     assert settings.capabilities == GEMINI_LIVE_1_CAPABILITIES
     assert settings.capabilities.input_format == (16000, 1)
     assert settings.capabilities.output_format == (24000, 1)

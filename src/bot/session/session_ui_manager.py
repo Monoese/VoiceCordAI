@@ -133,6 +133,7 @@ class SessionUIManager:
         lines = (
             f"- **Privacy**: The wake word is detected on the bot's own machine. "
             f"{during}.\n"
+            "- **Text**: I can post details here for everyone to read. Clearing my memory leaves those posts.\n"
             "- **Memory**: Everyone here shares one conversation. It is never saved, and "
             f"each call starts with its text. With {Config.REACTION_GRANT_CONSENT} or {agree} "
             f"you let {vendor} have what you said here earlier too, in anybody's call. It "

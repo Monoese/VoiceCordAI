@@ -373,6 +373,9 @@ def test_system_instruction_default_and_override():
         check_services
         + """
         assert "Discord voice" in Config.SYSTEM_INSTRUCTION
+        assert "one to three sentences unless asked for more" in Config.SYSTEM_INSTRUCTION
+        assert "briefly say you're checking" in Config.SYSTEM_INSTRUCTION
+        assert "no markdown or lists" in Config.SYSTEM_INSTRUCTION
         assert Config.LIVE_READY_CUE
         assert Config.LIVE_START_TIMEOUT_S == 5
         assert Config.LIVE_SPEECH_EAGERNESS == ""

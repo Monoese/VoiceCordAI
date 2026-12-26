@@ -29,6 +29,8 @@ from src.ai_services.providers.openai_realtime import provider as realtime_provi
 from src.ai_services.providers.openai_realtime import session as realtime_session
 from src.ai_services.providers.openai_realtime.config import OpenAIRealtimeSettings
 from src.audio.contracts import OutputProfile, PlaybackStreamHandle
+from src.ai_services.group_prompt import VOICE
+from src.ai_services.local_tools import SHOW_TEXT
 from src.config.config import Config
 from src.exceptions import AIConnectionError, ConfigurationError
 from tests.support.realtime_windows import (
@@ -79,7 +81,8 @@ async def test_manual_wire_history_and_one_answer(window):
     assert server.frames[0]["session"] == {
         "type": "realtime",
         "output_modalities": ["audio"],
-        "instructions": "Speak briefly",
+        "instructions": "Speak briefly\n\n" + VOICE,
+        "tools": [SHOW_TEXT],
         "audio": {
             "input": {
                 "format": FORMAT,

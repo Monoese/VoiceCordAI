@@ -29,7 +29,6 @@ from src.ai_services.events import (
     SharedCall,
     ToolBatchRequestedEvent,
     ToolCall,
-    ToolOutput,
     TranscriptDeltaEvent,
     WindowClosedEvent,
     WindowCloseResult,
@@ -56,6 +55,7 @@ from src.bot.session.call_roster import CallRoster, Person, Way
 from src.bot.session.conversation_memory import Conversation, ConversationMemory, Line
 from src.bot.session.live_policy import LiveWindowSettings, LiveWindowState
 from src.bot.session.open_errors import classify_open_error
+from src.bot.session.show_text import PendingPosts, TextChannel, outputs
 from src.bot.session.task_board import ResultCallback
 from src.core.consent import ConsentGrant, ConsentRegistry
 from src.exceptions import AIConnectionError, ConfigurationError
@@ -222,6 +222,7 @@ class _Connection:
     overdue: bool = False  # It should be gone by now, and is not.
     heard: set[int] = field(default_factory=set)  # Whose voice was sent.
     waits: dict[str, _Delegation] = field(default_factory=dict)
+    posts: PendingPosts = field(default_factory=PendingPosts)
     # Only speech sent on this connection counts. Neither history nor the
     # model reading out a result is permission for another task.
     speech_ms: int = 0
@@ -281,6 +282,7 @@ class LiveCall:
         on_notice: Callable[[CallNotice], None] | None = None,
         on_capture_lost: Callable[[int], None] | None = None,
         submit_tool: SubmitTool | None = None,
+        text_channel: TextChannel | None = None,
     ) -> None:
         self.provider = provider
         self.settings = settings or LiveWindowSettings.from_config()
@@ -299,6 +301,7 @@ class LiveCall:
         self._on_notice = on_notice
         self._on_capture_lost = on_capture_lost  # Gets the reader's epoch.
         self._submit_tool = submit_tool
+        self._text_channel = text_channel
         self._results: deque[_Announcement] = deque()
         self._announcing = False
         self._last_status: CallStatus | None = None
@@ -787,6 +790,7 @@ class LiveCall:
         conn.close_reason = conn.close_reason or reason
         conn.quarantine = quarantine
         conn.waits.clear()
+        conn.posts.cancel()
         if conn.session is None:
             conn.signal.cancel(reason, quarantine=quarantine)
             return
@@ -926,40 +930,53 @@ class LiveCall:
         session: TaskWindowSession,
         event: ToolBatchRequestedEvent,
     ) -> None:
-        """Answer every call at once. Batches in one delegation share its speech."""
+        """Local jobs share the delegation's speech. Text only needs a live call."""
 
         def current() -> bool:
-            return self._conn is conn and not conn.closing and not self._stopping
+            return (
+                self._conn is conn
+                and not conn.closing
+                and not self._stopping
+                and session.socket_epoch == event.socket_epoch
+            )
 
         if not current() or not self._check_listeners():
             return
         wait = conn.waits.get(event.delegation_id) if event.delegation_id else None
         speech = wait.speech_ms if wait else 0
-        count = 0
-        outputs = []
-        for call in event.calls:
-            reply = NOT_AVAILABLE
-            if self._submit_tool:
-                accepted, reply = self._submit_tool(
-                    call,
-                    fresh_speech=bool(speech),
-                    on_result=self._result_sink(conn.conversation),
-                )
-                if accepted:
-                    count += 1
-                    conn.used_ms = max(conn.used_ms, speech)
-            outputs.append(ToolOutput(call.call_id, reply))
+        submitted = accepted = 0
+
+        def submit(call: ToolCall) -> str:
+            nonlocal submitted, accepted
+            submitted += 1
+            if not self._submit_tool:
+                return NOT_AVAILABLE
+            started, reply = self._submit_tool(
+                call,
+                fresh_speech=bool(speech),
+                on_result=self._result_sink(conn.conversation),
+            )
+            if started:
+                accepted += 1
+                conn.used_ms = max(conn.used_ms, speech)
+            return reply
+
+        replies = conn.posts.prepare(
+            event.calls, self._text_channel, conn.conversation, current, submit
+        )
         logger.info(
-            "Shared call %s tool batch: accepted=%d refused=%d.",
+            "Shared call %s tool batch: accepted=%d refused=%d text requests=%d.",
             conn.epoch,
-            count,
-            len(outputs) - count,
+            accepted,
+            submitted - accepted,
+            len(replies) - submitted,
         )
 
         async def respond() -> None:
+            answers = await outputs(replies)
             async with asyncio.timeout(3):
                 await session.submit_tool_outputs(
-                    event.batch_id, tuple(outputs), can_publish=current
+                    event.batch_id, answers, can_publish=current
                 )
 
         self._spawn(respond(), "call-tools")

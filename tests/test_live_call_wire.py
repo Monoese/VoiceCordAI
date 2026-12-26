@@ -8,12 +8,15 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import discord
 import numpy as np
 import pytest
 from google.genai.interactions import APIWebSocketError, InteractionWebSocketConnection
 
 from src.ai_services.registry import PROVIDERS
 from src.bot.session.task_board import TaskBoard
+from src.bot.session import show_text
+from src.bot.session.show_text import TextChannel
 from src.config.config import Config
 from src.bot.session.live_call import CallFailed
 from src.bot.session.live_policy import LiveWindowState as S
@@ -113,6 +116,169 @@ async def test_openai_that_asks_for_a_tool_at_once_gets_an_answer():
         await wait_until(
             lambda: any(f["type"] == "response.create" for f in server.frames)
         )
+
+
+async def test_text_and_a_job_in_one_batch_start_together(monkeypatch):
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
+    deps = (await make_session()).deps
+    sending, release = asyncio.Event(), asyncio.Event()
+
+    async def post(content, **kwargs):
+        if "view" not in kwargs:
+            sending.set()
+            await release.wait()
+        return SimpleNamespace(content=content, edit=AsyncMock())
+
+    deps.ui.standby_message = SimpleNamespace(channel=SimpleNamespace(send=post))
+    runner = FakeRunner()
+    board = TaskBoard(deps, runner, owner_id=ALICE)
+    try:
+        async with wire(
+            OpenAILive, submit_tool=board.submit_tool, text_channel=TextChannel(deps)
+        ) as (h, server):
+            await h.join(ALICE)
+            await h.join(BOB, "word")
+            await h.talk(ALICE)
+            await wait_until(lambda: any(sounds(server)))
+            await server.mixed_tools(
+                [
+                    ("show_text", {"title": "Steps", "text": "Try these"}),
+                    ("run_task", {"text": "Count files"}),
+                ]
+            )
+            await asyncio.wait_for(sending.wait(), 1)
+            job = await runner.started()
+            assert not OpenAILive(server).outputs
+            assert h.call.leave(BOB)  # The silent listener leaves, not the speaker.
+            release.set()
+            await wait_until(
+                lambda: any(f["type"] == "response.create" for f in server.frames)
+            )
+            first, second = OpenAILive(server).outputs
+            assert first == "Shown in the text channel." and "Accepted" in second
+            assert sum(f["type"] == "response.create" for f in server.frames) == 1
+            job.finish()
+    finally:
+        await board.aclose()
+
+
+async def test_displays_do_not_need_speech_but_share_a_limit_across_calls(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(show_text, "time", SimpleNamespace(monotonic=lambda: now))
+    async with stack(OpenAILive, "press", monkeypatch, TASK_CARD_CHANNEL=1234) as bot:
+        await bot.open()
+        bot.text.send = AsyncMock()
+        body = "1. **First**\npassword:hunter2\n" + "🐙" * 2000 + "\nBearer secretvalue"
+        data = {"title": "News sk-topsecret", "text": body}
+        await bot.model.server.parallel_tools("show_text", [data] * 4)
+        await wait_until(lambda: len(bot.model.outputs) == 4)
+        assert bot.model.outputs == ["Shown in the text channel."] * 3 + [
+            "Could not be shown."
+        ]
+        assert bot.text.send.await_count == 3
+        sent = bot.text.send.await_args
+        preview = sent.args[0]
+        assert len(preview.encode("utf-16-le")) <= 4000
+        assert preview.startswith("**News [redacted]**\n1. **First**\n[redacted]")
+        (file,) = sent.kwargs["files"]
+        assert file.fp.getvalue().decode() == body.replace(
+            "password:hunter2", "[redacted]"
+        ).replace("Bearer secretvalue", "[redacted]")
+        lines = bot.session.conversation_memory.current.lines
+        assert len(lines) == 3 and all(
+            "[redacted]" in line.text and len(line.text) < 300 for line in lines
+        )
+        await bot.withdraw()
+        await wait_until(lambda: bot.standby)
+        await bot.open()
+        assert "Shown in the text channel" in bot.model.told
+        await bot.model.request_text(False, **data)
+        await wait_until(lambda: len(bot.model.outputs) == 5)
+        assert bot.model.outputs[-1] == "Could not be shown."
+        assert bot.text.send.await_count == 3
+        await bot.withdraw()
+        await wait_until(lambda: bot.standby)
+        now += 60
+        await bot.open()
+        await bot.model.request_text(False, **data)
+        await wait_until(lambda: len(bot.model.outputs) == 6)
+        assert bot.model.outputs[-1] == "Shown in the text channel."
+        assert bot.text.send.await_count == 4
+
+
+async def test_invalid_text_requests_do_not_post_or_use_up_the_limit(monkeypatch):
+    async with stack(OpenAILive, "press", monkeypatch) as bot:
+        await bot.open()
+        bot.text.send = AsyncMock()
+        good = {"title": "Steps", "text": "First"}
+        await bot.model.server.parallel_tools(
+            "show_text",
+            [
+                {"title": "Steps"},
+                good | {"title": "   "},
+                good | {"text": "X" * 12001},
+                good | {"extra": "value"},
+                good,
+            ],
+        )
+        await wait_until(lambda: len(bot.model.outputs) == 5)
+        assert bot.model.outputs == ["Could not be shown."] * 4 + [
+            "Shown in the text channel."
+        ]
+        bot.text.send.assert_awaited_once()
+
+
+async def test_forbidden_attachment_shows_only_the_beginning(monkeypatch):
+    denied = discord.Forbidden(
+        SimpleNamespace(status=403, reason="Forbidden"), "denied"
+    )
+    async with stack(GeminiLive, "press", monkeypatch) as bot:
+        await bot.open()
+        bot.text.send = AsyncMock(side_effect=[denied, None])
+        body = "1. **Jump** @everyone\npassword:secret\n" + " " * 2100 + "Hidden tail"
+        await bot.model.request_text(False, title="Steps", text=body)
+        await wait_until(lambda: bot.model.outputs)
+        assert bot.model.outputs == [
+            "Only the beginning could be shown in the text channel."
+        ]
+        first, retry = bot.text.send.await_args_list
+        assert first.kwargs["files"] and not retry.kwargs.get("files")
+        assert (
+            retry.args[0]
+            == first.args[0].removesuffix("… (full text attached)") + "… (cut)"
+        )
+        assert "[redacted]" in retry.args[0] and "secret" not in retry.args[0]
+        assert (
+            retry.kwargs["allowed_mentions"].to_dict()
+            == discord.AllowedMentions.none().to_dict()
+        )
+        assert retry.kwargs["suppress_embeds"]
+        (line,) = bot.session.conversation_memory.current.lines
+        assert "Only the beginning" in line.text and "Steps" in line.text
+        assert "Hidden tail" not in line.text
+
+
+@pytest.mark.parametrize("attached", [True, False])
+async def test_no_retry_for_uncertain_send_or_forbidden_plain_text(
+    monkeypatch, attached
+):
+    async with stack(GeminiLive, "press", monkeypatch) as bot:
+        await bot.open()
+        error = (
+            TimeoutError()
+            if attached
+            else discord.Forbidden(
+                SimpleNamespace(status=403, reason="Forbidden"), "denied"
+            )
+        )
+        bot.text.send = AsyncMock(side_effect=error)
+        await bot.model.request_text(
+            False, title="Steps", text="x" * (3000 if attached else 10)
+        )
+        await wait_until(lambda: bot.model.outputs)
+        assert bot.model.outputs == ["Could not be shown."]
+        bot.text.send.assert_awaited_once()
+        assert not bot.session.conversation_memory.current.lines
 
 
 @pytest.mark.parametrize("delegation", ["d", None])

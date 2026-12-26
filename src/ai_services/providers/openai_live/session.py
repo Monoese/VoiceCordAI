@@ -79,9 +79,7 @@ class OpenAILiveWindowSession:
         self._output_handle: PlaybackStreamHandle | None = None
         self._close_timeout = config.close_timeout_s
         self._model = config.model
-        self._responses = config.uses_responses
         self._steps = ResponseSteps(self._epochs, events)
-        self._refused: set[str] = set()
         self._submit = asyncio.Lock()
         self._conn: AsyncLiveConnection | None = None
         self._reader: asyncio.Task[None] | None = None
@@ -292,11 +290,6 @@ class OpenAILiveWindowSession:
         encoded = text.encode()
         if len(encoded) > 1200:
             text = encoded[:1197].decode(errors="ignore") + "…"
-        return await self._commentary(text, None, can_publish)
-
-    async def _commentary(
-        self, text: str, key: str | None, can_publish: PublishCheck
-    ) -> bool:
         async with self._submit:
             if (
                 not text.strip()
@@ -305,7 +298,7 @@ class OpenAILiveWindowSession:
                 or not can_publish()
             ):
                 return False
-            await self._conn.session.commentary.append(content=text, delegation_id=key)
+            await self._conn.session.commentary.append(content=text, delegation_id=None)
             return True
 
     async def _receive(self) -> Any:
@@ -356,7 +349,7 @@ class OpenAILiveWindowSession:
     async def _read(self) -> None:
         try:
             while self._server_reason is None:
-                await self._dispatch(await self._receive())
+                self._dispatch(await self._receive())
         except ConnectionClosed:
             self._events(WindowHealthEvent(*self._epochs, "eof_without_closed"))
         except Exception as exc:
@@ -373,7 +366,7 @@ class OpenAILiveWindowSession:
                     reason = self._server_reason
                 self._request_close(reason)
 
-    async def _dispatch(self, event: Any) -> None:
+    def _dispatch(self, event: Any) -> None:
         # construct_type_unchecked can give an unknown event the Python class
         # SessionStartedEvent. Discriminate exclusively by literal and payload.
         kind = getattr(event, "type", None)
@@ -455,7 +448,7 @@ class OpenAILiveWindowSession:
                     )
                     return
             case "session.delegation.created":
-                if await self._delegation(event):
+                if self._delegation(event):
                     return
             case "response.event":
                 if self._response(event):
@@ -472,7 +465,7 @@ class OpenAILiveWindowSession:
                 return
         self._unknown(kind)
 
-    async def _delegation(self, event: Any) -> bool:
+    def _delegation(self, event: Any) -> bool:
         delegation = getattr(event, "delegation", None)
         identifier = getattr(delegation, "id", None)
         target = getattr(delegation, "target", None)
@@ -480,28 +473,12 @@ class OpenAILiveWindowSession:
         offset = getattr(event, "offset_ms", None)
         if (
             not _identifier(identifier)
-            or target not in ("responses", "client", "decisions")
+            or target != "responses"
             or (response is not None and not _identifier(response))
             or (offset is not None and type(offset) is not int)
         ):
             return False
-        if target == "client":
-            # With delegation off the server can still ask us. Only a fixed
-            # refusal goes back, bound to the request when allowed.
-            if identifier in self._refused:
-                return False
-            self._refused.add(identifier)
-            await self._commentary(
-                "Web search and external tools are unavailable in this mode.",
-                None if self._responses else identifier,
-                lambda: True,
-            )
-            return not self._responses
-        if (
-            target != "responses"
-            or not self._responses
-            or not self._steps.start(identifier, response)
-        ):
+        if not self._steps.start(identifier, response):
             return False
         logger.info(
             "OpenAI Live window=%s.%s delegation started target=%s.",

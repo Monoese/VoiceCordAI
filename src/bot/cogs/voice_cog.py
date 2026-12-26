@@ -1027,6 +1027,7 @@ class VoiceCog(commands.Cog):
             f"{providers}\n"
             f"After {PTT_SILENCE_S}s of silence I release {ptt} for you and ask only if you spoke. "
             "If still lit, remove it and add it again to speak. Anyone can interrupt an answer.\n"
+            "Ask for details in text. Everyone in the status card’s channel can read them.\n"
             f"To hear a result, use Join. If you join by saying '{wake_word_name()}', "
             f"{Config.LIVE_WINDOW_IDLE_SECONDS:g} s of silence takes you out of the call.\n"
             "With local tasks, Pi can run commands on the host. "

@@ -92,6 +92,8 @@ Fence a stop before awaiting a menu acknowledgement.
   stays. Stage the candidate off-lock, revalidate epochs before promotion, and
   finish a committed provider switch even if `/set` is cancelled.
 
+- All models can `show_text` in the status channel. Cancel pending posts with the call, acknowledge only after Discord accepts, and keep a scrubbed preview in that conversation.
+
 ## Local tasks
 
 - `ProviderSpec.local_tasks` determines whether `DELEGATION_MODE=local` can

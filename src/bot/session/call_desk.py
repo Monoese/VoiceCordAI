@@ -21,6 +21,7 @@ from src.bot.session.context import (
     in_voice_channel,
     refusal,
 )
+from src.bot.session.show_text import TextChannel
 from src.bot.session.live_call import (
     CallFailed,
     CallNotice,
@@ -117,6 +118,7 @@ class CallDesk:
         on_capture_lost: Callable[[int], None],
         *,
         submit_tool: SubmitTool | None,
+        text_channel: TextChannel,
     ) -> None:
         self._deps = deps
         self._flags = flags
@@ -138,6 +140,7 @@ class CallDesk:
             on_notice=self._on_notice,
             on_capture_lost=on_capture_lost,
             submit_tool=submit_tool,
+            text_channel=text_channel,
         )
 
     # -------------------------------------------------------------- joining
