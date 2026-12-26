@@ -179,7 +179,7 @@ Common settings in `.env` (boolean flags accept `1/0`, `true/false`, `yes/no`, `
 
 See [`.env.example`](.env.example) for the complete annotated list, including:
 - **Live budgets & cues:** `LIVE_WINDOW_IDLE_SECONDS=30`, `LIVE_BUTTON_IDLE_SECONDS=900`, `LIVE_WINDOW_MAX_SECONDS=900`, `LIVE_READY_CUE=1`, `LIVE_START_TIMEOUT_S=5`, `LIVE_PREROLL_MAX_MS=5000`, `LIVE_STORE_SESSIONS=0`
-- **Wake word:** `WAKE_WORD_MODEL_PATH` (custom openWakeWord `.onnx`, relative to repo root), `MAX_WAKE_WORD_DETECTORS_PER_GUILD=10`, `MAX_WAKE_WORD_DETECTORS_GLOBAL=25`
+- **Wake word:** `WAKE_WORD_MODEL_PATH` (custom openWakeWord `.onnx`, relative to repo root)
 - **`openai` and `gemini`:** `OPENAI_REALTIME_MODEL_NAME`, `GEMINI_REALTIME_MODEL_NAME`, `GEMINI_ENABLE_GOOGLE_SEARCH`, `OPENAI_REQUEST_TIMEOUT=10`
 
 </details>

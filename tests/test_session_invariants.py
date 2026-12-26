@@ -159,7 +159,6 @@ async def test_consent_changes_apply_in_order_without_waiting_for_an_action():
         await asyncio.gather(add_task, rem_task)
         await session.wait_quiescent()
         assert consent.snapshot.grants == {}
-        assert 1 not in probe.resident_detectors(session)
     finally:
         await session.cleanup()
 

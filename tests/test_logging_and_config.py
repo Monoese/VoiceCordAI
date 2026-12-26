@@ -315,18 +315,14 @@ async def test_main_voice_preflight(monkeypatch):
     assert bot.add_cog.await_args.args[0].voice_preflight_error == "DAVE"
 
 
-def test_wake_caps_and_model_path_read_from_env():
+def test_wake_model_path_read_from_env():
     run_python(
         """
         from src.config.config import Config
-        assert Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD == 3
-        assert Config.MAX_WAKE_WORD_DETECTORS_GLOBAL == 4
         assert Config.WAKE_WORD_MODEL_PATH.is_absolute()
         assert Config.WAKE_WORD_MODEL_PATH == Config.BASE_DIR / "assets/wakeword_models/alexa_v0.1.onnx"
         """,
         Config.BASE_DIR,
-        MAX_WAKE_WORD_DETECTORS_PER_GUILD="3",
-        MAX_WAKE_WORD_DETECTORS_GLOBAL="4",
         WAKE_WORD_MODEL_PATH="assets/wakeword_models/alexa_v0.1.onnx",
     )
     run_python(
@@ -342,13 +338,11 @@ def test_wake_caps_and_model_path_read_from_env():
 @pytest.mark.parametrize(
     "name,value",
     [
-        ("MAX_WAKE_WORD_DETECTORS_PER_GUILD", "0"),
-        ("MAX_WAKE_WORD_DETECTORS_GLOBAL", "1001"),
         ("LIVE_SPEECH_EAGERNESS", "fast"),
         ("LIVE_START_TIMEOUT_S", "15.1"),
     ],
 )
-def test_invalid_live_and_wake_settings(name, value):
+def test_invalid_live_settings(name, value):
     run_python(
         f"""
         from src.exceptions import ConfigurationError
@@ -604,9 +598,7 @@ def test_chunk_sizes_are_derived_from_formats():
         samples_for_ms(44100, 1)  # 44.1 samples is not a whole sample
 
 
-def test_explicit_session_limits_have_defaults():
-    assert Config.MAX_WAKE_WORD_DETECTORS_PER_GUILD == 10
-    assert Config.MAX_WAKE_WORD_DETECTORS_GLOBAL == 25
+def test_log_provider_content_is_boolean():
     assert isinstance(Config.LOG_PROVIDER_CONTENT, bool)
 
 
@@ -615,12 +607,6 @@ def test_invalid_whole_number_settings(monkeypatch, value):
     monkeypatch.setenv("SOME_LIMIT", value)
     with pytest.raises(ConfigurationError, match="SOME_LIMIT"):
         parse_positive_int_env("SOME_LIMIT", "10", max_value=100)
-
-
-def test_per_guild_detector_cap_cannot_exceed_global(monkeypatch):
-    monkeypatch.setattr(Config, "MAX_WAKE_WORD_DETECTORS_PER_GUILD", 30)
-    with pytest.raises(ConfigurationError, match="MAX_WAKE_WORD_DETECTORS_PER_GUILD"):
-        Config.validate()
 
 
 @pytest.mark.parametrize(

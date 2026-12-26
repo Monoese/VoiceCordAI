@@ -306,15 +306,12 @@ async def _run_fuzz_seed(
                     f"{tag}: Live owner {st.owner_user_id} in {st.state} not in holders {valid_holders}"
                 )
 
-        # 5. Global detectors subset of consented users (checked when quiescent).
+        # 5. Only people with consent have detectors.
         if quiescent:
-            expected_detectors = {(guild.id, uid) for uid in snap.grants}
-            actual_detectors = {
-                pair for pair in probe.global_detectors() if pair[0] == guild.id
-            }
-            assert actual_detectors <= expected_detectors, (
-                f"{tag}: leaked detectors {actual_detectors - expected_detectors}"
-            )
+            pool = session.live.wake_pool
+            if pool is not None:
+                for uid in USERS:
+                    assert not pool.has_user(uid) or uid in snap.grants, tag
             assert set(snap.permits) <= model_mic | answering, (
                 f"{tag}: quiescent permits {set(snap.permits)} > {model_mic}"
             )
@@ -586,9 +583,8 @@ async def _run_fuzz_seed(
                 await session.wait_quiescent()
                 draining[0] = False
                 if op == "member_voice_update":
-                    assert (uid in probe.resident_detectors(session)) == (
-                        uid in present_users
-                    )
+                    pool = session.live.wake_pool
+                    assert pool.has_user(uid) == (uid in present_users)
                     coverage["member_leave" if leaving else "member_join"] += 1
                 elif op == "wake_detected":
                     rt = probe.live_runtime(session)
@@ -662,6 +658,7 @@ async def _run_fuzz_seed(
             )
         _release_all_gates()
         rt_before_cleanup = probe.live_runtime(session)
+        pool = session.live.wake_pool
         await asyncio.wait_for(session.cleanup(), timeout=2.0)
         await asyncio.wait_for(session.wait_quiescent(), timeout=2.0)
 
@@ -674,9 +671,8 @@ async def _run_fuzz_seed(
             assert rt_before_cleanup.closed is True, f"{tag}: Live runtime not closed"
         assert consent.snapshot.grants == {}, f"{tag}: grants remained after cleanup"
         assert consent.snapshot.permits == {}, f"{tag}: permits remained after cleanup"
-        assert not any(g == guild.id for g, _ in probe.global_detectors()), (
-            f"{tag}: global detectors leaked after cleanup"
-        )
+        if pool is not None:
+            assert not any(pool.has_user(uid) for uid in USERS), tag
         if op_exceptions:
             raise AssertionError(
                 f"{tag}: unexpected operation error"
