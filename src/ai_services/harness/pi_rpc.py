@@ -120,6 +120,14 @@ class PiLaunch:
         return path
 
 
+@dataclass(frozen=True, slots=True)
+class PiJob:
+    """The complete prompt shown for approval."""
+
+    job_id: str
+    text: str = field(repr=False)
+
+
 class PiSupervisor:
     def __init__(self, launch: PiLaunch):
         self.launch = launch
@@ -128,7 +136,7 @@ class PiSupervisor:
 
     def reserve(
         self,
-        request: TaskRequest,
+        request: TaskRequest | PiJob,
         *,
         on_update: Callable[[TaskUpdate], None],
         can_send: PublishCheck,
@@ -136,6 +144,8 @@ class PiSupervisor:
     ) -> "PiProcess":
         if self.closed or any(j.job_id == request.job_id for j in self.jobs):
             raise RuntimeError("Job unavailable")
+        if isinstance(request, TaskRequest):
+            request = PiJob(request.job_id, _prompt(request))
         job = PiProcess(
             self.launch, request, on_update, can_send, self.jobs.discard, can_prompt
         )
@@ -196,7 +206,7 @@ class PiProcess:
     def __init__(
         self,
         launch: PiLaunch,
-        req: TaskRequest,
+        req: PiJob,
         on_update: Callable[[TaskUpdate], None],
         can_send: PublishCheck,
         release: Callable[["PiProcess"], None],
@@ -470,7 +480,7 @@ class PiProcess:
             async with asyncio.timeout(self.launch.timeout_s):
                 await asyncio.shield(self._spawn)
                 if not self._aborted.is_set() and await self._command(
-                    "prompt", _prompt(self.request)
+                    "prompt", self.request.text
                 ):
                     await self._done.wait()
                     await self._acks.wait()

@@ -1,4 +1,4 @@
-"""Task-only Discord surfaces. Serialize writes, never post input or raw progress."""
+"""Task cards and controls. Keep requests literal and results scrubbed."""
 
 from __future__ import annotations
 
@@ -63,6 +63,118 @@ async def _render(text: str) -> str:
         if len(text) > 1900
         else safe_card(text)
     )
+
+
+def task_channel(deps: SessionDeps):
+    status = deps.ui.standby_message
+    if not status:
+        return None
+    if Config.TASK_CARD_CHANNEL is None:
+        return status.channel
+    channel = deps.guild.get_channel_or_thread(Config.TASK_CARD_CHANNEL)
+    if (
+        isinstance(channel, discord.abc.Messageable)
+        and channel.guild.id == deps.guild.id
+    ):
+        return channel
+    return None
+
+
+class BoardCard(discord.ui.View):
+    """A single revision. Only a click on this exact message can decide."""
+
+    def __init__(
+        self,
+        guild_id: int,
+        job_id: str,
+        text: str,
+        waiting: bool,
+        act: Callable[[str, discord.Member | discord.User], str],
+    ):
+        super().__init__(timeout=None)
+        self.guild_id = guild_id
+        self.act = act
+        self.message: discord.Message | None = None
+        if not waiting:
+            self.remove_item(self.run)
+            self.remove_item(self.reject)
+        status = "Waiting for owner approval" if waiting else "Accepted"
+        self.content = f"Task {job_id} · {status}\n```\n{text}\n```"
+
+    async def publish(
+        self, channel: discord.abc.Messageable, previous: discord.Message | None
+    ) -> None:
+        mentions = discord.AllowedMentions.none()
+        async with asyncio.timeout(3):
+            if previous:
+                self.message = previous
+                self.message = await previous.edit(
+                    content=self.content, view=self, allowed_mentions=mentions
+                )
+            else:
+                self.message = await channel.send(
+                    self.content,
+                    view=self,
+                    allowed_mentions=mentions,
+                    suppress_embeds=True,
+                )
+        if self.message.content != self.content:
+            raise ValueError("Task card changed")
+
+    async def finish(self, job_id: str, result: str) -> bool:
+        if not self.message:
+            return False
+        content = f"Task {job_id} · {await _render(result)}"
+        # An edit is safe to retry. A post or a prompt is not.
+        for _ in range(2):
+            try:
+                async with asyncio.timeout(3):
+                    await self.message.edit(
+                        content=content,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                        view=None,
+                        suppress=True,
+                    )
+                return True
+            except Exception as exc:
+                log_unexpected(logger, "Task result card failed", exc=exc)
+        return False
+
+    async def _click(self, interaction: discord.Interaction, action: str) -> None:
+        message = interaction.message
+        if (
+            not self.is_finished()
+            and self.message
+            and interaction.guild_id == self.guild_id
+            and interaction.channel_id == self.message.channel.id
+            and message
+            and message.id == self.message.id
+            and message.content == self.content
+        ):
+            answer = self.act(action, interaction.user)
+        else:
+            answer = "This task card is no longer active."
+        await interaction.response.send_message(answer, ephemeral=True)
+
+    @discord.ui.button(label="Run", style=discord.ButtonStyle.success)
+    async def run(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._click(interaction, "Run")
+
+    @discord.ui.button(label="Reject", style=discord.ButtonStyle.danger)
+    async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._click(interaction, "Reject")
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._click(interaction, "Cancel")
+
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item[Any],
+    ) -> None:
+        log_unexpected(logger, "Task button unavailable", exc=error)
 
 
 class CancelView(discord.ui.View):
@@ -135,20 +247,9 @@ class TaskCards:
         cancel: Callable[[int, str], bool] | None = None,
     ) -> bool:
         async with self.lock:
-            status = self.deps.ui.standby_message
-            if not status or not self.allowed():
+            channel = task_channel(self.deps)
+            if not channel or not self.allowed():
                 return False
-            channel = status.channel
-            if Config.TASK_CARD_CHANNEL is not None:
-                explicit = self.deps.guild.get_channel_or_thread(
-                    Config.TASK_CARD_CHANNEL
-                )
-                if (
-                    not isinstance(explicit, discord.abc.Messageable)
-                    or explicit.guild.id != self.deps.guild.id
-                ):
-                    return False
-                channel = explicit
             if cancel:
                 self.view = CancelView(
                     job_id, self.deps.guild.id, channel.id, owner_id, cancel
