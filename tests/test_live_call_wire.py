@@ -14,6 +14,8 @@ from google.genai.interactions import APIWebSocketError, InteractionWebSocketCon
 
 from src.ai_services.registry import PROVIDERS
 from src.bot.session.task_board import TaskBoard
+from src.bot.session import show_text
+from src.bot.session.show_text import TextChannel
 from src.config.config import Config
 from src.bot.session.live_call import CallFailed
 from src.bot.session.live_policy import LiveWindowState as S
@@ -113,6 +115,136 @@ async def test_openai_that_asks_for_a_tool_at_once_gets_an_answer():
         await wait_until(
             lambda: any(f["type"] == "response.create" for f in server.frames)
         )
+
+
+async def test_text_and_a_job_in_one_batch_start_together(monkeypatch):
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE}))
+    deps = (await make_session()).deps
+    sending, release = asyncio.Event(), asyncio.Event()
+
+    async def post(content, **kwargs):
+        if "view" not in kwargs:
+            sending.set()
+            await release.wait()
+        return SimpleNamespace(content=content, edit=AsyncMock())
+
+    deps.ui.standby_message = SimpleNamespace(channel=SimpleNamespace(send=post))
+    runner = FakeRunner()
+    board = TaskBoard(deps, runner, owner_id=ALICE)
+    try:
+        async with wire(
+            OpenAILive, submit_tool=board.submit_tool, text_channel=TextChannel(deps)
+        ) as (h, server):
+            await h.join(ALICE)
+            await h.talk(ALICE)
+            await wait_until(lambda: any(sounds(server)))
+            await server.mixed_tools(
+                [
+                    ("show_text", {"title": "Steps", "text": "Try these"}),
+                    ("run_task", {"text": "Count files"}),
+                ]
+            )
+            await asyncio.wait_for(sending.wait(), 1)
+            job = await runner.started()
+            assert not OpenAILive(server).outputs
+            release.set()
+            await wait_until(
+                lambda: any(f["type"] == "response.create" for f in server.frames)
+            )
+            first, second = OpenAILive(server).outputs
+            assert first == "Shown in the text channel." and "Accepted" in second
+            assert sum(f["type"] == "response.create" for f in server.frames) == 1
+            job.finish()
+    finally:
+        await board.aclose()
+
+
+async def test_displays_do_not_need_speech_but_share_a_limit_across_calls(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(show_text, "time", SimpleNamespace(monotonic=lambda: now))
+    async with stack(OpenAILive, "press", monkeypatch, TASK_CARD_CHANNEL=1234) as bot:
+        await bot.open()
+        bot.text.send = AsyncMock()
+        body = "1. **First**\npassword:hunter2\n" + "🐙" * 2000 + "\nBearer secretvalue"
+        data = {"title": "News sk-topsecret", "text": body}
+        await bot.model.server.parallel_tools("show_text", [data] * 4)
+        await wait_until(lambda: len(bot.model.outputs) == 4)
+        assert bot.model.outputs == ["Shown in the text channel."] * 3 + [
+            "Could not be shown."
+        ]
+        assert bot.text.send.await_count == 3
+        sent = bot.text.send.await_args
+        preview = sent.args[0]
+        assert len(preview.encode("utf-16-le")) <= 4000
+        assert preview.startswith("**News [redacted]**\n1. **First**\n[redacted]")
+        (file,) = sent.kwargs["files"]
+        assert file.fp.getvalue().decode() == body.replace(
+            "password:hunter2", "[redacted]"
+        ).replace("Bearer secretvalue", "[redacted]")
+        lines = bot.session.conversation_memory.current.lines
+        assert len(lines) == 3 and all(
+            "[redacted]" in line.text and len(line.text) < 300 for line in lines
+        )
+        await bot.withdraw()
+        await wait_until(lambda: bot.standby)
+        await bot.open()
+        assert "Shown in the text channel" in bot.model.told
+        await bot.model.request_text(False, **data)
+        await wait_until(lambda: len(bot.model.outputs) == 5)
+        assert bot.model.outputs[-1] == "Could not be shown."
+        assert bot.text.send.await_count == 3
+        await bot.withdraw()
+        await wait_until(lambda: bot.standby)
+        now += 60
+        await bot.open()
+        await bot.model.request_text(False, **data)
+        await wait_until(lambda: len(bot.model.outputs) == 6)
+        assert bot.model.outputs[-1] == "Shown in the text channel."
+        assert bot.text.send.await_count == 4
+
+
+async def test_invalid_text_requests_do_not_post_or_use_up_the_limit(monkeypatch):
+    async with stack(OpenAILive, "press", monkeypatch) as bot:
+        await bot.open()
+        bot.text.send = AsyncMock()
+        good = {"title": "Steps", "text": "First"}
+        await bot.model.server.parallel_tools(
+            "show_text",
+            [
+                {"title": "Steps"},
+                good | {"title": "   "},
+                good | {"text": "X" * 12001},
+                good | {"extra": "value"},
+                good,
+            ],
+        )
+        await wait_until(lambda: len(bot.model.outputs) == 5)
+        assert bot.model.outputs == ["Could not be shown."] * 4 + [
+            "Shown in the text channel."
+        ]
+        bot.text.send.assert_awaited_once()
+
+
+async def test_one_person_withdrawing_cancels_the_post_not_the_shared_call():
+    deps = (await make_session()).deps
+    pending = asyncio.Event()
+
+    async def post(*args, **kwargs):
+        pending.set()
+        await asyncio.Future()
+
+    deps.ui.standby_message = SimpleNamespace(channel=SimpleNamespace(send=post))
+    async with wire(GeminiLive, text_channel=TextChannel(deps)) as (h, server):
+        await h.join(ALICE, "word")
+        await h.join(BOB)
+        await h.talk(ALICE)
+        model = GeminiLive(server)
+        await model.request_text(False, title="Help", text="Do this")
+        await asyncio.wait_for(pending.wait(), 1)
+        h.consent.revoke_sync(ALICE)
+        await wait_until(lambda: model.outputs)
+        assert model.outputs == ["Could not be shown."]
+        assert h.people == {BOB} and not h.memory.current.lines
 
 
 async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(

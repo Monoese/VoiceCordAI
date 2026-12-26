@@ -235,7 +235,9 @@ class Vendor:
 
 
 class CallHarness:
-    def __init__(self, *, provider=None, submit_tool=None, **settings) -> None:
+    def __init__(
+        self, *, provider=None, submit_tool=None, text_channel=None, **settings
+    ) -> None:
         self.consent = ConsentRegistry("shared.v1")
         self.memory = ConversationMemory()
         self.clock = FakeClock()
@@ -259,6 +261,7 @@ class CallHarness:
             tick_interval_s=None,
             on_notice=self.notices.append,
             submit_tool=submit_tool,
+            text_channel=text_channel,
             on_status_change=self.statuses.append,
         )
         self.ingresses: list[VoiceIngress] = []

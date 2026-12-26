@@ -1026,6 +1026,7 @@ class VoiceCog(commands.Cog):
             f"{providers}\n"
             f"After {PTT_SILENCE_S}s of silence I release {ptt} for you and ask only if you spoke. "
             "If still lit, remove it and add it again to speak. Anyone can interrupt an answer.\n"
+            "Ask for details in text. Everyone in the status card’s channel can read them.\n"
             "With local tasks, Pi can run commands on the host. "
             f"Tasks continue after hangup. Use `{p}cancel [number]` or Cancel on a card. Disconnect stops them all."
         )

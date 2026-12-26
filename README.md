@@ -39,7 +39,7 @@ Google Search is off because Google wants its search suggestions shown to whoeve
    - Enable **Message Content Intent** (required to read prefix commands).
 4. **OAuth2 → URL Generator:** select `bot` and `applications.commands` (`Guild Install`) and permissions:
    `View Channels`, `Send Messages`, `Add Reactions`, `Read Message History`, `Connect`, `Speak`.
-   For `/connect` in a thread, grant `Send Messages in Threads` instead of `Send Messages`.
+   For `/connect` in a thread, grant `Send Messages in Threads` instead of `Send Messages`. Grant `Attach Files` for long answers.
 5. Open the generated URL to invite the bot to your server.
 
 **Already installed?** Update and restart the bot. It registers commands for all
@@ -122,10 +122,12 @@ yet or registration failed, the text commands still work.
 | `/settings` | Show effective session settings without secrets, paths or allowlists. |
 | `/help` | List providers, modes and commands, even before connecting. |
 
+All four models can speak the short answer and post details like steps, code or links in the status card’s channel. Ask for text any time. Everyone there can read it, even after `/clear`.
+
 ### Background tasks
 
-- **Cloud** (default): `openai-live` can search the web through a backend model, if `LIVE_ENABLE_WEB_SEARCH=1`. The other models use their own web search, if it is enabled, and have no further tools.
-- **Local** (`openai-live`, `openai`, `gemini`): install and authenticate Pi on a dedicated POSIX host. Set `ALLOWED_USER_IDS` or `ALLOWED_ROLE_IDS` to trusted people. Use `/brain local` while idle, or start with `DELEGATION_MODE=local`. Changing mode asks everybody for consent again. `gemini-live` stays cloud-only; switching back restores your preference. `openai-live` needs `LIVE_BACKEND_MODEL` for local tasks even with web search off.
+- **Cloud** (default): `openai-live` always needs `LIVE_BACKEND_MODEL` for text posts, even with web search off. Set `LIVE_ENABLE_WEB_SEARCH=1` to let it search the web too.
+- **Local** (`openai-live`, `openai`, `gemini`): install and authenticate Pi on a dedicated POSIX host. Set `ALLOWED_USER_IDS` or `ALLOWED_ROLE_IDS` to trusted people. Use `/brain local` while idle, or start with `DELEGATION_MODE=local`. Changing mode asks everybody for consent again. `gemini-live` stays cloud-only; switching back restores your preference.
 - **Trust boundary:** anybody's words can influence what runs with the host account's privileges. This is **not a sandbox**. Pi can use its profile, credentials, extensions, tools, files and network. Its models may be remote and have their own retention policies.
 - You can ask for several tasks at once. The model answers briefly without waiting. **Everyone who can see the card channel** can read the request and result. Pi gets the exact request shown (up to 1,900 characters), not the conversation. `--append-system-prompt` keeps Pi's own instructions and tools and asks for plain text in the request's language, one or two short sentences suitable for reading aloud in the first paragraph, then details, and no credentials. In Pi 1.12.0 this option replaces the host’s `APPEND_SYSTEM.md` additions.
 - In **`openai-live`**, ask for a task and keep talking. The bot sends OpenAI the short result to announce to the whole channel. It looks for a pause for up to 15 seconds, then lets the model pick its moment, always waiting for a pending or playing answer. Check the card if you miss it. The other models do not announce results.
@@ -176,7 +178,7 @@ Common settings in `.env` (boolean flags accept `1/0`, `true/false`, `yes/no`, `
 | `ALLOWED_ROLE_IDS` / `ALLOWED_USER_IDS` | *(empty = open)* | Comma-separated Discord role or user IDs allowed to control/use the bot |
 | `LIVE_MODEL` / `LIVE_VOICE` | `gpt-live-1.2` / `marin` | OpenAI Live model, and the voice of both OpenAI modes (`LIVE_SPEECH_EAGERNESS`: `low`/`medium`/`high`) |
 | `GEMINI_LIVE_MODEL` / `GEMINI_LIVE_VOICE` | `gemini-live-duplex-1` / `Kore` | Gemini Live model, and the voice of both Gemini modes |
-| `SYSTEM_INSTRUCTION` | *(short spoken prompt)* | Spoken reply style (set empty `SYSTEM_INSTRUCTION=` to disable) |
+| `SYSTEM_INSTRUCTION` | *(short spoken prompt)* | Extra reply style (set empty `SYSTEM_INSTRUCTION=` to keep just the built-in voice and text rules) |
 | `COMMAND_PREFIX` | `/` | Prefix for chat commands |
 
 <details>

@@ -2,10 +2,14 @@
 
 import asyncio
 import time
+from unittest.mock import AsyncMock
+
+import discord
 
 import pytest
 
-from src.bot.session import link_recovery
+from src.ai_services.local_tools import SHOW_TEXT
+from src.bot.session import link_recovery, show_text
 from tests.support.live_sessions import Card
 from tests.support.stack import (
     MODELS,
@@ -23,6 +27,119 @@ pytestmark = [
     pytest.mark.parametrize("trigger", ["press", "wake"]),
     pytest.mark.parametrize("model", MODELS, ids=lambda m: m.name),
 ]
+
+
+async def test_speak_after_showing_the_details(model, trigger, monkeypatch):
+    async with stack(
+        model,
+        trigger,
+        monkeypatch,
+        ALLOWED_USER_IDS=frozenset(),
+        ALLOWED_ROLE_IDS=frozenset(),
+        DELEGATION_MODE="cloud",
+        LIVE_ENABLE_WEB_SEARCH=False,
+    ) as bot:
+        await bot.open()
+        await bot.speak()
+        await bot.release()
+        server = bot.model.server
+        if issubclass(model, GeminiLive):
+            params = server.creates[0]
+            instructions = params["system_instruction"]
+        else:
+            params = server.frames[0]["session"]
+            instructions = params["instructions"]
+            if model is OpenAILive:
+                params = params["delegation"]["responses"]
+                assert "show_text" in params["instructions"]
+        assert SHOW_TEXT in params["tools"] and "run_task" not in str(params["tools"])
+        assert "show_text" in instructions and "After the tool confirms" in instructions
+        assert ("Otherwise, keep listening." in instructions) == bot.shared
+
+        posted = asyncio.Event()
+
+        async def send(*args, **kwargs):
+            await posted.wait()
+
+        bot.text.send = AsyncMock(side_effect=send)
+        await bot.model.request_text(
+            bot.manual, title="Steps", text="1. **Jump**\n2. Run @everyone"
+        )
+        await wait_until(lambda: bot.text.send.await_count)
+        assert not bot.model.outputs and not bot.played
+        posted.set()
+        await wait_until(lambda: bot.model.outputs)
+        assert bot.model.outputs == ["Shown in the text channel."]
+        bot.text.send.assert_awaited_once()
+        sent = bot.text.send.await_args
+        assert sent.args == ("**Steps**\n1. **Jump**\n2. Run @everyone",)
+        assert sent.kwargs["suppress_embeds"] and not sent.kwargs["files"]
+        assert (
+            sent.kwargs["allowed_mentions"].to_dict()
+            == discord.AllowedMentions.none().to_dict()
+        )
+        await bot.model.after_text()
+        await wait_until(lambda: bot.played)
+        await bot.model.finish()
+        history = bot.session.conversation_memory.current.lines
+        shown = [line for line in history if "Shown in the text channel" in line.text]
+        assert len(shown) == 1 and "Steps" in shown[0].text and "Jump" in shown[0].text
+        assert shown[0].people == {USER}
+
+
+async def test_a_failed_or_slow_post_is_not_claimed(
+    model, trigger, monkeypatch, caplog
+):
+    async with stack(model, trigger, monkeypatch) as bot:
+        await bot.open()
+        await bot.speak()
+        await bot.release()
+        monkeypatch.setattr(show_text, "POST_TIMEOUT_S", 0.03)
+
+        async def unavailable(*args, **kwargs):
+            if trigger == "press":
+                raise ValueError("private error")
+            await asyncio.Future()
+
+        bot.text.send = AsyncMock(side_effect=unavailable)
+        await bot.model.request_text(bot.manual, title="Private", text="private words")
+        await wait_until(lambda: bot.model.outputs)
+        assert bot.model.outputs == ["Could not be shown."]
+        assert bot.text.send.await_count == 1
+        assert not any(
+            "Private" in line.text
+            for line in bot.session.conversation_memory.current.lines
+        )
+        assert "private error" not in caplog.text and "private words" not in caplog.text
+
+
+@pytest.mark.parametrize("end", ["withdraw", "clear"])
+async def test_a_pending_post_ends_with_its_call(model, trigger, end, monkeypatch):
+    async with stack(model, trigger, monkeypatch) as bot:
+        await bot.open()
+        await bot.speak()
+        await bot.release()
+        cancelled = asyncio.Event()
+
+        async def send(*args, **kwargs):
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        bot.text.send = AsyncMock(side_effect=send)
+        await bot.model.request_text(bot.manual, title="Late", text="private")
+        await wait_until(lambda: bot.text.send.await_count)
+        if end == "withdraw":
+            await bot.withdraw()
+        else:
+            await bot.session.live.clear_history(bot.ctx)
+        await asyncio.wait_for(cancelled.wait(), 1)
+        assert not bot.model.outputs
+        assert not any(
+            "private" in line.text
+            for line in bot.session.conversation_memory.current.lines
+        )
 
 
 async def test_an_answer_is_heard_and_the_call_ends_by_itself(
