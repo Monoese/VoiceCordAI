@@ -654,12 +654,6 @@ class LiveModeController:
             self.turns.on_ptt_removed(user_id)
         self._deps.consent.revoke_ptt_permit_sync(user_id)
 
-    def revoke_access(self, user_id: int) -> None:
-        """This person may not use the bot any more. Their 👂 is not handled here."""
-        self.abort_push_to_talk(user_id)
-        if self.desk is not None:
-            self.desk.call.leave(user_id, "consent_revoked")
-
     def restore_capture_locked(self) -> bool:
         """Reattach a surviving clock or restart the reader after reconnect."""
         assert self._deps.lock.locked(), "restore_capture_locked requires _action_lock"

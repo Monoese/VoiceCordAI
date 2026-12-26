@@ -146,11 +146,6 @@ async def main() -> None:
         logger.warning(warning)
     registry.load_usable_providers()
     logger.info("AI providers registered: %s", list(provider_specs))
-    if Config.ALLOWED_ROLE_IDS and not intents.members:
-        logger.info(
-            "ALLOWED_ROLE_IDS is set without the Server Members intent: a role removed "
-            "mid-session blocks new grants, but existing ones last until removed or the session ends."
-        )
     voice_preflight_error = _voice_preflight()
 
     loop = asyncio.get_running_loop()

@@ -157,6 +157,7 @@ yet or registration failed, the text commands still work.
 - **Changing the vendor:** a switch between OpenAI and Gemini, between a shared call and a model for one person, or one that changes what is stored or run locally, revokes consent and posts a fresh status card (re-add 👂 on the new card). The earlier conversation comes along line by line: a line is sent only after everybody it depends on has added 👂 or 🎙️, or pressed Join, on the new card. From then on it may be part of anybody's call.
 - **No server audio storage by default:** with `LIVE_STORE_SESSIONS=1`, OpenAI keeps the audio and transcripts of `openai-live` calls. `/clear` cannot delete such a copy.
 - **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — others get a private refusal in the menu, no reply to text commands and one short notice for reactions. You can still remove your reactions, leave a shared call and cancel your own task.
+- **Removing a role** counts from the next command, reaction or button press. It doesn't stop an open mic. Remove the person's 👂 or 🎙️ reaction to stop that input immediately. Join is separate: that person can press Leave or use `/hangup`. `/disconnect` stops everyone immediately.
 - **Fail-closed boundaries:** clearing status reactions revokes consent/PTT (Join is no reaction, use Leave); deleting the status message or moving the bot to another voice channel ends the session immediately.
 
 ---
