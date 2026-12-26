@@ -397,9 +397,9 @@ async def test_a_lost_connection_ends_the_wait(window):
     assert not await session.submit_tool_outputs("resp_1", result(), can_publish=yes)
 
 
-async def test_the_arguments_are_what_the_gateway_expects(window):
+async def test_the_arguments_fit_a_card(window):
     text = "Rename a.txt\nthen tell me 完成"
     assert parse_task(json.dumps({"text": text})) == text
-    for bad in ("", " ", "a\x00b", "x" * 4001):
+    for bad in ("", " ", "a\x00b", "x" * 1901):
         with pytest.raises(ValueError):
             parse_task(json.dumps({"text": bad}))

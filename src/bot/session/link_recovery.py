@@ -121,7 +121,6 @@ class LinkRecovery:
         self._interrupted = False
         self._fence.require(
             self._live.suspend_wake,
-            lambda: self._live.revoke_tasks_sync(cause="voice_lost"),
             self._hang_up,
         )
         self._deps.tasks.spawn(self._settle_suspension())

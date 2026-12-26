@@ -20,6 +20,7 @@ from src.bot.session.live_controller import LiveModeController
 from src.bot.session.notices import SessionNotices
 from src.bot.session.provider_switcher import ProviderSwitcher
 from src.bot.session.session_ui_manager import SessionUIManager
+from src.bot.session.task_board import TaskBoard
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
@@ -38,6 +39,8 @@ class GuildSession:
         guild: discord.Guild,
         bot: commands.Bot,
         provider_specs: Mapping[str, ProviderSpec],
+        *,
+        task_owner_id: int | None = None,
     ):
         self.guild = guild
         self.bot = bot
@@ -88,7 +91,8 @@ class GuildSession:
             ensure_detector=self._ensure_detector,
             on_ui_control_lost=self._on_ui_control_lost,
         )
-        self.live = LiveModeController(self.deps, self.flags)
+        self.board = TaskBoard(self.deps, None, owner_id=task_owner_id)
+        self.live = LiveModeController(self.deps, self.flags, self.board)
         self.fence = SessionFence(
             self.deps,
             self.flags,
@@ -143,7 +147,7 @@ class GuildSession:
             self.flags.closed = True
             self.fence.run(
                 self.links.close,
-                lambda: self.live.revoke_tasks_sync(cause="session_ended"),
+                self.board.close_sync,
                 self.consent_registry.revoke_all_sync,
             )
 
@@ -188,6 +192,7 @@ class GuildSession:
                 await asyncio.gather(*tasks, return_exceptions=True)
             for teardown in (
                 self.live.teardown_live_mode,
+                self.board.aclose,
                 self.ui_manager.cleanup,
                 self.ai_coordinator.shutdown,
                 self.voice_connection.disconnect,
@@ -245,8 +250,6 @@ class GuildSession:
                 self.flags.voice_epoch += 1
                 self.flags.voice_ok = False
             return True
-        if after_channel_id is None and before_channel_id is not None:
-            self.live.revoke_tasks_sync(cause="voice_lost")
         restarted_reader = False
         async with self._action_lock:
             if self.flags.closed or before_channel_id == after_channel_id:
@@ -308,7 +311,7 @@ class GuildSession:
     def _revoke_sync(
         self, user_id: int | None = None, *, wake_only: bool = False
     ) -> None:
-        """Fence grants, calls and tasks before waiting behind any session action."""
+        """Fence grants and calls before waiting behind any session action."""
         if user_id is None:
             if wake_only:
                 self.consent_registry.revoke_all_grants_sync()
@@ -316,7 +319,6 @@ class GuildSession:
                 self.consent_registry.revoke_all_sync()
         else:
             self.consent_registry.revoke_sync(user_id)
-        self.fence.require(lambda: self.live.revoke_tasks_sync(user_id))
 
     async def handle_consent_reaction(
         self, user_id: int, added: bool, member: discord.Member | None = None

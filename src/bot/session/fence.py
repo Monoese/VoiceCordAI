@@ -53,7 +53,6 @@ class SessionFence:
         self._flags.control_lost = True  # First: refuses new grants, stops recursion.
         deps, runtime = self._deps, self._live.runtime
         self.run(
-            lambda: self._live.revoke_tasks_sync(cause="control_lost"),
             deps.consent.revoke_all_sync,
             runtime.on_disconnect if runtime is not None else lambda: None,
             deps.memory.forget,

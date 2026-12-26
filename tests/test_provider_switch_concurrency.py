@@ -483,7 +483,6 @@ async def test_new_live_runtime_cues_and_reports_failures_again(monkeypatch):
         consent_source="ptt",
         session_id="s1",
         usage_seconds=None,
-        pending_delegations=0,
         disclosure_version="live.v1",
         stale_ptt_hint=False,
         window_epoch=1,

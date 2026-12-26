@@ -91,7 +91,7 @@ class GeminiTurnSession(GeminiLiveWindowSession):
         super()._tool_call(event)
 
     def _wait_for_result(self, call_id: str) -> None:
-        pass  # This model waits in silence.
+        pass  # We answer immediately; Google does not promise silence meanwhile.
 
     async def _send_result(self, call_id: str, name: str, result: str) -> bool:
         self._owed = True  # The reply can come before the send returns.

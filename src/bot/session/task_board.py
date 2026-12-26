@@ -11,6 +11,8 @@ from unicodedata import category
 import discord
 
 from src.ai_services.harness.pi_rpc import PiJob, PiProcess, PiSupervisor
+from src.ai_services.events import ToolCall
+from src.ai_services.local_tools import NOT_AVAILABLE, parse_task
 from src.bot.session.context import SessionDeps, current_access_policy, may_interact
 from src.bot.session.task_cards import APPROVAL_MINUTES, BoardCard, scrub, task_channel
 from src.config.config import Config
@@ -93,7 +95,6 @@ class _Job:
     async def execute(self, runner: PiSupervisor, card: BoardCard) -> None:
         self.handle = runner.reserve(
             self.request,
-            on_update=lambda _: None,
             can_send=lambda: not self.result,
             can_prompt=lambda: not self.result,
         )
@@ -126,8 +127,13 @@ class TaskBoard:
         self._recent: dict[str, float] = {}
         self._work: set[asyncio.Task[None]] = set()
         self._closed = False
+        self.idle_since = 0.0
         self._idle = asyncio.Event()
         self._idle.set()
+
+    @property
+    def owner_known(self) -> bool:
+        return self._owner_id is not None
 
     def jobs(self) -> tuple[tuple[int, str, str], ...]:
         """Number, short request and current state for the cancel menu."""
@@ -140,6 +146,23 @@ class TaskBoard:
     async def wait_idle(self) -> None:
         """Pending approvals alone do not keep an empty room open."""
         await self._idle.wait()
+
+    def submit_tool(
+        self,
+        call: ToolCall,
+        *,
+        fresh_speech: bool,
+        on_result: ResultCallback | None = None,
+    ) -> tuple[bool, str]:
+        if call.name != "run_task":
+            return False, NOT_AVAILABLE
+        try:
+            text = parse_task(call.arguments_json)
+        except ValueError:
+            return False, "Use just text, at most 1,900 characters."
+        return self.submit(
+            call.call_id, text, fresh_speech=fresh_speech, on_result=on_result
+        )
 
     def submit(
         self,
@@ -272,7 +295,8 @@ class TaskBoard:
             del self._jobs[job.number]
             if job.prompted:
                 self._recent[job.key] = monotonic() + 60
-            if not self.running_count:
+            if job.approved and not self.running_count:
+                self.idle_since = monotonic()
                 self._idle.set()
         if job.notify:
             try:
