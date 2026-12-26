@@ -725,6 +725,7 @@ async def _task_seed(seed):
         "task_cancel_cmd",
         "task_card_button",
         "mode_switch",
+        "let_go",
         "release",
         "revoke",
         "tick",
@@ -792,8 +793,11 @@ async def _task_seed(seed):
             job = h.runner.jobs[-1] if h.runner.jobs else None
             uid = job.request.principal.user_id if job else 42
             if op == "open" and rt.state is LiveWindowState.STANDBY:
-                h.consent.issue_ptt_permit(42)
-                rt.on_ptt_added(42)
+                if scripted or rng.random() < 0.5:
+                    h.consent.issue_ptt_permit(42)
+                    rt.on_ptt_added(42)
+                else:
+                    rt.on_wake_word_detected(42, h.consent.grant(42).token)
             elif op in {"task_delegate", "task_amend", "race_spawn"} and window:
                 if op == "race_spawn":
 
@@ -843,6 +847,8 @@ async def _task_seed(seed):
                 ctx = SimpleNamespace(send=AsyncMock())
                 await h.session.switcher.set_brain(ctx, "cloud")
                 assert "background tasks" in ctx.send.await_args.args[0]
+            elif op == "let_go" and window:
+                rt.on_ptt_released(window.owner.user_id)
             elif op == "release" and window:
                 before = job.abort if job else None
                 rt.on_ptt_removed(window.owner.user_id)
@@ -858,6 +864,7 @@ async def _task_seed(seed):
                     h.session.live.on_member_left(uid)
                 assert not active or job.abort
             elif op == "handoff":
+                assert rt.on_ptt_released(42)  # Now it only waits for the task.
                 h.clock.advance(8)
                 h.consent.issue_ptt_permit(43)
                 assert rt.on_ptt_added(43) == "handoff"

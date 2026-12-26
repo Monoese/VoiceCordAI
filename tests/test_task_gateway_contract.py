@@ -88,6 +88,7 @@ async def test_voice_and_work_rights(transport, end):
                 h.clock.advance(120)
                 h.rt.tick()
             case "handoff":
+                assert h.rt.on_ptt_released(42)  # Now it only waits for the task.
                 h.clock.advance(8)
                 h.consent.issue_ptt_permit(43)
                 assert h.rt.on_ptt_added(43) == "handoff"

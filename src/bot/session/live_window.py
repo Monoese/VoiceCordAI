@@ -340,9 +340,7 @@ class LiveWindowRuntime:
         self._is_member_present = is_member_present
 
         self._lock = threading.RLock()
-        self._policy = LiveWindowPolicy(
-            self.settings, manual_ptt=provider.capabilities.manual_turns
-        )
+        self._policy = LiveWindowPolicy(self.settings)
         self._ctx: _WindowContext | None = None
         self._capture: _CaptureBinding | None = None
         self._next_press: _NextPress | None = None
@@ -564,17 +562,13 @@ class LiveWindowRuntime:
         ):
             return
         with self._lock:
-            accepted = (
-                ctx.epoch == self._policy.window_epoch
-                and self._policy.on_owner_vad(
+            if ctx.epoch == self._policy.window_epoch:
+                self._policy.on_owner_vad(
                     event.identity,
                     event.speaking,
                     self._clock(),
                     heard_at=event.observed_at,
                 )
-            )
-        if accepted and self._provider.capabilities.interruption_signal == "none":
-            self._output.on_owner_vad(event)
 
     # ============================================================ consent
     @staticmethod
@@ -671,11 +665,7 @@ class LiveWindowRuntime:
         grant = snap.permits.get(user_id)
         if grant is None:
             return "denied"
-        if (
-            self._policy.manual_ptt
-            and self._tail
-            and self._tail.owner.user_id == user_id
-        ):
+        if self._tail and self._tail.owner.user_id == user_id:
             self._flush_tail()  # A new question replaces the old answer.
         return self._admit(snap, grant, "ptt", user_name, None)
 
@@ -738,8 +728,7 @@ class LiveWindowRuntime:
             with self._lock:
                 pending = self._policy.pending_handoff
             if (
-                not self._policy.manual_ptt
-                or capture is None
+                capture is None
                 or pending is None
                 or pending[0] is not owner  # A duplicate press.
             ):

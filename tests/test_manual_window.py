@@ -78,7 +78,7 @@ def finish_reply(h):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("slow_connect", [False, True])
 async def test_a_press_gets_one_answer_and_closes_when_it_has_played(slow_connect):
-    h = await make_harness(manual=True)
+    h = await make_harness()
     assert await press(h, opened=not slow_connect) == "opened"
     h.pump.vad(True, 0.0)  # Still talking when they let go.
     await speak(h)
@@ -115,7 +115,7 @@ async def test_a_press_gets_one_answer_and_closes_when_it_has_played(slow_connec
 @pytest.mark.asyncio
 @pytest.mark.parametrize("slow_connect", [False, True])
 async def test_a_silent_press_asks_nothing_and_says_so(slow_connect):
-    h = await make_harness(manual=True)
+    h = await make_harness()
     await press(h, opened=not slow_connect)
     await release(h, speech=False)
     h.provider.resolve_all()
@@ -132,7 +132,7 @@ async def test_a_silent_press_asks_nothing_and_says_so(slow_connect):
     "stop", ["abort", "clear", "disclosure", "hangup", "left", "voice", "disconnect"]
 )
 async def test_a_stop_in_any_phase_asks_for_nothing_more(phase, stop):
-    h = await make_harness(manual=True)
+    h = await make_harness()
     h.consent.grant(ALICE)
     await press(h, opened=phase != "opening")
     await speak(h)
@@ -172,7 +172,7 @@ async def test_a_stop_in_any_phase_asks_for_nothing_more(phase, stop):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("phase", ["held", "answering"])
 async def test_someone_else_cannot_take_over_a_press(phase):
-    h = await make_harness(manual=True)
+    h = await make_harness()
     await press(h)
     if phase == "answering":
         await release(h)
@@ -185,7 +185,7 @@ async def test_someone_else_cannot_take_over_a_press(phase):
 
 @pytest.mark.asyncio
 async def test_a_held_press_outlasts_the_idle_limit_but_not_the_cap():
-    h = await make_harness(manual=True)
+    h = await make_harness()
     await press(h)
     h.clock.advance(SETTINGS.idle_timeout_s * 3)
     h.rt.tick()
@@ -200,7 +200,7 @@ async def test_a_held_press_outlasts_the_idle_limit_but_not_the_cap():
 
 @pytest.mark.asyncio
 async def test_a_missing_answer_ends_the_window_only_after_silence():
-    h = await make_harness(manual=True)
+    h = await make_harness()
     await press(h)
     await speak(h)
     await release(h)
@@ -239,7 +239,7 @@ async def press_while_closing(h):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("released_before", [False, True])
 async def test_a_press_is_recorded_while_the_last_window_closes(released_before):
-    h = await make_harness(manual=True)
+    h = await make_harness()
     await press_while_closing(h)
     await speak(h, 3)
     if released_before:
@@ -265,7 +265,7 @@ async def test_a_press_is_recorded_while_the_last_window_closes(released_before)
 
 @pytest.mark.asyncio
 async def test_a_silent_press_during_the_close_opens_nothing():
-    h = await make_harness(manual=True)
+    h = await make_harness()
     await press_while_closing(h)
     await release(h, speech=False)
     h.provider.may_close.set()
@@ -282,7 +282,7 @@ async def test_a_silent_press_during_the_close_opens_nothing():
 @pytest.mark.parametrize("released", [False, True])
 @pytest.mark.parametrize("stop", ["abort", "hangup", "left", "voice"])
 async def test_a_stop_during_the_close_forgets_the_waiting_press(released, stop):
-    h = await make_harness(manual=True)
+    h = await make_harness()
     await press_while_closing(h)
     await speak(h)
     if released:
@@ -321,7 +321,7 @@ async def queue_bob(h):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stop", ["abort", "left"])
 async def test_a_waiting_speaker_who_stops_or_leaves_sends_nothing(stop):
-    h = await make_harness(manual=True)
+    h = await make_harness()
     await queue_bob(h)
     if stop == "abort":
         h.consent.revoke_ptt_permit_sync(BOB)
@@ -339,7 +339,7 @@ async def test_a_waiting_speaker_who_stops_or_leaves_sends_nothing(stop):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("released", [False, True])
 async def test_clearing_drops_the_question_that_waits_for_its_turn(released):
-    h = await make_harness(manual=True)
+    h = await make_harness()
     await queue_bob(h)
     if released:
         await release(h, BOB)
@@ -355,7 +355,7 @@ async def test_clearing_drops_the_question_that_waits_for_its_turn(released):
 
 @pytest.mark.asyncio
 async def test_a_caller_who_leaves_does_not_cancel_who_is_next():
-    h = await make_harness(manual=True)
+    h = await make_harness()
     await queue_bob(h)
     h.rt.on_member_left(ALICE)
     assert h.pump.identity.user_id == BOB
@@ -371,7 +371,7 @@ async def test_a_caller_who_leaves_does_not_cancel_who_is_next():
 @pytest.mark.parametrize("phase", ["opening", "held", "answering", "waiting"])
 async def test_taking_the_ear_off_leaves_a_question_alone(phase):
     """The ear only listens for the wake word. This question was asked with the mic."""
-    h = await make_harness(manual=True)
+    h = await make_harness()
     h.consent.grant(ALICE)
     if phase == "waiting":
         await press_while_closing(h)
@@ -397,7 +397,7 @@ async def test_taking_the_ear_off_leaves_a_question_alone(phase):
 
 @pytest.mark.asyncio
 async def test_a_withdrawal_on_another_thread_stops_the_waiting_press_at_once():
-    h = await make_harness(manual=True)
+    h = await make_harness()
     await press_while_closing(h)
 
     def withdraw():
@@ -436,7 +436,7 @@ async def test_a_press_during_the_close_of_an_answered_one_gets_its_own_permit()
 @pytest.mark.asyncio
 async def test_a_reader_replaced_during_the_close_ends_the_waiting_press():
     """Its recording is incomplete, and a released press cannot start over."""
-    h = await make_harness(manual=True)
+    h = await make_harness()
     await press_while_closing(h)
     await speak(h)
     assert h.rt.on_ptt_released(ALICE)
@@ -456,7 +456,7 @@ async def test_a_reader_replaced_during_the_close_ends_the_waiting_press():
 
 @pytest.mark.asyncio
 async def test_the_last_owner_cannot_cut_the_next_speaker():
-    h = await make_harness(manual=True)
+    h = await make_harness()
     h.consent.grant(ALICE)
     await h.open_active(ALICE)  # By wake word, and quiet for long enough.
     h.clock.advance(SETTINGS.handoff_idle_s)
@@ -475,7 +475,7 @@ async def test_the_last_owner_cannot_cut_the_next_speaker():
 
 @pytest.mark.asyncio
 async def test_a_new_press_stops_the_rest_of_the_last_answer():
-    h = await make_harness(manual=True)
+    h = await make_harness()
     await press(h)
     await speak(h)
     await release(h)
@@ -485,15 +485,6 @@ async def test_a_new_press_stops_the_rest_of_the_last_answer():
     assert h.rt.state is S.STANDBY and not h.output.flushed
     assert await press(h) == "opened"
     assert h.output.flushed == [REPLY]
-    await h.rt.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_other_calls_keep_their_push_to_talk():
-    h = await make_harness()  # A provider without manual turns.
-    await press(h)
-    assert not h.rt.on_ptt_released(ALICE)
-    assert h.rt.on_ptt_removed(ALICE)
     await h.rt.shutdown()
 
 
@@ -557,7 +548,7 @@ async def test_a_long_outage_stops_an_answer(monkeypatch):
 async def test_random_interleavings_never_send_without_permission():
     for seed in range(int(os.getenv("VCAI_FUZZ_SEEDS", "150"))):
         rng = random.Random(seed)
-        h = await make_harness(manual=True)
+        h = await make_harness()
         held: set[int] = set()
         for _ in range(40):
             user = rng.choice([ALICE, BOB])
