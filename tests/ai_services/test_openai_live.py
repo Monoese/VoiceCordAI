@@ -129,38 +129,8 @@ async def test_local_wire_and_privacy(window, search, caplog):
     assert "run_task" in backend["instructions"]
     assert "self-contained" in backend["instructions"]
     assert "commentary" in params["instructions"]
-    await server.send(
-        {
-            "type": "session.delegation.created",
-            "delegation": {"id": "d", "target": "responses", "response_id": "r"},
-        }
-    )
-    for index in (2, 0, 1):
-        await server.send(
-            {
-                "type": "response.event",
-                "delegation_id": "d",
-                "event": {
-                    "type": "response.output_item.done",
-                    "output_index": index,
-                    "item": {
-                        "type": "function_call",
-                        "name": "run_task",
-                        "call_id": str(index),
-                        "arguments": f'{{"text":"SECRETMARKER {index}"}}',
-                    },
-                },
-            }
-        )
-    await server.send(
-        {
-            "type": "response.event",
-            "delegation_id": "d",
-            "event": {
-                "type": "response.completed",
-                "response": {"id": "r", "output": []},
-            },
-        }
+    await server.parallel_tools(
+        "run_task", [{"text": f"SECRETMARKER {i}"} for i in range(3)]
     )
     batch = await window.wait_for(ToolBatchRequestedEvent)
     assert [call.call_id for call in batch.calls] == ["0", "1", "2"]
