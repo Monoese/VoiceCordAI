@@ -245,7 +245,7 @@ class _NextPress:
     capture: _CaptureBinding
     preroll: _Preroll = field(default_factory=_Preroll)
     released: bool = False
-    speech: bool | None = None  # Known once all of it was captured.
+    end: UtteranceEnd | None = None
 
 
 @dataclass(slots=True)
@@ -273,7 +273,7 @@ class _WindowContext:
     tasks: TaskWindow | None = None
     early_size: int = 0
     released: bool = False  # Manual windows: the speaker let go,
-    ended: bool = False  # and everything they said was captured.
+    end: UtteranceEnd | None = None  # and the pump finished draining.
 
 
 def _covers(applied: bool | None, quarantine: bool) -> bool:
@@ -501,7 +501,7 @@ class LiveWindowRuntime:
         press = self._next_press
         if press and chunk.identity.grant_token == press.owner.grant_token:
             if isinstance(chunk, UtteranceEnd):
-                press.speech = chunk.speech
+                press.end = chunk
             else:
                 self._buffer(press.preroll, chunk.pcm)
             return
@@ -519,21 +519,26 @@ class LiveWindowRuntime:
                 return
             state = self._policy.state
         if isinstance(chunk, UtteranceEnd):
-            self._on_utterance_end(ctx, speech=chunk.speech)
+            self._on_utterance_end(ctx, chunk)
             return
         if state is LiveWindowState.OPENING:
             self._buffer(ctx.preroll, chunk.pcm)
         elif state is LiveWindowState.ACTIVE and ctx.session is not None:
             self._push(ctx, chunk.pcm)
 
-    def _on_utterance_end(self, ctx: _WindowContext, *, speech: bool) -> None:
-        """All of a released press was captured. An empty one is not worth an answer."""
-        if not speech:
+    def _on_utterance_end(self, ctx: _WindowContext, end: UtteranceEnd) -> None:
+        """Count from the pump, not the surviving prefix of any one queue."""
+        if not end.complete or end.identity.seq != ctx.pushed_chunks + len(
+            ctx.preroll.chunks
+        ):
+            self._request_close("incomplete", quarantine=True)
+            return
+        if not end.speech:
             with self._lock:
                 actions = self._policy.request_close("no_speech", self._clock())
             self._dispatch(actions)
             return
-        ctx.ended = True
+        ctx.end = end
         if ctx.session is not None and self.state is LiveWindowState.ACTIVE:
             self._request_answer(ctx)
 
@@ -543,7 +548,9 @@ class LiveWindowRuntime:
             if ctx.fenced or ctx.closing or self._ctx is not ctx:
                 return
             sent = (
-                isinstance(session, ManualTurnSession)
+                ctx.end is not None
+                and ctx.pushed_chunks == ctx.end.identity.seq
+                and isinstance(session, ManualTurnSession)
                 and self._grant_valid(ctx.owner)
                 and session.end_utterance()
             )
@@ -552,7 +559,9 @@ class LiveWindowRuntime:
                     self._policy.answer_requested(self._clock())
                     actions: Actions = ()
                 else:
-                    actions = self._policy.request_close("error", self._clock())
+                    actions = self._policy.request_close(
+                        "incomplete", self._clock(), quarantine=True
+                    )
         self._dispatch(actions)
         self._emit_status()
 
@@ -1120,8 +1129,8 @@ class LiveWindowRuntime:
         )
         self._spawn(self._open_window(ctx), "live-open", opening=True)
         self._ensure_ticker()
-        if press is not None and press.speech is not None:
-            self._on_utterance_end(ctx, speech=press.speech)
+        if press is not None and press.end is not None:
+            self._on_utterance_end(ctx, press.end)
 
     def _ready_check(self, ctx: _WindowContext) -> bool:
         return (
@@ -1232,7 +1241,7 @@ class LiveWindowRuntime:
                 ctx.preroll.dropped += dropped
                 break
         ctx.preroll.clear()
-        if ctx.ended:
+        if ctx.end is not None:
             self._request_answer(ctx)
         ctx.active_at = self._clock()
         open_ms = max(0, int((ctx.active_at - self._policy.attempt_started_at) * 1000))
@@ -1352,7 +1361,7 @@ class LiveWindowRuntime:
         ctx = self._ctx
         if ctx is None or ctx.epoch != action.window_epoch:
             return
-        if action.reason in ("no_speech", "no_answer"):
+        if action.reason in ("no_speech", "no_answer", "incomplete"):
             self._notify_health(
                 LiveHealthNotice(ctx.epoch, action.reason, user_id=ctx.owner.user_id)
             )
@@ -1529,6 +1538,12 @@ class LiveWindowRuntime:
                     )
                 )
             case WindowClosedEvent():
+                if event.result.local_reason == "incomplete" and not ctx.closing:
+                    self._notify_health(
+                        LiveHealthNotice(
+                            ctx.epoch, "incomplete", user_id=ctx.owner.user_id
+                        )
+                    )
                 # Server-initiated close: fence locally, then settle. Remaining
                 # assistant audio may finish unless this was a quarantine, but it
                 # must stay revocable after the window is gone.

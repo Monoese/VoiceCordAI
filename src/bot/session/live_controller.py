@@ -183,6 +183,12 @@ class LiveModeController:
     async def on_health(self, notice: LiveHealthNotice) -> None:
         if self._flags.closed or self._flags.control_lost:
             return
+        if notice.kind == "incomplete":
+            who = self._deps.notices.member_name(notice.user_id)
+            self._deps.notices.spawn_notice(
+                f"{who}: I missed part of your question. Please ask again."
+            )
+            return
         if notice.kind in ("unknown_event", "preroll_dropped"):
             return
         if notice.window_epoch in self._health_noticed_epochs:

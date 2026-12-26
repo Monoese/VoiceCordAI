@@ -164,6 +164,11 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
         await session.wait_quiescent()
         assert expected in session.notices.send_notice.call_args[0][0]
 
+    # A lost question is never hidden by a recent call error.
+    await session.live.on_health(LiveHealthNotice(20, "incomplete", user_id=1))
+    await session.wait_quiescent()
+    assert "Please ask again" in session.notices.send_notice.call_args[0][0]
+
     # Wake-opened Live call + PTT add explains /hangup
     fake_rt = MagicMock()
     fake_rt.wait_idle = AsyncMock()

@@ -132,6 +132,8 @@ class OpenAIRealtimeWindowSession:
         self._config = config
         self._loop = asyncio.get_running_loop()
         self._uplink = GatedPcmUplink(self._loop, preroll_max_ms=config.preroll_max_ms)
+        if manual:
+            self._uplink.hold_question(lambda: self._request_close("incomplete"))
         self._conn: AsyncRealtimeConnection | None = None
         self._expires: float | None = None
         self._workers: list[asyncio.Task[None]] = []

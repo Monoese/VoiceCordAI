@@ -63,8 +63,9 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
   never a second one. `LiveCall` runs on the event loop only, its callbacks are
   synchronous, and the card reads `CallStatus`, not `BotState`.
 - Each manual press gets one window and replaces the previous answer. Release
-  seals capture and queues `UtteranceEnd`. Keep the permit until the window
-  settles (`retire_permit`) so withdrawal can still reach it.
+  seals capture and queues `UtteranceEnd`. Check both frame and chunk counts;
+  on local loss or drain timeout, never commit and ask for a repeat. Keep the
+  permit until the window settles (`retire_permit`) so withdrawal can still reach it.
 - History keeps questions when transcripts arrive and only the played portion of
   manual answers (`heard_reply.py`).
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under

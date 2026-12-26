@@ -137,6 +137,7 @@ Update, as the account that owns the folder: `git pull && uv sync --locked --no-
 **Good to know:**
 - **The shared call** (`openai-live`, `gemini-live`): only the microphones of the people the card lists are sent, mixed into one stream. Everybody in the voice channel hears the answers. The first person opens the connection and the last one closes it. The provider charges for every connected minute, also for silence; after 2 minutes without a word the bot reminds you. If the connection breaks, the call ends for everybody and the bot says why.
 - **One speaker at a time** (`openai`, `gemini`): a call serves one speaker at a time so background voices don't hijack it. If another user says `"Alexa"` or clicks 🎙️, the bot tells them so. There is no queue: they try again once the answer is over and it has been quiet for ~8 s, or right after `/hangup`. A 🎙️ question ends with its answer, without the wait.
+- If the bot loses part of a 🎙️ question while recording or uploading it, it asks you to repeat it rather than asking the model to answer part of it.
 - **If Join, 🎙️, 👂 or `"Alexa"` could not be used**, the bot says why in the channel, but not again for every repeat. Stage channels are refused.
 - **Standby costs `$0`:** connections open on demand. In `openai` and `gemini` a call lasts at most `LIVE_WINDOW_MAX_SECONDS` (default 15 min).
 

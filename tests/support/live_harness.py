@@ -151,6 +151,7 @@ class FakePump:
         if self.identity is not None:
             self.gate_close_sync()
         self.identity = identity
+        self.seq = identity.seq
         self.activations.append((identity, after_seq))
 
     def gate_close_sync(self) -> None:
@@ -167,7 +168,8 @@ class FakePump:
         if self.identity is None:
             return False
         identity, self.identity = self.identity, None
-        return self.chunks.push(UtteranceEnd(identity, speech))
+        end = dataclasses.replace(identity, seq=self.seq)
+        return self.chunks.push(UtteranceEnd(end, speech, True))
 
     def feed(self, pcm: bytes) -> bool:
         if self.identity is None:

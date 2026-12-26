@@ -12,6 +12,7 @@ from src.ai_services.events import (
     TranscriptDeltaEvent,
     WindowClosedEvent,
 )
+from src.ai_services.live_uplink import GatedPcmUplink
 from src.audio.contracts import (
     OutputProfile,
     OwnerVadChanged,
@@ -29,6 +30,7 @@ from tests.support.live_harness import (
     MANUAL_CAPS,
     SETTINGS,
     FakePump,
+    FakeSession,
     capabilities,
     chunk,
     closed_result,
@@ -38,6 +40,7 @@ from tests.support.live_harness import (
 from tests.support.live_sessions import MIC, Card, ask, live_session, open_call
 from tests.support.providers import spec
 from tests.support.sessions import wait_until
+from tests.support.stack import VOICE, Gemini, OpenAIRealtime, receive, stack
 
 REPLY = PlaybackStreamHandle("reply", 7, (24000, 1), OutputProfile.TURN)
 
@@ -305,6 +308,68 @@ async def test_a_stop_during_the_close_forgets_the_waiting_press(released, stop)
     await h.settle()
     assert h.rt.state is S.STANDBY and len(h.provider.sessions) == 1
     await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["waiting", "opening", "bridge", "flush", "upload"])
+async def test_lost_audio_never_commits_a_shorter_question(where, monkeypatch):
+    h = await make_harness()
+    if where == "waiting":
+        await press_while_closing(h)
+    else:
+        await press(h, opened=where in ("upload", "bridge"))
+    if where in ("flush", "upload"):
+        original = FakeSession.push
+
+        def refuse_second(session, pcm):
+            return len(session.pushes) != 1 and original(session, pcm)
+
+        monkeypatch.setattr(FakeSession, "push", refuse_second)
+    # At the bridge even the end marker itself can push an audio chunk out.
+    count = {"waiting": 300, "opening": 300, "bridge": 4096}.get(where, 2)
+    for i in range(count):
+        assert h.pump.feed(chunk(i))
+    assert h.rt.on_ptt_released(ALICE)
+    assert h.pump.end()
+    h.provider.may_close.set()
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    monkeypatch.undo()
+    attempts = h.provider.sessions[1:] if where == "waiting" else h.provider.sessions
+    assert all(s.ended_after is None for s in attempts)
+    assert [n.kind for n in h.health] == ["incomplete"]
+    assert h.rt.state is S.STANDBY and not h.consent.snapshot.permits
+    await press(h)
+    await speak(h)
+    await release(h)
+    assert h.provider.sessions[-1].ended_after == 2
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [Gemini, OpenAIRealtime])
+@pytest.mark.parametrize("loss", ["frames", "upload"])
+async def test_an_incomplete_question_never_reaches_the_wire_commit(
+    model, loss, monkeypatch
+):
+    async with stack(model, "press", monkeypatch) as bot:
+        await bot.open()
+        await bot.speak()
+        if loss == "frames":
+            for _ in range(50):
+                bot.seq += 1
+                receive(bot.session, bot.member, bot.seq, VOICE[0])
+        else:
+            monkeypatch.setattr(GatedPcmUplink, "DRAIN_TIMEOUT_S", 0)
+        await bot.release()
+        await wait_until(lambda: bot.standby)
+        await wait_until(lambda: bot.notices)
+        assert len(bot.notices) == 1 and "Please ask again" in bot.notices[0]
+        if model is Gemini:
+            assert not bot.model.server.of_type("input.audio.activity_end")
+        else:
+            assert "input_audio_buffer.commit" not in bot.model.server.types
 
 
 async def queue_bob(h):
