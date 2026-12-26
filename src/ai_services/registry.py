@@ -48,7 +48,7 @@ class ProviderSpec:
         [SessionPreferences | None], None
     ]  # raises ConfigurationError; offline
     # Push-to-talk asks one question. Without it the model holds one call that
-    # everybody shares, and a mixed voice cannot prove who asks for a local task.
+    # everybody shares. Only turn-based models have the task tool for now.
     manual_turns: bool = False
 
     def create(self, preferences: SessionPreferences | None = None) -> LiveProvider:
@@ -192,16 +192,16 @@ def default_preferences(spec: ProviderSpec) -> SessionPreferences:
 def resolve_preferences(
     spec: ProviderSpec, current: SessionPreferences, requested_mode: str | None
 ) -> SessionPreferences:
-    """`requested_mode` is an explicit wish. What was set before is only kept if it can be."""
+    """Keep the local preference across a visit to a model without the tool."""
     mode = (
         parse_delegation_mode(requested_mode)
         if requested_mode is not None
-        else current.delegation_mode
+        else current.requested_mode
     )
     if mode == "local" and not spec.manual_turns:
         if requested_mode is not None:
             raise ConfigurationError(NO_LOCAL_TASKS)
-        mode = "cloud"
+        return SessionPreferences(spec.name, mode, local_supported=False)
     if mode == "local":
         Config.validate_local_tasks()
     return SessionPreferences(spec.name, mode)

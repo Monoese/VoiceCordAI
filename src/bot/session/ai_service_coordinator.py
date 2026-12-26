@@ -233,7 +233,7 @@ class AIServiceCoordinator:
             return None
         if (
             self.bot_state.active_ai_provider_name == provider_name
-            and preferences.delegation_mode == self.preferences.delegation_mode
+            and preferences.requested_mode == self.preferences.requested_mode
             and self.active_ai_service_manager is not None
             and self.bot_state.current_state != BotStateEnum.CONNECTION_ERROR
         ):

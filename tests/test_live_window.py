@@ -17,8 +17,6 @@ import pytest
 
 from src.ai_services.events import (
     AttemptCancelSignal,
-    DelegationFinishedEvent,
-    DelegationStartedEvent,
     TranscriptDeltaEvent,
     UsageUpdatedEvent,
     WindowClosedEvent,
@@ -28,19 +26,16 @@ from src.ai_services.events import (
 from src.audio.contracts import OutputProfile, PlaybackStreamHandle
 from src.bot.session.live_policy import (
     CloseWindowAction,
-    DelegationExpiredAction,
     LiveWindowPolicy,
     OpenWindowAction,
     BusyNotice,
 )
-from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.live_window import LiveHealthNotice
 from src.bot.session.open_errors import classify_open_error
 from src.exceptions import ConfigurationError
 from tests.support.live_harness import (
     ALICE,
     BOB,
-    CHANNEL,
     S,
     SETTINGS,
     active_policy,
@@ -76,16 +71,13 @@ def test_policy_full_lifecycle_and_monotonic_epoch():
 
 def test_policy_discards_stale_epoch_and_standby_events():
     p = LiveWindowPolicy(SETTINGS)
-    assert not p.on_event(DelegationStartedEvent(0, 1, "d", None, "t", None), 0.0)
+    assert not p.on_event(UsageUpdatedEvent(0, 1, 1.0), 0.0)
     p.request_open(owner(), 0.0)
     p.on_open_succeeded(1, 0.0)
     p.request_close("user_hangup", 1.0)
     p.on_window_closed(1, closed_result(), 1.0)
     p.request_open(owner(), 2.0)
     p.on_open_succeeded(2, 2.0)
-    stale = DelegationStartedEvent(1, 1, "old", None, "t", None)
-    assert not p.on_event(stale, 3.0)
-    assert p.pending_delegations == {}
     assert not p.on_event(UsageUpdatedEvent(1, 1, 99.0), 3.0)
     assert p.usage_seconds is None
     assert p.on_event(UsageUpdatedEvent(2, 1, 4.0), 3.0)
@@ -106,13 +98,12 @@ def test_only_speech_protects_the_floor_even_during_open_or_close():
     p.on_owner_vad(identity_for(bob), False, 10)
     assert p.on_open_failed(1, 11) == (True, (OpenWindowAction(2, bob),))
     p.on_open_succeeded(2, 11.5)
-    p.on_event(DelegationStartedEvent(2, 1, "d", "r", "search", None), 11.7)
     p.observe_output("playing", False, 11.8)
     assert p.request_open(owner(), 11.99).admission == "busy"
     assert p.request_open(owner(), 12).admission == "handoff"
 
 
-def test_policy_idle_gating_requires_all_three_quiet():
+def test_policy_idle_requires_quiet_speaker_and_output():
     p = active_policy()
     # Output playing keeps the window alive and refreshes activity.
     p.observe_output("playing", False, 40.0)
@@ -120,10 +111,6 @@ def test_policy_idle_gating_requires_all_three_quiet():
     p.observe_output("idle", True, 50.0)  # A cue counts as playback.
     assert p.tick(85.0) == ()
     p.observe_output("idle", False, 85.0)
-    # A pending delegation blocks idle.
-    p.on_event(DelegationStartedEvent(1, 1, "d1", None, "search", None), 50.0)
-    assert p.tick(100.0) == ()
-    p.on_event(DelegationFinishedEvent(1, 1, "d1", None, "completed"), 100.0)
     # The owner speaking blocks idle, however long.
     p.on_owner_vad(identity_for(owner()), True, 101.0)
     assert p.tick(500.0) == ()
@@ -140,15 +127,6 @@ def test_policy_vad_from_foreign_identity_is_ignored():
     stale = identity_for(owner(token=10))
     assert not p.on_owner_vad(stale, True, 1.0)
     assert not p.owner_speaking
-
-
-def test_policy_delegation_watchdog_expires_stuck_delegation():
-    p = active_policy()
-    p.on_owner_vad(identity_for(owner()), True, 0.0)  # Keep idle out of the picture.
-    p.on_event(DelegationStartedEvent(1, 1, "stuck", None, "search", None), 10.0)
-    assert p.tick(129.9) == ()
-    assert p.tick(130.0) == (DelegationExpiredAction(1, "stuck", 120.0),)
-    assert p.pending_delegations == {}
 
 
 def test_speaking_has_no_local_time_limit():
@@ -644,31 +622,16 @@ async def test_a_caller_who_leaves_ends_only_their_own_call():
 
 
 @pytest.mark.asyncio
-async def test_an_old_conversation_expires_even_if_nobody_calls():
-    memory = ConversationMemory()
-    memory.current.record("user", "earlier", speakers=[ALICE], now=0.0)
-    h = await make_harness(memory=memory, tick_interval_s=0.0)
-    assert memory.current
-    h.clock.advance(SETTINGS.context_ttl_s + h.clock.now + 1)
-    for _ in range(5):
-        await asyncio.sleep(0)
-    assert not memory.current
-    await h.rt.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_a_long_pause_ends_the_conversation_but_a_call_keeps_it():
-    h = await make_harness(settings=dataclasses.replace(SETTINGS, context_ttl_s=5))
+async def test_a_long_pause_does_not_forget_the_conversation():
+    h = await make_harness()
     await h.open_active(ALICE)
     h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "keep", None, None))
-    h.clock.advance(6)
-    h.rt.tick()
-    assert h.memory.current
     h.rt.hangup()
     await h.settle()
-    h.clock.advance(6)
+    h.clock.advance(86400)
     h.rt.tick()
-    assert not h.memory.current
+    await h.open_active(ALICE)
+    assert [m.text for m in h.provider.calls[-1]["history"]] == ["keep"]
     await h.rt.shutdown()
 
 
@@ -761,21 +724,14 @@ async def test_owner_vad_keeps_window_alive_and_leaves_the_output_alone():
 
 
 @pytest.mark.asyncio
-async def test_idle_blocked_by_output_and_delegation_at_runtime():
+async def test_idle_blocked_by_output_at_runtime():
     h = await make_harness()
     await h.open_active(ALICE)
-    epoch = h.rt.window_epoch
     h.output.state = "playing"
     h.clock.advance(45.0)
     h.rt.tick()
     assert h.rt.state is S.ACTIVE
     h.output.state = "idle"
-    h.emit(DelegationStartedEvent(epoch, 1, "d1", "r1", "web_search", None))
-    h.clock.advance(45.0)
-    h.rt.tick()
-    assert h.rt.state is S.ACTIVE
-    assert h.rt.status.pending_delegations == 1
-    h.emit(DelegationFinishedEvent(epoch, 1, "d1", "r1", "completed"))
     h.clock.advance(29.0)
     h.rt.tick()
     assert h.rt.state is S.ACTIVE
@@ -805,23 +761,6 @@ async def test_streamed_silence_blocks_neither_idle_close_nor_handoff():
     h.clock.advance(2.0)
     h.rt.tick()
     assert h.rt.on_wake_word_detected(BOB, bob.token) == "handoff"
-    await h.rt.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_delegation_timeout_emits_health_then_idle_closes():
-    h = await make_harness()
-    await h.open_active(ALICE)
-    epoch = h.rt.window_epoch
-    h.emit(DelegationStartedEvent(epoch, 1, "stuck", None, "web_search", None))
-    h.clock.advance(119.0)
-    h.rt.tick()
-    assert h.rt.state is S.ACTIVE
-    h.clock.advance(1.0)
-    h.rt.tick()
-    await h.settle()
-    assert [n.kind for n in h.health] == ["delegation_timeout"]
-    assert h.rt.last_result is not None and h.rt.last_result.local_reason == "idle"
     await h.rt.shutdown()
 
 
@@ -909,11 +848,9 @@ async def test_stale_epoch_events_from_old_window_are_discarded():
     await h.settle()
     await h.open_active(ALICE)
     old_sink(TranscriptDeltaEvent(old_epoch, 1, "user", "ghost", None, None))
-    old_sink(DelegationStartedEvent(old_epoch, 1, "ghost", None, "x", None))
     old_sink(WindowClosedEvent(old_epoch, 1, closed_result()))
     await h.settle()
     assert h.rt.state is S.ACTIVE
-    assert h.rt.status.pending_delegations == 0
     assert not h.memory.current
     await h.rt.shutdown()
 
@@ -1001,7 +938,6 @@ async def test_voice_lost_keeps_memory_but_channel_move_and_disconnect_clear():
             guild_session_id=7,
             voice_epoch=2,
             reader_epoch=2,
-            channel_id=CHANNEL,
         )
         assert h.rt.on_wake_word_detected(ALICE, grant.token) == "opened"
         await h.settle()
@@ -1201,13 +1137,9 @@ async def test_health_notices_carry_owner_user_id():
     h = await make_harness()
     await h.open_active(BOB)
     h.emit(WindowHealthEvent(h.rt.window_epoch, 1, "output_overrun", "x"))
-    h.emit(DelegationStartedEvent(h.rt.window_epoch, 1, "d1", None, "search", None))
-    h.clock.advance(SETTINGS.delegation_max_wait_s)
-    h.rt.tick()
     await h.settle()
     assert [(n.kind, n.user_id) for n in h.health] == [
         ("output_overrun", BOB),
-        ("delegation_timeout", BOB),
     ]
     await h.rt.shutdown()
 
@@ -1241,8 +1173,7 @@ async def test_shutdown_during_opening_cancels_attempt():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("expire_before_shutdown", [True, False])
-async def test_background_ticker_drives_idle_close(expire_before_shutdown):
+async def test_background_ticker_drives_idle_close_and_parks():
     h = await make_harness()
     h.rt._tick_interval_s = 0.0  # Ticks on every loop pass; no wall-clock waits.
     session = await h.open_active(ALICE)
@@ -1256,13 +1187,7 @@ async def test_background_ticker_drives_idle_close(expire_before_shutdown):
     assert session.close_calls == [("idle", False)]
     assert h.rt.state is S.STANDBY
     assert h.memory.current
-    assert not ticker.done()
-    if expire_before_shutdown:
-        h.clock.advance(SETTINGS.context_ttl_s + 1)
-        for _ in range(3):
-            await asyncio.sleep(0)
-        assert not h.memory.current
-        assert ticker.done()  # Park only once standby history is empty.
+    assert ticker.done()
     await h.rt.shutdown()
     assert ticker.done()
 
@@ -1302,8 +1227,6 @@ OPS: dict[str, int] = {
     "chunk": 8,
     "resolve": 6,
     "fail_open": 1,
-    "deleg_start": 2,
-    "deleg_finish": 2,
     "transcript": 4,
     "stale_event": 1,
     "server_close": 1,
@@ -1365,20 +1288,6 @@ async def test_seeded_state_machine_invariants(seed):
                 h.provider.resolve_all()
             case "fail_open":
                 h.provider.fail_all()
-            case "deleg_start" if sink:
-                sink(
-                    DelegationStartedEvent(
-                        epoch, 1, f"d{step}", f"r{step}", "search", None
-                    )
-                )
-            case "deleg_finish" if sink:
-                pending = list(h.rt.policy.pending_delegations)
-                if pending:
-                    sink(
-                        DelegationFinishedEvent(
-                            epoch, 1, rng.choice(pending), None, "done"
-                        )
-                    )
             case "transcript" if sink:
                 sink(
                     TranscriptDeltaEvent(
@@ -1417,7 +1326,6 @@ async def test_seeded_state_machine_invariants(seed):
                     guild_session_id=7,
                     voice_epoch=voice_epoch,
                     reader_epoch=voice_epoch,
-                    channel_id=CHANNEL,
                 )
             case "hangup":
                 h.rt.hangup()

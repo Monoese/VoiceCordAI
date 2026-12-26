@@ -2,21 +2,18 @@
 
 `LiveWindowPolicy` performs no I/O and never reads a clock: every method takes
 ``now``. It decides every transition and returns explicit action directives
-(`OpenWindowAction`, `CloseWindowAction`, `BusyNotice`,
-`DelegationExpiredAction`), which `LiveWindowRuntime` executes.
+(`OpenWindowAction`, `CloseWindowAction`, `BusyNotice`) for the runtime.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal, NamedTuple
+from typing import Literal
 
 from src.ai_services.events import (
     CloseReason,
     ControlEvent,
-    DelegationFinishedEvent,
-    DelegationStartedEvent,
     ReplyFinishedEvent,
     ToolBatchRequestedEvent,
     TranscriptDeltaEvent,
@@ -55,7 +52,6 @@ class LiveWindowSettings:
     expiry_margin_s: float = 15.0
     open_timeout_s: float = 30.0
     close_timeout_s: float = 20.0
-    context_ttl_s: float = 1800.0
     answer_timeout_s: float = 30.0
     min_speech_s: float = 0.2  # A shorter sound may be a click or a key.
 
@@ -66,13 +62,7 @@ class LiveWindowSettings:
             button_idle_s=Config.LIVE_BUTTON_IDLE_SECONDS,
             delegation_max_wait_s=Config.LIVE_DELEGATION_MAX_WAIT_S,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
-            context_ttl_s=Config.LIVE_CONTEXT_TTL_S,
         )
-
-
-class OwnerSpeech(NamedTuple):
-    count: int  # Clicks do not count.
-    speaking: bool
 
 
 type Admission = Literal[
@@ -106,19 +96,7 @@ class BusyNotice:
     source: SpeakerSource = "ptt"  # What `user_id` tried.
 
 
-@dataclass(frozen=True, slots=True)
-class DelegationExpiredAction:
-    """A delegation outlived `delegation_max_wait_s` and was force-cleared."""
-
-    window_epoch: int
-    delegation_id: str
-    waited_s: float
-    background: bool = False
-
-
-type PolicyAction = (
-    OpenWindowAction | CloseWindowAction | BusyNotice | DelegationExpiredAction
-)
+type PolicyAction = OpenWindowAction | CloseWindowAction | BusyNotice
 type Actions = tuple[PolicyAction, ...]
 
 
@@ -126,13 +104,6 @@ type Actions = tuple[PolicyAction, ...]
 class AdmissionDecision:
     admission: Admission
     actions: Actions = ()
-
-
-@dataclass(slots=True)
-class _Delegation:
-    started_at: float
-    response_id: str | None
-    background: bool = False
 
 
 class LiveWindowPolicy:
@@ -168,7 +139,6 @@ class LiveWindowPolicy:
         self.usage_seconds: float | None = None
         self.last_activity_at = now
         self.output_busy = False
-        self.pending_delegations: dict[str, _Delegation] = {}
         self.close_reason: CloseReason | None = None
         self.close_quarantine = False
         self.reply_done = False
@@ -187,17 +157,13 @@ class LiveWindowPolicy:
         )
 
     def is_quiet(self) -> bool:
-        return (
-            not self.owner_speaking
-            and not self.output_busy
-            and not self.pending_delegations
-        )
+        return not self.owner_speaking and not self.output_busy
 
     # ----------------------------------------------------------- floor
     def _reset_speech(self, now: float) -> None:
         self.owner_speaking = False
         self.speech_started_at = self.last_spoke_at = now
-        self.speech_turns = 0
+        self.heard_speech = False
         self.awaiting_since: float | None = None  # Starts when the press is sealed.
         self.waiting_for_reply = False
 
@@ -265,7 +231,7 @@ class LiveWindowPolicy:
         if self.awaiting_since is not None:
             return False
         self.awaiting_since = now
-        self.waiting_for_reply = not automatic or self.speech_turns > 0
+        self.waiting_for_reply = not automatic or self.heard_speech
         self.owner_speaking = False
         return True
 
@@ -380,35 +346,16 @@ class LiveWindowPolicy:
                 self.session_id = event.session_id
                 self.expires_at_mono = event.expires_at_mono
                 self._touch(now)
-            case TranscriptDeltaEvent(role="assistant") | ReplyFinishedEvent():
+            case (
+                TranscriptDeltaEvent(role="assistant")
+                | ReplyFinishedEvent()
+                | ToolBatchRequestedEvent()
+            ):
                 self.waiting_for_reply = False
                 if isinstance(event, ReplyFinishedEvent):
                     self.reply_done = True
                 self._touch(now)
-            case TranscriptDeltaEvent() | ToolBatchRequestedEvent():
-                self._touch(now)
-            case DelegationStartedEvent():
-                if event.background:
-                    self.waiting_for_reply = False  # The card will give the result.
-                self.pending_delegations[event.delegation_id] = _Delegation(
-                    now, event.response_id, event.background
-                )
-                self._touch(now)
-            case DelegationFinishedEvent():
-                key = event.delegation_id
-                if key not in self.pending_delegations and event.response_id:
-                    key = next(
-                        (
-                            did
-                            for did, d in self.pending_delegations.items()
-                            if d.response_id == event.response_id
-                        ),
-                        None,
-                    )
-                if key is not None:
-                    self.pending_delegations.pop(key, None)
-                if self.awaiting_since is not None:
-                    self.awaiting_since = now  # Now the model can answer.
+            case TranscriptDeltaEvent():
                 self._touch(now)
             case UsageUpdatedEvent():
                 self.usage_seconds = event.seconds
@@ -443,7 +390,7 @@ class LiveWindowPolicy:
             self.speech_started_at = heard_at
         elif self.owner_speaking and not speaking:
             if self._speaking_long_enough(heard_at):
-                self.speech_turns += 1
+                self.heard_speech = True
                 self.waiting_for_reply = True
         self.owner_speaking = speaking
         self._touch(now)
@@ -455,10 +402,8 @@ class LiveWindowPolicy:
             and now - self.speech_started_at >= self.settings.min_speech_s
         )
 
-    def speech(self, now: float) -> OwnerSpeech:
-        """How often the owner has spoken in this window, and whether they do now."""
-        count = self.speech_turns + self._speaking_long_enough(now)
-        return OwnerSpeech(count, self.owner_speaking)
+    def has_speech(self, now: float) -> bool:
+        return self.heard_speech or self._speaking_long_enough(now)
 
     def observe_output(self, output_state: str, playing_cue: bool, now: float) -> None:
         """Record output activity. Playback keeps the window alive."""
@@ -481,17 +426,6 @@ class LiveWindowPolicy:
         if self.state is not LiveWindowState.ACTIVE:
             return ()
         actions: list[PolicyAction] = []
-        for did, delegation in list(self.pending_delegations.items()):
-            waited = now - delegation.started_at
-            if waited >= s.delegation_max_wait_s:
-                del self.pending_delegations[did]
-                if delegation.background:
-                    self.reply_done = True  # Only the card still gets the result.
-                actions.append(
-                    DelegationExpiredAction(
-                        self.window_epoch, did, waited, delegation.background
-                    )
-                )
         quiet = self.is_quiet()
         expires = self.expires_at_mono
         if expires is not None and (

@@ -45,6 +45,10 @@ provider_specs = PROVIDERS
 
 class VoiceBot(commands.Bot):
     async def setup_hook(self) -> None:
+        cog = self.get_cog("VoiceCog")
+        if isinstance(cog, VoiceCog) and Config.TASK_APPROVAL == "owner":
+            if app := self.application:
+                cog.task_owner_id = app.team.owner_id if app.team else app.owner.id
         # Once after login, before the gateway supplies guilds. One global
         # registration covers current and future servers without duplicates.
         try:

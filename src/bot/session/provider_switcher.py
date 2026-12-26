@@ -86,14 +86,11 @@ class ProviderSwitcher:
     def _busy(self) -> bool:
         rt = self._live.runtime
         return (
-            self._live.has_pending_tasks
-            or (rt is not None and rt.state is not LiveWindowState.STANDBY)
-            or self._deps.bot_state.current_state
-            in (
-                BotStateEnum.LIVE_OPENING,
-                BotStateEnum.LIVE_ACTIVE,
-                BotStateEnum.LIVE_CLOSING,
-            )
+            rt is not None and rt.state is not LiveWindowState.STANDBY
+        ) or self._deps.bot_state.current_state in (
+            BotStateEnum.LIVE_OPENING,
+            BotStateEnum.LIVE_ACTIVE,
+            BotStateEnum.LIVE_CLOSING,
         )
 
     async def set_provider(
@@ -139,21 +136,19 @@ class ProviderSwitcher:
             )
             return
         if busy:
-            await ctx.send(
-                "Finish the current call and finish or cancel any background tasks before switching providers."
-            )
+            await ctx.send("Finish the current call before switching providers.")
             return
         try:
             try:
                 preferences = resolve_preferences(spec, coord.preferences, mode)
             except ConfigurationError:
-                asked = mode or coord.preferences.delegation_mode
+                asked = mode or coord.preferences.requested_mode
                 if asked.strip().lower() != "local":
                     text = f"Background tasks run in one of: {', '.join(DELEGATION_MODES)}."
                 elif not spec.manual_turns:
                     text = NO_LOCAL_TASKS
                 else:
-                    text = "Local tasks unavailable. Check ALLOWED_USER_IDS and Pi configuration on the host."
+                    text = "Local tasks unavailable. Check ALLOWED_USER_IDS or ALLOWED_ROLE_IDS and Pi configuration on the host."
                 await ctx.send(text)
                 return
             mode_before = coord.preferences.delegation_mode

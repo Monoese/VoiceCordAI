@@ -223,7 +223,7 @@ async def test_cancel_without_a_task_says_so(connected, monkeypatch):
     bot = await command_bot(session=session if connected else None)
     alice = SimpleNamespace(id=ALICE)
     sent = await text_command(bot, session.guild, alice, "cancel")
-    sent.assert_awaited_once_with("You have no running Pi task.")
+    sent.assert_awaited_once_with("There are no active tasks.")
     # The prefix may belong to another bot, so outsiders get no reply.
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
     sent = await text_command(bot, session.guild, alice, "cancel")
