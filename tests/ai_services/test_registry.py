@@ -87,7 +87,7 @@ def test_spec_metadata(
     assert (
         provider.catalog is not None and provider.catalog.vendor_label == catalog_vendor
     )
-    if not provider.manual_turns:
+    if name == "openai-live":
         assert (
             provider.stored_retention_notice
             and vendor in provider.stored_retention_notice

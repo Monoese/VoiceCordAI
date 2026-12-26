@@ -903,7 +903,7 @@ class VoiceCog(commands.Cog):
             for s in self.provider_specs.values()
         )
         await ctx.send(
-            f"**Voice / 语音**  `{p}connect` join · `{p}disconnect` leave · `{p}hangup` end call only · `{p}clear` forget earlier calls\n"
+            f"**Voice / 语音**  `{p}connect` join · `{p}disconnect` leave · `{p}hangup` end call only · `{p}clear` end the call and forget the shared conversation\n"
             f"`{p}set <provider> [cloud|local]` · `{p}brain [cloud|local]` · `{p}settings` · `{p}help`\n"
             f"{providers}\n"
             f"Local tasks continue on cards after hangup. `{p}cancel` or Cancel stops yours. 挂断后任务继续，取消仅限本人。\n"
@@ -929,7 +929,7 @@ class VoiceCog(commands.Cog):
     @commands.command(name="clear", ignore_extra=False)
     @commands.guild_only()
     async def clear_command(self, ctx: commands.Context) -> None:
-        """Start the caller's next call without the earlier conversation."""
+        """Forget the shared conversation, and end a call that knows it."""
         session = self.session_for(ctx)
         if session is None:
             await ctx.send(f"Use `{Config.COMMAND_PREFIX}connect` first.")

@@ -354,6 +354,13 @@ class LiveWindowPolicy:
         if pending is not None and user_id in (None, pending[0].user_id):
             self.pending_handoff = None
 
+    def discard_handoff(self, *, released: bool) -> bool:
+        """Drop whoever is next. A 🎙️ that is still lit then needs a new press."""
+        pending, self.pending_handoff = self.pending_handoff, None
+        if pending and pending[0].consent_source == "ptt" and not released:
+            self.stale_ptt_user_id = pending[0].user_id
+        return pending is not None
+
     # --------------------------------------------------------------- close
     def request_close(
         self, reason: CloseReason, now: float, *, quarantine: bool = False

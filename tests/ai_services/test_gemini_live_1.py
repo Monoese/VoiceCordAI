@@ -257,9 +257,7 @@ async def test_settings_capabilities_and_sdk_schema(window, monkeypatch):
 
     for vad_mode in ("auto", "manual"):
         for plan in (FRESH, HISTORY_PLAN):
-            body = build_create_params(
-                window.config, plan, "prior_id", vad_mode=vad_mode
-            )
+            body = build_create_params(window.config, plan, vad_mode=vad_mode)
             assert body["store"] is False
             assert "previous_interaction_id" not in body
             assert body["generation_config"]["audio_config"]["vad_mode"] == vad_mode

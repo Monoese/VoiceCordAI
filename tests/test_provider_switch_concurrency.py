@@ -324,13 +324,14 @@ async def test_cross_vendor_switch_rebuilds_card_and_releases_detector():
     assert first_token is not None and pool.has_user(1)
     assert 1 in session.budget.resident
     memory = session.conversation_memory
-    key = memory.key_for(session.guild.id, user_id=1, channel_id=7)
-    memory.record_transcript_delta(key, "user", "private")
+    memory.current.record("user", "private", speakers=[1])
     ctx = _ctx()
 
     await session.set_provider(ctx, "gemini")
     assert "Privacy terms changed" in _replies(ctx)[0]
-    assert not session.consent_registry.snapshot.grants and not memory
+    assert not session.consent_registry.snapshot.grants
+    assert [line.text for line in memory.current.lines] == ["private"]
+    assert not session.consent_registry.snapshot.agreed
     old.delete.assert_awaited_once()
     new = session.ui_manager.standby_message
     assert new is not old and "audio goes to Google Gemini" in new.content
@@ -826,18 +827,51 @@ async def test_a_press_that_ends_during_the_handoff_leaves_no_permit(how):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("how", ["reaction", "clear"])
-async def test_withdrawal_wipes_history_without_a_runtime(how):
-    """The runtime does this too, but a handoff leaves none for a while."""
-    session = await make_session()
-    assert session.live.runtime is None
+@pytest.mark.parametrize(
+    "step", ["prepare_candidate_provider", "promote_candidate_provider"]
+)
+@pytest.mark.parametrize("target", ["gemini", "openai"])
+async def test_agreeing_during_a_switch_never_counts_for_the_next_vendor(step, target):
+    session, _provider = await live_session()
+    session.ai_coordinator.provider_specs.update(
+        {
+            "openai": spec("openai", factory=lambda **_: FakeLive()),
+            "gemini": spec("gemini", factory=lambda **_: FakeLive()),
+        }
+    )
+    consent = session.consent_registry
+    original = getattr(session.ai_coordinator, step)
+    clicks = []
+
+    async def with_a_click(*args):
+        click = asyncio.create_task(session.handle_consent_reaction(1, True))
+        clicks.append(click)
+        await asyncio.wait({click}, timeout=0.05)  # It may need the session's lock.
+        return await original(*args)
+
+    setattr(session.ai_coordinator, step, with_a_click)
+    await session.set_provider(_ctx(), target)
+    await asyncio.gather(*clicks)
+    # The same vendor and terms: the click counts, unless it came too late.
+    counts = target == "openai" and step == "prepare_candidate_provider"
+    assert consent.snapshot.agreed == ({1} if counts else set())
+    assert set(consent.snapshot.grants) == consent.snapshot.agreed
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restarts", [True, False])
+async def test_a_switch_that_cannot_listen_again_keeps_no_conversation(restarts):
+    """Nobody would end it after the long pause."""
+    session, _provider = await live_session()
+    session.ai_coordinator.provider_specs["gemini"] = spec(
+        "gemini", factory=lambda **_: FakeLive()
+    )
     memory = session.conversation_memory
-    key = memory.key_for(session.guild.id, user_id=1, channel_id=7)
-    await session.handle_consent_reaction(1, True)
-    memory.record_transcript_delta(key, "user", "private")
-    if how == "reaction":
-        await session.handle_consent_reaction(1, False)
-    else:
-        await session.handle_reactions_cleared("consent")
-    assert key not in memory
+    memory.current.record("user", "earlier", speakers=[1])
+    session.voice_connection.start_listening.return_value = restarts
+    await session.set_provider(_ctx(), "gemini")
+    assert session.ai_coordinator.active_spec.name == "gemini"
+    assert (session.live.runtime is not None) is restarts
+    assert bool(memory.current) is restarts
     await session.cleanup()

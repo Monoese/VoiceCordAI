@@ -57,6 +57,23 @@ def test_disclosure_epoch_atomically_replaces_both_maps():
     assert registry.disclosure_epoch == 4
 
 
+def test_who_agreed_outlives_the_listening_but_not_the_terms():
+    registry = ConsentRegistry()
+    registry.grant(1)
+    registry.issue_ptt_permit(2)
+    registry.join_call(3)
+    registry.revoke_sync(1)
+    registry.revoke_ptt_permit_sync(2)
+    registry.leave_call_sync(3)
+    assert registry.snapshot.agreed == {1, 2, 3}
+    registry.revoke_all_sync()
+    assert registry.snapshot.agreed == {1, 2, 3}
+    registry.advance_disclosure_epoch("live.v1")
+    assert not registry.snapshot.agreed
+    registry.grant(2)
+    assert registry.snapshot.agreed == {2}
+
+
 def test_cow_old_snapshot_is_immutable_and_reader_never_waits_for_writer():
     registry = ConsentRegistry()
     original = registry.grant(1)

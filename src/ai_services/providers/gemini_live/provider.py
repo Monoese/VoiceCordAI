@@ -125,59 +125,43 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
         ready: Callable[[], bool] | None,
     ) -> GeminiLiveWindowSession:
         assert self._client is not None
-        can_store = self._config.capabilities.continuity != "none"
-        stored = plan.store and can_store
-        previous = plan.fork_session_id if stored and plan.mode == "fork" else None
         manual = self._config.capabilities.manual_turns and owner.manual
         vad_mode = "manual" if manual else "auto"
         session_type = GeminiLiveWindowSession
         if self._config.capabilities.turn_boundaries:
             session_type = partial(GeminiTurnSession, manual=manual)
-        while True:
-            session = session_type(
-                client=self._client,
-                window_epoch=window_epoch,
-                socket_epoch=next(self._socket_epoch),
-                output=output,
-                events=events,
-                on_settled=self._sessions.discard,
-                on_orphaned_create=self._reap_create,
-                config=self._config,
-                stored=stored,
-            )
-            timeout = self._config.start_timeout_s
-            if previous:
-                timeout = self._config.fork_timeout_ms / 1000
-            try:
-                async with asyncio.timeout(timeout):
-                    if not signal.cancelled:
-                        params = build_create_params(
-                            self._config, plan, previous, vad_mode=vad_mode
-                        )
-                        await session.start(params, timeout, signal)
-            except Exception:
+        session = session_type(
+            client=self._client,
+            window_epoch=window_epoch,
+            socket_epoch=next(self._socket_epoch),
+            output=output,
+            events=events,
+            on_settled=self._sessions.discard,
+            on_orphaned_create=self._reap_create,
+            config=self._config,
+        )
+        timeout = self._config.start_timeout_s
+        try:
+            async with asyncio.timeout(timeout):
                 if not signal.cancelled:
-                    # Failed resumption is internal. Closing the window here
-                    # would also tear down the policy's pending fresh attempt.
-                    await session.discard_attempt()
-                    if not previous or session.started:
-                        raise
-                    previous = None
-                    continue
+                    params = build_create_params(self._config, plan, vad_mode=vad_mode)
+                    await session.start(params, timeout, signal)
+        except Exception:
+            if not signal.cancelled:
+                await session.discard_attempt()
+                raise
 
-            if not signal.cancelled and ready is not None:
-                try:
-                    if not ready():
-                        signal.cancel()
-                except Exception:
-                    await session.close("error", quarantine=True)
-                    raise
-            if signal.cancelled:
-                raise WindowOpenCancelledError(
-                    await self._cancel_opened(session, signal)
-                )
-            self._sessions.add(session)
-            return session
+        if not signal.cancelled and ready is not None:
+            try:
+                if not ready():
+                    signal.cancel()
+            except Exception:
+                await session.close("error", quarantine=True)
+                raise
+        if signal.cancelled:
+            raise WindowOpenCancelledError(await self._cancel_opened(session, signal))
+        self._sessions.add(session)
+        return session
 
     def _reap_create(
         self, create_task: asyncio.Task[Any], cancel_timeout: float

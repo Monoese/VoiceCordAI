@@ -244,7 +244,7 @@ async def test_words_that_arrive_early_in_a_sentence_count():
         assert call.h.pump.vad(True, call.h.clock.now)
         await wait_until(partial(call.hears, True))
         await call.words("u2", "the photos")
-        await wait_until(lambda: len(call.h.session.conversation_memory))
+        await wait_until(lambda: bool(call.h.session.conversation_memory.current))
         call.h.clock.advance(0.35)
         assert call.h.pump.vad(False, call.h.clock.now)
         await call.request("c2", "the photos")

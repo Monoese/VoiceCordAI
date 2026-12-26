@@ -37,7 +37,6 @@ class FakeGeminiLiveServer:
         self.invalid_frames: list[str] = []
         self.fail_create_status: int | None = None
         self.reject_connect: dict[str, Any] | Literal["eof"] | None = None
-        self.reject_resumption: Literal[400, 404, 500, "ws"] | None = None
         self.connected_event = "interaction.connected"
         self.final_seconds = 7
         self.create_received = asyncio.Event()
@@ -49,7 +48,6 @@ class FakeGeminiLiveServer:
         self.allow_connected.set()
         self.allow_completed.set()
         self._frame_received = asyncio.Event()
-        self._resumed: set[str] = set()
 
     async def __aenter__(self):
         app = web.Application()
@@ -87,13 +85,6 @@ class FakeGeminiLiveServer:
                 {"error": {"message": "Create failed"}},
                 status=self.fail_create_status,
             )
-        if body.get("previous_interaction_id"):
-            if isinstance(self.reject_resumption, int):
-                return web.json_response(
-                    {"error": {"message": "Cannot resume"}},
-                    status=self.reject_resumption,
-                )
-            self._resumed.add(identifier)
         return web.json_response(
             {"id": identifier, "status": "in_progress", "model": body["model"]}
         )
@@ -136,12 +127,6 @@ class FakeGeminiLiveServer:
                         break
                     if isinstance(self.reject_connect, dict):
                         await ws.send_json(self.reject_connect)
-                    elif (
-                        frame["id"] in self._resumed and self.reject_resumption == "ws"
-                    ):
-                        await ws.send_json(
-                            {"event_type": "error", "error": {"code": "not_found"}}
-                        )
                     else:
                         replies.append(
                             asyncio.create_task(

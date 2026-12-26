@@ -145,6 +145,14 @@ class VoiceIngress(voice_recv.AudioSink):
             for scan in self._scans.values():
                 scan.invalidate()
 
+    def forget_wake(self) -> None:
+        """Go on listening, but only for what arrives from now on."""
+        with self.registry.publication_lock, self.routing_lock:
+            if self._wake_since is not None:
+                self._wake_since = time.monotonic()
+            for scan in self._scans.values():
+                scan.invalidate()
+
     def resume_wake(self) -> None:
         """Scan again. Packets that arrived before now stay rejected."""
         with self.registry.publication_lock, self.routing_lock:

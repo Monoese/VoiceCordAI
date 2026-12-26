@@ -1,37 +1,33 @@
-"""Guild-scoped local continuity storage and fork eligibility for Live windows.
+"""The conversation of a session: everybody shares it, whichever model answers.
 
-The Live API streams transcripts as deltas and never sends a
-``transcript.done`` event, so this module segments deltas into whole
-messages with a 1,200 ms gap rule. It keeps a bounded, text-only history per
-scope key that can be replayed through ``SessionConfigParam.input``. It also
-decides whether a new window may *fork* the previous stored server session or
-must fall back to ``input`` / ``fresh`` mode.
+A session is in one voice channel at a time, so there is one conversation. It lives
+in memory only, as plain text in our own format. A provider turns it into what its
+API takes when a connection opens.
 
-Privacy rules enforced here:
+* Leaving a call or withdrawing 👂 only stops the listening. What was said with
+  consent stays, until `/clear`, a channel move, the end of the session or a long
+  pause.
+* Every line knows whose words it depends on. It goes to a vendor only if all of
+  them agreed to the current terms, so it can outlive a change of the vendor.
+* A forgotten conversation stays forgotten: whoever still holds it, such as a
+  connection that is closing, writes into nothing.
 
-* A quarantined, consent-revoked or content-rejected window wipes the whole
-  entry, both ``last_session_id`` and local messages, so that history can never
-  leak into a later window.
-* A window is only forkable when it was stored, finalized by the server, and
-  closed for a benign server reason (``close_requested`` / ``expired``).
-* A changed grant token (revoke and re-grant), a changed disclosure epoch, or
-  an expired TTL always breaks continuity.
+The vendors stream transcripts as deltas without marking the end of a message, so a
+pause of 1.2 s ends one.
 
-Every public method is synchronous with zero awaits. The consent revocation
-fence calls ``clear_user`` / ``clear_guild`` from inside the registry's revoke
-callback, which may run off the event loop, so an internal lock guards the
-dictionary. The lock is never held across I/O.
+Everything is synchronous. A lock guards it, because consent callbacks may run on any
+thread. It is never held across I/O.
 """
 
 from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Iterable, Set
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from src.ai_services.events import ContinuityMessage, ContinuityPlan, WindowCloseResult
-from src.config.config import Config
 
 MAX_CONTINUITY_MESSAGES = 128
 """Hard cap on replayed messages, comfortably under ``SessionConfigParam.input`` limits."""
@@ -45,8 +41,6 @@ SEGMENT_GAP_S = 1.2
 FORKABLE_SERVER_REASONS = frozenset({"close_requested", "expired"})
 """Server close reasons after which a stored session may be forked."""
 
-type ContextScope = Literal["user", "channel"]
-type ScopeKey = tuple[int, int]
 type TranscriptRole = Literal["user", "assistant"]
 
 # One estimated token per 3 UTF-8 bytes. ASCII runs ~4 chars/token, so this
@@ -77,18 +71,27 @@ def _keep_tail_within(text: str, max_tokens: int) -> str:
     return text[start:].lstrip()
 
 
-def bound_messages(
-    messages: list[ContinuityMessage],
+@dataclass(frozen=True, slots=True)
+class Line:
+    """One message, and everybody whose words are in it or behind it."""
+
+    role: TranscriptRole
+    text: str
+    people: frozenset[int] = frozenset()
+
+
+def bound_lines(
+    lines: list[Line],
     *,
     max_messages: int = MAX_CONTINUITY_MESSAGES,
     max_tokens: int = MAX_CONTINUITY_TOKENS,
-) -> list[ContinuityMessage]:
+) -> list[Line]:
     """Drop the oldest messages until both caps hold.
 
     If the newest message alone exceeds the token cap, it is truncated to its
     newest tail, the most recent speech, so the total stays within budget.
     """
-    kept = list(messages[-max_messages:]) if max_messages > 0 else []
+    kept = list(lines[-max_messages:]) if max_messages > 0 else []
     costs = [estimate_tokens(m.text) for m in kept]
     total = sum(costs)
     start = 0
@@ -104,362 +107,234 @@ def bound_messages(
 
 
 @dataclass(slots=True)
-class _OpenSegment:
+class _OpenLine:
     role: TranscriptRole
     parts: list[str]
     size: int
     last_delta_at: float
+    people: set[int] = field(default_factory=set)
 
-    def text(self) -> str:
-        return "".join(self.parts)
-
-
-@dataclass(slots=True)
-class LiveContinuityEntry:
-    """Local continuity record for one scope key.
-
-    `grant_token`, `config_fingerprint` and `disclosure_epoch` describe the
-    window that last settled the entry. `participant_tokens` maps each owner
-    of a window here to the grant token they used. Under ``user``
-    scope it holds only one user. `settled` is False until the first
-    `record_window_closed`. An unsettled entry is never replayed.
-    """
-
-    messages: list[ContinuityMessage] = field(default_factory=list)
-    last_session_id: str | None = None
-    config_fingerprint: str = ""
-    grant_token: int = 0
-    disclosure_epoch: int = 0
-    updated_at: float = 0.0
-    settled: bool = False
-    participant_tokens: dict[int, int] = field(default_factory=dict)
-    open_segment: _OpenSegment | None = None
-
-    def flush(self) -> None:
-        """Seal the in-progress transcript segment into bounded history."""
-        segment = self.open_segment
-        self.open_segment = None
-        if segment is None:
-            return
-        text = segment.text().strip()
-        if text:
-            self.messages.append(ContinuityMessage(role=segment.role, text=text))
-            self.messages[:] = bound_messages(self.messages)
-
-    def copy(self) -> LiveContinuityEntry:
-        """Detached copy for inspection. The open segment is rendered, never shared."""
-        segment = self.open_segment
-        return replace(
-            self,
-            messages=list(self.messages),
-            participant_tokens=dict(self.participant_tokens),
-            open_segment=(
-                None
-                if segment is None
-                else _OpenSegment(
-                    segment.role,
-                    list(segment.parts),
-                    segment.size,
-                    segment.last_delta_at,
-                )
-            ),
-        )
+    def sealed(self) -> Line | None:
+        text = "".join(self.parts).strip()
+        return Line(self.role, text, frozenset(self.people)) if text else None
 
 
-class ConversationMemory:
-    """Bounded local transcript history plus fork gating for Live windows.
+@dataclass(frozen=True, slots=True)
+class _StoredCopy:
+    """What a vendor stored of the last call. It may hold more than our lines do."""
 
-    Scope ``"user"`` keys entries by ``(guild_id, user_id)``. Scope
-    ``"channel"`` keys them by ``(guild_id, channel_id)`` and lets every
-    consenting participant of a voice channel share one history.
-    """
+    session_id: str
+    config_fingerprint: str
+    disclosure_epoch: int
+    people: frozenset[int]  # Everybody it heard or was told about.
+    missing: tuple[Line, ...]  # Lines it was not told.
 
-    def __init__(self, scope: ContextScope | None = None) -> None:
-        resolved = (scope or Config.LIVE_CONTEXT_SCOPE or "user").strip().lower()
-        if resolved not in ("user", "channel"):
-            raise ValueError(f"Unknown continuity scope {resolved!r}")
-        self.scope: ContextScope = resolved
-        self._entries: dict[ScopeKey, LiveContinuityEntry] = {}
+
+class Conversation:
+    """The lines so far, and the vendor's stored copy if the last call left one."""
+
+    def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._lines: list[Line] = []
+        self._open: _OpenLine | None = None
+        self._known: set[int] = set()  # Whose words the connected model has.
+        self._untold: tuple[Line, ...] = ()  # What it was not told.
+        self._copy: _StoredCopy | None = None
+        self._updated_at = 0.0
+        self._forgotten = False
 
-    # ------------------------------------------------------------------ keys
-    def key_for(
-        self, guild_id: int, *, user_id: int, channel_id: int | None = None
-    ) -> ScopeKey:
-        """Scope key for a window owned by `user_id` in `channel_id`."""
-        if self.scope == "user":
-            return (guild_id, user_id)
-        if channel_id is None:
-            raise ValueError("channel scope requires a channel_id")
-        return (guild_id, channel_id)
-
-    def _owner_id(self, key: ScopeKey, user_id: int | None) -> int:
-        if self.scope == "user":
-            return key[1]
-        if user_id is None:
-            raise ValueError("channel scope requires the owner's user_id")
-        return user_id
-
-    # ------------------------------------------------------------ inspection
-    def __len__(self) -> int:
+    def __bool__(self) -> bool:
         with self._lock:
-            return len(self._entries)
+            return bool(self._lines or self._open or self._copy)
 
-    def __contains__(self, key: object) -> bool:
+    @property
+    def forgotten(self) -> bool:
+        return self._forgotten
+
+    @property
+    def lines(self) -> tuple[Line, ...]:
         with self._lock:
-            return key in self._entries
+            line = self._open.sealed() if self._open is not None else None
+            return (*self._lines, *((line,) if line else ()))
 
-    def entry(self, key: ScopeKey) -> LiveContinuityEntry | None:
-        """Detached copy of the entry for `key`, if any."""
+    @property
+    def session_id(self) -> str | None:
+        """The vendor's stored copy that the next call may go on from."""
+        copy = self._copy
+        return copy.session_id if copy is not None else None
+
+    def expired(self, now: float, ttl_s: float) -> bool:
         with self._lock:
-            entry = self._entries.get(key)
-            return None if entry is None else entry.copy()
+            return bool(self) and now - self._updated_at > ttl_s
 
-    # ----------------------------------------------------------- transcripts
-    def record_transcript_delta(
+    # ----------------------------------------------------------------- write
+    def heard(self, people: Iterable[int]) -> None:
+        """The connected model hears them, so its answers may depend on them."""
+        with self._lock:
+            if not self._forgotten:
+                self._known.update(people)
+
+    def record(
         self,
-        key: ScopeKey,
         role: TranscriptRole,
         delta: str,
         *,
+        speakers: Iterable[int] = (),
         now: float | None = None,
-        speaker: tuple[int, int] | None = None,
     ) -> None:
-        """Merge `delta` into the open segment, or start a new one.
+        """Add to the open line, or start a new one after a pause or a change of role.
 
-        A delta joins the open segment when the role matches and it arrives
-        within `SEGMENT_GAP_S` of the previous delta. Otherwise the open
-        segment is sealed and a new message starts. Whitespace-only deltas
-        never start a segment, but are kept inside one, because they are
-        word separators. `speaker` is the owner of the call and their grant
-        token: from the first word on, only their withdrawal concerns it.
+        `speakers` said it, or may have: words of nobody could go to anybody. An
+        answer depends on all the model knows.
+        A delta of only spaces separates words, but never starts a line.
         """
-        if not delta:
-            return
         at = time.monotonic() if now is None else now
+        people = frozenset(speakers)
+        if role == "user" and not people:
+            raise ValueError("Somebody must have said it")
         with self._lock:
-            entry = self._entries.get(key)
-            if entry is not None and speaker is not None:
-                entry.participant_tokens[speaker[0]] = speaker[1]
-            segment = entry.open_segment if entry is not None else None
+            if self._forgotten or not delta:
+                return
+            if role == "user":
+                self._known.update(people)
+            line = self._open
             if (
-                segment is not None
-                and segment.role == role
-                and at - segment.last_delta_at <= SEGMENT_GAP_S + 1e-9
+                line is None
+                or line.role != role
+                or at - line.last_delta_at > SEGMENT_GAP_S + 1e-9
             ):
-                segment.parts.append(delta)
-                segment.size += len(delta.encode("utf-8"))
-                segment.last_delta_at = at
-                if segment.size > _MAX_SEGMENT_BYTES:
-                    tail = _keep_tail_within(segment.text(), MAX_CONTINUITY_TOKENS)
-                    segment.parts = [tail]
-                    segment.size = len(tail.encode("utf-8"))
-                return
-            if not delta.strip():
-                return
-            if entry is None:
-                entry = LiveContinuityEntry(updated_at=at)
-                if speaker is not None:
-                    entry.participant_tokens[speaker[0]] = speaker[1]
-                self._entries[key] = entry
-            entry.flush()
-            text = delta.lstrip()
-            if len(text.encode("utf-8")) > _MAX_SEGMENT_BYTES:
-                text = _keep_tail_within(text, MAX_CONTINUITY_TOKENS)
-            entry.open_segment = _OpenSegment(
-                role, [text], len(text.encode("utf-8")), at
-            )
+                if not (delta := delta.lstrip()):
+                    return
+                self._seal()
+                line = self._open = _OpenLine(role, [], 0, at)
+            line.people.update(people if role == "user" else self._known)
+            line.parts.append(delta)
+            line.size += len(delta.encode("utf-8"))
+            line.last_delta_at = self._updated_at = at
+            if line.size > _MAX_SEGMENT_BYTES:
+                text = _keep_tail_within("".join(line.parts), MAX_CONTINUITY_TOKENS)
+                line.parts, line.size = [text], len(text.encode("utf-8"))
 
-    def flush_transcript(self, key: ScopeKey) -> None:
-        """Seal any in-progress segment for `key` into history."""
-        with self._lock:
-            entry = self._entries.get(key)
-            if entry is not None:
-                entry.flush()
+    def _seal(self) -> None:
+        line, self._open = self._open, None
+        if line is not None and (sealed := line.sealed()) is not None:
+            self._lines = bound_lines([*self._lines, sealed])
 
-    # ------------------------------------------------------------ settlement
-    def record_window_closed(
+    def settle(
         self,
-        key: ScopeKey,
         result: WindowCloseResult,
         *,
         config_fingerprint: str,
-        grant_token: int,
         disclosure_epoch: int,
         now: float,
-        user_id: int | None = None,
     ) -> None:
-        """Settle a closed window into continuity state.
+        """A connection is over.
 
-        Quarantine, consent revocation and content rejection wipe the entry
-        outright. Otherwise the transcript is sealed, and ``last_session_id``
-        is kept only when the server finalized a stored session for a benign
-        reason. Any other outcome forces a later window into ``input`` mode.
+        Its stored copy counts only if the vendor closed it in an orderly way. What the
+        vendor refused for its content would be refused again, so all of it goes.
         """
-        if (
-            result.quarantined
-            or result.local_reason in ("consent_revoked", "content")
-            or result.server_reason == "content"
-        ):
-            self.wipe(key)
-            return
-        owner = self._owner_id(key, user_id)
         with self._lock:
-            entry = self._entries.get(key)
-            if entry is None:
-                entry = LiveContinuityEntry(updated_at=now)
-                self._entries[key] = entry
-            entry.flush()
-            forkable = (
+            if result.local_reason == "content" or result.server_reason == "content":
+                self.forget()
+            if self._forgotten:
+                return
+            self._seal()
+            usable = (
                 result.stored
                 and result.finalized
-                and result.server_reason in FORKABLE_SERVER_REASONS
                 and not result.quarantined
-                and bool(result.session_id)
+                and result.server_reason in FORKABLE_SERVER_REASONS
             )
-            entry.last_session_id = result.session_id if forkable else None
-            entry.config_fingerprint = config_fingerprint
-            entry.grant_token = grant_token
-            entry.disclosure_epoch = disclosure_epoch
-            entry.updated_at = now
-            entry.settled = True
-            entry.participant_tokens[owner] = grant_token
+            self._copy = (
+                _StoredCopy(
+                    result.session_id,
+                    config_fingerprint,
+                    disclosure_epoch,
+                    frozenset(self._known),
+                    self._untold,
+                )
+                if usable and result.session_id
+                else None
+            )
+            self._known.clear()
+            self._updated_at = now
 
-    # ----------------------------------------------------------------- plans
-    def build_continuity_plan(
+    def drop_session_id(self) -> None:
+        """The vendor did not accept its stored copy."""
+        with self._lock:
+            self._copy = None
+
+    def forget(self) -> None:
+        """For good: nothing is written into it any more."""
+        with self._lock:
+            self._forgotten = True
+            self._lines.clear()
+            self._open = self._copy = None
+            self._known.clear()
+            self._untold = ()
+
+    # ------------------------------------------------------------------ read
+    def plan(
         self,
-        key: ScopeKey,
         *,
+        agreed: Set[int],
         store: bool,
         config_fingerprint: str,
-        grant_token: int,
         disclosure_epoch: int,
-        ttl_s: float,
-        now: float,
-        user_id: int | None = None,
     ) -> ContinuityPlan:
-        """Decide how the next window for `key` restores prior context.
+        """What the next connection starts with.
 
-        ``fork`` is chosen only for a stored, finalized, fingerprint-matching
-        session. It still carries ``initial_input`` so the provider can fall
-        back once to fresh+input if the fork is refused.
+        The stored copy is used only under the terms and settings it was made with, and
+        only while it has every line the vendor may know. The plan still carries the
+        text, in case the vendor refuses the copy. The answers then still count as if it
+        had been used: that may hold a line back, but never sends one too many.
         """
-        fresh = ContinuityPlan(
-            mode="fresh", store=store, config_fingerprint=config_fingerprint
-        )
-        owner = self._owner_id(key, user_id)
         with self._lock:
-            entry = self._entries.get(key)
-            if entry is None:
-                return fresh
-            if (
-                not entry.settled
-                or now - entry.updated_at > ttl_s
-                or entry.disclosure_epoch != disclosure_epoch
-            ):
-                del self._entries[key]
-                return fresh
-            if entry.participant_tokens.get(owner, grant_token) != grant_token:
-                # Revoked and re-granted. Revocation must break continuity.
-                del self._entries[key]
-                return fresh
-            entry.flush()
-            history = tuple(entry.messages)
+            self._seal()
+            lines = [line for line in self._lines if line.people <= agreed]
+            self._untold = tuple(
+                line for line in self._lines if not line.people <= agreed
+            )
+            self._known = {person for line in lines for person in line.people}
+            copy, fork = self._copy, None
             if (
                 store
-                and entry.last_session_id
-                and entry.config_fingerprint == config_fingerprint
+                and copy is not None
+                and (copy.config_fingerprint, copy.disclosure_epoch)
+                == (config_fingerprint, disclosure_epoch)
+                and copy.people <= agreed
+                and not any(line.people <= agreed for line in copy.missing)
             ):
-                return ContinuityPlan(
-                    mode="fork",
-                    fork_session_id=entry.last_session_id,
-                    initial_input=history,
-                    store=True,
-                    config_fingerprint=config_fingerprint,
-                )
-            if history:
-                return ContinuityPlan(
-                    mode="input",
-                    initial_input=history,
-                    store=store,
-                    config_fingerprint=config_fingerprint,
-                )
-            return fresh
+                fork = copy.session_id
+                self._known |= copy.people
+            return ContinuityPlan(
+                mode="fork" if fork else "input" if lines else "fresh",
+                fork_session_id=fork,
+                initial_input=tuple(
+                    ContinuityMessage(line.role, line.text) for line in lines
+                ),
+                store=store,
+                config_fingerprint=config_fingerprint,
+            )
 
-    def contributors(self, key: ScopeKey) -> frozenset[int]:
-        """Everyone whose calls are in this history."""
+
+class ConversationMemory:
+    """Holds the current conversation of a session."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._current = Conversation()
+
+    @property
+    def current(self) -> Conversation:
         with self._lock:
-            entry = self._entries.get(key)
-            return frozenset(entry.participant_tokens if entry else ())
+            if self._current.forgotten:
+                self._current = Conversation()
+            return self._current
 
-    # ---------------------------------------------------------- invalidation
-    def wipe(self, key: ScopeKey) -> None:
-        """Remove every trace of `key`: messages, open segment and session id."""
-        with self._lock:
-            self._entries.pop(key, None)
-
-    def clear_user(self, guild_id: int, user_id: int) -> set[ScopeKey]:
-        """Forget `user_id` in `guild_id` and return removed keys.
-
-        Under channel scope, any shared entry the user contributed to is
-        wiped, because their speech is interleaved with everyone else's. So is
-        any entry whose contributors are unknown.
-        """
-        with self._lock:
-            doomed = {
-                key
-                for key, entry in self._entries.items()
-                if key[0] == guild_id
-                and (
-                    (self.scope == "user" and key[1] == user_id)
-                    or (
-                        self.scope == "channel"
-                        and (
-                            user_id in entry.participant_tokens
-                            or not entry.participant_tokens
-                        )
-                    )
-                )
-            }
-            for key in doomed:
-                del self._entries[key]
-            return doomed
-
-    def clear_guild(self, guild_id: int) -> None:
-        """Forget all continuity for `guild_id`.
-
-        Call this on a channel move, a disconnect, a disclosure change or
-        session shutdown.
-        """
-        with self._lock:
-            for key in [k for k in self._entries if k[0] == guild_id]:
-                del self._entries[key]
-
-    def invalidate_session_id(self, key: ScopeKey, *, wipe: bool = False) -> None:
-        """Drop the forkable session id, keeping valid local messages.
-
-        With ``wipe=True`` (quarantine) the whole entry goes.
-        """
-        if wipe:
-            self.wipe(key)
-            return
-        with self._lock:
-            entry = self._entries.get(key)
-            if entry is not None:
-                entry.last_session_id = None
-
-    def evict_expired(
-        self, *, now: float, ttl_s: float, exclude_key: ScopeKey | None = None
-    ) -> int:
-        """Expire idle entries, skipping history currently reused by an open window."""
-        with self._lock:
-            doomed = [
-                key
-                for key, entry in self._entries.items()
-                if key != exclude_key
-                and entry.settled
-                and now - entry.updated_at > ttl_s
-            ]
-            for key in doomed:
-                del self._entries[key]
-            return len(doomed)
+    def forget(self) -> bool:
+        """Start over. True if there was anything to forget."""
+        current = self.current
+        known = bool(current)
+        current.forget()
+        return known

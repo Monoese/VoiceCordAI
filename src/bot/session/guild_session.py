@@ -206,6 +206,7 @@ class GuildSession:
                         level=logging.ERROR,
                     )
             self.consent_registry.revoke_all_sync()
+            self.conversation_memory.forget()
         logger.info("Session for guild %s cleaned up.", self.guild.id)
 
     async def send_notice(self, text: str) -> None:
@@ -319,13 +320,7 @@ class GuildSession:
         else:
             users = {user_id}
             self.consent_registry.revoke_sync(user_id)
-        self.fence.require(
-            lambda: self.live.revoke_tasks_sync(user_id),
-            # Last, because an open window first compares its own history. During
-            # a handoff there is no window to do this.
-            # The ledger can miss a lit reaction, so clearing them all means everyone.
-            lambda: self.live.forget_sync(None if user_id is None else users),
-        )
+        self.fence.require(lambda: self.live.revoke_tasks_sync(user_id))
         return users
 
     async def handle_consent_reaction(

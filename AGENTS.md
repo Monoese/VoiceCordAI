@@ -27,18 +27,23 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
 ## Consent and privacy
 
 1. **Consent.** Unconsented audio must never leave the process. On withdrawal,
-   synchronously fence affected capture and publication and wipe affected memory
-   (including shared history) before any await (`gate_close_sync` for Live).
-   Never gate withdrawal on access. PTT release is not withdrawal: a manual window
-   asks and answers, a duplex one closes; both keep history.
+   synchronously fence the capture and publication of that exact grant before any
+   await (`gate_close_sync` for Live). Never gate withdrawal on access. It ends the
+   listening, not what was said before. Removing 👂 leaves 🎙️ alone. PTT release
+   is not withdrawal: a manual window asks and answers, a duplex one closes.
 2. **Logging.** Never log credentials, user content, provider error messages or
    exception text. For unexpected exceptions use only
    `src.utils.safe_log.log_unexpected(..., exc=exc)`. Report exception types and
    places, not values.
 
 - Record reactions in the ledger before the first await. Waiting for a lock hides
-  changes from withdrawal and re-reads. Each reply tracks whose words it may use:
-  history may disappear before playback ends.
+  changes from withdrawal and re-reads.
+- A session has one `Conversation`, shared by everybody and every model, in RAM only
+  and in our own format; each provider converts it when a window opens. Each line
+  knows whose words it depends on and goes to a vendor only if all of them are in
+  `snapshot.agreed`. An answer, and a vendor's stored copy, depend on everybody that
+  connection heard, transcribed or not. `/clear` ends the call and drops whatever was
+  said for the next one; tasks go on. A forgotten conversation ignores late writes.
 - Authorize audio by packet arrival, not callback time. After any await, reject
   stale results: the same user may have a new grant, session or provider.
 - The gateway (reactions, commands) and voice link fail independently. After 5 s
@@ -53,10 +58,9 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
   manual answers (`heard_reply.py`).
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under
   `publication_lock` with the exact grant. Take that lock before the policy lock.
-- A vendor or disclosure change resets consent, history and the status card; any
-  other switch only clears history. Stage the candidate off-lock, revalidate
-  epochs before promotion, and finish a committed provider switch even if `/set` is
-  cancelled.
+- A vendor or disclosure change resets consent and the status card. The conversation
+  stays. Stage the candidate off-lock, revalidate epochs before promotion, and
+  finish a committed provider switch even if `/set` is cancelled.
 
 ## Local tasks
 

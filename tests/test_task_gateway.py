@@ -70,6 +70,33 @@ def test_timeline_and_escaping():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["active", "closing", "detached"])
+async def test_clearing_the_conversation_leaves_a_task_on_its_card(when):
+    h = TaskHarness()
+    try:
+        window = await h.open()
+        window.request(FunctionCall("job", "run_task", {"text": "fold"}))
+        job = await h.runner.started()
+        if when != "active":
+            h.rt.hangup()
+        if when == "detached":
+            await h.session.wait_quiescent()
+        ctx = SimpleNamespace(send=AsyncMock())
+        await h.session.live.clear_history(ctx)
+        if when != "detached":  # Nothing was said, and the call is over.
+            assert "A running task goes on" in ctx.send.await_args.args[0]
+        await h.session.wait_quiescent()
+        assert not job.abort
+        await h.open(43)
+        job.finish()
+        await h.gateway.wait_settled()
+        h.cards[0].edit.assert_awaited()
+        h.cards[0].delete.assert_not_awaited()
+    finally:
+        await h.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "cause",
     [

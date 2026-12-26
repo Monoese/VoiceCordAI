@@ -1,6 +1,7 @@
 """Every model, opened both ways, from Discord's voice packets to the loudspeaker."""
 
 import asyncio
+import time
 
 import pytest
 
@@ -69,49 +70,68 @@ async def test_the_speaker_can_cut_an_answer_short(model, trigger, monkeypatch):
         await bot.ask("second question")
 
 
-async def test_withdrawal_ends_everything_at_once(model, trigger, monkeypatch):
+async def test_stopping_ends_the_listening_at_once_and_keeps_what_was_said(
+    model, trigger, monkeypatch
+):
     async with stack(model, trigger, monkeypatch) as bot:
         await bot.open()
         bot.pace = 0.02
-        await bot.ask("a secret", "a long answer", seconds=4)
+        await bot.ask("a remark", "a long answer", seconds=4)
         await bot.withdraw()
         played, heard = bot.played, bot.model.heard
         await bot.frames(*VOICE)
         await wait_until(lambda: bot.standby)
         assert bot.played <= played + 1  # One frame to fade out.
         assert bot.model.heard == heard
-        await bot.release()
         await bot.opt_in()
         await bot.open()
-        assert not bot.model.told
+        assert "a remark" in bot.model.told
 
 
-async def test_withdrawal_after_a_call_forgets_it(model, trigger, monkeypatch):
+async def test_clearing_ends_the_call_and_the_next_one_starts_afresh(
+    model, trigger, monkeypatch
+):
     async with stack(model, trigger, monkeypatch) as bot:
         await bot.open()
+        bot.pace = 0.02
         await bot.ask("a secret", "a long answer", seconds=4)
-        await bot.session.live.hangup_live_window(bot.ctx)
-        await bot.release()
-        await bot.withdraw()
-        await bot.opt_in()
-        await bot.open()
-        assert not bot.model.told
-
-
-async def test_clearing_starts_the_next_call_afresh(model, trigger, monkeypatch):
-    async with stack(model, trigger, monkeypatch) as bot:
-        await bot.open()
-        await bot.ask()
         await bot.session.live.clear_history(bot.ctx)
-        assert "End the call first" in bot.ctx.send.await_args.args[0]
-        await bot.session.live.hangup_live_window(bot.ctx)
-        await bot.session.live.clear_history(bot.ctx)
-        assert "Done." in bot.ctx.send.await_args.args[0]
+        assert "ended the call" in bot.ctx.send.await_args.args[0]
+        assert await bot.silent()
+        await wait_until(lambda: bot.standby)
         await bot.session.live.clear_history(bot.ctx)
         assert "no earlier conversation" in bot.ctx.send.await_args.args[0]
         await bot.release()
         await bot.open()  # Without a new 👂: the consent is untouched.
         assert not bot.model.told
+
+
+async def test_a_conversation_from_another_model_is_told_in_order(
+    model, trigger, monkeypatch
+):
+    """Each provider writes the same neutral lines in its own format."""
+    said = [
+        ("user", 'Say "hi"\\n — 你好'),
+        ("assistant", "Hi, 你好!"),
+        ("user", "And in French?"),
+        ("assistant", "Bonjour."),
+    ]
+    async with stack(model, trigger, monkeypatch) as bot:
+        talk = bot.session.conversation_memory.current
+        start = time.monotonic()
+        for role, text in said:
+            talk.record(role, text, speakers=[USER], now=start)
+        # Bob has not agreed to this vendor's terms. The answer repeats his words.
+        talk.record("user", "Bob's secret", speakers=[USER + 1], now=start)
+        talk.record("assistant", "Bob said a secret", now=start)
+        await bot.open()
+        told = bot.model.told.replace("\\\\", "\\")
+        for role, text in said:
+            before, found, told = told.partition(text)
+            assert found, text
+            other = "assistant" if role == "user" else "user"
+            assert role in before.lower() and other not in before.lower()
+        assert "secret" not in told
 
 
 async def test_a_lost_voice_link_stops_the_call_and_keeps_the_history(

@@ -15,9 +15,9 @@ Privacy invariants the runtime maintains:
   and discarded if the attempt is aborted.
 * Revoking the owner's grant (or advancing the disclosure epoch) fences
   synchronously inside the registry's revoke callback, with zero awaits. That
-  fence cancels the opening attempt with quarantine, or closes the session's
-  ingress gate, gates the pump, flushes output and wipes continuity memory.
-  No chunk is pushed afterwards.
+  fence cancels the opening attempt, or closes the session's ingress gate, gates
+  the pump and flushes output. No chunk is pushed afterwards. What was said until
+  then stays in the conversation.
 * Control events from any other window epoch are discarded.
 
 Lock order: ``ConsentRegistry.publication_lock`` comes before the runtime's
@@ -63,7 +63,7 @@ from src.audio.contracts import (
     PlaybackStreamHandle,
     UtteranceEnd,
 )
-from src.bot.session.conversation_memory import ConversationMemory, ScopeKey
+from src.bot.session.conversation_memory import Conversation, ConversationMemory
 from src.bot.session.live_policy import (
     BusyReason,
     Actions,
@@ -282,21 +282,10 @@ _TASK_EVENTS = (
 
 @dataclass(frozen=True, slots=True)
 class _Tail:
-    """A reply still playing after the server closed its call.
-
-    It names the people it depends on: the history may be gone before it ends.
-    """
+    """A reply still playing after the server closed its call."""
 
     owner: WindowOwner
-    contributors: frozenset[int]
     handle: PlaybackStreamHandle
-
-    def depends_on(
-        self, user_id: int, source: ConsentSource, token: int | None
-    ) -> bool:
-        return token == self.owner.grant_token or (
-            source == "wake_word" and user_id in self.contributors
-        )
 
 
 @dataclass(slots=True)
@@ -334,10 +323,8 @@ class _NextPress:
 class _WindowContext:
     epoch: int
     owner: WindowOwner
-    key: ScopeKey
-    continuity_token: int
+    conversation: Conversation
     plan: ContinuityPlan
-    contributors: frozenset[int]  # Whose words its answers may use.
     signal: AttemptCancelSignal
     capture: _CaptureBinding
     admission: TaskAdmission
@@ -345,7 +332,6 @@ class _WindowContext:
     session: LiveWindowSession | None = None
     preroll: _Preroll = field(default_factory=_Preroll)
     fenced: bool = False
-    discard_memory: bool = False
     closing: bool = False
     active_at: float | None = None
     gated_at: float | None = None
@@ -371,15 +357,6 @@ def _loggable_reason(reason: str | None) -> str:
     if reason is None:
         return "none"
     return reason if SAFE_CODE.fullmatch(reason) else "other"
-
-
-def _plan_has_history(plan: ContinuityPlan) -> bool:
-    """True when a continuity plan carries prior transcript text or a fork ID."""
-    return (
-        plan.mode in ("fork", "input")
-        or bool(plan.fork_session_id)
-        or bool(plan.initial_input)
-    )
 
 
 class LiveWindowRuntime:
@@ -445,7 +422,6 @@ class LiveWindowRuntime:
         self._open_tasks: set[asyncio.Task[Any]] = set()
         self._ticker: asyncio.Task[None] | None = None
         self._closed = False
-        self._known_disclosure_epoch = consent.disclosure_epoch
         self._last_status: LiveWindowStatus | None = None
         self._status_pending: LiveWindowStatus | None = None
         self._status_task: asyncio.Task[None] | None = None
@@ -542,6 +518,8 @@ class LiveWindowRuntime:
             ),
         ]
         self._capture = binding
+        if self._memory.current:  # From the last model. It expires here as well.
+            self._ensure_ticker()
 
     def detach_capture(self) -> None:
         """Unbind the pump. Closes a window that was using it (``voice_lost``)."""
@@ -706,107 +684,33 @@ class LiveWindowRuntime:
         stale_epoch = (
             self._consent.snapshot.disclosure_epoch != ctx.owner.disclosure_epoch
         )
+        # A new disclosure must not go on from the vendor's copy of this call.
         if stale_epoch or source == "wake_word":
-            return "consent_revoked", True
-        # A PTT permit is per-press. Removing it is a release, not a consent
-        # withdrawal: fence audio, but keep continuity.
+            return "consent_revoked", stale_epoch
         return "ptt_released", False
 
-    def withdraw_sync(self, user_id: int | None = None) -> None:
-        """End the wake consent of one person, or of everyone, with or without a grant.
-
-        A lit reaction can be missing in the ledger, after an outage or a click that
-        was refused. Its removal then reaches no revoke listener.
-        """
-        with self._consent.publication_lock:
-            people = {user_id} if user_id is not None else set[int]()
-            if user_id is None:
-                if self._ctx is not None:
-                    self._ctx.discard_memory = True
-                for call in (self._ctx, self._tail):
-                    people |= call.contributors if call is not None else set()
-                with self._lock:
-                    if (pending := self._policy.pending_handoff) is not None:
-                        people.add(pending[0].user_id)
-            for person in people:
-                self._end_consent(person, "wake_word", None)
-
     def _on_consent_revoked_sync(self, grant: ConsentGrant) -> None:
-        """Registry revoke listener. May run on any thread, under its lock."""
-        if grant.source != "call":  # This window belongs to one speaker.
-            self._end_consent(grant.user_id, grant.source, grant.token)
+        """Registry revoke listener: a fence without awaits, under its lock.
 
-    def _end_consent(
-        self, user_id: int, source: ConsentSource, token: int | None
-    ) -> None:
-        """Synchronous fence, zero awaits. `token` is None if no grant was recorded."""
-        if self._closed:
+        May run on any thread. It concerns only what this very grant allowed.
+        """
+        if self._closed or grant.source == "call":  # This window has one speaker.
             return
-        snap = self._consent.snapshot
-        guild_wiped = False
-        if snap.disclosure_epoch != self._known_disclosure_epoch:
-            self._known_disclosure_epoch = snap.disclosure_epoch
-            self._memory.clear_guild(self.guild_id)
-            guild_wiped = True
-        cleared_keys: set[ScopeKey] = set()
-        if source == "wake_word":
-            cleared_keys = self._memory.clear_user(self.guild_id, user_id)
-        if self._tail is not None and self._tail.depends_on(user_id, source, token):
+        if self._tail is not None and self._tail.owner.grant_token == grant.token:
             self._flush_tail()
-        ctx = self._ctx
-        key_cleared = ctx is not None and (guild_wiped or ctx.key in cleared_keys)
-        owner_wake_revoked = (
-            ctx is not None and source == "wake_word" and user_id == ctx.owner.user_id
-        )
-        if ctx is not None and (owner_wake_revoked or key_cleared):
-            # Even a PTT or shared-channel window must not retain history after
-            # a contributor withdraws consent.
-            ctx.discard_memory = True
-            if owner_wake_revoked:
-                # A new channel owner is not in participant_tokens until settlement.
-                self._memory.wipe(ctx.key)
         with self._lock:
             pending = self._policy.pending_handoff
-            if pending is not None and (
-                pending[0].grant_token == token
-                or source == "wake_word"
-                # Like a manual window, a manual press that waits ends with either.
-                and (self._policy.manual_ptt or pending[0].consent_source == source)
-            ):
-                self._policy.drop_pending_handoff(user_id)
+            if pending is not None and pending[0].grant_token == grant.token:
+                self._policy.drop_pending_handoff(grant.user_id)
         self._drop_lost_press()
-        if ctx is not None and owner_wake_revoked and ctx.manual:
-            # Nothing is held while the answer comes, so this is how to stop it.
-            self._revoke_window_sync(ctx, "consent_revoked", True)
-            return
-        owner_hit = (
-            ctx is not None
-            and user_id == ctx.owner.user_id
-            and token == ctx.owner.grant_token
-        )
-        stale_epoch = (
-            ctx is not None and snap.disclosure_epoch != ctx.owner.disclosure_epoch
-        )
-        continuity_tainted = (
-            ctx is not None
-            and source == "wake_word"
-            and _plan_has_history(ctx.plan)
-            and (owner_wake_revoked or key_cleared)
-        )
-        if ctx is None or not (owner_hit or stale_epoch or continuity_tainted):
-            return
-        if continuity_tainted and not owner_hit:
-            self._revoke_window_sync(ctx, "consent_revoked", True)
-            return
-        reason, quarantine = self._revocation_kind(ctx, source)
-        self._revoke_window_sync(ctx, reason, quarantine)
+        ctx = self._ctx
+        if ctx is not None and ctx.owner.grant_token == grant.token:
+            self._revoke_window_sync(ctx, *self._revocation_kind(ctx, grant.source))
 
     def _revoke_window_sync(
         self, ctx: _WindowContext, reason: CloseReason, quarantine: bool
     ) -> None:
         ctx.fenced = True
-        if quarantine:
-            ctx.discard_memory = True
         with self._lock:
             actions: Actions = ()
             if self._policy.window_epoch == ctx.epoch:
@@ -993,7 +897,8 @@ class LiveWindowRuntime:
         if self._tail is not None and self._tail.owner.user_id == user_id:
             self._flush_tail()
         if owner is not None and owner.user_id == user_id:
-            self.hangup("voice_lost")
+            # Only their call: somebody else may be next, or still hear an answer.
+            self._request_close("member_left")
 
     def on_voice_lost(self) -> None:
         """``A -> None`` reconnect: close, keep memory for a later ``A -> A``."""
@@ -1003,25 +908,38 @@ class LiveWindowRuntime:
         self.detach_capture()
 
     def on_channel_moved(self) -> None:
-        """``A -> B``: close the window and forget the guild's continuity."""
+        """``A -> B``: close the window and forget the conversation."""
         self._close_and_forget("channel_moved")
 
     def on_disconnect(self) -> None:
-        """``/disconnect``: close the window and forget the guild's continuity."""
+        """``/disconnect``: close the window and forget the conversation."""
         self._close_and_forget("disconnect")
 
     def _close_and_forget(self, reason: CloseReason) -> None:
-        ctx = self._ctx
-        if ctx is not None:
-            ctx.discard_memory = True
         with self._lock:
             self._policy.drop_pending_handoff()
+        self._memory.forget()
         self._close_now(reason)
-        self._memory.clear_guild(self.guild_id)
         self.detach_capture()
+
+    def forget(self) -> tuple[bool, bool]:
+        """``/clear``: start over. Return whether there was a history, and a call.
+
+        A call knows the conversation, so it ends. Whoever waits for the next one has
+        already said something, so that goes too.
+        """
+        known = self._memory.forget()
+        released = self._next_press is not None and self._next_press.released
+        with self._lock:
+            dropped = self._policy.discard_handoff(released=released)
+        self._drop_lost_press()
+        return known, self._close_now("cleared", quarantine=True) or dropped
 
     def _close_now(self, reason: CloseReason, *, quarantine: bool = False) -> bool:
         self._flush_tail()
+        return self._request_close(reason, quarantine=quarantine)
+
+    def _request_close(self, reason: CloseReason, *, quarantine: bool = False) -> bool:
         with self._lock:
             actions = self._policy.request_close(
                 reason, self._clock(), quarantine=quarantine
@@ -1037,12 +955,10 @@ class LiveWindowRuntime:
         snapshot = self._output.snapshot()
         cue = self._output.is_playing_cue()
         now = self._clock()
-        ctx = self._ctx
-        self._memory.evict_expired(
-            now=now,
-            ttl_s=self.settings.context_ttl_s,
-            exclude_key=ctx.key if ctx else None,
-        )
+        if self._ctx is None and self._memory.current.expired(
+            now, self.settings.context_ttl_s
+        ):
+            self._memory.forget()
         with self._lock:
             self._policy.observe_output(snapshot.speech_state, cue, now)
             actions = self._policy.tick(now)
@@ -1062,7 +978,10 @@ class LiveWindowRuntime:
         while not self._closed:
             await asyncio.sleep(interval)
             self.tick()
-            if self._policy.state is LiveWindowState.STANDBY and not self._memory:
+            if (
+                self._policy.state is LiveWindowState.STANDBY
+                and not self._memory.current
+            ):
                 return
 
     # ========================================================== dispatch
@@ -1214,17 +1133,7 @@ class LiveWindowRuntime:
             ):
                 ctx = None
             else:
-                if owner.consent_source == "wake_word":
-                    continuity_token = owner.grant_token
-                else:
-                    wake = snap.grants.get(owner.user_id)
-                    continuity_token = wake.token if wake is not None else 0
                 try:
-                    key = self._memory.key_for(
-                        self.guild_id,
-                        user_id=owner.user_id,
-                        channel_id=capture.channel_id,
-                    )
                     fingerprint = self._provider.config_fingerprint()
                 except Exception as exc:
                     log_unexpected(
@@ -1236,26 +1145,21 @@ class LiveWindowRuntime:
                     )
                     ctx = None
                 else:
-                    plan = self._memory.build_continuity_plan(
-                        key,
+                    if self._memory.current.expired(now, self.settings.context_ttl_s):
+                        self._memory.forget()
+                    conversation = self._memory.current
+                    plan = conversation.plan(
+                        agreed=snap.agreed,
                         store=self._store_for(snap),
                         config_fingerprint=fingerprint,
-                        grant_token=continuity_token,
                         disclosure_epoch=owner.disclosure_epoch,
-                        ttl_s=self.settings.context_ttl_s,
-                        now=now,
-                        user_id=owner.user_id,
                     )
-                    contributors = frozenset({owner.user_id})
-                    if _plan_has_history(plan):
-                        contributors |= self._memory.contributors(key)
+                    conversation.heard((owner.user_id,))
                     candidate = _WindowContext(
                         epoch=action.window_epoch,
                         owner=owner,
-                        key=key,
-                        continuity_token=continuity_token,
+                        conversation=conversation,
                         plan=plan,
-                        contributors=contributors,
                         signal=AttemptCancelSignal(),
                         capture=capture,
                         admission=admission,
@@ -1344,10 +1248,8 @@ class LiveWindowRuntime:
 
     def _on_open_failed(self, ctx: _WindowContext) -> None:
         if ctx.plan.mode == "fork" and not ctx.signal.cancelled:
-            self._memory.invalidate_session_id(ctx.key)
+            ctx.conversation.drop_session_id()
         self._teardown(ctx)
-        if ctx.discard_memory:
-            self._memory.wipe(ctx.key)
         self._fail_open_sync(ctx.epoch)
 
     def _on_opened(self, ctx: _WindowContext, session: LiveWindowSession) -> None:
@@ -1440,7 +1342,7 @@ class LiveWindowRuntime:
     async def _close_orphan(
         self, ctx: _WindowContext, session: LiveWindowSession
     ) -> None:
-        quarantine = ctx.fenced or ctx.discard_memory
+        quarantine = ctx.fenced
         session.gate_close_sync(quarantine=quarantine)
         try:
             await asyncio.wait_for(
@@ -1499,7 +1401,6 @@ class LiveWindowRuntime:
             self._consent.retire_permit(ctx.owner.grant_token)
         if quarantine:
             ctx.fenced = True
-            ctx.discard_memory = True
         session = ctx.session
         if session is not None and not _covers(ctx.session_gate_level, quarantine):
             ctx.session_gate_level = quarantine
@@ -1602,18 +1503,12 @@ class LiveWindowRuntime:
             if not accepted:
                 return
             self.last_result = result
-            if ctx.discard_memory:
-                self._memory.wipe(ctx.key)
-            else:
-                self._memory.record_window_closed(
-                    ctx.key,
-                    result,
-                    config_fingerprint=ctx.plan.config_fingerprint,
-                    grant_token=ctx.continuity_token,
-                    disclosure_epoch=ctx.owner.disclosure_epoch,
-                    now=now,
-                    user_id=ctx.owner.user_id,
-                )
+            ctx.conversation.settle(
+                result,
+                config_fingerprint=ctx.plan.config_fingerprint,
+                disclosure_epoch=ctx.owner.disclosure_epoch,
+                now=now,
+            )
             self._teardown_publication_fenced(ctx)
         self._reset_output_owner_vad()
         active_s = (
@@ -1652,6 +1547,7 @@ class LiveWindowRuntime:
         with self._consent.publication_lock:
             if isinstance(event, _TASK_EVENTS):
                 if ctx.closing or not self._ready_check(ctx):
+                    self._record_late_words(ctx, event, now)
                     return
                 session = ctx.session
                 if session is None:
@@ -1687,15 +1583,9 @@ class LiveWindowRuntime:
             return  # Stale window epoch: silently discarded.
         match event:
             case TranscriptDeltaEvent():
-                with self._consent.publication_lock:
-                    if self._ctx is ctx and not ctx.fenced and not ctx.discard_memory:
-                        self._memory.record_transcript_delta(
-                            ctx.key,
-                            event.role,
-                            event.delta,
-                            now=now,
-                            speaker=(ctx.owner.user_id, ctx.continuity_token),
-                        )
+                ctx.conversation.record(
+                    event.role, event.delta, speakers=(ctx.owner.user_id,), now=now
+                )
             case WindowHealthEvent():
                 if event.kind != "unknown_event":
                     ctx.health_errors += 1
@@ -1725,7 +1615,7 @@ class LiveWindowRuntime:
                     # A call that never spoke must not take over the last reply.
                     and (self._tail is None or self._tail.handle != handle)
                 ):
-                    self._tail = _Tail(ctx.owner, ctx.contributors, handle)
+                    self._tail = _Tail(ctx.owner, handle)
                 self._sync_gates(
                     ctx,
                     event.result.local_reason,
@@ -1737,6 +1627,22 @@ class LiveWindowRuntime:
             case _:
                 pass
         self._emit_status()
+
+    @staticmethod
+    def _record_late_words(
+        ctx: _WindowContext, event: ControlEvent, now: float
+    ) -> None:
+        """Said before the end, transcribed after it. It asks for nothing any more."""
+        session = ctx.session
+        if (
+            isinstance(event, TranscriptDeltaEvent)
+            and event.role == "user"
+            and session is not None
+            and session.socket_epoch == event.socket_epoch
+        ):
+            ctx.conversation.record(
+                "user", event.delta, speakers=(ctx.owner.user_id,), now=now
+            )
 
     # ============================================================= status
     def _emit_status(self) -> None:
@@ -1782,8 +1688,11 @@ class LiveWindowRuntime:
                 # Finished tasks leave the set via call_soon done-callbacks.
                 await asyncio.sleep(0)
 
-    async def shutdown(self, *, clear_memory: bool = True) -> None:
-        """Close any window, stop timers/consumers and unsubscribe from consent."""
+    async def shutdown(self) -> None:
+        """Close any window, stop timers/consumers and unsubscribe from consent.
+
+        The conversation stays: the next model may go on with it.
+        """
         if self._closed:
             return
         self._consent.unsubscribe(self._on_consent_revoked_sync)
@@ -1813,6 +1722,4 @@ class LiveWindowRuntime:
             ctx.signal.cancel("disconnect")
             ctx.capture.pump.gate_close_sync()
             self._reset_output_owner_vad()
-        if clear_memory:
-            self._memory.clear_guild(self.guild_id)
         await self.wait_idle()

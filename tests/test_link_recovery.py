@@ -605,6 +605,41 @@ async def test_wake_audio_from_a_suspension_never_opens_a_call(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("in_call", [False, True])
+async def test_wake_audio_from_before_a_clear_never_opens_a_call(monkeypatch, in_call):
+    model = BlockingModel(1)  # Every scan "hears" the wake word.
+    monkeypatch.setattr(wakeword, "WakeWordModel", lambda _: model)
+    session, provider = await live_session()
+    live = session.live
+    grant = session.consent_registry.grant(1)
+    assert live.wake_pool.add_user(1, grant.token)
+    if in_call:
+        await open_call(session, provider)
+    calls = len(provider.calls)
+    for seq in range(1, 17):
+        write(live.ingress, seq, value=9000)
+    assert await asyncio.to_thread(model.entered.wait, 3)
+    late = time.monotonic()  # Arrived now, decoded only after the clear.
+    await live.clear_history(MagicMock(send=AsyncMock()))
+    for seq in range(17, 25):
+        write(live.ingress, seq, at=late, value=9000)
+    scans = len(model.samples)
+    model.resume.set()
+    write(live.ingress, 25, value=0)
+    await wait_until(lambda: live.wake_pool.preroll(1, grant.token, after_seq=0))
+    await session.wait_quiescent()
+    assert len(model.samples) == scans and len(provider.calls) == calls
+
+    for seq in range(26, 40):  # Still listening, from the clear onwards only.
+        write(live.ingress, seq, value=0)
+    await wait_until(lambda: provider.pending)
+    provider.resolve_all()
+    await wait_until(lambda: provider.sessions and provider.sessions[-1].pushes)
+    assert not any(any(pcm) for pcm in provider.sessions[-1].pushes)
+    await session.cleanup()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("on_card", [False, True])
 @pytest.mark.parametrize("when", ["before", "suspended", "during_read"])
 async def test_a_consent_click_around_an_outage_follows_the_card(
@@ -655,8 +690,7 @@ async def test_a_broken_revocation_listener_ends_the_session(ending):
     def broken(*_):
         raise RuntimeError
 
-    # The runtime's own listener fails before it closes the call's gate.
-    session.deps.memory.clear_user = broken
+    session.consent_registry.subscribe(broken)
     session.consent_registry.subscribe_clear(broken)
 
     if ending:

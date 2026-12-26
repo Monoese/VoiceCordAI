@@ -112,16 +112,14 @@ async def _run_fuzz_seed(
     voice_channel = SimpleNamespace(id=7, voice_states={uid: None for uid in USERS})
     model_ear: set[int] = set()
     model_mic: set[int] = set()
-    revoked_wake_users: dict[int, tuple[object, int] | None] = {}
+    known_words: dict[str, frozenset[int]] = {}  # Every line, and who said it.
+    forgotten_words: set[str] = set()
+    leaks: list[str] = []
     stale_tokens: dict[int, int] = {}
 
     def _on_revoke(grant: ConsentGrant) -> None:
         if grant.source == "wake_word":
             stale_tokens[grant.user_id] = grant.token
-            rt = probe.live_runtime(session)
-            revoked_wake_users[grant.user_id] = (
-                (rt.provider, rt.window_epoch) if rt is not None else None
-            )
 
     # Users whose remove/clear is in flight (ref-counted so overlapping ops don't clobber).
     inflight_ear_removals: Counter[int] = Counter()
@@ -134,18 +132,13 @@ async def _run_fuzz_seed(
     class _TrackedLiveProvider(FakeProvider):
         async def open_window(self, **kwargs):
             opened = await super().open_window(**kwargs)
-            owner = opened.owner
-            permit = consent.snapshot.permits.get(owner.user_id)
-            # Only a new, authorized PTT window can start fresh continuity
-            # without a new wake grant. A PTT already opening at revoke cannot.
-            if (
-                owner.consent_source == "ptt"
-                and permit is not None
-                and permit.token == owner.grant_token
-                and kwargs["on_ready_check"]()
-                and revoked_wake_users.get(owner.user_id) != (self, opened.window_epoch)
-            ):
-                revoked_wake_users.pop(owner.user_id, None)
+            if not kwargs["cancel_signal"].cancelled:
+                agreed = consent.snapshot.agreed
+                for message in kwargs["continuity"].initial_input:
+                    for word in message.text.split():
+                        if word in forgotten_words or not known_words[word] <= agreed:
+                            leaks.append(word)
+                    coverage["told"] += 1
             return opened
 
     def _factory(caps):
@@ -169,7 +162,6 @@ async def _run_fuzz_seed(
         ),
     )
     consent = probe.consent(session)
-    memory = probe.conversation_memory(session)
     state = probe.bot_state(session)
 
     # Wire fake edges on the session.
@@ -331,15 +323,8 @@ async def _run_fuzz_seed(
                 f"{tag}: quiescent grants {set(snap.grants)} > {model_ear}"
             )
 
-        # 6. Conversation memory has no entry for a revoked wake user.
-        for uid in list(revoked_wake_users):
-            if uid in snap.grants:
-                del revoked_wake_users[uid]
-            else:
-                key = memory.key_for(guild.id, user_id=uid, channel_id=7)
-                assert key not in memory, (
-                    f"{tag}: memory retained for revoked wake user {uid}"
-                )
+        # 6. A vendor is told only what its speakers agreed to, and nothing forgotten.
+        assert not leaks, f"{tag}: told without consent: {leaks}"
 
     consent.subscribe(_on_revoke)
     try:
@@ -375,6 +360,7 @@ async def _run_fuzz_seed(
                         "release_gate",
                         "live_pump_and_events",
                         "hangup",
+                        "forget",
                     ]
                 )
             )
@@ -564,12 +550,14 @@ async def _run_fuzz_seed(
                                         model="gpt-live",
                                     )
                                 )
+                                word = f"w{len(known_words)}"
+                                known_words[word] = frozenset({last_sess.owner.user_id})
                                 p.sink()(
                                     TranscriptDeltaEvent(
                                         window_epoch=last_sess.window_epoch,
                                         socket_epoch=1,
                                         role="user",
-                                        delta="hello ",
+                                        delta=f"{word} ",
                                         start_ms=0,
                                         end_ms=100,
                                     )
@@ -581,6 +569,14 @@ async def _run_fuzz_seed(
                 if probe.live_runtime(session) is not None:
                     ctx = SimpleNamespace(send=AsyncMock(), channel=MagicMock())
                     _spawn(session.live.hangup_live_window(ctx))
+
+            elif op == "forget":
+
+                async def _do_forget() -> None:
+                    forgotten_words.update(known_words)
+                    await session.live.clear_history(MagicMock(send=AsyncMock()))
+
+                _spawn(_do_forget())
 
             if scripted:
                 draining[0] = True

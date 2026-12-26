@@ -27,7 +27,7 @@ GEMINI_LIVE_CAPABILITIES = ProviderCapabilities(
     output_format=(24000, 1),
     turn_boundaries=False,
     interruption_signal="server_event",
-    continuity="resumption",
+    continuity="none",  # Google requires `store: false` for live sessions.
     tool_wait_s=TOOL_WAIT_S,
 )
 GEMINI_LIVE_1_CAPABILITIES = ProviderCapabilities(
@@ -56,7 +56,6 @@ class GeminiLiveSettings:
     model: str
     voice: str = "Kore"
     enable_google_search: bool = True
-    fork_timeout_ms: int = 1500
     preroll_max_ms: int = 10000
     start_timeout_s: float = 5.0
     close_timeout_s: float = 3.0
@@ -77,7 +76,6 @@ class GeminiLiveSettings:
             model=Config.GEMINI_LIVE_MODEL,
             voice=Config.GEMINI_LIVE_VOICE,
             enable_google_search=Config.GEMINI_LIVE_ENABLE_GOOGLE_SEARCH,
-            fork_timeout_ms=Config.LIVE_FORK_TIMEOUT_MS,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
             instructions=Config.SYSTEM_INSTRUCTION,
@@ -93,7 +91,6 @@ class GeminiLiveSettings:
             model=Config.GEMINI_REALTIME_MODEL_NAME.strip(),
             voice=Config.GEMINI_LIVE_VOICE,
             enable_google_search=Config.GEMINI_ENABLE_GOOGLE_SEARCH,
-            fork_timeout_ms=Config.LIVE_FORK_TIMEOUT_MS,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
             instructions=Config.SYSTEM_INSTRUCTION,
@@ -117,7 +114,7 @@ def build_gemini_live_tools(settings: GeminiLiveSettings) -> list[dict[str, Any]
 
 
 def compute_config_fingerprint(settings: GeminiLiveSettings) -> str:
-    """Identity of a resumption-compatible config. Pinned by golden values in tests."""
+    """Identity of the settings of a session. Pinned by golden values in tests."""
     identity = {
         "model": settings.model,
         "instructions": settings.instructions,
@@ -144,14 +141,12 @@ def format_silent_history(messages: tuple[ContinuityMessage, ...]) -> str:
 def build_create_params(
     settings: GeminiLiveSettings,
     plan: ContinuityPlan,
-    previous_id: str | None,
     *,
     vad_mode: Literal["auto", "manual"] = "auto",
 ) -> dict[str, Any]:
-    can_store = settings.capabilities.continuity != "none"
     params: dict[str, Any] = {
         "model": settings.model,
-        "store": plan.store if can_store else False,
+        "store": False,
         "generation_config": {
             "audio_config": {
                 "input_stream": "audio/pcm;rate=16000",
@@ -170,24 +165,8 @@ def build_create_params(
         params["system_instruction"] = instructions
     if tools := build_gemini_live_tools(settings):
         params["tools"] = tools
-    if previous_id and can_store:
-        params["previous_interaction_id"] = previous_id
-    elif plan.initial_input:
-        if can_store:
-            roles = {
-                "user": "user_input",
-                "assistant": "model_output",
-                "developer": "system_input",
-            }
-            params["input"] = [
-                {
-                    "type": roles[msg.role],
-                    "content": [{"type": "text", "text": msg.text}],
-                }
-                for msg in plan.initial_input
-            ]
-        else:
-            # Assistant step syntax is undocumented on gemini-live-1; seed one block.
-            params["input_mode"] = "silent"
-            params["input"] = format_silent_history(plan.initial_input)
+    if plan.initial_input:
+        # Anything but silent input would make the model answer it.
+        params["input_mode"] = "silent"
+        params["input"] = format_silent_history(plan.initial_input)
     return params

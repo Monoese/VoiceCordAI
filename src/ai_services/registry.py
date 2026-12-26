@@ -188,9 +188,7 @@ GEMINI_LIVE = ProviderSpec(
     ).validate(),
     catalog_models=lambda: (Config.GEMINI_LIVE_MODEL,),
     catalog=GEMINI_CATALOG,
-    stored_retention_notice=(
-        "**Google Gemini keeps the audio & transcripts** so the next call can continue"
-    ),
+    stored_retention_notice=None,
 )
 
 # Insertion order is user-visible (warnings, `/set` hints); keep it stable.
