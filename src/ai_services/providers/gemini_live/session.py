@@ -204,7 +204,7 @@ class GeminiLiveWindowSession:
                 )
                 self._events(
                     WindowStartedEvent(
-                        *self._epochs, self.session_id, None, False, self._model
+                        *self._epochs, self.session_id, None, self._model
                     )
                 )
                 return
@@ -677,7 +677,6 @@ class GeminiLiveWindowSession:
             local_reason=reason,
             server_reason=self._server_reason,
             finalized=self._server_reason == "close_requested",
-            stored=False,
             quarantined=quarantined,
             usage_seconds=self._seconds,
             error=self._error,

@@ -20,9 +20,9 @@ from discord.ext import commands
 from src.ai_services.registry import ProviderSpec, usable_provider_names
 from src.bot.session.context import current_access_policy
 from src.bot.session.guild_session import GuildSession
+from src.bot.session.live_policy import PTT_SILENCE_S
 from src.config.config import Config
 from src.core.access import Action
-from src.core.consent import is_stored_disclosure
 from src.core.tasks import DELEGATION_MODES
 from src.exceptions import StateTransitionError
 from src.utils.logger import get_logger
@@ -733,13 +733,17 @@ class VoiceCog(commands.Cog):
         """
         if ctx.command is self.cancel_command:
             return True
-        leaves = ctx.command is self.hangup_command and self._in_shared_call(ctx)
+        leaves = ctx.command is self.hangup_command and self._can_hang_up(ctx)
         return leaves or self._may_control(ctx)
 
-    def _in_shared_call(self, ctx: commands.Context) -> bool:
+    def _can_hang_up(self, ctx: commands.Context) -> bool:
         session = self.session_for(ctx)
-        desk = session.live.desk if session is not None else None
-        return desk is not None and ctx.author.id in desk.call
+        if session is None:
+            return False
+        desk = session.live.desk
+        if desk is not None:
+            return ctx.author.id in desk.call
+        return session.live.turns is not None  # Also stops a pending wake word.
 
     @staticmethod
     def _may_control(ctx: commands.Context) -> bool:
@@ -906,7 +910,6 @@ class VoiceCog(commands.Cog):
         coord = session.ai_coordinator
         gateway = session.live.gateway
         active = bool(gateway and ctx.author.id in gateway.jobs)
-        stored = is_stored_disclosure(session.consent_registry.disclosure_version)
         wait_s = Config.LIVE_DELEGATION_MAX_WAIT_S
         manager = coord.active_ai_service_manager
         if manager is not None and (cap := manager.capabilities.tool_wait_s):
@@ -921,7 +924,7 @@ class VoiceCog(commands.Cog):
         idle = f"Idle {Config.LIVE_WINDOW_IDLE_SECONDS:g}s"
         if spec.manual_turns:
             timers = (
-                f"{idle} · Handoff {Config.LIVE_HANDOFF_IDLE_S:g}s · "
+                f"{idle} after the wake word · Auto-release after {PTT_SILENCE_S}s of silence · "
                 f"Waits up to {wait_s:g}s to speak a task result"
             )
         else:
@@ -932,7 +935,7 @@ class VoiceCog(commands.Cog):
         await ctx.send(
             f"**{spec.name}** · {spec.vendor_label}\n"
             f"Background tasks: {coord.preferences.delegation_mode}\n"
-            f"Live storage: {'on' if stored else 'off'} · {timers}\n"
+            f"{timers}\n"
             f"Cards: {'configured channel' if Config.TASK_CARD_CHANNEL else 'status channel'} · {pi}Your task: {'active' if active else 'none'}"
         )
 
@@ -951,9 +954,11 @@ class VoiceCog(commands.Cog):
             for s in self.provider_specs.values()
         )
         await ctx.send(
-            f"**Voice / 语音**  `{p}connect` join · `{p}disconnect` leave · `{p}hangup` leave the call or end yours · `{p}clear` forget the shared conversation\n"
+            f"**Voice / 语音**  `{p}connect` join · `{p}disconnect` leave · `{p}hangup` leave the call or end only your turn · `{p}clear` forget the shared conversation\n"
             f"`{p}set <provider> [cloud|local]` · `{p}brain [cloud|local]` · `{p}settings` · `{p}help`\n"
             f"{providers}\n"
+            f"After {PTT_SILENCE_S}s of silence I release {ptt} for you and ask only if you spoke. "
+            "If still lit, remove it and add it again to speak. Anyone can interrupt an answer.\n"
             f"Local tasks (not in a shared call) continue on cards after hangup. `{p}cancel` or Cancel stops yours. 挂断后任务继续，取消仅限本人。\n"
             "Same call: ‘Actually… / 改成…’ corrects a task; ‘Also… / 另外…’ adds work."
         )
@@ -961,7 +966,7 @@ class VoiceCog(commands.Cog):
     @commands.hybrid_command(name="hangup", ignore_extra=False)
     @commands.guild_only()
     async def hangup_command(self, ctx: commands.Context) -> None:
-        """Leave the shared call or end the current turn. The bot stays in voice."""
+        """Leave the shared call or end only your own turn. The bot stays in voice."""
         session = self.session_for(ctx)
         if session is None:
             await ctx.send(

@@ -44,9 +44,6 @@ class FakeLive(LiveProvider):
     def validate_ready(self):
         pass
 
-    def config_fingerprint(self):
-        return "fp"
-
     async def aclose(self):
         await self.closing()
         self.closed = True
@@ -487,7 +484,6 @@ async def test_new_live_runtime_cues_and_reports_failures_again(monkeypatch):
         session_id="s1",
         usage_seconds=None,
         pending_delegations=0,
-        stored=False,
         disclosure_version="live.v1",
         stale_ptt_hint=False,
         window_epoch=1,
@@ -503,7 +499,11 @@ async def test_new_live_runtime_cues_and_reports_failures_again(monkeypatch):
             await session.wait_quiescent()
             output.overlay_cue.assert_called_once_with("live_start")
             for state in (LiveWindowState.CLOSING, LiveWindowState.STANDBY):
-                await session.live.on_status_change(replace(active, state=state))
+                await session.live.on_status_change(
+                    replace(
+                        active, state=state, owner_user_id=None, owner_user_name=None
+                    )
+                )
             assert [c.args for c in output.overlay_cue.call_args_list] == [
                 ("live_start",),
                 ("live_end",),
@@ -520,6 +520,18 @@ async def test_new_live_runtime_cues_and_reports_failures_again(monkeypatch):
                 replace(active, state=LiveWindowState.OPENING, window_epoch=4)
             )
             assert output.overlay_cue.call_count == 3
+            # A takeover already has its speaker before the old socket closes.
+            await session.live.on_status_change(replace(active, window_epoch=4))
+            await session.live.on_status_change(
+                replace(
+                    active,
+                    state=LiveWindowState.CLOSING,
+                    window_epoch=4,
+                    owner_user_id=2,
+                    owner_user_name="Bob",
+                )
+            )
+            assert output.overlay_cue.call_count == 4
             assert session.notices.send_notice.await_count == runtime
             await session.live.teardown_live_mode()
     finally:

@@ -28,11 +28,14 @@ _DEFAULT_WORKDIR = "~/.voicecordai/pi-work"
 _DEFAULT_ALLOWLIST = "PATH,HOME,USER,LOGNAME,SHELL,LANG,LC_ALL,LC_CTYPE,TERM,TMPDIR,XDG_CONFIG_HOME,XDG_DATA_HOME,XDG_CACHE_HOME"
 _CREDENTIALS = {"DISCORD_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY"}
 
-# Settings of the removed record-then-send pipeline.
 _REMOVED = (
     "AUDIO_OUTPUT_BACKEND",
     "GEMINI_REQUEST_TIMEOUT",
     "GEMINI_SESSION_SETUP_TIMEOUT",
+    "LIVE_FORK_TIMEOUT_MS",
+    "LIVE_HANDOFF_IDLE_S",
+    "LIVE_STORE_SESSIONS",
+    "LIVE_WINDOW_MAX_SECONDS",
     "MAX_RECORDING_SECONDS",
     "OPENAI_SESSION_SETUP_TIMEOUT",
     "VAD_GRACE_PERIOD_MS",
@@ -223,6 +226,7 @@ class Config:
     AI_SERVICE_PROVIDER: str = os.getenv("AI_SERVICE_PROVIDER", "openai-live").lower()
 
     DELEGATION_MODE = os.getenv("DELEGATION_MODE", "cloud").strip().lower()
+    TASK_APPROVAL = os.getenv("TASK_APPROVAL", "off").strip().lower()
     PI_COMMAND = os.getenv("PI_COMMAND", "pi")
     PI_MODEL = os.getenv("PI_MODEL", "")
     PI_WORKDIR = _local_setting(_workdir, Path())
@@ -318,22 +322,12 @@ class Config:
     LIVE_BUTTON_IDLE_SECONDS: float = parse_positive_float_env(
         "LIVE_BUTTON_IDLE_SECONDS", "900", max_value=7200.0
     )
-    LIVE_WINDOW_MAX_SECONDS: float = parse_positive_float_env(
-        "LIVE_WINDOW_MAX_SECONDS", "900", max_value=3600.0
-    )
     LIVE_DELEGATION_MAX_WAIT_S: float = parse_positive_float_env(
         "LIVE_DELEGATION_MAX_WAIT_S", "120", max_value=600.0
     )
-    LIVE_HANDOFF_IDLE_S: float = parse_positive_float_env(
-        "LIVE_HANDOFF_IDLE_S", "8", max_value=120.0
-    )
     LIVE_PREROLL_MAX_MS: int = parse_positive_int_env(
-        "LIVE_PREROLL_MAX_MS", "5000", max_value=10000
+        "LIVE_PREROLL_MAX_MS", "10000", max_value=10000
     )
-    LIVE_FORK_TIMEOUT_MS: int = parse_positive_int_env(
-        "LIVE_FORK_TIMEOUT_MS", "1500", max_value=15000
-    )
-    LIVE_STORE_SESSIONS: bool = parse_bool_env("LIVE_STORE_SESSIONS", False)
     LIVE_CONTEXT_TTL_S: float = parse_positive_float_env(
         "LIVE_CONTEXT_TTL_S", "1800", max_value=86400.0
     )
@@ -509,15 +503,11 @@ class Config:
         if unused := [name for name in _REMOVED if os.getenv(name)]:
             warnings.append(f"No longer used, please remove: {', '.join(unused)}.")
         budget_ms = cls.LIVE_START_TIMEOUT_S * 1000
-        timeout_settings = "LIVE_START_TIMEOUT_S"
-        if cls.LIVE_STORE_SESSIONS:
-            budget_ms += cls.LIVE_FORK_TIMEOUT_MS
-            timeout_settings += " plus LIVE_FORK_TIMEOUT_MS"
         if cls.LIVE_PREROLL_MAX_MS < budget_ms:
             warnings.append(
                 f"LIVE_PREROLL_MAX_MS={cls.LIVE_PREROLL_MAX_MS} is shorter than the "
-                f"Live startup budget ({budget_ms:g} ms from {timeout_settings}). "
-                "Slow starts may drop initial speech."
+                f"Live startup budget ({budget_ms:g} ms from LIVE_START_TIMEOUT_S). "
+                "On a slow start, you may need to ask again."
             )
         return warnings
 
@@ -537,6 +527,8 @@ class Config:
         """
         if cls.DELEGATION_MODE not in DELEGATION_MODES:
             raise ConfigurationError("DELEGATION_MODE must be cloud or local.")
+        if cls.TASK_APPROVAL not in ("off", "owner"):
+            raise ConfigurationError("TASK_APPROVAL must be off or owner.")
         if not cls.DISCORD_TOKEN:
             raise ConfigurationError(
                 "DISCORD_TOKEN environment variable not set or empty."

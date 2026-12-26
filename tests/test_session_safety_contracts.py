@@ -377,12 +377,11 @@ async def test_status_message_bounded_and_escaped():
 async def test_the_card_explains_every_model_in_plain_words(name):
     model = PROVIDERS[name]
     ui = SessionUIManager(SimpleNamespace(id=1), BotState(), spec_lookup=lambda: model)
-    stores = model.stored_retention_notice
-    ui.disclosure_version = live_disclosure(stored=bool(stores), local=True)
+    ui.disclosure_version = live_disclosure(local=True)
     card = ui.get_message_content()
     assert "**Memory**" in card and len(card) <= 2000
     assert f"audio goes to {model.vendor_label} only during a call" in card
-    assert (stores or "storage there is off") in card
+    assert "one conversation. It is never saved" in card
     assert "Pi can execute commands on the host" in card
     # The wake word needs the consent reaction, so that is named first.
     assert card.index(Config.REACTION_GRANT_CONSENT) < card.index("then say")

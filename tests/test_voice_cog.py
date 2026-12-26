@@ -37,7 +37,6 @@ def _in_session(mode, provider="openai"):
     session = session_mock()
     session.ai_coordinator = MagicMock(active_spec=PROVIDERS[provider])
     session.ai_coordinator.preferences.delegation_mode = mode
-    session.consent_registry.disclosure_version = "live.v1"
     session.live = MagicMock()
     manager = session.ai_coordinator.active_ai_service_manager
     manager.capabilities.tool_wait_s = None
@@ -68,6 +67,7 @@ async def test_settings_mention_pi_only_when_it_is_used(mode):
     await cog.settings_command.callback(cog, ctx)
     text = ctx.send.await_args.args[0]
     assert f"Background tasks: {mode}" in text
+    assert "Live storage" not in text
     assert ("Pi" in text) == (mode == "local")
 
 
@@ -79,6 +79,7 @@ async def test_settings_show_how_long_this_model_waits_for_a_task(cap, shown):
     manager.capabilities.tool_wait_s = cap
     await cog.settings_command.callback(cog, ctx)
     assert f"Waits up to {shown} to speak" in ctx.send.await_args.args[0]
+    assert "Auto-release after 30s of silence" in ctx.send.await_args.args[0]
 
 
 @pytest.mark.asyncio

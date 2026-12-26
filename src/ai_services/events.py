@@ -20,12 +20,12 @@ CloseReason = Literal[
     "channel_moved",
     "disconnect",
     "handoff",
-    "window_cap",
     "expired",
     "error",
     "content",
     "open_cancelled",
     "answered",
+    "incomplete",
     "no_speech",
     "no_answer",
 ]
@@ -40,7 +40,6 @@ class ProviderCapabilities(NamedTuple):
     # Who stops an answer that somebody talks over: the vendor says when, we have to
     # notice it, or the model gives way by itself and must not be cut off.
     interruption_signal: Literal["server_event", "none", "model"]
-    continuity: Literal["fork", "none"]  # Of a copy the vendor stored.
     # Push-to-talk ends the utterance and the reply follows; see ManualTurnSession.
     # Without them the model holds one call that everybody shares.
     manual_turns: bool = False
@@ -89,21 +88,13 @@ type Caller = WindowOwner | SharedCall
 
 @dataclass(frozen=True, slots=True)
 class ContinuityMessage:
-    """One text-only historical message passed via `SessionConfigParam.input`."""
+    """One line of text from an earlier call."""
 
     role: Literal["developer", "user", "assistant"]
     text: str
 
 
-@dataclass(frozen=True, slots=True)
-class ContinuityPlan:
-    """Frozen plan deciding how a new Live window restores prior context."""
-
-    mode: Literal["fresh", "fork", "input"]
-    fork_session_id: str | None = None
-    initial_input: tuple[ContinuityMessage, ...] = ()
-    store: bool = False
-    config_fingerprint: str = ""
+type History = tuple[ContinuityMessage, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +105,6 @@ class WindowCloseResult:
     local_reason: CloseReason
     server_reason: str | None
     finalized: bool
-    stored: bool
     quarantined: bool
     usage_seconds: float | None
     error: str | None = None
@@ -186,7 +176,6 @@ class WindowStartedEvent:
     socket_epoch: int
     session_id: str
     expires_at_mono: float | None
-    stored: bool
     model: str
 
 

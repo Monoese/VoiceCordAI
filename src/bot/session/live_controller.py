@@ -28,9 +28,8 @@ from src.bot.session.context import (
     connection_issue,
     in_voice_channel,
 )
-from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.live_policy import BusyNotice, LiveWindowState
 from src.bot.session.live_window import (
-    BusyNotice,
     LiveHealthNotice,
     LiveWindowRuntime,
     LiveWindowStatus,
@@ -40,7 +39,6 @@ from src.bot.session.notices import (
     escape_inline,
     member_display_name,
     retry,
-    wake_word_name,
 )
 from src.bot.session.runtime import CallRuntime
 from src.bot.session.task_gateway import TaskGateway
@@ -95,7 +93,6 @@ class LiveModeController:
                 LiveWindowState.OPENING: BotStateEnum.LIVE_OPENING,
                 LiveWindowState.ACTIVE: BotStateEnum.LIVE_ACTIVE,
                 LiveWindowState.CLOSING: BotStateEnum.LIVE_CLOSING,
-                LiveWindowState.QUARANTINE_CLOSE: BotStateEnum.LIVE_CLOSING,
             }
             target = target_map[status.state]
             try:
@@ -157,8 +154,8 @@ class LiveModeController:
             cue = "live_start"
         elif self._open_cue_epoch:
             self._open_cue_epoch = 0
-            if status.state is LiveWindowState.OPENING:
-                return  # The next call is already starting.
+            if status.owner_user_id is not None:
+                return  # Somebody is speaking already.
             cue = "live_end"
         else:
             return
@@ -176,7 +173,25 @@ class LiveModeController:
     async def on_health(self, notice: LiveHealthNotice) -> None:
         if self._flags.closed or self._flags.control_lost:
             return
-        if notice.kind in ("unknown_event", "preroll_dropped"):
+        if notice.kind == "replaced":
+            who = self._deps.notices.member_name(notice.user_id)
+            self._deps.notices.spawn_notice(
+                f"{who}: someone else took over before your answer. "
+                "Please ask again if you still need it."
+            )
+            return
+        if notice.kind == "incomplete":
+            who = self._deps.notices.member_name(notice.user_id)
+            self._deps.notices.spawn_notice(
+                f"{who}: I missed part of your question. Please ask again."
+            )
+            return
+        if notice.kind == "expired":
+            self._deps.notices.spawn_notice(
+                "The call reached the provider's time limit. Start a new turn to continue."
+            )
+            return
+        if notice.kind == "unknown_event":
             return
         if notice.window_epoch in self._health_noticed_epochs:
             return
@@ -228,16 +243,7 @@ class LiveModeController:
         requester = self._deps.notices.member_name(notice.user_id)
         holder = self._deps.notices.member_name(notice.active_owner_user_id)
         again = retry("word" if notice.source == "wake_word" else "ptt")
-        end = f"({holder} can end it with `{Config.COMMAND_PREFIX}hangup`.)"
-        text = {
-            "call": f"{holder} is in a call, and there is no queue. After the answer and "
-            f"~{int(Config.LIVE_HANDOFF_IDLE_S)}s of quiet, {again}. {end}",
-            "question": f"{holder} is asking a question, and there is no queue. "
-            f"When its answer is over, {again}. {end}",
-            "queued": f"{holder} is next, and there is no longer queue. "
-            f"When they are done, {again}.",
-            "ending": f"the last call is still ending. In a moment, {again}.",
-        }[notice.reason]
+        text = f"{holder} is speaking. When they finish, {again}."
         self._deps.notices.throttled_notice(
             ("busy", notice.user_id, notice.active_owner_user_id),
             f"{requester}: {text}",
@@ -270,21 +276,11 @@ class LiveModeController:
         if self.desk is not None:
             self.desk.said_wake_word(user_id, grant_token, serial)
         elif self.turns is not None:
-            self._start_turn_by_word(self.turns, user_id, grant_token, serial)
-
-    def _start_turn_by_word(
-        self, turns: LiveWindowRuntime, user_id: int, grant_token: int, serial: int
-    ) -> None:
-        name = member_display_name(self._deps.guild, user_id)
-        admission = turns.on_wake_word_detected(
-            user_id, grant_token, user_name=name, after_seq=serial
-        )
-        if admission == "already_owner" and turns.answers(user_id):
-            self._deps.notices.throttled_notice(
-                ("wake_answer", user_id),
-                f"{escape_inline(name)}: I'm still on your last question. "
-                f"Add {Config.REACTION_TRIGGER_PTT} to ask something else.",
-                20.0,
+            self.turns.on_wake_word_detected(
+                user_id,
+                grant_token,
+                user_name=member_display_name(self._deps.guild, user_id),
+                after_seq=serial,
             )
 
     def suspend_wake(self) -> None:
@@ -528,11 +524,16 @@ class LiveModeController:
         if self.desk is not None:
             await self.desk.hangup(ctx)
             return
+        uid = ctx.author.id
+        if self.ingress is not None:
+            self.ingress.forget_wake(uid)
         rt = self.turns
-        if rt is None or rt.state is LiveWindowState.STANDBY:
-            await ctx.send("There is no call to end.")
+        if rt is None or not rt.hangup_turn(uid):
+            if rt is not None and rt.status.owner_user_id is not None:
+                await ctx.send("It's someone else's turn. You can only end your own.")
+            else:
+                await ctx.send("You have no turn to end.")
             return
-        rt.hangup("user_hangup")
         await ctx.defer(ephemeral=True)  # Stop first; closing can take seconds.
         pending = (
             f" Tasks continue on their cards; use {Config.COMMAND_PREFIX}cancel to stop yours."
@@ -540,13 +541,7 @@ class LiveModeController:
             else ""
         )
         await rt.wait_idle()
-        if rt.state is LiveWindowState.STANDBY:
-            await ctx.send(
-                f"Call ended. Still listening; say '{wake_word_name()}' or add "
-                f"{Config.REACTION_TRIGGER_PTT} to start another.{pending}"
-            )
-        else:
-            await ctx.send("Ending the call...")
+        await ctx.send(f"Your turn ended.{pending}")
 
     async def clear_history(self, ctx: commands.Context) -> None:
         """Start over, for everybody. A connection that knows it all ends.
@@ -568,7 +563,7 @@ class LiveModeController:
                 if self.desk is not None
                 else "Done. I ended the call and forgot the conversation."
             )
-        text += " Posted cards stay, and so does any copy a provider stored."
+        text += " Posted cards stay."
         if self.has_pending_tasks:
             text += " A running task goes on."
         await ctx.send(text)
@@ -619,6 +614,8 @@ class LiveModeController:
             self._deps.notices.ignored(user_id, "ptt", why, member)
             return
         assert rt is not None  # Checked by _cannot_hear().
+        if rt.mic_timed_out(user_id):
+            return  # A repeated add is not a new press.
         if rt.answers(user_id):
             # A new press replaces the answer to the last one.
             self._deps.consent.revoke_ptt_permit_sync(user_id)
@@ -650,9 +647,9 @@ class LiveModeController:
 
     def abort_push_to_talk(self, user_id: int) -> None:
         """Take the permission away: unlike a release, nothing may be answered."""
+        self._deps.consent.revoke_ptt_permit_sync(user_id)
         if self.turns is not None:
             self.turns.on_ptt_removed(user_id)
-        self._deps.consent.revoke_ptt_permit_sync(user_id)
 
     def restore_capture_locked(self) -> bool:
         """Reattach a surviving clock or restart the reader after reconnect."""

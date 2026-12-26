@@ -15,7 +15,7 @@ from src.ai_services.providers.window_provider import (
 from src.ai_services.events import (
     AttemptCancelSignal,
     Caller,
-    ContinuityPlan,
+    History,
     ControlEventSink,
     ProviderCapabilities,
     WindowCloseResult,
@@ -27,7 +27,6 @@ from src.utils.logger import get_logger
 from .config import (
     GeminiLiveSettings,
     build_create_params,
-    compute_config_fingerprint,
 )
 from .session import GeminiLiveWindowSession
 from .turn_session import GeminiTurnSession
@@ -67,14 +66,11 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
                 f"{self._config.model_env} is required for {self._config.provider_label}."
             )
 
-    def config_fingerprint(self) -> str:
-        return compute_config_fingerprint(self._config)
-
     async def open_window(
         self,
         *,
         window_epoch: int,
-        continuity: ContinuityPlan,
+        history: History,
         output: OutputPort,
         events: ControlEventSink,
         owner: Caller,
@@ -99,7 +95,7 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
         return await self._open_shielded(
             self._open(
                 window_epoch,
-                continuity,
+                history,
                 output,
                 self._unless_suppressed(events),
                 owner,
@@ -131,7 +127,7 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
     async def _open(
         self,
         window_epoch: int,
-        plan: ContinuityPlan,
+        history: History,
         output: OutputPort,
         events: ControlEventSink,
         owner: Caller,
@@ -158,7 +154,9 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
         try:
             async with asyncio.timeout(timeout):
                 if not signal.cancelled:
-                    params = build_create_params(self._config, plan, vad_mode=vad_mode)
+                    params = build_create_params(
+                        self._config, history, vad_mode=vad_mode
+                    )
                     await session.start(params, timeout, signal)
         except Exception:
             if not signal.cancelled:

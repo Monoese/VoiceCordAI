@@ -8,7 +8,7 @@ from src.ai_services.events import (
     AttemptCancelSignal,
     Caller,
     CloseReason,
-    ContinuityPlan,
+    History,
     ControlEventSink,
     ProviderCapabilities,
     ToolOutput,
@@ -161,9 +161,6 @@ class LiveProvider(ABC):
     def response_audio_format(self) -> tuple[int, int]: ...
 
     @abstractmethod
-    def config_fingerprint(self) -> str: ...
-
-    @abstractmethod
     def validate_ready(self) -> None: ...
 
     @abstractmethod
@@ -171,7 +168,7 @@ class LiveProvider(ABC):
         self,
         *,
         window_epoch: int,
-        continuity: ContinuityPlan,
+        history: History,
         output: OutputPort,
         events: ControlEventSink,
         owner: Caller,

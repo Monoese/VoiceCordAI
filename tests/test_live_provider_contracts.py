@@ -8,7 +8,7 @@ import pytest
 
 from src.ai_services.events import (
     AttemptCancelSignal,
-    ContinuityPlan,
+    History,
     ControlEventSink,
     ProviderCapabilities,
     WindowOwner,
@@ -30,7 +30,6 @@ LIVE_CAPABILITIES = ProviderCapabilities(
     output_format=(24000, 1),
     turn_boundaries=False,
     interruption_signal="none",
-    continuity="fork",
 )
 
 
@@ -57,9 +56,6 @@ class FakeLiveProvider(LiveProvider):
     def response_audio_format(self) -> tuple[int, int]:
         return (24000, 1)
 
-    def config_fingerprint(self) -> str:
-        return "fake-fp-v1"
-
     def validate_ready(self) -> None:
         self.validated = True
         if self._ready_error is not None:
@@ -69,7 +65,7 @@ class FakeLiveProvider(LiveProvider):
         self,
         *,
         window_epoch: int,
-        continuity: ContinuityPlan,
+        history: History,
         output: OutputPort,
         events: ControlEventSink,
         owner: WindowOwner,

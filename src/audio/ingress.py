@@ -85,6 +85,7 @@ class OwnerQueue:
     started_at: float
     pending: deque[IngressPacket]
     prefix: tuple[PrerollFrame | IngressPacket, ...]
+    dropped: int = 0  # Evicted from this queue or still waiting at close.
     ended_at: float = math.inf  # The speaker let go; send nothing newer.
 
 
@@ -145,9 +146,13 @@ class VoiceIngress(voice_recv.AudioSink):
             for scan in self._scans.values():
                 scan.invalidate()
 
-    def forget_wake(self) -> None:
+    def forget_wake(self, user_id: int | None = None) -> None:
         """Go on listening, but only for what arrives from now on."""
         with self.registry.publication_lock, self.routing_lock:
+            if user_id is not None:
+                if scan := self._scans.get(user_id):
+                    scan.invalidate()
+                return
             if self._wake_since is not None:
                 self._wake_since = time.monotonic()
             for scan in self._scans.values():
@@ -270,6 +275,7 @@ class VoiceIngress(voice_recv.AudioSink):
             return owner
 
     def _drop_owner(self, owner: OwnerQueue) -> None:
+        owner.dropped += len(owner.pending)
         owner.pending.clear()
         owner.prefix = ()
         if self._owners.get(owner.grant.user_id) is owner:
@@ -327,6 +333,7 @@ class VoiceIngress(voice_recv.AudioSink):
                 bytes(data.pcm),
             )
             if send_owner and owner is not None:
+                owner.dropped += len(owner.pending) == owner.pending.maxlen
                 owner.pending.append(frame)
             if send_scan and scan is not None:
                 scan.serial += 1

@@ -216,20 +216,44 @@ async def test_a_task_longer_than_the_hold_reports_on_its_card(peer):
 
 @pytest.mark.asyncio
 @both
-async def test_a_new_press_leaves_the_task_running(peer):
+@pytest.mark.parametrize("trigger", ["again", "press", "wake"])
+async def test_a_new_speaker_leaves_the_task_running(peer, trigger):
     async with asked(peer, "tidy up") as (h, server):
         job = await h.runner.started()
-        h.rt.on_ptt_removed(42)
-        h.consent.revoke_ptt_permit_sync(42)
-        first = h.provider
-        h.consent.issue_ptt_permit(42)
-        assert h.rt.on_ptt_added(42) == "handoff" and h.provider is first
+        if trigger == "wake":
+            grant = h.consent.grant(43)
+            assert h.rt.on_wake_word_detected(43, grant.token) == "handoff"
+        else:
+            uid = 42 if trigger == "again" else 43
+            if uid == 42:
+                h.consent.revoke_ptt_permit_sync(uid)
+            h.consent.issue_ptt_permit(uid)
+            assert h.rt.on_ptt_added(uid) == "handoff"
         await wait_until(lambda: h.rt.state is S.ACTIVE)
         assert not job.abort
         job.finish()
         await h.gateway.wait_settled()
         h.cards[0].edit.assert_awaited_once()
         assert not server.outputs
+
+
+@pytest.mark.asyncio
+async def test_a_tool_request_from_the_closing_connection_cannot_start_a_task():
+    provider = CallOnlyProvider(None)
+    h = TaskHarness(provider=provider)
+    provider.consent = h.consent
+    try:
+        window = await h.open()
+        assert h.rt.on_ptt_released(42)
+        provider.may_close.clear()
+        h.consent.issue_ptt_permit(43)
+        assert h.rt.on_ptt_added(43) == "handoff"
+        window.request(FunctionCall("late", "run_task", {"text": "tidy up"}))
+        await h.gateway.wait_settled()
+        assert not h.runner.jobs and not window.responses
+    finally:
+        provider.may_close.set()
+        await h.close()
 
 
 @pytest.mark.asyncio
@@ -276,7 +300,7 @@ def manual_policy(*, background=True):
     policy = LiveWindowPolicy()
     policy.request_open(owner(source="ptt"), 0)
     policy.on_open_succeeded(1, 0)
-    policy.release_manual(owner().user_id)
+    policy.release_manual(owner().user_id, 0)
     policy.answer_requested(0)
     policy.on_event(
         DelegationStartedEvent(1, 1, "d", None, "tool", None, background), 0
@@ -284,16 +308,11 @@ def manual_policy(*, background=True):
     return policy
 
 
-def test_someone_else_may_speak_while_a_press_only_waits_for_a_task():
-    policy = manual_policy()
-    assert not policy.can_handoff(7.9) and policy.can_handoff(8)
-    policy.observe_output("playing", False, 9)
-    assert not policy.can_handoff(9)
-    policy.observe_output("idle", False, 10)
-    assert not policy.can_handoff(17.9) and policy.can_handoff(18)
-    policy.on_event(DelegationFinishedEvent(1, 1, "d", None, "completed"), 20)
-    assert not policy.can_handoff(40)  # The result is about to be spoken.
-    assert not manual_policy(background=False).can_handoff(60)
+@pytest.mark.parametrize("background", [True, False])
+def test_the_question_can_be_replaced_even_during_a_task(background):
+    policy = manual_policy(background=background)
+    policy.observe_output("playing", False, 0)
+    assert policy.request_open(owner(2, token=22), 0).admission == "handoff"
 
 
 def test_a_result_gives_the_model_new_time_to_answer():
@@ -351,15 +370,20 @@ async def _seed(seed):
             window = h.rt.session if h.rt.state is S.ACTIVE else None
             uid = rng.choice([42, 42, 43])
             running = [job for job in h.runner.jobs if not job.closed]
-            match rng.randrange(12):
+            match rng.randrange(14):
+                case 12:
+                    grant = h.consent.grant(uid)
+                    h.rt.on_wake_word_detected(uid, grant.token)
+                case 13:
+                    h.pump.vad(rng.choice([True, False]), h.clock())
                 case 0 | 1:
                     h.rt.on_ptt_removed(uid)
                     h.consent.revoke_ptt_permit_sync(uid)
                     h.consent.issue_ptt_permit(uid)
                     h.rt.on_ptt_added(uid)
-                case 2 if window and window.ended_after is None:
+                case 2 if h.pump.identity and h.pump.identity.consent_source == "ptt":
                     h.pump.feed(chunk(step))
-                    h.rt.on_ptt_released(window.owner.user_id)
+                    h.rt.on_ptt_released(h.pump.identity.user_id)
                     h.pump.end(speech=True)
                 case 3 | 4 if window and window.ended_after is not None:
                     text = f"task {seed} {step}"

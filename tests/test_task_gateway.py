@@ -22,15 +22,12 @@ def _task_log(caplog) -> list[str]:
     return [m for m in caplog.messages if m.startswith("Local task ")]
 
 
-def test_handoff_ignores_background():
+def test_a_background_job_defers_idle_close_until_its_deadline():
     p = LiveWindowPolicy()
     p.request_open(owner(), 0)
     p.on_open_succeeded(1, 0)
     p.on_event(DelegationStartedEvent(1, 1, "a", None, "client", 100, True), 7)
-    assert not p.is_quiet() and not p.can_handoff(7.999) and p.can_handoff(8)
-    p.observe_output("busy", False, 9)
-    p.observe_output("idle", False, 10)
-    assert not p.can_handoff(17.999) and p.can_handoff(18)
+    assert not p.is_quiet()
     assert not p.tick(126)
     assert p.tick(127)[0].background
 

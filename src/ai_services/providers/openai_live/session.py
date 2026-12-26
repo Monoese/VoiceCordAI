@@ -10,12 +10,8 @@ import time
 from collections.abc import Callable
 from typing import Any, TypeGuard, cast, Literal
 
-from openai.resources.live.forks import (
-    AsyncForksConnection,
-    AsyncForksConnectionManager,
-)
 from openai.resources.live.live import AsyncLiveConnection, AsyncLiveConnectionManager
-from openai.types.live import ForkSessionConfigParam, SessionConfigParam
+from openai.types.live import SessionConfigParam
 from websockets.exceptions import ConnectionClosed
 
 from src.ai_services.events import (
@@ -72,7 +68,6 @@ class OpenAILiveWindowSession:
         events: ControlEventSink,
         on_settled: Callable[[OpenAILiveWindowSession], None],
         config: OpenAILiveSettings,
-        stored: bool,
         routing_mode: Literal["client", "responses", "refuse"],
     ) -> None:
         self.window_epoch = window_epoch
@@ -85,13 +80,12 @@ class OpenAILiveWindowSession:
         self._output_handle: PlaybackStreamHandle | None = None
         self._close_timeout = config.close_timeout_s
         self._model = config.model
-        self._stored = stored
         self._routing = routing_mode
         self._steps = ResponseSteps(self._epochs, events)
         self._client_ids: set[str] = set()
         self._seen_clients: set[str] = set()
         self._submit = asyncio.Lock()
-        self._conn: AsyncLiveConnection | AsyncForksConnection | None = None
+        self._conn: AsyncLiveConnection | None = None
         self._reader: asyncio.Task[None] | None = None
         self._writer: asyncio.Task[None] | None = None
         self._settlement: asyncio.Task[WindowCloseResult] | None = None
@@ -100,7 +94,6 @@ class OpenAILiveWindowSession:
         except RuntimeError:
             loop = None
         self._uplink = GatedPcmUplink(loop, preroll_max_ms=config.preroll_max_ms)
-        self._started = False
         self._server_reason: str | None = None
         self._seconds: float | None = None
         self._error: str | None = None
@@ -112,7 +105,7 @@ class OpenAILiveWindowSession:
 
     async def start(
         self,
-        manager: AsyncLiveConnectionManager | AsyncForksConnectionManager,
+        manager: AsyncLiveConnectionManager,
         params: dict[str, Any],
         signal: AttemptCancelSignal,
     ) -> None:
@@ -143,12 +136,8 @@ class OpenAILiveWindowSession:
             self.socket_epoch,
             (connected - began) * 1000,
         )
-        # The provider builds the matching payload when it selects the socket.
-        if isinstance(self._conn, AsyncForksConnection):
-            await self._conn.session.start(session=cast(ForkSessionConfigParam, params))
-        else:
-            await self._conn.session.start(session=cast(SessionConfigParam, params))
-        while not self._started:
+        await self._conn.session.start(session=cast(SessionConfigParam, params))
+        while True:
             event = await self._receive()
             kind = getattr(event, "type", None)
             if kind == "session.started":
@@ -163,7 +152,7 @@ class OpenAILiveWindowSession:
                 ):
                     self.session_id = session_id
                     stored = getattr(session, "store", None)
-                    if stored is True and not self._stored:
+                    if stored is True:
                         # A remote id is enough to settle billing, never to activate.
                         logger.warning(
                             "OpenAI Live contradicted storage OFF; refusing activation."
@@ -174,20 +163,16 @@ class OpenAILiveWindowSession:
                             WindowHealthEvent(*self._epochs, "open_failed", "storage")
                         )
                         raise AIConnectionError("Live storage setting contradicted")
-                    if isinstance(stored, bool):
-                        self._stored = stored
-                    else:
+                    if stored is None:
                         logger.info(
                             "OpenAI Live omitted store; using requested setting."
                         )
-                    self._started = True
                     self._uplink.mark_started()
                     self._started_at = time.monotonic()
                     logger.info(
-                        "OpenAI Live window=%s.%s started store=%s start_ms=%d.",
+                        "OpenAI Live window=%s.%s started start_ms=%d.",
                         self.window_epoch,
                         self.socket_epoch,
-                        self._stored,
                         (self._started_at - connected) * 1000,
                     )
                     expires_mono = (
@@ -200,7 +185,6 @@ class OpenAILiveWindowSession:
                             *self._epochs,
                             session_id,
                             expires_mono,
-                            self._stored,
                             model or self._model,
                         )
                     )
@@ -638,7 +622,6 @@ class OpenAILiveWindowSession:
             local_reason=reason,
             server_reason=self._server_reason,
             finalized=self._server_reason is not None,
-            stored=self._started and self._stored,
             quarantined=self._uplink.quarantined,
             usage_seconds=self._seconds,
             error=self._error,

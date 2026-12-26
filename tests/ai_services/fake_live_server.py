@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import re
 import time
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlsplit
@@ -13,7 +12,7 @@ from websockets.exceptions import ConnectionClosed
 
 
 class FakeLiveWSServer:
-    """Record all upgrades and frames, including failed forks and early audio."""
+    """Record all upgrades and frames, including early audio."""
 
     def __init__(self) -> None:
         self.paths: list[str] = []
@@ -21,7 +20,6 @@ class FakeLiveWSServer:
         self.headers: list[dict[str, str]] = []
         self.frames: list[dict[str, Any]] = []
         self.connections: list[ServerConnection] = []
-        self.fork_failure: Literal[400, 404, "error", "timeout"] | None = None
         self.echo_store: bool | Literal["requested"] | None = "requested"
         self.final_seconds = 7.25
         self.upgrade_requested = asyncio.Event()
@@ -57,16 +55,12 @@ class FakeLiveWSServer:
         self.headers.append(dict(request.headers.raw_items()))
         self.upgrade_requested.set()
         await self.allow_upgrade.wait()
-        if re.fullmatch(r"/v1/live/sessions/[^/]+/fork", url.path):
-            if isinstance(self.fork_failure, int):
-                return conn.respond(self.fork_failure, "Cannot fork")
-        elif url.path != "/v1/live/sessions":
+        if url.path != "/v1/live/sessions":
             return conn.respond(404, "Unknown Live endpoint")
         return None
 
     async def _handle(self, conn: ServerConnection) -> None:
         self.connections.append(conn)
-        is_fork = urlsplit(conn.request.path).path.endswith("/fork")
         session = {
             "id": f"sess_{len(self.connections)}",
             "status": "active",
@@ -91,23 +85,6 @@ class FakeLiveWSServer:
                 self._frame_received.set()
                 if frame["type"] == "session.start":
                     self.start_received.set()
-                    if is_fork and self.fork_failure == "timeout":
-                        continue
-                    if is_fork and self.fork_failure == "error":
-                        await conn.send(
-                            json.dumps(
-                                {
-                                    "type": "error",
-                                    "event_id": "reject",
-                                    "error": {
-                                        "type": "invalid_request_error",
-                                        "code": "missing",
-                                        "message": "No such session",
-                                    },
-                                }
-                            )
-                        )
-                        continue
                     if self.echo_store is not None:
                         session["store"] = (
                             frame["session"]["store"]

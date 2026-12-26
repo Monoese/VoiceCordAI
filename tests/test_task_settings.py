@@ -66,7 +66,9 @@ def test_vad_aggressiveness(monkeypatch):
 def test_only_consent_owns_versions():
     for path in Path("src").rglob("*.py"):
         if path.name != "consent.py":
-            assert not any(s in path.read_text() for s in ("live.v1", "live_stored.v1"))
+            assert not any(
+                s in path.read_text() for s in ("live.v1", "live_local.v1", "shared.v1")
+            )
 
 
 def test_authorization():

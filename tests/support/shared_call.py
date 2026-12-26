@@ -7,7 +7,7 @@ from dataclasses import replace
 
 from src.ai_services.events import (
     AttemptCancelSignal,
-    ContinuityPlan,
+    History,
     TranscriptDeltaEvent,
     WindowClosedEvent,
     WindowCloseResult,
@@ -44,10 +44,8 @@ class Session:
 
     socket_epoch = 1
 
-    def __init__(
-        self, vendor: Vendor, epoch: int, plan: ContinuityPlan, events
-    ) -> None:
-        self.vendor, self.plan, self.events = vendor, plan, events
+    def __init__(self, vendor: Vendor, epoch: int, history: History, events) -> None:
+        self.vendor, self.history, self.events = vendor, history, events
         self.window_epoch = epoch
         self.session_id: str | None = f"sess_{epoch}"
         self.queue: list[CallChunk] = []
@@ -123,7 +121,6 @@ class Session:
             local_reason=reason,
             server_reason="close_requested",
             finalized=True,
-            stored=self.plan.store,
             quarantined=False,
             usage_seconds=1.0,
         )
@@ -164,9 +161,6 @@ class Vendor:
         self.error: BaseException | None = None
         self.opening = 0
 
-    def config_fingerprint(self) -> str:
-        return "fp"
-
     def validate_ready(self) -> None:
         pass
 
@@ -178,16 +172,18 @@ class Vendor:
         self.may_close.set()
 
     async def open_window(
-        self, *, window_epoch, continuity, events, cancel_signal, owner, **_
+        self, *, window_epoch, history, events, cancel_signal, owner, **_
     ) -> Session:
         assert owner.manual is False
         self.opening += 1
         try:
-            return await self._open(window_epoch, continuity, events, cancel_signal)
+            return await self._open(window_epoch, history, events, cancel_signal)
         finally:
             self.opening -= 1
 
-    async def _open(self, epoch, plan, events, signal: AttemptCancelSignal) -> Session:
+    async def _open(
+        self, epoch, history, events, signal: AttemptCancelSignal
+    ) -> Session:
         ready = asyncio.ensure_future(self.may_open.wait())
         stop = asyncio.ensure_future(signal.wait())
         await asyncio.wait({ready, stop}, return_when=asyncio.FIRST_COMPLETED)
@@ -197,7 +193,7 @@ class Vendor:
             raise RuntimeError("cancelled")
         if self.error is not None:
             raise self.error
-        session = Session(self, epoch, plan, events)
+        session = Session(self, epoch, history, events)
         self.sessions.append(session)
         self.connected.add(session)
         if len(self.connected) > 1:
@@ -206,8 +202,8 @@ class Vendor:
 
 
 class CallHarness:
-    def __init__(self, *, stored: bool = False, provider=None, **settings) -> None:
-        self.consent = ConsentRegistry("live_stored.v1" if stored else "live.v1")
+    def __init__(self, *, provider=None, **settings) -> None:
+        self.consent = ConsentRegistry("shared.v1")
         self.memory = ConversationMemory()
         self.clock = FakeClock()
         self.output = FakeOutput()
@@ -226,7 +222,6 @@ class CallHarness:
             is_member_present=self.present.__contains__,
             link_ok=lambda: True,
             settings=replace(SETTINGS, **settings),
-            store_sessions=stored,
             clock=self.clock,
             tick_interval_s=None,
             on_notice=self.notices.append,

@@ -154,7 +154,6 @@ class ClientProvider(FakeProvider):
             window_epoch=kwargs["window_epoch"],
             session_id="client",
             owner=kwargs["owner"],
-            stored=False,
         )
         self.sessions.append(session)
         return session
@@ -184,9 +183,7 @@ class TaskHarness:
         self.session = s = GuildSession(guild, MagicMock(), {})
         s.origin_channel_id = self.voice.id
         self.consent = s.consent_registry
-        self.consent.advance_disclosure_epoch(
-            live_disclosure(stored=False, local=local)
-        )
+        self.consent.advance_disclosure_epoch(live_disclosure(local=local))
         s.voice_connection.current_channel = lambda: self.voice
         s.ui_manager.standby_message = SimpleNamespace(channel=self.channel)
         self.cards = []

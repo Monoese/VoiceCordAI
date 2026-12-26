@@ -1,16 +1,10 @@
-"""Gemini Live Interactions settings and continuity identity."""
+"""Gemini Live Interactions settings."""
 
-import hashlib
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Self
 
-from src.ai_services.events import (
-    ContinuityMessage,
-    ContinuityPlan,
-    ProviderCapabilities,
-)
+from src.ai_services.events import History, ProviderCapabilities
 from src.ai_services.group_prompt import GEMINI_QUIET, with_group_rules
 from src.ai_services.local_tools import RUN_LOCAL_TASK
 from src.config.config import Config
@@ -28,7 +22,6 @@ GEMINI_LIVE_CAPABILITIES = ProviderCapabilities(
     output_format=(24000, 1),
     turn_boundaries=False,
     interruption_signal="model",
-    continuity="none",  # Google requires `store: false` for live sessions.
     tool_wait_s=TOOL_WAIT_S,
 )
 GEMINI_LIVE_1_CAPABILITIES = ProviderCapabilities(
@@ -36,7 +29,6 @@ GEMINI_LIVE_1_CAPABILITIES = ProviderCapabilities(
     output_format=(24000, 1),
     turn_boundaries=True,
     interruption_signal="server_event",
-    continuity="none",
     manual_turns=True,
 )
 API_VERSION = "v1beta"
@@ -114,21 +106,7 @@ def build_gemini_live_tools(settings: GeminiLiveSettings) -> list[dict[str, Any]
     return [*tools, *(dict(tool) for tool in settings.tools)]
 
 
-def compute_config_fingerprint(settings: GeminiLiveSettings) -> str:
-    """Identity of the settings of a session. Pinned by golden values in tests."""
-    identity = {
-        "model": settings.model,
-        "instructions": settings.instructions,
-        "voice": settings.voice,
-        "tools": build_gemini_live_tools(settings),
-        "input_format": settings.capabilities.input_format,
-        "output_format": settings.capabilities.output_format,
-    }
-    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def format_silent_history(messages: tuple[ContinuityMessage, ...]) -> str:
+def format_silent_history(messages: History) -> str:
     """Render prior turns as one untrusted context block for silent seeding."""
     labels = {"developer": "Context", "user": "User", "assistant": "Assistant"}
     lines = [
@@ -141,7 +119,7 @@ def format_silent_history(messages: tuple[ContinuityMessage, ...]) -> str:
 
 def build_create_params(
     settings: GeminiLiveSettings,
-    plan: ContinuityPlan,
+    history: History,
     *,
     vad_mode: Literal["auto", "manual"] = "auto",
 ) -> dict[str, Any]:
@@ -166,8 +144,8 @@ def build_create_params(
         params["system_instruction"] = instructions
     if tools := build_gemini_live_tools(settings):
         params["tools"] = tools
-    if plan.initial_input:
+    if history:
         # Anything but silent input would make the model answer it.
         params["input_mode"] = "silent"
-        params["input"] = format_silent_history(plan.initial_input)
+        params["input"] = format_silent_history(history)
     return params

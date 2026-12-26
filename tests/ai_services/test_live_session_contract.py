@@ -28,15 +28,12 @@ def gemini_session(preroll_ms, **kwargs):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("make_session", "extra"),
-    [(openai_session, {"stored": False}), (gemini_session, {})],
-)
+@pytest.mark.parametrize("make_session", [openai_session, gemini_session])
 @pytest.mark.parametrize("quarantine", [False, True])
 @pytest.mark.parametrize(
     "preroll_ms, capacity", [(4000, 314), (10000, 314), (10001, 315)]
 )
-async def test_live_session_gate(make_session, extra, quarantine, preroll_ms, capacity):
+async def test_live_session_gate(make_session, quarantine, preroll_ms, capacity):
     output = FakeOutput()
     output.flush = MagicMock()
     session = make_session(
@@ -46,7 +43,6 @@ async def test_live_session_gate(make_session, extra, quarantine, preroll_ms, ca
         output=output,
         events=MagicMock(),
         on_settled=MagicMock(),
-        **extra,
     )
     # Open just the gate. No SDK connection or writer can consume the burst.
     uplink = session._uplink

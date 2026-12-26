@@ -12,8 +12,8 @@ import pytest
 
 from src.audio.output import OutputController
 from src.bot.session.guild_session import GuildSession
-from src.bot.session.live_policy import LiveWindowState
-from src.bot.session.live_window import BusyNotice, LiveHealthNotice, LiveWindowStatus
+from src.bot.session.live_policy import BusyNotice, LiveWindowState
+from src.bot.session.live_window import LiveHealthNotice, LiveWindowStatus
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.support.live_sessions import live_session, open_call, session_on_fakes
@@ -27,7 +27,6 @@ async def test_set_provider_disclosure_change_reply_mentions_reset_and_jump_url(
 ):
     """#21: a cross-vendor switch reply says that listening stopped and links the new status card."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
 
     guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
     bot = MagicMock()
@@ -103,26 +102,18 @@ async def test_gateway_reconcile_normalizes_variation_selector_and_enumeration_f
 
 @pytest.mark.asyncio
 async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
-    """#26, #27, #28: self-busy explained, other-busy throttled, open_failed/error health safe, wake+PTT explains /hangup."""
+    """Speaker notices are throttled; provider messages stay private."""
     monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
     session = await make_session()
     session.ai_coordinator.provider_specs["openai-live"] = spec("openai-live")
     await session.bot_state.set_active_ai_provider_name("openai-live")
 
-    # Self-busy: nobody else holds the call; the last one is still ending.
-    await session.live.on_busy(BusyNotice(1, 1, "ending"))
-    await session.wait_quiescent()
-    assert session.notices.send_notice.await_count == 1
-    assert "still ending" in session.notices.send_notice.call_args[0][0]
-    session.notices.send_notice.reset_mock()
-
-    # Other-busy throttled and explains ~8s quiet handoff
     await session.live.on_busy(BusyNotice(2, 1))
     await session.live.on_busy(BusyNotice(2, 1))
     await session.wait_quiescent()
     assert session.notices.send_notice.await_count == 1
     busy_text = session.notices.send_notice.call_args[0][0]
-    assert "there is no queue" in busy_text
+    assert "is speaking" in busy_text
     assert "Please wait or use" not in busy_text
 
     # open_failed deduped per epoch and names OPENAI_API_KEY + ref
@@ -165,9 +156,16 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
         await session.wait_quiescent()
         assert expected in session.notices.send_notice.call_args[0][0]
 
+    # A lost question is never hidden by a recent call error.
+    await session.live.on_health(LiveHealthNotice(20, "incomplete", user_id=1))
+    await session.wait_quiescent()
+    assert "Please ask again" in session.notices.send_notice.call_args[0][0]
+
     # Wake-opened Live call + PTT add explains /hangup
     fake_rt = MagicMock()
     fake_rt.wait_idle = AsyncMock()
+    fake_rt.mic_timed_out.return_value = False
+    fake_rt.answers.return_value = False
     fake_rt.on_ptt_added = MagicMock(return_value="already_owner")
     fake_rt.status = LiveWindowStatus(
         state=LiveWindowState.ACTIVE,
@@ -177,7 +175,6 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
         session_id="s1",
         usage_seconds=1.0,
         pending_delegations=0,
-        stored=False,
         disclosure_version="live.v1",
         stale_ptt_hint=False,
     )
@@ -243,7 +240,6 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
 ):
     """#30, #31, #32: capture starts before card create; ready cue plays once on ACTIVE if idle; card shows trigger & truthful close reason."""
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
     monkeypatch.setattr(Config, "LIVE_READY_CUE", True)
 
     guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
@@ -305,7 +301,6 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             session_id="s1",
             usage_seconds=5.0,
             pending_delegations=0,
-            stored=False,
             disclosure_version="live.v1",
             stale_ptt_hint=True,
             stale_ptt_user_id=member.id,
@@ -317,7 +312,7 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
         assert "/hangup to end" in wake_card
         assert "Tip" not in wake_card  # Never shown while ACTIVE!
 
-        # In STANDBY, truthful idle stale tip appears.
+        # A waiting mic may still be lit after someone else’s call ended.
         await session.live.hangup_live_window(ctx)
         session.ui_manager.live_status = LiveWindowStatus(
             state=LiveWindowState.STANDBY,
@@ -327,18 +322,22 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             session_id=None,
             usage_seconds=None,
             pending_delegations=0,
-            stored=False,
             disclosure_version="live.v1",
             stale_ptt_hint=True,
             stale_ptt_user_id=member.id,
-            last_close_reason="idle",
+            last_close_reason="handoff",
             last_close_opened=True,
         )
         standby_card = session.ui_manager.get_message_content()
         # Being in the channel is not being connected to the provider.
         assert "**Voice**: `🟢 In channel, waiting" in standby_card
         assert "**AI**: `⚪ Not connected" in standby_card
-        assert "ended after" in standby_card and "of silence" in standby_card
+        assert (
+            f"Alice's {Config.REACTION_TRIGGER_PTT} is still on but does nothing now."
+            in standby_card
+        )
+        assert "Remove it and add it again to speak." in standby_card
+        assert "handed" not in standby_card
 
         # Verify CONNECTION_ERROR card mentions auto-reconnect + provider line.
         await session.bot_state.set_state(BotStateEnum.CONNECTION_ERROR)
@@ -350,14 +349,8 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
 
 
 @pytest.mark.asyncio
-async def test_clearing_all_reactions_while_a_call_closes_keeps_what_was_said(
-    monkeypatch,
-):
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", True)
-    session = await make_session()
-    provider = session.ai_coordinator.active_ai_service_manager
-    session.consent_registry.advance_disclosure_epoch("live_stored.v1")
-    await session.live.start_live_mode(provider)
+async def test_clearing_all_reactions_while_a_call_closes_keeps_what_was_said():
+    session, provider = await live_session()
     await open_call(session, provider)
     session.conversation_memory.current.record("user", "earlier", speakers=[1])
     provider.may_close.clear()
@@ -367,7 +360,7 @@ async def test_clearing_all_reactions_while_a_call_closes_keeps_what_was_said(
     provider.may_close.set()
     await session.live.runtime.wait_idle()
     await open_call(session, provider)
-    told = provider.calls[-1]["continuity"].initial_input
+    told = provider.calls[-1]["history"]
     assert [message.text for message in told] == ["earlier"]
     await session.cleanup()
 
@@ -385,7 +378,7 @@ async def test_anybody_may_clear_the_shared_conversation():
     await session.live.clear_history(ctx)
     assert "Done." in ctx.send.await_args.args[0]
     await open_call(session, provider, 2)
-    assert provider.calls[-1]["continuity"].mode == "fresh"
+    assert not provider.calls[-1]["history"]
     await session.cleanup()
 
 

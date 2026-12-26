@@ -14,7 +14,7 @@ from src.bot.session.context import SessionDeps, SessionFlags
 from src.bot.session.live_controller import LiveModeController
 from src.bot.state import BotStateEnum
 from src.config.config import Config
-from src.core.consent import live_disclosure, shared_disclosure
+from src.core.consent import DISCLOSURE_SHARED, live_disclosure
 from src.core.preferences import SessionPreferences
 from src.core.tasks import DELEGATION_MODES
 from src.ai_services.registry import NO_LOCAL_TASKS, resolve_preferences
@@ -59,15 +59,9 @@ class ProviderSwitcher:
     def _target_disclosure_version(
         provider: LiveProvider, preferences: SessionPreferences
     ) -> str:
-        # Without server-side continuity there is nothing to ask the vendor to keep.
-        stored = (
-            Config.LIVE_STORE_SESSIONS and provider.capabilities.continuity != "none"
-        )
         if not provider.capabilities.manual_turns:
-            return shared_disclosure(stored=stored)
-        return live_disclosure(
-            stored=stored, local=preferences.delegation_mode == "local"
-        )
+            return DISCLOSURE_SHARED
+        return live_disclosure(local=preferences.delegation_mode == "local")
 
     async def initialize_capture(self, ctx: commands.Context) -> bool:
         """Apply the initial disclosure and activate capture after voice connects."""

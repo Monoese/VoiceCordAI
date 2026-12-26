@@ -34,7 +34,9 @@ Fence a stop before awaiting a menu acknowledgement.
    synchronously fence the capture and publication of that exact grant before any
    await (`gate_close_sync` for Live). Never gate withdrawal on access. It ends the
    listening, not what was said before. Removing 👂 leaves 🎙️ and Join alone. PTT
-   release is not withdrawal: the window asks and answers.
+   release is not withdrawal: the window asks and answers. After 30 s without
+   speech seal the same way, even before opening. A lit mic cannot start again
+   until removed and re-added. Its late removal must not cancel the answer.
 2. **Logging.** Never log credentials, user content, provider error messages or
    exception text. For unexpected exceptions use only
    `src.utils.safe_log.log_unexpected(..., exc=exc)`. Report exception types and
@@ -45,9 +47,11 @@ Fence a stop before awaiting a menu acknowledgement.
 - A session has one `Conversation`, shared by everybody and every model, in RAM only
   and in our own format; each provider converts it when a window opens. Each line
   knows whose words it depends on and goes to a vendor only if all of them are in
-  `snapshot.agreed`. An answer, and a vendor's stored copy, depend on everybody that
-  connection heard, transcribed or not. `/clear` ends the call and drops whatever was
-  said for the next one; tasks go on. A shared call keeps its people and reconnects. A forgotten conversation ignores late writes.
+  `snapshot.agreed`. An answer depends on everybody the connection heard,
+  transcribed or not. Request no session storage and refuse a session reported
+  as stored. `/clear` ends the call and drops whatever was said for the next one;
+  tasks go on. A shared call keeps its people and reconnects. A forgotten
+  conversation ignores late writes.
 - Authorize audio by packet arrival, not callback time. After any await, reject
   stale results: the same user may have a new grant, session or provider.
 - The gateway (reactions, commands) and voice link fail independently. After 5 s
@@ -68,9 +72,18 @@ Fence a stop before awaiting a menu acknowledgement.
   A provider restart without a deadline is immediate. A Discord outage still
   ends the call. `LiveCall` runs on the event loop only, its callbacks are
   synchronous, and the card reads `CallStatus`, not `BotState`.
-- Each manual press gets one window and replaces the previous answer. Release
-  seals capture and queues `UtteranceEnd`. Keep the permit until the window
-  settles (`retire_permit`) so withdrawal can still reach it.
+- On turn-based models, protect a held 🎙️ or wake speech (including the first
+  two seconds and two-second pauses), not the answer. Either trigger can replace
+  the answer. Capture the new speaker immediately; only opening waits for the
+  last connection to close. Each manual press is one question. Release
+  seals capture and queues `UtteranceEnd`. Late packets are ordinary gaps. If
+  local queues evict frames, the drain leaves any behind, chunks are missing or
+  upload times out, never commit and ask for a repeat. Keep the permit until
+  gated (`retire_permit`) so withdrawal can still reach it.
+- No local call duration cap. Bound silence, unanswered questions and pending
+  delegations; tell people when the vendor ends a turn at its limit.
+  `/hangup` stops only the caller's turn, even without access, and invalidates
+  their pending wake audio, never other people's. System stops still fence all.
 - History keeps questions when transcripts arrive and only the played portion of
   manual answers (`heard_reply.py`).
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under

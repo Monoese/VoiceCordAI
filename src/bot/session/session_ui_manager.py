@@ -23,11 +23,7 @@ from src.bot.session.live_policy import LiveWindowState
 from src.bot.session.live_window import LiveWindowStatus
 from src.bot.session.notices import code_span_safe, escape_inline, wake_word_name
 from src.config.config import Config
-from src.core.consent import (
-    is_stored_disclosure,
-    is_local_disclosure,
-    live_disclosure,
-)
+from src.core.consent import DISCLOSURE_LIVE, is_local_disclosure
 from src.bot.state import BotState, BotStateEnum
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -43,7 +39,7 @@ CREATE_TIMEOUT_S = 10.0  # Leaving voice waits for a card that `/set` is posting
 class SessionUIManager:
     """Manages the UI components of a GuildSession, primarily the standby message."""
 
-    disclosure_version: str = live_disclosure(stored=False, local=False)
+    disclosure_version: str = DISCLOSURE_LIVE
     message_epoch: int = 0
     live_status: LiveWindowStatus | None = None
     call_card: CallCard | None = None
@@ -64,7 +60,7 @@ class SessionUIManager:
         self.guild_id = guild.id
         self.bot_state = bot_state
         self.standby_message: discord.Message | None = None
-        self.disclosure_version: str = live_disclosure(stored=False, local=False)
+        self.disclosure_version: str = DISCLOSURE_LIVE
         self.message_epoch: int = 0
         self.live_status: LiveWindowStatus | None = None
         self.call_card: CallCard | None = None  # Of a call that everybody shares.
@@ -111,18 +107,6 @@ class SessionUIManager:
 
     @staticmethod
     def _close_phrase(reason: str | None, opened: bool) -> str:
-        if reason == "idle":
-            return f"ended after {int(Config.LIVE_WINDOW_IDLE_SECONDS)}s of silence"
-        if reason == "user_hangup":
-            return f"was ended with {Config.COMMAND_PREFIX}hangup"
-        if reason == "cleared":
-            return f"was ended with {Config.COMMAND_PREFIX}clear"
-        if reason == "member_left":
-            return "ended because the caller left the voice channel"
-        if reason == "handoff":
-            return "was handed to another user"
-        if reason == "window_cap":
-            return "hit the session time limit"
         if reason == "voice_lost":
             return "ended when the connection to Discord dropped"
         if reason == "error":
@@ -139,24 +123,18 @@ class SessionUIManager:
         """What happens to audio and requests. Every version of the card shows it."""
         spec = self._spec_lookup()
         vendor = spec.vendor_label if spec is not None else "the AI provider"
-        if not is_stored_disclosure(self.disclosure_version):
-            storage = "session storage there is off"
-        else:
-            storage = (spec.stored_retention_notice if spec is not None else None) or (
-                f"**{vendor} may retain session audio & transcripts**"
-            )
         during = (
             f"Only the microphones of people in the call go to {vendor}, mixed into one "
-            f"stream, and the whole channel hears the answers; {storage}"
+            "stream, and the whole channel hears the answers"
             if self._shared
-            else f"Your audio goes to {vendor} only during a call; {storage}"
+            else f"Your audio goes to {vendor} only during a call"
         )
         agree = f"**{JOIN}**" if self._shared else Config.REACTION_TRIGGER_PTT
         lines = (
             f"- **Privacy**: The wake word is detected on the bot's own machine. "
             f"{during}.\n"
-            "- **Memory**: Everyone here shares one conversation, and each call starts with "
-            f"its text. With {Config.REACTION_GRANT_CONSENT} or {agree} "
+            "- **Memory**: Everyone here shares one conversation. It is never saved, and "
+            f"each call starts with its text. With {Config.REACTION_GRANT_CONSENT} or {agree} "
             f"you let {vendor} have what you said here earlier too, in anybody's call. It "
             "stays when you stop, until "
             f"`{Config.COMMAND_PREFIX}clear`, {int(Config.LIVE_CONTEXT_TTL_S // 60)} min "
@@ -249,7 +227,17 @@ class SessionUIManager:
             phase = "⏳ Answering" if answering else f"🟢 In a call ({trigger}) with"
             ai_info = f"{phase} {name}{extra} · {end_hint}"[:100]
         elif state == BotStateEnum.LIVE_CLOSING:
-            ai_info = "🟠 Ending the call..."
+            if ls and ls.owner_user_id is not None:
+                name = code_span_safe(
+                    ls.owner_user_name or str(ls.owner_user_id), limit=32
+                )
+                ai_info = (
+                    f"🟡 Connecting: question saved for {name}"
+                    if ls.answering
+                    else f"🟡 Listening to {name} while connecting"
+                )
+            else:
+                ai_info = "🟠 Ending the call..."
 
         stale_ptt_line = ""
         last_call_line = ""
@@ -258,7 +246,6 @@ class SessionUIManager:
             and ls is not None
             and ls.state is LiveWindowState.STANDBY
         ):
-            phrase = self._close_phrase(ls.last_close_reason, ls.last_close_opened)
             if ls.stale_ptt_hint:
                 who = "Your"
                 if ls.stale_ptt_user_id is not None:
@@ -266,17 +253,17 @@ class SessionUIManager:
                     if member is not None:
                         who = f"{escape_inline(member.display_name)}'s"
                 stale_ptt_line = (
-                    f"- **Tip**: {who} last call {phrase}; "
-                    f"remove and re-add {Config.REACTION_TRIGGER_PTT} to start a new one.\n"
+                    f"- **Tip**: {who} {Config.REACTION_TRIGGER_PTT} is still on but does nothing now. "
+                    "Remove it and add it again to speak.\n"
                 )
             elif ls.last_close_reason in {
                 "error",
                 "open_cancelled",
                 "expired",
-                "window_cap",
                 "voice_lost",
                 "content",
             }:
+                phrase = self._close_phrase(ls.last_close_reason, ls.last_close_opened)
                 last_call_line = f"- **Last call**: {phrase}.\n"
 
         ptt, consent = Config.REACTION_TRIGGER_PTT, Config.REACTION_GRANT_CONSENT
@@ -284,7 +271,7 @@ class SessionUIManager:
         silence = f"{int(Config.LIVE_WINDOW_IDLE_SECONDS)}s of silence"
         ptt_line = (
             f"- **Ask**: Add {ptt} and speak. Your words are sent as you talk; "
-            "remove it to get the answer. Add it again to interrupt.\n"
+            "remove it to get the answer. Anyone can interrupt the answer.\n"
         )
         wake_line = (
             f"- **Hands-free**: Add {consent} once, then say '{wake_word}' to start a call. "
