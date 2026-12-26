@@ -308,7 +308,11 @@ class Stack:
         self.played = 0  # Frames of an answer that the channel has heard.
         self.notices = []
         self.ctx = SimpleNamespace(
-            guild=self.guild, channel=self.text, author=self.member, send=AsyncMock()
+            guild=self.guild,
+            channel=self.text,
+            author=self.member,
+            send=AsyncMock(),
+            defer=AsyncMock(),
         )
         bot = MagicMock()
         bot.user = SimpleNamespace(id=9999)

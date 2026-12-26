@@ -31,7 +31,7 @@ except ConfigurationError as error:
 from src.ai_services import registry
 from src.ai_services.model_catalog import check_configured_models
 from src.ai_services.registry import PROVIDERS
-from src.bot.cogs.voice_cog import VoiceCog
+from src.bot.cogs.voice_cog import MenuContext, VoiceCog
 from src.audio.opus import verify_opus_available
 from src.audio.dave_adapter import verify_dave_receive_environment
 from src.utils.logger import configure_logging, get_logger
@@ -44,15 +44,47 @@ logger = get_logger(__name__)
 provider_specs = PROVIDERS
 
 
+class VoiceBot(commands.Bot):
+    async def setup_hook(self) -> None:
+        # Once after login, before the gateway supplies guilds. One global
+        # registration covers current and future servers without duplicates.
+        try:
+            await self.tree.sync()
+        except Exception as exc:
+            log_unexpected(
+                logger,
+                "Could not register menu commands; text commands still work",
+                exc=exc,
+            )
+
+    async def get_context(self, origin, /, *, cls=commands.Context):
+        if isinstance(origin, discord.Interaction) and cls is commands.Context:
+            return await MenuContext.from_interaction(origin)
+        return await super().get_context(origin, cls=cls)
+
+
 # --- Configure Discord Bot ---
 intents = discord.Intents.default()
 intents.message_content = True
-bot: commands.Bot = commands.Bot(
+bot = VoiceBot(
     command_prefix=Config.COMMAND_PREFIX,
     help_command=None,
     intents=intents,
     allowed_mentions=discord.AllowedMentions.none(),
 )
+
+
+@bot.tree.error
+async def on_menu_error(
+    interaction: discord.Interaction, error: discord.app_commands.AppCommandError
+) -> None:
+    """A stale menu entry can fail before discord.py reaches the cog."""
+    log_unexpected(logger, "Could not run menu command", exc=error)
+    if not interaction.response.is_done():
+        await interaction.response.send_message(
+            "That command isn't available. Try the text command instead.",
+            ephemeral=True,
+        )
 
 
 @bot.event

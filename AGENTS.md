@@ -5,8 +5,9 @@ Gemini share one streaming pipeline. Manual models (`openai`, `gemini`) serve on
 person at a time: they ask on push-to-talk release, then play the answer, and can
 delegate background tasks to local Pi. `openai-live` and `gemini-live` hold one call
 that everybody shares, mixed into one stream, and have no local tasks.
-Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
-(default `/`), not Discord slash commands.
+Switch with `/set <provider>`. The same commands and access checks serve Discord's
+`/` menu and text messages (`COMMAND_PREFIX`, default `/`). Register once at login.
+Fence a stop before awaiting a menu acknowledgement.
 
 ## Where things live
 

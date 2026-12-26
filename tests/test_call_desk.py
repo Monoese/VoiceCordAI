@@ -4,14 +4,13 @@ import asyncio
 import re
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 
 from src.ai_services.events import WindowHealthEvent
 from src.ai_services.registry import PROVIDERS
-from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session import link_recovery
 from src.bot.session.call_card import CallCard
 from src.bot.session.live_call import CallStatus, Participant
@@ -21,6 +20,7 @@ from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
 from src.exceptions import AIConnectionError
 from src.core.consent import ConsentRegistry, live_disclosure, shared_disclosure
+from tests.support.commands import Menu, command_bot, text_command
 from tests.support.live_harness import MANUAL_CAPS, FakeProvider
 from tests.support.live_sessions import Card
 from tests.support.providers import spec
@@ -638,28 +638,32 @@ async def test_every_call_has_a_reminder_of_its_own_after_a_switch(room):
     assert ["OpenAI" in t for t in room.told] == [True, False]
 
 
-async def test_whoever_is_in_the_call_may_hang_up_without_access(room, monkeypatch):
+@pytest.mark.parametrize("menu", [True, False])
+async def test_whoever_is_in_the_call_may_hang_up_without_access(
+    room, monkeypatch, menu
+):
+    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {42})
     for uid in (ALICE, BOB):
+        room.people[uid].roles = [SimpleNamespace(id=42)]
         await room.click(uid)
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {CAROL})
-    cog = VoiceCog(MagicMock(), {})
-    cog._sessions[room.session.guild.id] = room.session
+    assert room.inside == {ALICE, BOB}
+    room.people[ALICE].roles.clear()
+    bot = await command_bot(session=room.session)
+    user = room.people[ALICE]
 
-    async def hangup(uid):
-        ctx = SimpleNamespace(
-            send=AsyncMock(),
-            author=room.people[uid],
-            guild=room.session.guild,
-            command=cog.hangup_command,
-        )
-        if not await cog.cog_check(ctx):
-            return None
-        await cog.hangup_command.callback(cog, ctx)
-        return ctx.send.await_args.args[0]
+    async def hangup():
+        if menu:
+            request = Menu(user)
+            await request.invoke(bot, room.session.guild, "hangup")
+            return request.answer
+        reply = await text_command(bot, room.session.guild, user, "hangup")
+        return reply.await_args.args[0] if reply.called else ""
 
-    assert "You left" in await hangup(ALICE)
+    assert "You left" in await hangup()
     assert room.inside == {BOB}
-    assert await hangup(ALICE) is None  # Not in it any more: no access, no answer.
+    denied = await hangup()
+    assert ("not allowed" in denied) if menu else not denied
+    assert room.inside == {BOB}
 
 
 @pytest.mark.parametrize("works", [True, False])
