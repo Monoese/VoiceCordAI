@@ -29,9 +29,8 @@ from src.bot.session.context import (
     connection_issue,
     in_voice_channel,
 )
-from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.live_policy import BusyNotice, LiveWindowState
 from src.bot.session.live_window import (
-    BusyNotice,
     LiveHealthNotice,
     LiveWindowRuntime,
     LiveWindowStatus,
@@ -102,7 +101,6 @@ class LiveModeController:
                 LiveWindowState.OPENING: BotStateEnum.LIVE_OPENING,
                 LiveWindowState.ACTIVE: BotStateEnum.LIVE_ACTIVE,
                 LiveWindowState.CLOSING: BotStateEnum.LIVE_CLOSING,
-                LiveWindowState.QUARANTINE_CLOSE: BotStateEnum.LIVE_CLOSING,
             }
             target = target_map[status.state]
             try:
@@ -183,13 +181,19 @@ class LiveModeController:
     async def on_health(self, notice: LiveHealthNotice) -> None:
         if self._flags.closed or self._flags.control_lost:
             return
+        if notice.kind == "replaced":
+            who = self._deps.notices.member_name(notice.user_id)
+            self._deps.notices.spawn_notice(
+                f"{who}: someone else took over. No separate answer this time."
+            )
+            return
         if notice.kind == "incomplete":
             who = self._deps.notices.member_name(notice.user_id)
             self._deps.notices.spawn_notice(
                 f"{who}: I missed part of your question. Please ask again."
             )
             return
-        if notice.kind in ("unknown_event", "preroll_dropped"):
+        if notice.kind == "unknown_event":
             return
         if notice.window_epoch in self._health_noticed_epochs:
             return
@@ -241,16 +245,7 @@ class LiveModeController:
         requester = self._deps.notices.member_name(notice.user_id)
         holder = self._deps.notices.member_name(notice.active_owner_user_id)
         again = retry("word" if notice.source == "wake_word" else "ptt")
-        end = f"({holder} can end it with `{Config.COMMAND_PREFIX}hangup`.)"
-        text = {
-            "call": f"{holder} is in a call, and there is no queue. After the answer and "
-            f"~{int(Config.LIVE_HANDOFF_IDLE_S)}s of quiet, {again}. {end}",
-            "question": f"{holder} is asking a question, and there is no queue. "
-            f"When its answer is over, {again}. {end}",
-            "queued": f"{holder} is next, and there is no longer queue. "
-            f"When they are done, {again}.",
-            "ending": f"the last call is still ending. In a moment, {again}.",
-        }[notice.reason]
+        text = f"{holder} is speaking. When they finish, {again}."
         self._deps.notices.throttled_notice(
             ("busy", notice.user_id, notice.active_owner_user_id),
             f"{requester}: {text}",
@@ -283,21 +278,11 @@ class LiveModeController:
         if self.desk is not None:
             self.desk.said_wake_word(user_id, grant_token, serial)
         elif self.turns is not None:
-            self._start_turn_by_word(self.turns, user_id, grant_token, serial)
-
-    def _start_turn_by_word(
-        self, turns: LiveWindowRuntime, user_id: int, grant_token: int, serial: int
-    ) -> None:
-        name = member_display_name(self._deps.guild, user_id)
-        admission = turns.on_wake_word_detected(
-            user_id, grant_token, user_name=name, after_seq=serial
-        )
-        if admission == "already_owner" and turns.answers(user_id):
-            self._deps.notices.throttled_notice(
-                ("wake_answer", user_id),
-                f"{escape_inline(name)}: I'm still on your last question. "
-                f"Add {Config.REACTION_TRIGGER_PTT} to ask something else.",
-                20.0,
+            self.turns.on_wake_word_detected(
+                user_id,
+                grant_token,
+                user_name=member_display_name(self._deps.guild, user_id),
+                after_seq=serial,
             )
 
     def suspend_wake(self) -> None:

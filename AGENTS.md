@@ -62,10 +62,13 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
   sent. Everybody leaves for themselves, also without access; a connection without people closes, and there is
   never a second one. `LiveCall` runs on the event loop only, its callbacks are
   synchronous, and the card reads `CallStatus`, not `BotState`.
-- Each manual press gets one window and replaces the previous answer. Release
+- On turn-based models, protect a held 🎙️ or wake speech (including the first
+  two seconds and two-second pauses), not the answer. Either trigger can replace
+  the answer. Capture the new speaker immediately; only opening waits for the
+  last connection to close. Each manual press is one question. Release
   seals capture and queues `UtteranceEnd`. Check both frame and chunk counts;
   on local loss or drain timeout, never commit and ask for a repeat. Keep the
-  permit until the window settles (`retire_permit`) so withdrawal can still reach it.
+  permit until gated (`retire_permit`) so withdrawal can still reach it.
 - History keeps questions when transcripts arrive and only the played portion of
   manual answers (`heard_reply.py`).
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under

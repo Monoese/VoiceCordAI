@@ -325,9 +325,6 @@ class Config:
     LIVE_DELEGATION_MAX_WAIT_S: float = parse_positive_float_env(
         "LIVE_DELEGATION_MAX_WAIT_S", "120", max_value=600.0
     )
-    LIVE_HANDOFF_IDLE_S: float = parse_positive_float_env(
-        "LIVE_HANDOFF_IDLE_S", "8", max_value=120.0
-    )
     LIVE_PREROLL_MAX_MS: int = parse_positive_int_env(
         "LIVE_PREROLL_MAX_MS", "5000", max_value=10000
     )

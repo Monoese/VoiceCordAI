@@ -901,10 +901,7 @@ class VoiceCog(commands.Cog):
             )
         idle = f"Idle {Config.LIVE_WINDOW_IDLE_SECONDS:g}s"
         if spec.manual_turns:
-            timers = (
-                f"{idle} · Handoff {Config.LIVE_HANDOFF_IDLE_S:g}s · "
-                f"Waits up to {wait_s:g}s to speak a task result"
-            )
+            timers = f"{idle} · Waits up to {wait_s:g}s to speak a task result"
         else:
             timers = (
                 f"{idle} after the wake word, "

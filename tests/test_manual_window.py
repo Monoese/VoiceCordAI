@@ -3,6 +3,8 @@
 import asyncio
 import os
 import random
+from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -173,16 +175,107 @@ async def test_a_stop_in_any_phase_asks_for_nothing_more(phase, stop):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phase", ["held", "answering"])
-async def test_someone_else_cannot_take_over_a_press(phase):
+async def test_a_held_press_protects_its_speaker_until_release():
     h = await make_harness()
     await press(h)
-    if phase == "answering":
-        await release(h)
-    h.clock.advance(SETTINGS.idle_timeout_s + SETTINGS.handoff_idle_s - 10)
-    h.rt.tick()
+    h.clock.advance(20)
     assert await press(h, BOB) == "busy"
     assert h.rt.status.owner_user_id == ALICE
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake", [False, True])
+@pytest.mark.parametrize("third", [False, True])
+async def test_takeover_records_from_the_first_word_while_the_answer_closes(
+    wake, third
+):
+    h = await make_harness()
+    await press(h)
+    await speak(h)
+    await release(h)
+    old = h.provider.sessions[-1]
+    h.output.state = "playing"
+    h.provider.may_close.clear()
+    if wake:
+        grant = h.consent.grant(BOB)
+        assert h.rt.on_wake_word_detected(BOB, grant.token, after_seq=7) == "handoff"
+        assert h.pump.activations[-1][1] == 7
+    else:
+        assert await press(h, BOB, opened=False) == "handoff"
+    assert old.gated and h.output.flushes == 1
+    assert h.rt.status.owner_user_id == BOB
+    assert h.pump.feed(chunk(17))
+    carol = h.consent.grant(3)
+    assert h.rt.on_wake_word_detected(3, carol.token) == "busy"
+    h.pump.vad(True, h.clock())
+    h.clock.advance(5)
+    await breathe()
+    assert h.rt.on_wake_word_detected(3, carol.token) == "busy"
+    if wake:
+        h.pump.vad(False, h.clock())
+        await breathe()
+        h.clock.advance(1.99)
+        assert h.rt.on_wake_word_detected(3, carol.token) == "busy"
+        h.clock.advance(0.02)
+    else:
+        await release(h, BOB)
+    h.output.state = "idle"
+    if third:
+        assert h.rt.on_wake_word_detected(3, carol.token) == "handoff"
+        assert h.pump.feed(chunk(18))
+    await breathe()
+    assert len(h.provider.calls) == 1
+    assert all(n.active_owner_user_id == BOB for n in h.busy)
+    assert [(n.kind, n.user_id) for n in h.health] == (
+        [("replaced", BOB)] if third else []
+    )
+    h.provider.may_close.set()
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    _, current = h.provider.sessions
+    assert current.owner.user_id == (3 if third else BOB)
+    assert current.pushes == [chunk(18 if third else 17)]
+    assert current.ended_after == (1 if not wake and not third else None)
+    assert not h.provider.violations
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["leave", "revoke", "clear", "voice"])
+async def test_stopping_a_waiting_wake_capture_drops_its_first_words(stop):
+    h = await make_harness()
+    await press(h)
+    await speak(h)
+    await release(h)
+    h.provider.may_close.clear()
+    first = h.consent.grant(BOB)
+    assert h.rt.on_wake_word_detected(BOB, first.token) == "handoff"
+    await speak(h)
+    assert [(n.kind, n.user_id) for n in h.health] == [("replaced", ALICE)]
+    match stop:
+        case "leave":
+            h.rt.on_member_left(BOB)
+        case "revoke":
+            h.consent.revoke_sync(BOB)
+        case "clear":
+            h.rt.forget()
+        case "voice":
+            h.rt.on_voice_lost()
+    assert h.pump.identity is None
+    if stop == "revoke":
+        fresh = h.consent.grant(BOB)
+        assert h.rt.on_wake_word_detected(BOB, first.token) == "denied"
+        assert h.rt.on_wake_word_detected(BOB, fresh.token) == "handoff"
+        h.pump.feed(chunk(9))
+    h.provider.may_close.set()
+    await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    assert [s.pushes for s in h.provider.sessions[1:]] == (
+        [[chunk(9)]] if stop == "revoke" else []
+    )
     await h.rt.shutdown()
 
 
@@ -372,11 +465,64 @@ async def test_an_incomplete_question_never_reaches_the_wire_commit(
             assert "input_audio_buffer.commit" not in bot.model.server.types
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [Gemini, OpenAIRealtime])
+@pytest.mark.parametrize("wake", [False, True])
+async def test_another_speaker_interrupts_and_gets_the_answer(model, wake, monkeypatch):
+    async with stack(model, "press", monkeypatch) as bot:
+        bob = SimpleNamespace(id=BOB, display_name="Bob", roles=[])
+        bot.voice.voice_states[BOB] = None
+        if wake:
+            await bot.session.handle_consent_reaction(BOB, True, bob)
+            await wait_until(lambda: bot.session.live.wake_pool.has_user(BOB))
+        await bot.open()
+        bot.pace = 0.02
+        await bot.ask("first question", "one two three four five six last", seconds=4)
+        await bot.model.finish()
+        talk = bot.session.conversation_memory.current
+        await wait_until(lambda: any(line.role == "assistant" for line in talk.lines))
+        if not wake:
+            await bot.session.handle_pushtotalk_reaction(BOB, True, bob)
+        sounds = bot.model.sounds
+        for seq, frame in enumerate(VOICE * (3 if wake else 1), 1):
+            receive(bot.session, bob, seq, frame)
+            await asyncio.sleep(0.02)
+        await wait_until(lambda: bot.model.calls == 2 and bot.active)
+        assert bot.runtime.status.owner_user_id == BOB and await bot.silent()
+        assert "first question" in bot.model.told and "one" in bot.model.told
+        assert "last" not in bot.model.told
+        await wait_until(lambda: bot.model.sounds > sounds)
+        if not wake:
+            await bot.session.handle_pushtotalk_reaction(BOB, False, bob)
+            if model is Gemini:
+                await wait_until(
+                    lambda: (
+                        len(bot.model.server.of_type("input.audio.activity_end")) == 2
+                    )
+                )
+        before = bot.played
+        await bot.model.answer("second question", "second answer", manual=not wake)
+        await wait_until(lambda: bot.played > before)
+        assert not bot.notices
+
+
+@pytest.mark.asyncio
+async def test_a_slow_close_does_not_free_the_socket_on_a_timer():
+    h = await make_harness(settings=replace(SETTINGS, close_timeout_s=0.01))
+    await queue_bob(h)
+    await asyncio.sleep(0.03)
+    assert len(h.provider.calls) == 1
+    h.provider.may_close.set()
+    await h.settle()
+    assert len(h.provider.calls) == 2
+    await h.rt.shutdown()
+
+
 async def queue_bob(h):
     """Bob presses while Alice's idle wake word call hands over to them."""
     h.consent.grant(ALICE)
     await h.open_active(ALICE)
-    h.clock.advance(SETTINGS.handoff_idle_s)
+    h.clock.advance(2.0)
     h.provider.may_close.clear()
     assert await press(h, BOB, opened=False) == "handoff"
     await speak(h)
@@ -524,7 +670,7 @@ async def test_the_last_owner_cannot_cut_the_next_speaker():
     h = await make_harness()
     h.consent.grant(ALICE)
     await h.open_active(ALICE)  # By wake word, and quiet for long enough.
-    h.clock.advance(SETTINGS.handoff_idle_s)
+    h.clock.advance(2.0)
     h.provider.may_close.clear()
     assert await press(h, BOB, opened=False) == "handoff"
     await speak(h)
@@ -611,13 +757,23 @@ async def test_a_long_outage_stops_an_answer(monkeypatch):
 # ------------------------------------------------------------------ interleavings
 @pytest.mark.asyncio
 async def test_random_interleavings_never_send_without_permission():
-    for seed in range(int(os.getenv("VCAI_FUZZ_SEEDS", "150"))):
+    start = int(os.getenv("VCAI_FUZZ_START", "0"))
+    for seed in range(start, start + int(os.getenv("VCAI_FUZZ_SEEDS", "150"))):
         rng = random.Random(seed)
         h = await make_harness()
         held: set[int] = set()
         for _ in range(40):
-            user = rng.choice([ALICE, BOB])
-            match rng.randrange(12):
+            user = rng.choice([ALICE, BOB, 3])
+            match rng.randrange(16):
+                case 12:
+                    grant = h.consent.grant(user)
+                    h.rt.on_wake_word_detected(user, grant.token)
+                case 13:
+                    h.consent.revoke_sync(user)
+                case 14:
+                    h.pump.vad(rng.choice([True, False]), h.clock())
+                case 15:
+                    h.rt.on_member_left(user)
                 case 0 | 1:
                     if user not in held:
                         held.add(user)
@@ -632,8 +788,8 @@ async def test_random_interleavings_never_send_without_permission():
                             h.consent.revoke_ptt_permit_sync(user)
                 case 4:
                     h.provider.resolve_all()
-                case 5:
-                    h.pump.feed(chunk(rng.randrange(200)))
+                case 5 if h.pump.identity:
+                    h.pump.feed(chunk(h.pump.identity.user_id))
                 case 6:
                     if h.pump.finished:
                         h.pump.finished = 0
@@ -656,6 +812,11 @@ async def test_random_interleavings_never_send_without_permission():
                     held.discard(user)
                     h.rt.on_ptt_removed(user)
                     h.consent.revoke_ptt_permit_sync(user)
+            for call in h.provider.sessions:
+                assert all(pcm == chunk(call.owner.user_id) for pcm in call.pushes), (
+                    seed
+                )
+            assert sum(not call.gated for call in h.provider.sessions) <= 1
             if rng.random() < 0.6:
                 await asyncio.sleep(0)
         assert not h.provider.violations, (seed, h.provider.violations)
@@ -665,7 +826,9 @@ async def test_random_interleavings_never_send_without_permission():
             if not h.rt.on_ptt_released(user):
                 h.rt.on_ptt_removed(user)
                 h.consent.revoke_ptt_permit_sync(user)
-        h.pump.end(speech=False)
+        if h.pump.finished:
+            h.pump.end(speech=False)
+        await h.settle()
         h.provider.resolve_all()
         await h.settle()
         h.clock.advance(3600)

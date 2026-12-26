@@ -11,8 +11,8 @@ import pytest
 
 from src.audio.output import OutputController
 from src.bot.session.guild_session import GuildSession
-from src.bot.session.live_policy import LiveWindowState
-from src.bot.session.live_window import BusyNotice, LiveHealthNotice, LiveWindowStatus
+from src.bot.session.live_policy import BusyNotice, LiveWindowState
+from src.bot.session.live_window import LiveHealthNotice, LiveWindowStatus
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.support.live_sessions import live_session, open_call, session_on_fakes
@@ -102,26 +102,18 @@ async def test_gateway_reconcile_normalizes_variation_selector_and_enumeration_f
 
 @pytest.mark.asyncio
 async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
-    """#26, #27, #28: self-busy explained, other-busy throttled, open_failed/error health safe, wake+PTT explains /hangup."""
+    """Speaker notices are throttled; provider messages stay private."""
     monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
     session = await make_session()
     session.ai_coordinator.provider_specs["openai-live"] = spec("openai-live")
     await session.bot_state.set_active_ai_provider_name("openai-live")
 
-    # Self-busy: nobody else holds the call; the last one is still ending.
-    await session.live.on_busy(BusyNotice(1, 1, "ending"))
-    await session.wait_quiescent()
-    assert session.notices.send_notice.await_count == 1
-    assert "still ending" in session.notices.send_notice.call_args[0][0]
-    session.notices.send_notice.reset_mock()
-
-    # Other-busy throttled and explains ~8s quiet handoff
     await session.live.on_busy(BusyNotice(2, 1))
     await session.live.on_busy(BusyNotice(2, 1))
     await session.wait_quiescent()
     assert session.notices.send_notice.await_count == 1
     busy_text = session.notices.send_notice.call_args[0][0]
-    assert "there is no queue" in busy_text
+    assert "is speaking" in busy_text
     assert "Please wait or use" not in busy_text
 
     # open_failed deduped per epoch and names OPENAI_API_KEY + ref

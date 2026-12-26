@@ -249,7 +249,17 @@ class SessionUIManager:
             phase = "⏳ Answering" if answering else f"🟢 In a call ({trigger}) with"
             ai_info = f"{phase} {name}{extra} · {end_hint}"[:100]
         elif state == BotStateEnum.LIVE_CLOSING:
-            ai_info = "🟠 Ending the call..."
+            if ls and ls.owner_user_id is not None:
+                name = code_span_safe(
+                    ls.owner_user_name or str(ls.owner_user_id), limit=32
+                )
+                ai_info = (
+                    f"🟡 Connecting: question saved for {name}"
+                    if ls.answering
+                    else f"🟡 Listening to {name} while connecting"
+                )
+            else:
+                ai_info = "🟠 Ending the call..."
 
         stale_ptt_line = ""
         last_call_line = ""
@@ -284,7 +294,7 @@ class SessionUIManager:
         silence = f"{int(Config.LIVE_WINDOW_IDLE_SECONDS)}s of silence"
         ptt_line = (
             f"- **Ask**: Add {ptt} and speak. Your words are sent as you talk; "
-            "remove it to get the answer. Add it again to interrupt.\n"
+            "remove it to get the answer. Anyone can interrupt the answer.\n"
         )
         wake_line = (
             f"- **Hands-free**: Add {consent} once, then say '{wake_word}' to start a call. "
