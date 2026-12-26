@@ -8,6 +8,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import discord
 import numpy as np
 import pytest
 from google.genai.interactions import APIWebSocketError, InteractionWebSocketConnection
@@ -118,7 +119,7 @@ async def test_openai_that_asks_for_a_tool_at_once_gets_an_answer():
 
 
 async def test_text_and_a_job_in_one_batch_start_together(monkeypatch):
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE}))
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
     deps = (await make_session()).deps
     sending, release = asyncio.Event(), asyncio.Event()
 
@@ -136,6 +137,7 @@ async def test_text_and_a_job_in_one_batch_start_together(monkeypatch):
             OpenAILive, submit_tool=board.submit_tool, text_channel=TextChannel(deps)
         ) as (h, server):
             await h.join(ALICE)
+            await h.join(BOB, "word")
             await h.talk(ALICE)
             await wait_until(lambda: any(sounds(server)))
             await server.mixed_tools(
@@ -147,6 +149,7 @@ async def test_text_and_a_job_in_one_batch_start_together(monkeypatch):
             await asyncio.wait_for(sending.wait(), 1)
             job = await runner.started()
             assert not OpenAILive(server).outputs
+            assert h.call.leave(BOB)  # The silent listener leaves, not the speaker.
             release.set()
             await wait_until(
                 lambda: any(f["type"] == "response.create" for f in server.frames)
@@ -225,26 +228,57 @@ async def test_invalid_text_requests_do_not_post_or_use_up_the_limit(monkeypatch
         bot.text.send.assert_awaited_once()
 
 
-async def test_one_person_withdrawing_cancels_the_post_not_the_shared_call():
-    deps = (await make_session()).deps
-    pending = asyncio.Event()
+async def test_forbidden_attachment_shows_only_the_beginning(monkeypatch):
+    denied = discord.Forbidden(
+        SimpleNamespace(status=403, reason="Forbidden"), "denied"
+    )
+    async with stack(GeminiLive, "press", monkeypatch) as bot:
+        await bot.open()
+        bot.text.send = AsyncMock(side_effect=[denied, None])
+        body = "1. **Jump** @everyone\npassword:secret\n" + " " * 2100 + "Hidden tail"
+        await bot.model.request_text(False, title="Steps", text=body)
+        await wait_until(lambda: bot.model.outputs)
+        assert bot.model.outputs == [
+            "Only the beginning could be shown in the text channel."
+        ]
+        first, retry = bot.text.send.await_args_list
+        assert first.kwargs["files"] and not retry.kwargs.get("files")
+        assert (
+            retry.args[0]
+            == first.args[0].removesuffix("… (full text attached)") + "… (cut)"
+        )
+        assert "[redacted]" in retry.args[0] and "secret" not in retry.args[0]
+        assert (
+            retry.kwargs["allowed_mentions"].to_dict()
+            == discord.AllowedMentions.none().to_dict()
+        )
+        assert retry.kwargs["suppress_embeds"]
+        (line,) = bot.session.conversation_memory.current.lines
+        assert "Only the beginning" in line.text and "Steps" in line.text
+        assert "Hidden tail" not in line.text
 
-    async def post(*args, **kwargs):
-        pending.set()
-        await asyncio.Future()
 
-    deps.ui.standby_message = SimpleNamespace(channel=SimpleNamespace(send=post))
-    async with wire(GeminiLive, text_channel=TextChannel(deps)) as (h, server):
-        await h.join(ALICE, "word")
-        await h.join(BOB)
-        await h.talk(ALICE)
-        model = GeminiLive(server)
-        await model.request_text(False, title="Help", text="Do this")
-        await asyncio.wait_for(pending.wait(), 1)
-        h.consent.revoke_sync(ALICE)
-        await wait_until(lambda: model.outputs)
-        assert model.outputs == ["Could not be shown."]
-        assert h.people == {BOB} and not h.memory.current.lines
+@pytest.mark.parametrize("attached", [True, False])
+async def test_no_retry_for_uncertain_send_or_forbidden_plain_text(
+    monkeypatch, attached
+):
+    async with stack(GeminiLive, "press", monkeypatch) as bot:
+        await bot.open()
+        error = (
+            TimeoutError()
+            if attached
+            else discord.Forbidden(
+                SimpleNamespace(status=403, reason="Forbidden"), "denied"
+            )
+        )
+        bot.text.send = AsyncMock(side_effect=error)
+        await bot.model.request_text(
+            False, title="Steps", text="x" * (3000 if attached else 10)
+        )
+        await wait_until(lambda: bot.model.outputs)
+        assert bot.model.outputs == ["Could not be shown."]
+        bot.text.send.assert_awaited_once()
+        assert not bot.session.conversation_memory.current.lines
 
 
 @pytest.mark.parametrize("delegation", ["d", None])

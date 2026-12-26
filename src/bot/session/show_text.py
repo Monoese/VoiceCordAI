@@ -22,6 +22,17 @@ POST_TIMEOUT_S = 5.0
 FAILED = "Could not be shown."
 
 
+async def _send(
+    channel: discord.abc.Messageable, content: str, file: discord.File | None = None
+) -> None:
+    await channel.send(
+        content,
+        files=[file] if file else [],
+        allowed_mentions=discord.AllowedMentions.none(),
+        suppress_embeds=True,
+    )
+
+
 class TextChannel:
     """One rolling limit per guild session, including across model switches."""
 
@@ -47,25 +58,32 @@ class TextChannel:
             async with asyncio.timeout(POST_TIMEOUT_S) as deadline:
                 title = " ".join(scrub(title).split())[:120]
                 body = scrub(body)
-                content, file = message_parts(
-                    f"**{title}**\n", body, body, "details.txt"
-                )
+                header = f"**{title}**\n"
+                content, file = message_parts(header, body, body, "details.txt")
                 if not current():
                     return FAILED
-                await card.channel.send(
-                    content + ("… (full text attached)" if file else ""),
-                    files=[file] if file else [],
-                    allowed_mentions=discord.AllowedMentions.none(),
-                    suppress_embeds=True,
-                )
+                shown = "Shown in the text channel"
+                try:
+                    await _send(
+                        card.channel,
+                        content + ("… (full text attached)" if file else ""),
+                        file,
+                    )
+                except discord.Forbidden:
+                    # A rejected upload is safe to replace. A timeout may have posted.
+                    if not file or not current() or deadline.expired():
+                        return FAILED
+                    await _send(card.channel, content + "… (cut)")
+                    shown = "Only the beginning could be shown in the text channel"
+                    body = content.removeprefix(header)
         except Exception as exc:
             log_unexpected(logger, "Discord text post failed", exc=exc)
             return FAILED
         task = asyncio.current_task()
         if deadline.expired() or not current() or (task and task.cancelling()):
             return FAILED
-        record(f"Shown in the text channel ({title}): {' '.join(body.split())[:200]}")
-        return "Shown in the text channel."
+        record(f"{shown} ({title}): {' '.join(body.split())[:200]}")
+        return shown + "."
 
 
 type Replies = list[tuple[str, str | asyncio.Task[str]]]

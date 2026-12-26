@@ -618,7 +618,6 @@ class LiveCall:
         )
         conn = self._conn
         if conn is not None and conn.session is not None:
-            conn.posts.cancel()
             conn.session.drop_voice_sync(token)
         if not self._roster:
             self._quiet_told = False
