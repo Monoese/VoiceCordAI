@@ -40,6 +40,7 @@ def _status_codes(exc: BaseException) -> set[int]:
     codes: set[int] = set()
     candidates = (
         getattr(exc, "status_code", None),
+        getattr(exc, "http_status", None),
         getattr(exc, "code", None),
         getattr(getattr(exc, "response", None), "status_code", None),
     )

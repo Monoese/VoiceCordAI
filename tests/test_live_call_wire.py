@@ -1,4 +1,4 @@
-"""The shared call with the real adapters of both live models, on a loopback server."""
+"""Calls with the real provider adapters on loopback servers."""
 
 import asyncio
 import base64
@@ -13,7 +13,7 @@ from src.bot.session.live_call import CallFailed
 from src.bot.session.live_policy import LiveWindowState as S
 from tests.support.sessions import wait_until
 from tests.support.shared_call import ALICE, BOB, CallHarness
-from tests.support.stack import GeminiLive, OpenAILive
+from tests.support.stack import Gemini, GeminiLive, OpenAILive, stack
 
 pytestmark = pytest.mark.asyncio
 BOTH = pytest.mark.parametrize("model", [OpenAILive, GeminiLive])
@@ -122,6 +122,39 @@ async def test_gemini_that_wants_a_new_connection_takes_nobody_in_on_the_old_one
         assert CallFailed("expired", True) in h.notices
         server.allow_completed.set()
         assert await joining == "joined" and len(server.connections) == 2
+
+
+@pytest.mark.parametrize(
+    ("trigger", "line"),
+    [
+        ("wake", "**Last call**: was ended by the provider"),
+        ("press", "Alice's last call was ended by the provider"),
+    ],
+)
+async def test_gemini_restart_on_the_turn_card(monkeypatch, trigger, line):
+    async with stack(Gemini, trigger, monkeypatch) as bot:
+        await bot.open()
+        await bot.model.server.send({"event_type": "interaction.requires_reconnection"})
+        await wait_until(lambda: bot.standby)
+        assert line in bot.session.ui_manager.get_message_content()
+
+
+@pytest.mark.parametrize(
+    ("status", "advice"),
+    [
+        (401, "denied access; check `GEMINI_API_KEY` and permissions"),
+        (403, "denied access; check `GEMINI_API_KEY` and permissions"),
+        (404, "couldn't find the requested resource; check `GEMINI_LIVE_MODEL`"),
+        (429, "is rate-limiting or the account is out of quota"),
+    ],
+)
+async def test_gemini_refuses_the_websocket_upgrade(monkeypatch, status, advice):
+    async with stack(GeminiLive, "press", monkeypatch) as bot:
+        bot.model.server.fail_upgrade_status = status
+        await bot.click("Join")
+        await bot.session.wait_quiescent()
+        (notice,) = bot.notices
+        assert f"Google Gemini {advice}" in notice
 
 
 async def test_openai_says_why_it_refuses_to_start():
