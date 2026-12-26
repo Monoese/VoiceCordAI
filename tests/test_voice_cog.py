@@ -79,6 +79,7 @@ async def test_settings_show_how_long_this_model_waits_for_a_task(cap, shown):
     manager.capabilities.tool_wait_s = cap
     await cog.settings_command.callback(cog, ctx)
     assert f"Waits up to {shown} to speak" in ctx.send.await_args.args[0]
+    assert "Auto-release after 30s of silence" in ctx.send.await_args.args[0]
 
 
 @pytest.mark.asyncio

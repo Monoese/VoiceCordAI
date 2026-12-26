@@ -300,7 +300,7 @@ def manual_policy(*, background=True):
     policy = LiveWindowPolicy()
     policy.request_open(owner(source="ptt"), 0)
     policy.on_open_succeeded(1, 0)
-    policy.release_manual(owner().user_id)
+    policy.release_manual(owner().user_id, 0)
     policy.answer_requested(0)
     policy.on_event(
         DelegationStartedEvent(1, 1, "d", None, "tool", None, background), 0

@@ -50,6 +50,8 @@ async def test_raw_names_are_escaped_in_cards_and_live_notices(raw, span, inline
         runtime = MagicMock()
         runtime.wait_idle = AsyncMock()
         runtime.status.consent_source = "wake_word"
+        runtime.mic_timed_out.return_value = False
+        runtime.answers.return_value = False
         runtime.on_ptt_added.return_value = "already_owner"
         probe.install_live_runtime(session, runtime)
         await session.handle_pushtotalk_reaction(1, True, member)

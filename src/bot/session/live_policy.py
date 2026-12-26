@@ -41,6 +41,7 @@ class LiveWindowState(Enum):
 
 _OPEN_STATES = frozenset({LiveWindowState.OPENING, LiveWindowState.ACTIVE})
 _SPEECH_PAUSE_S = 2.0
+PTT_SILENCE_S = 30
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,7 +50,6 @@ class LiveWindowSettings:
 
     idle_timeout_s: float = 30.0
     button_idle_s: float = 900.0  # In a shared call that was joined by button.
-    max_window_s: float = 900.0
     delegation_max_wait_s: float = 120.0
     preroll_max_ms: int = 10000
     expiry_margin_s: float = 15.0
@@ -64,7 +64,6 @@ class LiveWindowSettings:
         return cls(
             idle_timeout_s=Config.LIVE_WINDOW_IDLE_SECONDS,
             button_idle_s=Config.LIVE_BUTTON_IDLE_SECONDS,
-            max_window_s=Config.LIVE_WINDOW_MAX_SECONDS,
             delegation_max_wait_s=Config.LIVE_DELEGATION_MAX_WAIT_S,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             context_ttl_s=Config.LIVE_CONTEXT_TTL_S,
@@ -144,7 +143,7 @@ class LiveWindowPolicy:
     runtime serializes access with its own lock.
 
     A push-to-talk window is one utterance and its answer: it is held while the
-    reaction is lit, and closes once the answer has played. A wake word window
+    speaker is talking, and closes once the answer has played. A wake word window
     is a conversation and closes when it goes quiet.
     """
 
@@ -163,7 +162,6 @@ class LiveWindowPolicy:
 
     def _reset_window(self, now: float) -> None:
         self.attempt_started_at = now
-        self.active_since: float | None = None
         self.activated = False  # True once this attempt reached ACTIVE.
         self.session_id: str | None = None
         self.expires_at_mono: float | None = None
@@ -174,13 +172,12 @@ class LiveWindowPolicy:
         self.close_reason: CloseReason | None = None
         self.close_quarantine = False
         self.reply_done = False
-        self.awaiting_since: float | None = None  # Silent since; None until asked.
 
     # ------------------------------------------------------------- queries
     @property
     def manual(self) -> bool:
         owner = self.owner
-        return owner is not None and owner.consent_source == "ptt"
+        return owner is not None and owner.manual
 
     def accepts(self, window_epoch: int) -> bool:
         """True when an event tagged `window_epoch` belongs to the live attempt."""
@@ -201,7 +198,7 @@ class LiveWindowPolicy:
         self.owner_speaking = False
         self.speech_started_at = self.last_spoke_at = now
         self.speech_turns = 0
-        self.released = False
+        self.awaiting_since: float | None = None  # Starts when the press is sealed.
         self.waiting_for_reply = False
 
     def _begin_open(self, now: float) -> Actions:
@@ -216,7 +213,7 @@ class LiveWindowPolicy:
         current = self.owner
         if current is not None:
             held = (
-                not self.released
+                self.awaiting_since is None
                 if self.manual
                 else self.owner_speaking or now - self.last_spoke_at < _SPEECH_PAUSE_S
             )
@@ -231,7 +228,7 @@ class LiveWindowPolicy:
         actions = self.request_close("handoff", now)
         self.owner = owner
         self._reset_speech(now)
-        if self.stale_ptt_user_id == owner.user_id:
+        if owner.manual and self.stale_ptt_user_id == owner.user_id:
             self.stale_ptt_user_id = None
         if self.state is LiveWindowState.STANDBY:
             return AdmissionDecision("opened", self._begin_open(now))
@@ -239,19 +236,42 @@ class LiveWindowPolicy:
 
     def answers(self, user_id: int) -> bool:
         return (
-            self.owner is not None and self.owner.user_id == user_id and self.released
+            self.owner is not None
+            and self.owner.user_id == user_id
+            and self.awaiting_since is not None
         )
 
-    def release_manual(self, user_id: int) -> bool:
-        """Seal the speaker's press, even while a previous socket drains."""
+    def forgotten_mic(self, now: float) -> int | None:
+        if (
+            self.manual
+            and self.owner is not None
+            and self.awaiting_since is None
+            and not self.owner_speaking
+            and now - self.last_spoke_at >= PTT_SILENCE_S
+        ):
+            return self.owner.user_id
+        return None
+
+    def release_manual(
+        self, user_id: int, now: float, *, automatic: bool = False
+    ) -> bool:
+        """Seal once, even while a previous socket drains."""
         if not self.manual or self.owner is None or self.owner.user_id != user_id:
             return False
-        self.released = self.waiting_for_reply = True
+        if automatic:
+            self.stale_ptt_user_id = user_id
+        elif self.stale_ptt_user_id == user_id:
+            self.stale_ptt_user_id = None
+        if self.awaiting_since is not None:
+            return False
+        self.awaiting_since = now
+        self.waiting_for_reply = not automatic or self.speech_turns > 0
         self.owner_speaking = False
         return True
 
     def answer_requested(self, now: float) -> None:
         self.awaiting_since = now
+        self.waiting_for_reply = True
 
     def ptt_released(self, user_id: int, now: float) -> Actions:
         if self.stale_ptt_user_id == user_id:
@@ -264,7 +284,7 @@ class LiveWindowPolicy:
         if (
             self.owner is not None
             and self.manual
-            and not self.released
+            and self.awaiting_since is None
             and reason not in ("ptt_released", "consent_revoked")
         ):
             self.stale_ptt_user_id = self.owner.user_id
@@ -299,14 +319,12 @@ class LiveWindowPolicy:
             return False, ()
         if self.state is LiveWindowState.OPENING:
             self.state = LiveWindowState.ACTIVE
-            self.active_since = now
             self.activated = True
             self.last_activity_at = now
             if session_id and not self.session_id:
                 self.session_id = session_id
             return True, ()
-        if self.state is LiveWindowState.CLOSING and self.active_since is None:
-            self.active_since = now
+        if self.state is LiveWindowState.CLOSING and not self.activated:
             if session_id and not self.session_id:
                 self.session_id = session_id
             assert self.close_reason is not None
@@ -414,7 +432,7 @@ class LiveWindowPolicy:
         owner = self.owner
         if (
             owner is None
-            or self.released
+            or self.awaiting_since is not None
             or identity.user_id != owner.user_id
             or identity.grant_token != owner.grant_token
             or identity.disclosure_epoch != owner.disclosure_epoch
@@ -454,7 +472,7 @@ class LiveWindowPolicy:
 
     # ---------------------------------------------------------------- tick
     def tick(self, now: float) -> Actions:
-        """Evaluate timers: delegation watchdog, hard cap, expiry, idle."""
+        """Evaluate the connection timers. The mic clock runs even before opening."""
         s = self.settings
         if self.state is LiveWindowState.OPENING:
             if now - self.attempt_started_at >= s.open_timeout_s:
@@ -475,11 +493,8 @@ class LiveWindowPolicy:
                     )
                 )
         quiet = self.is_quiet()
-        active_since = self.active_since if self.active_since is not None else now
         expires = self.expires_at_mono
-        if now - active_since >= s.max_window_s:
-            actions.extend(self.request_close("window_cap", now))
-        elif expires is not None and (
+        if expires is not None and (
             now >= expires or (expires - now <= s.expiry_margin_s and quiet)
         ):
             actions.extend(self.request_close("expired", now))
