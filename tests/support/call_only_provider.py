@@ -73,7 +73,6 @@ class CallOnlyProvider(FakeProvider):
             window_epoch=kwargs["window_epoch"],
             session_id="fake",
             owner=kwargs["owner"],
-            stored=False,
         )
         self.sessions.append(session)
         return session

@@ -568,7 +568,7 @@ class LiveModeController:
                 if self.desk is not None
                 else "Done. I ended the call and forgot the conversation."
             )
-        text += " Posted cards stay, and so does any copy a provider stored."
+        text += " Posted cards stay."
         if self.has_pending_tasks:
             text += " A running task goes on."
         await ctx.send(text)

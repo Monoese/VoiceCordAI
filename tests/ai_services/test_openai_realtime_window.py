@@ -18,7 +18,6 @@ from websockets.exceptions import ConnectionClosedError
 from src.ai_services.events import (
     AttemptCancelSignal,
     ContinuityMessage,
-    ContinuityPlan,
     ReplyFinishedEvent,
     TranscriptDeltaEvent,
     WindowClosedEvent,
@@ -52,23 +51,18 @@ async def window(monkeypatch):
 
 
 async def test_manual_wire_history_and_one_answer(window):
-    plan = ContinuityPlan(
-        "fork",
-        fork_session_id="unused",
-        store=True,
-        initial_input=(
-            ContinuityMessage("developer", "context"),
-            ContinuityMessage("user", "prior"),
-            ContinuityMessage("assistant", "earlier"),
-        ),
+    history = (
+        ContinuityMessage("developer", "context"),
+        ContinuityMessage("user", "prior"),
+        ContinuityMessage("assistant", "earlier"),
     )
-    session = await window.open(plan=plan)
+    session = await window.open(history=history)
     assert isinstance(session, ManualTurnSession)
     caps = window.provider.capabilities
     assert caps.manual_turns and caps.input_format == caps.output_format == (24000, 1)
-    assert (caps.continuity, caps.interruption_signal) == ("none", "server_event")
+    assert caps.interruption_signal == "server_event"
     assert window.of(WindowStartedEvent) == [
-        WindowStartedEvent(17, 1, "sess_test", None, False, "gpt-realtime-2.1-mini")
+        WindowStartedEvent(17, 1, "sess_test", None, "gpt-realtime-2.1-mini")
     ]
     server = window.server
     assert server.path == "/v1/realtime?model=gpt-realtime-2.1-mini"
@@ -125,10 +119,9 @@ async def test_manual_wire_history_and_one_answer(window):
     await server.audio(PCM)
     await server.done()
     await server.conn.close()
-    closed = await window.wait(WindowClosedEvent)
+    await window.wait(WindowClosedEvent)
     assert window.of(ReplyFinishedEvent) == [finished]
     assert window.output.enqueue.call_count == 1 and server.types[15:] == [CREATE]
-    assert not closed.result.stored
 
 
 async def test_late_user_transcript_waits_for_matching_item_and_playback(window):
@@ -712,10 +705,7 @@ async def test_reject_setup_before_history_or_audio(window, bad):
     server.auto_update = False
     opening = asyncio.create_task(
         window.open(
-            manual=bad != "auto",
-            plan=ContinuityPlan(
-                "input", initial_input=(ContinuityMessage("user", "private"),)
-            ),
+            manual=bad != "auto", history=(ContinuityMessage("user", "private"),)
         )
     )
     await server.wait_frames(1)
@@ -922,7 +912,7 @@ async def test_shutdown_waits_for_a_socket_whose_opening_was_cancelled_twice(
         manager.open_window(
             window_epoch=1,
             owner=SimpleNamespace(manual=True),
-            continuity=ContinuityPlan("fresh"),
+            history=(),
             output=MagicMock(),
             events=MagicMock(),
             cancel_signal=AttemptCancelSignal(),

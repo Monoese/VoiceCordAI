@@ -45,9 +45,11 @@ Fence a stop before awaiting a menu acknowledgement.
 - A session has one `Conversation`, shared by everybody and every model, in RAM only
   and in our own format; each provider converts it when a window opens. Each line
   knows whose words it depends on and goes to a vendor only if all of them are in
-  `snapshot.agreed`. An answer, and a vendor's stored copy, depend on everybody that
-  connection heard, transcribed or not. `/clear` ends the call and drops whatever was
-  said for the next one; tasks go on. A shared call keeps its people and reconnects. A forgotten conversation ignores late writes.
+  `snapshot.agreed`. An answer depends on everybody the connection heard,
+  transcribed or not. Request no session storage and refuse a session reported
+  as stored. `/clear` ends the call and drops whatever was said for the next one;
+  tasks go on. A shared call keeps its people and reconnects. A forgotten
+  conversation ignores late writes.
 - Authorize audio by packet arrival, not callback time. After any await, reject
   stale results: the same user may have a new grant, session or provider.
 - The gateway (reactions, commands) and voice link fail independently. After 5 s

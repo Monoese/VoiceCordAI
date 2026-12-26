@@ -3,7 +3,6 @@
 import asyncio
 import os
 import random
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -20,8 +19,6 @@ from src.audio.contracts import (
 from src.bot.session import link_recovery
 from src.bot.session.live_policy import LiveWindowState as S
 from src.bot.state import BotStateEnum
-from src.config.config import Config
-from src.core.consent import is_stored_disclosure
 from tests.support.live_harness import (
     ALICE,
     BOB,
@@ -29,7 +26,6 @@ from tests.support.live_harness import (
     MANUAL_CAPS,
     SETTINGS,
     FakePump,
-    capabilities,
     chunk,
     closed_result,
     identity_for,
@@ -148,7 +144,7 @@ async def test_a_stop_in_any_phase_asks_for_nothing_more(phase, stop):
         case "clear":
             h.rt.forget()
         case "disclosure":
-            h.consent.advance_disclosure_epoch("live_stored.v1")
+            h.consent.advance_disclosure_epoch("live_local.v1")
         case "hangup":
             h.rt.hangup()
         case "left":
@@ -632,20 +628,6 @@ async def test_the_card_says_what_removing_the_reaction_does():
     await session.handle_pushtotalk_reaction(1, False)
     session.ui_manager.live_status = runtime.status
     assert "⏳ Answering" in card()
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("continuity", ["none", "fork"])
-async def test_a_provider_that_stores_nothing_is_never_labelled_stored(
-    monkeypatch, continuity
-):
-    monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", True)
-    session, provider = await live_session(capabilities(continuity=continuity))
-    session.live.start_live_mode = AsyncMock(return_value=True)
-    assert await session.switcher.initialize_capture(MagicMock())
-    version = session.consent_registry.disclosure_version
-    assert is_stored_disclosure(version) is (continuity == "fork")
     await session.cleanup()
 
 

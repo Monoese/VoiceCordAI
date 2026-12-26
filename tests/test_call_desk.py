@@ -19,7 +19,7 @@ from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
 from src.exceptions import AIConnectionError
-from src.core.consent import ConsentRegistry, live_disclosure, shared_disclosure
+from src.core.consent import DISCLOSURE_SHARED, ConsentRegistry, live_disclosure
 from tests.support.commands import Menu, command_bot, text_command
 from tests.support.live_harness import MANUAL_CAPS, FakeProvider
 from tests.support.live_sessions import Card
@@ -342,20 +342,19 @@ async def test_the_card_of_a_shared_call_is_plain_and_fits(name):
     members = {n: SimpleNamespace(display_name=f"_{n}_" * 8) for n in range(40)}
     guild = SimpleNamespace(id=1, get_member=members.get)
     ui = SessionUIManager(guild, state, spec_lookup=lambda: model)
-    stores = model.stored_retention_notice
-    ui.disclosure_version = shared_disclosure(stored=bool(stores))
+    ui.disclosure_version = DISCLOSURE_SHARED
     for uid in members:
         consent.grant(uid)
     people = tuple(
         Participant(uid, m.display_name, "button", False) for uid, m in members.items()
     )
-    status = CallStatus(LiveWindowState.OPENING, people, 1, False, "v")
+    status = CallStatus(LiveWindowState.OPENING, people, 1, DISCLOSURE_SHARED)
     ui.call_card = CallCard(status, 1_800_000_000, "x" * 100)
     card = ui.get_message_content()
     assert len(card) <= 2000 and card.count("more") == 2 and "Use `" in card
     assert f"microphones of people in the call go to {model.vendor_label}" in card
     assert "the whole channel hears the answers" in card
-    assert (stores or "storage there is off") in card
+    assert "one conversation in RAM" in card
     assert "what you said here earlier" in card
     assert "Pi" not in card and Config.REACTION_TRIGGER_PTT not in card.split("---")[1]
     assert ui.disclosure_version not in card
@@ -710,9 +709,7 @@ async def test_the_card_of_a_broken_link_fits(monkeypatch, name, issue):
     model = PROVIDERS[name]
     ui = SessionUIManager(SimpleNamespace(id=1), state, spec_lookup=lambda: model)
     ui.disclosure_version = (
-        live_disclosure(stored=False, local=True)
-        if model.manual_turns
-        else shared_disclosure(stored=bool(model.stored_retention_notice))
+        live_disclosure(local=True) if model.manual_turns else DISCLOSURE_SHARED
     )
     ui.connection_issue = issue
     assert len(ui.get_message_content()) <= 2000

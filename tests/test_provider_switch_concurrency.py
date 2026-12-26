@@ -44,9 +44,6 @@ class FakeLive(LiveProvider):
     def validate_ready(self):
         pass
 
-    def config_fingerprint(self):
-        return "fp"
-
     async def aclose(self):
         await self.closing()
         self.closed = True
@@ -487,7 +484,6 @@ async def test_new_live_runtime_cues_and_reports_failures_again(monkeypatch):
         session_id="s1",
         usage_seconds=None,
         pending_delegations=0,
-        stored=False,
         disclosure_version="live.v1",
         stale_ptt_hint=False,
         window_epoch=1,
