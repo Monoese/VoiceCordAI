@@ -474,8 +474,7 @@ class LiveWindowRuntime:
                 ctx = None  # The last connection is still closing.
             if isinstance(chunk, UtteranceEnd):
                 rec.end = chunk
-                sent = ctx.pushed_chunks if ctx else 0
-                if not chunk.complete or chunk.identity.seq != sent + len(rec.preroll):
+                if not chunk.complete:
                     self._end_question(rec, "incomplete")
                 elif not chunk.speech:
                     self._end_question(rec, "no_speech")
@@ -1273,17 +1272,17 @@ class LiveWindowRuntime:
             )
             self._teardown_publication_fenced(ctx)
         self._reset_output_owner_vad()
-        active_s = (
-            0.0 if ctx.active_at is None else (ctx.gated_at or now) - ctx.active_at
-        )
+        gated = ctx.gated_at if ctx.gated_at is not None else now
+        active_s = 0.0 if ctx.active_at is None else gated - ctx.active_at
         logger.info(
-            "Guild %s: Live window %s settled reason=%s server=%s active_s=%.1f usage=%s "
+            "Guild %s: Live window %s settled reason=%s server=%s active_s=%.1f close_s=%.1f usage=%s "
             "pushed_chunks=%d pushed_bytes=%d health_errors=%d error=%s.",
             self.guild_id,
             ctx.epoch,
             result.local_reason,
             _loggable_reason(result.server_reason),
             active_s,
+            now - gated,
             result.usage_seconds,
             ctx.pushed_chunks,
             ctx.pushed_bytes,

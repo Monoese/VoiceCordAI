@@ -66,9 +66,10 @@ Switch with `/set <provider>`. Commands use the configurable `COMMAND_PREFIX`
   two seconds and two-second pauses), not the answer. Either trigger can replace
   the answer. Capture the new speaker immediately; only opening waits for the
   last connection to close. Each manual press is one question. Release
-  seals capture and queues `UtteranceEnd`. Check both frame and chunk counts;
-  on local loss or drain timeout, never commit and ask for a repeat. Keep the
-  permit until gated (`retire_permit`) so withdrawal can still reach it.
+  seals capture and queues `UtteranceEnd`. Late packets are ordinary gaps. If
+  local queues evict frames, the drain leaves any behind, chunks are missing or
+  upload times out, never commit and ask for a repeat. Keep the permit until
+  gated (`retire_permit`) so withdrawal can still reach it.
 - History keeps questions when transcripts arrive and only the played portion of
   manual answers (`heard_reply.py`).
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under

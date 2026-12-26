@@ -422,7 +422,7 @@ def test_default_startup_has_no_budget_warning():
     run_python(
         """
         from src.config.config import Config
-        assert Config.LIVE_PREROLL_MAX_MS == 5000
+        assert Config.LIVE_PREROLL_MAX_MS == 10000
         assert Config.startup_warnings() == []
         """,
         Config.BASE_DIR,
@@ -457,15 +457,17 @@ def test_startup_warnings_for_missing_default_key(monkeypatch):
     assert Config.startup_warnings() == []
     monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", True)
     assert "LIVE_PREROLL_MAX_MS" in registry.startup_warnings()[1]
+    assert "ask again" in registry.startup_warnings()[1]
 
 
-def test_settings_of_the_old_turn_pipeline_are_named_at_startup(monkeypatch):
+def test_removed_settings_are_named_at_startup(monkeypatch):
     monkeypatch.setattr(Config, "LIVE_STORE_SESSIONS", False)
     monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 60_000)
     monkeypatch.setenv("AUDIO_OUTPUT_BACKEND", "ffmpeg")
     monkeypatch.setenv("MAX_RECORDING_SECONDS", "60")
+    monkeypatch.setenv("LIVE_HANDOFF_IDLE_S", "8")
     (warning,) = Config.startup_warnings()
-    assert "AUDIO_OUTPUT_BACKEND, MAX_RECORDING_SECONDS" in warning
+    assert "AUDIO_OUTPUT_BACKEND, LIVE_HANDOFF_IDLE_S, MAX_RECORDING_SECONDS" in warning
     assert "ffmpeg" not in warning  # Names only, never values.
 
 

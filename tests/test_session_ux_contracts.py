@@ -300,7 +300,7 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
         assert "/hangup to end" in wake_card
         assert "Tip" not in wake_card  # Never shown while ACTIVE!
 
-        # In STANDBY, truthful idle stale tip appears.
+        # A waiting mic may still be lit after someone else’s call ended.
         await session.live.hangup_live_window(ctx)
         session.ui_manager.live_status = LiveWindowStatus(
             state=LiveWindowState.STANDBY,
@@ -314,14 +314,19 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             disclosure_version="live.v1",
             stale_ptt_hint=True,
             stale_ptt_user_id=member.id,
-            last_close_reason="idle",
+            last_close_reason="handoff",
             last_close_opened=True,
         )
         standby_card = session.ui_manager.get_message_content()
         # Being in the channel is not being connected to the provider.
         assert "**Voice**: `🟢 In channel, waiting" in standby_card
         assert "**AI**: `⚪ Not connected" in standby_card
-        assert "ended after" in standby_card and "of silence" in standby_card
+        assert (
+            f"Alice's {Config.REACTION_TRIGGER_PTT} is still on but does nothing now."
+            in standby_card
+        )
+        assert "Remove it and add it again to speak." in standby_card
+        assert "handed" not in standby_card
 
         # Verify CONNECTION_ERROR card mentions auto-reconnect + provider line.
         await session.bot_state.set_state(BotStateEnum.CONNECTION_ERROR)

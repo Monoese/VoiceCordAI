@@ -1,6 +1,7 @@
 """One push-to-talk press is one utterance and its answer."""
 
 import asyncio
+import logging
 import os
 import random
 from dataclasses import replace
@@ -10,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from src.ai_services.events import (
+    DelegationStartedEvent,
     ReplyFinishedEvent,
     TranscriptDeltaEvent,
     WindowClosedEvent,
@@ -20,11 +22,14 @@ from src.audio.contracts import (
     OwnerVadChanged,
     PlaybackStreamHandle,
 )
+from src.audio.ingress import VoiceIngress
+from src.audio.owner_pump import OwnerStreamPump
 from src.bot.session import link_recovery
-from src.bot.session.live_policy import LiveWindowState as S
+from src.bot.session.live_policy import LiveWindowSettings, LiveWindowState as S
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from src.core.consent import is_stored_disclosure
+from tests.support.ingress import tick, write
 from tests.support.live_harness import (
     ALICE,
     BOB,
@@ -404,6 +409,32 @@ async def test_a_stop_during_the_close_forgets_the_waiting_press(released, stop)
 
 
 @pytest.mark.asyncio
+async def test_one_frame_60_ms_late_still_asks_the_model():
+    h = await make_harness()
+    ingress = VoiceIngress(h.consent)
+    pump = OwnerStreamPump(ingress)
+    h.rt.attach_capture(
+        pump, guild_session_id=7, voice_epoch=1, reader_epoch=ingress.reader_epoch
+    )
+    try:
+        session = await h.open_active(ALICE, via="ptt")
+        for seq, frame in enumerate(VOICE * 2):
+            if seq != 5:
+                write(ingress, seq, sound=frame)
+            if seq == 8:  # Three 20 ms slots after its peers.
+                write(ingress, 5, sound=VOICE[5])
+            tick(pump)
+        assert h.rt.on_ptt_released(ALICE)
+        tick(pump, 10)
+        await h.settle()
+        assert session.ended_after == len(session.pushes) > 0
+        assert not h.health
+    finally:
+        await h.rt.shutdown()
+        ingress.cleanup()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("where", ["waiting", "opening", "bridge", "flush", "upload"])
 async def test_lost_audio_never_commits_a_shorter_question(where, monkeypatch):
     h = await make_harness()
@@ -504,6 +535,63 @@ async def test_another_speaker_interrupts_and_gets_the_answer(model, wake, monke
         await bot.model.answer("second question", "second answer", manual=not wake)
         await wait_until(lambda: bot.played > before)
         assert not bot.notices
+
+
+@pytest.mark.asyncio
+async def test_eight_seconds_of_speech_wait_for_the_previous_connection(caplog):
+    h = await make_harness(settings=LiveWindowSettings.from_config())
+    await queue_bob(h)
+    await speak(h, 198)  # With the first two chunks, 200 x 40 ms.
+    h.clock.advance(8)
+    await release(h, BOB)
+    with caplog.at_level(logging.INFO, logger="src.bot.session.live_window"):
+        h.provider.may_close.set()
+        await h.settle()
+    h.provider.resolve_all()
+    await h.settle()
+    first, second = h.provider.sessions
+    assert not first.pushes and second.ended_after == 200
+    assert second.pushes == [chunk(1), chunk(2)] + [chunk(i) for i in range(1, 199)]
+    assert any("settled" in m and "close_s=8.0" in m for m in caplog.messages)
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_repeating_the_wake_word_during_ones_own_reply_keeps_the_call():
+    h = await make_harness()
+    session = await h.open_active(ALICE)
+    h.clock.advance(3)  # No longer protected by the first breath.
+    h.output.state = "playing"
+    assert (
+        h.rt.on_wake_word_detected(ALICE, session.owner.grant_token) == "already_owner"
+    )
+    await h.settle()
+    assert h.rt.session is session and not session.gated and not h.output.flushed
+    await h.rt.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answered", ["reply", "transcript", "playback", "task"])
+async def test_no_missed_answer_notice_after_the_answer_or_task_started(answered):
+    h = await make_harness()
+    await press(h)
+    await speak(h)
+    await release(h)
+    epoch = h.rt.window_epoch
+    match answered:
+        case "reply":
+            finish_reply(h)
+        case "transcript":
+            h.emit(TranscriptDeltaEvent(epoch, 1, "assistant", "yes", None, None))
+        case "playback":
+            h.output.state = "playing"
+            h.rt.tick()
+            h.output.state = "idle"
+        case "task":
+            h.emit(DelegationStartedEvent(epoch, 1, "task", None, "tool", None, True))
+    assert await press(h, BOB) == "handoff"
+    assert not h.health
+    await h.rt.shutdown()
 
 
 @pytest.mark.asyncio

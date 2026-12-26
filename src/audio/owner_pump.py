@@ -36,7 +36,6 @@ class _Stream(SpeakerLane):
     speaking = False  # As last reported.
     half = b""
     half_at = 0.0
-    decoded = 0
     finishing: int | None = None  # Ticks since the speaker let go.
 
 
@@ -137,7 +136,6 @@ class OwnerStreamPump(CaptureClock):
         with self._lock:
             if self._stream is not stream:
                 return
-            stream.decoded += not frame.silent
             if frame.speaking != stream.speaking:
                 stream.speaking = frame.speaking
                 identity = replace(
@@ -170,9 +168,9 @@ class OwnerStreamPump(CaptureClock):
         if stream.half:
             self._push_chunk(stream, stream.half + self._silence)
         speech = stream.speech_windows >= _MIN_SPEECH_WINDOWS
-        # Freeze the count under the routing lock, including late decoder writes.
+        # Late RTP frames are ordinary gaps, not a truncated recording.
         self.ingress.close_owner(stream.queue)
-        complete = stream.decoded == stream.queue.received
+        complete = not (stream.queue.dropped or stream.jitter.frames)
         end = replace(stream.identity, seq=self._next_seq)
         self.chunks.push(UtteranceEnd(end, speech, complete))
         self._stream = None

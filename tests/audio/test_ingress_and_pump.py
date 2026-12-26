@@ -695,7 +695,7 @@ def test_a_release_sends_what_arrived_before_it_and_then_an_end(sink, monkeypatc
 
 
 @pytest.mark.parametrize("lost", ["ingress", "drain", "none"])
-def test_a_press_accounts_for_every_frame_accepted_by_the_reader(sink, lost):
+def test_a_press_detects_queue_eviction_and_unfinished_drain(sink, lost):
     pump = pump_for(sink)
     # A full, contiguous burst must fit. A sparse one can outlast the drain.
     for seq in range(40 if lost == "ingress" else 32):

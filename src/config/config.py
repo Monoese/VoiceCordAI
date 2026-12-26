@@ -28,11 +28,11 @@ _DEFAULT_WORKDIR = "~/.voicecordai/pi-work"
 _DEFAULT_ALLOWLIST = "PATH,HOME,USER,LOGNAME,SHELL,LANG,LC_ALL,LC_CTYPE,TERM,TMPDIR,XDG_CONFIG_HOME,XDG_DATA_HOME,XDG_CACHE_HOME"
 _CREDENTIALS = {"DISCORD_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY"}
 
-# Settings of the removed record-then-send pipeline.
 _REMOVED = (
     "AUDIO_OUTPUT_BACKEND",
     "GEMINI_REQUEST_TIMEOUT",
     "GEMINI_SESSION_SETUP_TIMEOUT",
+    "LIVE_HANDOFF_IDLE_S",
     "MAX_RECORDING_SECONDS",
     "OPENAI_SESSION_SETUP_TIMEOUT",
     "VAD_GRACE_PERIOD_MS",
@@ -326,7 +326,7 @@ class Config:
         "LIVE_DELEGATION_MAX_WAIT_S", "120", max_value=600.0
     )
     LIVE_PREROLL_MAX_MS: int = parse_positive_int_env(
-        "LIVE_PREROLL_MAX_MS", "5000", max_value=10000
+        "LIVE_PREROLL_MAX_MS", "10000", max_value=10000
     )
     LIVE_FORK_TIMEOUT_MS: int = parse_positive_int_env(
         "LIVE_FORK_TIMEOUT_MS", "1500", max_value=15000
@@ -523,7 +523,7 @@ class Config:
             warnings.append(
                 f"LIVE_PREROLL_MAX_MS={cls.LIVE_PREROLL_MAX_MS} is shorter than the "
                 f"Live startup budget ({budget_ms:g} ms from {timeout_settings}). "
-                "Slow starts may drop initial speech."
+                "On a slow start, you may need to ask again."
             )
         return warnings
 

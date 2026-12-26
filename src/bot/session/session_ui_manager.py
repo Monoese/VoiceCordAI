@@ -119,8 +119,6 @@ class SessionUIManager:
             return f"was ended with {Config.COMMAND_PREFIX}clear"
         if reason == "member_left":
             return "ended because the caller left the voice channel"
-        if reason == "handoff":
-            return "was handed to another user"
         if reason in ("expired", "window_cap"):
             return "hit the session time limit"
         if reason == "voice_lost":
@@ -268,7 +266,6 @@ class SessionUIManager:
             and ls is not None
             and ls.state is LiveWindowState.STANDBY
         ):
-            phrase = self._close_phrase(ls.last_close_reason, ls.last_close_opened)
             if ls.stale_ptt_hint:
                 who = "Your"
                 if ls.stale_ptt_user_id is not None:
@@ -276,8 +273,8 @@ class SessionUIManager:
                     if member is not None:
                         who = f"{escape_inline(member.display_name)}'s"
                 stale_ptt_line = (
-                    f"- **Tip**: {who} last call {phrase}; "
-                    f"remove and re-add {Config.REACTION_TRIGGER_PTT} to start a new one.\n"
+                    f"- **Tip**: {who} {Config.REACTION_TRIGGER_PTT} is still on but does nothing now. "
+                    "Remove it and add it again to speak.\n"
                 )
             elif ls.last_close_reason in {
                 "error",
@@ -287,6 +284,7 @@ class SessionUIManager:
                 "voice_lost",
                 "content",
             }:
+                phrase = self._close_phrase(ls.last_close_reason, ls.last_close_opened)
                 last_call_line = f"- **Last call**: {phrase}.\n"
 
         ptt, consent = Config.REACTION_TRIGGER_PTT, Config.REACTION_GRANT_CONSENT

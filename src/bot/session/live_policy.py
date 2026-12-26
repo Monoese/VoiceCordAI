@@ -51,7 +51,7 @@ class LiveWindowSettings:
     button_idle_s: float = 900.0  # In a shared call that was joined by button.
     max_window_s: float = 900.0
     delegation_max_wait_s: float = 120.0
-    preroll_max_ms: int = 4000
+    preroll_max_ms: int = 10000
     expiry_margin_s: float = 15.0
     open_timeout_s: float = 30.0
     close_timeout_s: float = 20.0

@@ -151,7 +151,8 @@ async def test_a_takeover_before_the_answer_names_the_lost_question_and_new_spea
     finally:
         provider.may_close.set()
     [text] = await told(session)
-    assert "Alice" in text and "No separate answer" in text
+    assert "Alice" in text and "took over before your answer" in text
+    assert "Please ask again if you still need it." in text
     await session.cleanup()
 
 

@@ -162,8 +162,8 @@ class LiveModeController:
             cue = "live_start"
         elif self._open_cue_epoch:
             self._open_cue_epoch = 0
-            if status.state is LiveWindowState.OPENING:
-                return  # The next call is already starting.
+            if status.owner_user_id is not None:
+                return  # Somebody is speaking already.
             cue = "live_end"
         else:
             return
@@ -184,7 +184,8 @@ class LiveModeController:
         if notice.kind == "replaced":
             who = self._deps.notices.member_name(notice.user_id)
             self._deps.notices.spawn_notice(
-                f"{who}: someone else took over. No separate answer this time."
+                f"{who}: someone else took over before your answer. "
+                "Please ask again if you still need it."
             )
             return
         if notice.kind == "incomplete":
