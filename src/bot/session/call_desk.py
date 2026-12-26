@@ -30,6 +30,7 @@ from src.bot.session.live_call import (
     LiveCall,
     Outcome,
     PersonLeft,
+    SpeechLost,
     WakeWord,
 )
 from src.bot.session.live_policy import LiveWindowState
@@ -51,7 +52,7 @@ type Press = Callable[[discord.Interaction, Literal["join", "leave"]], Awaitable
 _ENDED = {
     "disconnect": "the connection broke",
     "expired": "the provider ended the connection",
-    "content": "the provider ended it",
+    "content": "the provider refused the content",
     "stalled": "the connection was too slow for your voices",
 }
 
@@ -119,6 +120,7 @@ class CallDesk:
         self._since: int | None = None
         self._since_epoch = 0  # Which connection that was.
         self._last = ""
+        self._reconnecting = False
         channel = deps.voice.current_channel()
         self.call = LiveCall(
             guild_id=deps.guild.id,
@@ -128,6 +130,7 @@ class CallDesk:
             consent=deps.consent,
             memory=deps.memory,
             is_member_present=lambda uid: in_voice_channel(deps.voice, uid),
+            link_ok=self._link_ok,
             on_status_change=self._on_status,
             on_notice=self._on_notice,
             on_capture_lost=on_capture_lost,
@@ -189,9 +192,12 @@ class CallDesk:
             "The status card shows who is in the call."
         )
 
-    def _hears(self, user_id: int) -> bool:
-        people = self.call.status.people
-        return any(p.user_id == user_id and p.connected for p in people)
+    def _link_ok(self) -> bool:
+        return (
+            not self._flags.closed
+            and not self._flags.control_lost
+            and connection_issue(self._flags, self._deps.voice) is None
+        )
 
     def _join_text(
         self,
@@ -206,7 +212,7 @@ class CallDesk:
         limit = duration(Config.LIVE_BUTTON_IDLE_SECONDS)
         if now is not None and self._flags.deafened:
             return "You're in the call, but I can't hear you: I'm server-deafened."
-        if now is not None and not self._hears(user.id):
+        if now is not None and not self.call.hears(user.id):
             return (
                 "You're in the call, but I'm connecting again. Wait for 🟢 on the card."
             )
@@ -231,6 +237,7 @@ class CallDesk:
     def said_wake_word(self, user_id: int, grant_token: int, after_seq: int) -> None:
         """The cue means: I hear you now. So it comes only when that is true."""
         name = member_display_name(self._deps.guild, user_id)
+        reconnecting = self.call.status.reconnecting
         outcome = self.call.join(user_id, name, WakeWord(grant_token, after_seq))
         permit = self._permit(user_id)
 
@@ -241,8 +248,8 @@ class CallDesk:
                 self._deps.notices.ignored(user_id, "word", "voice")
             elif done.result() == "ending":
                 self._deps.notices.ignored(user_id, "word", "ending")
-            elif done.result() in ("joined", "again"):
-                still = self._permit(user_id) is permit and self._hears(user_id)
+            elif done.result() in ("joined", "again") and not reconnecting:
+                still = self._permit(user_id) is permit and self.call.hears(user_id)
                 if still and not self._flags.deafened and not self._cue():
                     self._deps.notices.spawn_notice(
                         f"{escape_inline(name)}: you're in the call, and I hear you."
@@ -250,12 +257,12 @@ class CallDesk:
 
         outcome.add_done_callback(answer)
 
-    def _cue(self) -> bool:
+    def _cue(self, sound: str = "live_start") -> bool:
         """False if it should have played, and did not."""
-        if not Config.LIVE_READY_CUE or self._flags.closed or self._flags.control_lost:
+        if not Config.LIVE_READY_CUE or not self._link_ok():
             return True
         try:
-            return self._deps.voice.audio_playback_manager.overlay_cue("live_start")
+            return self._deps.voice.audio_playback_manager.overlay_cue(sound)
         except Exception as exc:
             log_unexpected(
                 logger, "The cue failed in guild %s", self._deps.guild.id, exc=exc
@@ -278,6 +285,15 @@ class CallDesk:
 
     # ---------------------------------------------------------------- news
     def _on_status(self, status: CallStatus) -> None:
+        if status.reconnecting and not self._reconnecting:
+            self._cue("live_end")
+        if (
+            self._reconnecting
+            and not self._flags.deafened
+            and any(p.connected for p in status.people)
+        ):
+            self._cue()
+        self._reconnecting = status.reconnecting
         new = status.window_epoch != self._since_epoch
         if status.people and status.state is LiveWindowState.ACTIVE and new:
             self._last = ""
@@ -302,7 +318,11 @@ class CallDesk:
                 self._show(self.call.status)
             case PersonLeft():
                 pass  # They did it themselves, or everybody is told why.
-            case CallFailed(category, False, code):
+            case SpeechLost():
+                notices.spawn_notice(
+                    "I missed some words while connecting. Please repeat them when the card turns green."
+                )
+            case CallFailed(category, False, code, tries):
                 ref = secrets.token_hex(4)
                 logger.warning(
                     "Guild %s: shared call failed to open category=%s ref=%s",
@@ -316,13 +336,15 @@ class CallDesk:
                     if refused
                     else f": {open_error(category, spec)}"
                 )
-                self._broke_off(f"Couldn't start the call{reason}.", f" (ref `{ref}`)")
-            case CallFailed(category):
+                if tries:
+                    self._ended(reason, tries)
+                else:
+                    self._broke_off(
+                        f"Couldn't start the call{reason}.", f" (ref `{ref}`)"
+                    )
+            case CallFailed(category, tries=tries):
                 cause = f": {_ENDED[category]}" if category in _ENDED else None
-                self._broke_off(
-                    f"The call ended for everybody{cause or call_error(category, spec)}.",
-                    f" Press **{JOIN}** or say '{wake_word_name()}' to start again.",
-                )
+                self._ended(cause or call_error(category, spec), tries)
             case CallQuiet(seconds):
                 notices.spawn_notice(
                     f"Nobody has spoken for {duration(seconds)}. I'm still connected to "
@@ -334,6 +356,13 @@ class CallDesk:
                     f"The call goes on, but it hit an error{call_error(code, spec)}. "
                     "If you didn't get an answer, please ask again."
                 )
+
+    def _ended(self, cause: str, tries: int) -> None:
+        after = f" after {tries} tries" if tries > 1 else ""
+        self._broke_off(
+            f"The call ended for everybody{after}{cause}.",
+            f" Press **{JOIN}** or say '{wake_word_name()}' to start again.",
+        )
 
     def _broke_off(self, what: str, more: str) -> None:
         self._last = what

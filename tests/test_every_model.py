@@ -218,17 +218,24 @@ async def test_a_call_cannot_be_switched_away(model, trigger, monkeypatch):
         await bot.ask()
 
 
-async def test_a_broken_connection_is_reported_and_the_next_call_works(
-    model, trigger, monkeypatch
-):
+async def test_talking_again_after_a_broken_connection(model, trigger, monkeypatch):
     async with stack(model, trigger, monkeypatch) as bot:
         await bot.open()
-        await bot.speak()
+        if bot.shared:
+            bot.pace = 0.02
+            await bot.ask("earlier question", "cut off", seconds=4)
+        else:
+            await bot.speak()
         await bot.model.drop()
-        await wait_until(lambda: bot.standby)
-        assert len(bot.notices) == 1
-        await bot.release()
-        await bot.open()
+        if bot.shared:
+            await wait_until(lambda: bot.model.calls == 2 and bot.active)
+            assert "earlier question" in bot.model.told
+            assert await bot.silent()
+        else:
+            await wait_until(lambda: bot.standby)
+            assert len(bot.notices) == 1
+            await bot.release()
+            await bot.open()
         await bot.ask()
 
 

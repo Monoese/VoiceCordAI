@@ -146,11 +146,11 @@ async def test_gemini_that_wants_a_new_connection_takes_nobody_in_on_the_old_one
         assert await h.join(ALICE) == "joined"
         server.allow_completed.clear()
         await server.send({"event_type": "interaction.requires_reconnection"})
-        await wait_until(lambda: not h.people)
+        await wait_until(lambda: h.call.state is S.CLOSING)
         joining = h.join(BOB)
         await server.wait_for("interaction.complete")
         assert not joining.done()
-        assert CallFailed("expired", True) in h.notices
+        assert h.people == {ALICE, BOB} and len(server.connections) == 1
         server.allow_completed.set()
         assert await joining == "joined" and len(server.connections) == 2
 

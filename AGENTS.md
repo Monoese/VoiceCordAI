@@ -61,8 +61,11 @@ Fence a stop before awaiting a menu acknowledgement.
   Buttons act on
   the call that exists when they are pressed, and an answer says how it is when it is
   sent. Everybody leaves for themselves, also without access; a connection without people closes, and there is
-  never a second one. `LiveCall` runs on the event loop only, its callbacks are
-  synchronous, and the card reads `CallStatus`, not `BotState`.
+  never a second one. A vendor drop keeps people, history and bounded unsent
+  speech. Only `LiveCall` replaces the connection, at most three tries until
+  30 s of stable service. `/clear` forgets history and speech, not the retry
+  count. A Discord outage still ends the call. `LiveCall` runs on the event loop
+  only, its callbacks are synchronous, and the card reads `CallStatus`, not `BotState`.
 - Each manual press gets one window and replaces the previous answer. Release
   seals capture and queues `UtteranceEnd`. Keep the permit until the window
   settles (`retire_permit`) so withdrawal can still reach it.

@@ -224,6 +224,7 @@ class CallHarness:
             consent=self.consent,
             memory=self.memory,
             is_member_present=self.present.__contains__,
+            link_ok=lambda: True,
             settings=replace(SETTINGS, **settings),
             store_sessions=stored,
             clock=self.clock,

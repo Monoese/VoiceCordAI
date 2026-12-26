@@ -254,18 +254,14 @@ async def test_a_call_by_word_ends_quietly_after_30_s(room):
 @pytest.mark.parametrize(
     ("reason", "code", "text"),
     [
-        ("expired", None, "the provider ended the connection"),
-        ("expired", "requires_reconnection", "the provider ended the connection"),
+        ("content", None, "content"),
+        ("disconnect", "invalid_request_error", "rejected a command"),
         ("error", "insufficient_quota", "out of quota"),
         ("disconnect", "insufficient_quota", "out of quota"),  # As the readers end.
-        ("disconnect", None, "the connection broke"),
-        ("error", None, "gave no error code"),
         ("error", "secret words!", "gave no error code"),
     ],
 )
-async def test_a_call_that_breaks_off_is_over_for_everybody(
-    room, caplog, reason, code, text
-):
+async def test_a_refusal_ends_the_call_for_everybody(room, caplog, reason, code, text):
     await room.click(ALICE)
     await room.click(BOB)
     session = room.vendor.sessions[-1]
@@ -278,6 +274,104 @@ async def test_a_call_that_breaks_off_is_over_for_everybody(
     assert not room.inside and text in room.card
     assert "secret" not in caplog.text + room.card
     assert "You're in" in (await room.click(ALICE)).answer
+
+
+async def test_reconnecting_is_visible_and_audible_and_blocks_switching(room):
+    await room.click(ALICE)
+    room.vendor.sessions[-1].hang_up("disconnect")
+    await room.settle()
+    assert "Reconnecting" in room.card and "Alice (connecting)" in room.listed
+    assert room.cues == ["live_end"]
+    message = await room.command(
+        ALICE, lambda ctx: room.session.set_provider(ctx, "gemini-live")
+    )
+    assert "Finish the current call" in message
+    await room.ear(BOB)
+    await room.say_alexa(BOB)
+    assert room.cues == ["live_end"] and len(room.vendor.sessions) == 1
+    await room.let(1)
+    assert room.inside == {ALICE, BOB} and room.cues == ["live_end", "live_start"]
+    assert "🟢 Connected" in room.card and "Reconnecting" not in room.card
+
+
+async def test_three_failed_retries_leave_a_reason_and_join_works_again(room):
+    await room.click(ALICE)
+    room.vendor.sessions[-1].hang_up("disconnect")
+    room.vendor.error = OSError("no route")
+    for pause in (1, 2, 4):
+        await room.let(pause)
+    assert room.call.status.window_epoch == 4 and not room.inside
+    assert "3 tries" in room.card and "couldn't reach" in room.card
+    assert "Press **Join**" in room.told[-1]
+    room.vendor.error = None
+    assert "I hear you" in (await room.click(ALICE)).answer
+
+
+@pytest.mark.parametrize("stop", ["leave", "gateway", "voice", "shutdown"])
+async def test_a_stop_while_waiting_cancels_the_retry(room, stop, monkeypatch):
+    await room.click(ALICE)
+    room.vendor.sessions[-1].hang_up("disconnect")
+    await room.settle()
+    assert room.inside == {ALICE}
+    call = room.call
+    match stop:
+        case "leave":
+            await room.click(ALICE, "Leave")
+        case "gateway":
+            monkeypatch.setattr(link_recovery, "GATEWAY_GRACE_S", 0)
+            room.session.links.gateway_lost()
+            await room.settle()
+        case "voice":
+            await room.session.handle_voice_connection_update(7, None)
+        case "shutdown":
+            await call.shutdown()
+    await room.let(60)
+    assert not call.status.people and len(room.vendor.sessions) == 1
+    assert room.cues == ["live_end"]
+
+
+@pytest.mark.parametrize("loss", ["left", "link", "deafened"])
+async def test_reconnection_never_claims_to_hear_a_missing_voice(room, loss):
+    await room.click(ALICE)
+    room.vendor.sessions[-1].hang_up("disconnect")
+    room.vendor.may_open.clear()
+    await room.let(1)
+    click = await room.click(ALICE)
+    assert not click.task.done()
+    if loss == "left":
+        room.channel.voice_states.pop(ALICE)
+    elif loss == "link":
+        room.session.voice_connection.is_connected.return_value = False
+    else:
+        room.session.notices.server_restricted(SimpleNamespace(mute=False, deaf=True))
+    room.vendor.may_open.set()
+    await room.settle()
+    assert click.task.done() and "I hear you" not in click.answer
+    assert room.cues == ["live_end"]
+
+
+async def test_a_mixer_lost_after_reconnecting_cannot_confirm_a_delayed_click(room):
+    await room.click(ALICE)
+    room.vendor.sessions[-1].hang_up("disconnect")
+    await room.settle()
+    room.discord.clear()
+    click = await room.click(BOB)
+    await room.let(1)
+    room.session.live.mixer.remove_sync(BOB)
+    room.discord.set()
+    await click.task
+    assert "I hear you" not in click.answer
+
+
+async def test_lost_speech_while_reconnecting_is_reported_once(room):
+    await room.click(ALICE)
+    room.vendor.sessions[-1].hang_up("disconnect")
+    await room.settle()
+    for _ in range(20):
+        await room.talk(ALICE)
+    await room.let(1)
+    assert sum("missed" in text for text in room.told) == 1
+    assert len(room.vendor.sessions[-1].queue) <= Config.LIVE_PREROLL_MAX_MS // 40
 
 
 async def test_a_lost_gateway_ends_the_call_and_says_how_to_go_on(room, monkeypatch):
@@ -500,7 +594,7 @@ async def test_an_error_that_does_not_end_the_call_is_told_once(room):
     assert "call goes on" in told and "server problem" in told
     session.hang_up("disconnect")  # Much later, so for another reason.
     await room.settle()
-    assert "the connection broke" in room.told[-1]
+    assert "Reconnecting" in room.card and len(room.told) == 1
 
 
 async def test_remind_once_per_call_after_everyone_is_quiet(room):

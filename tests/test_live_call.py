@@ -10,7 +10,7 @@ from dataclasses import replace
 
 import pytest
 
-from src.bot.session.live_call import CallFailed, CallQuiet, PersonLeft, WakeWord
+from src.bot.session.live_call import CallFailed, CallQuiet, WakeWord
 from src.bot.session.live_policy import LiveWindowState as S
 from src.ai_services.events import (
     DelegationStartedEvent,
@@ -19,6 +19,7 @@ from src.ai_services.events import (
     WindowHealthEvent,
     WindowStartedEvent,
 )
+from src.exceptions import AIConnectionError, ConfigurationError
 from tests.support.ingress import write
 from tests.support.shared_call import ALICE, BOB, CAROL, CallHarness
 from tests.support.stack import VOICE
@@ -233,13 +234,11 @@ async def test_a_vendor_that_listens_no_more_lets_nobody_believe_they_are_in():
         session = await h.joined(ALICE)
         h.vendor.may_close.clear()
         session.hang_up()
-        assert not h.people and h.call.state is S.CLOSING
+        assert h.people == {ALICE} and h.call.state is S.CLOSING
         outcome = h.join(BOB)
         await h.settle()
-        assert not outcome.done() and [p.connected for p in h.call.status.people] == [
-            False
-        ]
-        assert CallFailed("expired", True) in h.notices
+        assert not outcome.done() and not any(p.connected for p in h.call.status.people)
+        assert h.people == {ALICE, BOB} and not h.notices
         h.vendor.may_close.set()
         await h.settle()
         assert outcome.result() == "joined" and h.session is not session
@@ -273,20 +272,15 @@ async def test_saying_the_word_while_it_starts_over_is_answered_when_it_works():
         assert again.result() == "again"
 
 
-@pytest.mark.parametrize("why", ["storage", "cancelled", "hung up"])
+@pytest.mark.parametrize("why", ["storage", "cancelled"])
 async def test_the_real_reason_is_told_when_it_does_not_open(why):
     async with call() as h:
-        original = h.vendor.open_window
 
         async def fail(*, events, window_epoch, **kwargs):
             if why == "storage":
                 events(WindowHealthEvent(window_epoch, 1, "open_failed", "storage"))
                 raise RuntimeError
-            if why == "cancelled":
-                raise asyncio.CancelledError
-            session = await original(events=events, window_epoch=window_epoch, **kwargs)
-            session.hang_up()
-            return session
+            raise asyncio.CancelledError
 
         h.vendor.open_window = fail
         outcome = h.join(ALICE)
@@ -435,22 +429,183 @@ async def test_no_time_passes_while_the_ai_speaks_or_connects():
 
 
 # ------------------------------------------------------- the connection ends
-async def test_a_connection_that_the_vendor_ends_is_the_end_for_everybody():
+async def test_only_unsent_voices_still_permitted_follow_the_conversation():
     async with call() as h:
-        session = await h.joined(ALICE, BOB)
-        session.hang_up()
+        first = await h.joined(ALICE, BOB, way="word")
+        await h.talk(ALICE)
+        first.send()
+        first.say("user", "our question")
+        first.say("assistant", "an answer")
+        first.hang_up("disconnect")
+        first.say("assistant", "never played")
+        h.vendor.may_open.clear()
+        h.speak(ALICE, BOB, frames=16)
         await h.settle()
-        assert not h.people and h.call.state is S.STANDBY
-        assert [type(n) for n in h.notices] == [PersonLeft, PersonLeft, CallFailed]
-        assert len(h.vendor.sessions) == 1
+        assert not h.vendor.opening
+        h.consent.revoke_sync(ALICE)
+        again = h.join(ALICE, "word")
+        await h.let(1)
+        assert h.people == {ALICE, BOB} and not again.done()
+        h.vendor.may_open.set()
+        await h.settle()
+        assert again.result() == "joined" and h.session.voices == {BOB}
+        assert [line.text for line in h.session.plan.initial_input] == [
+            "our question",
+            "an answer",
+        ]
+        await h.talk(ALICE)
+        assert h.session.voices == {ALICE, BOB}
 
 
-async def test_a_vendor_that_takes_no_more_audio_does_not_look_like_a_call():
+@pytest.mark.parametrize("when", ["before ready", "after ready"])
+async def test_three_rapid_open_drop_cycles_end_the_call(when):
+    async with call() as h:
+        first = await h.joined(ALICE)
+        if when == "before ready":
+            original = h.vendor.open_window
+
+            async def drop(**kwargs):
+                session = await original(**kwargs)
+                session.hang_up("disconnect")
+                return session
+
+            h.vendor.open_window = drop
+        first.hang_up("disconnect")
+        for attempt, delay in enumerate([1, 2, 4], 1):
+            await h.settle()
+            assert h.call.state is S.OPENING and ALICE in h.people
+            await h.let(delay - 0.25)
+            h.call.forget()
+            button = h.join(BOB)
+            word = h.join(CAROL, "word")
+            await h.settle()
+            assert not button.done() and not word.done()
+            assert len(h.vendor.sessions) == attempt
+            await h.let(0.25)
+            assert len(h.vendor.sessions) == attempt + 1
+            if when == "after ready":
+                assert button.done() and word.done()
+                await h.let(1)
+                h.session.hang_up("disconnect")
+        await h.let(60)
+        assert len(h.vendor.sessions) == 4 and not h.people and not h.vendor.connected
+        assert isinstance(h.notices[-1], CallFailed)
+        assert h.notices[-1].category == "disconnect"
+        if when == "after ready":
+            await h.joined(ALICE)
+
+
+async def test_only_thirty_unbroken_seconds_restore_all_three_tries():
+    async with call() as h:
+        first = await h.joined(ALICE)
+        first.hang_up("disconnect")
+        await h.let(1)
+        second = h.session
+        await h.let(29)
+        second.hang_up("disconnect")
+        await h.let(1)
+        assert h.session is second
+        await h.let(1)
+        third = h.session
+        assert third is not second
+        await h.let(30)
+        third.hang_up("disconnect")
+        await h.let(1)
+        assert len(h.vendor.sessions) == 4
+
+
+@pytest.mark.parametrize(
+    "failure,category",
+    [
+        (401, "auth"),
+        (403, "auth"),
+        (404, "not_found"),
+        (429, "rate_limited"),
+        (400, "config"),
+        (ConfigurationError("bad setting"), "config"),
+        (AIConnectionError("refused", code="insufficient_quota"), "connection"),
+    ],
+)
+async def test_a_refused_replacement_is_not_retried(failure, category):
+    async with call() as h:
+        first = await h.joined(ALICE)
+        if isinstance(failure, int):
+            error = AIConnectionError("refused")
+            error.status_code = failure
+            failure = error
+        h.vendor.error = failure
+        first.hang_up("disconnect")
+        await h.let(1)
+        await h.let(60)
+        assert not h.people and h.call.status.window_epoch == 2
+        assert h.notices[-1].category == category
+
+
+async def test_clearing_while_a_retry_opens_never_buys_an_extra_attempt():
+    async with call() as h:
+        session = await h.joined(ALICE)
+        h.vendor.may_open.clear()
+        session.hang_up("disconnect")
+        for delay in (1, 2, 4):
+            await h.let(delay)
+            assert h.vendor.opening == 1
+            h.call.forget()
+            await h.settle()
+            assert not h.vendor.opening
+        h.vendor.may_open.set()
+        await h.let(10)
+        assert h.call.status.window_epoch == 4 and not h.people
+
+
+async def test_a_refusal_is_not_hidden_by_the_socket_breaking_after_it():
+    async with call() as h:
+        session = await h.joined(ALICE)
+        for detail in ("insufficient_quota", "ConnectionResetError"):
+            session.events(WindowHealthEvent(session.window_epoch, 1, "error", detail))
+        session.hang_up("disconnect")
+        await h.let(10)
+        assert not h.people and len(h.vendor.sessions) == 1
+        assert h.notices[-1].category == "insufficient_quota"
+
+
+async def test_a_stalled_uplink_keeps_the_rejected_chunk_for_its_replacement():
     async with call() as h:
         session = await h.joined(ALICE)
         session.accepts = False
         await h.talk(ALICE)
-        assert not h.people and CallFailed("stalled", True) in h.notices
+        await h.let(2)
+        assert h.session is not session and h.session.voices == {ALICE}
+
+
+async def test_waiting_does_not_count_as_silence_or_reset_it():
+    async with call() as h:
+        session = await h.joined(ALICE, way="word")
+        await h.let(26)
+        h.vendor.may_open.clear()
+        session.hang_up("disconnect")
+        await h.let(1)
+        await h.let(40)
+        h.vendor.may_open.set()
+        await h.settle()
+        await h.let(4)
+        assert h.people == {ALICE} and h.session is not session
+        await h.let(3)
+        assert not h.people
+
+
+async def test_clearing_in_a_pause_forgets_both_the_conversation_and_kept_speech():
+    async with call() as h:
+        first = await h.joined(ALICE, BOB)
+        first.say("assistant", "forgotten")
+        first.hang_up("disconnect")
+        h.speak(ALICE)
+        await h.settle()
+        assert h.call.forget() == (True, True)
+        h.speak(BOB)
+        await h.settle()
+        assert len(h.vendor.sessions) == 1
+        await h.let(1)
+        assert not h.session.plan.initial_input and h.session.voices == {BOB}
 
 
 @pytest.mark.parametrize("how", ["lost", "moved", "disconnect"])
@@ -607,6 +762,7 @@ async def test_whatever_happens_the_call_stays_consistent(seed):
         h.vendor.may_close.set()
         await h.settle()
         await h.settle()
+        await h.let(5)  # Any pending reconnect is due.
         h.check()
         assert all(join.done() for join in joins)
         assert bool(h.vendor.connected) == bool(h.people)
