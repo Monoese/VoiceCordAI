@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
@@ -141,10 +142,72 @@ async def test_a_late_create_is_retired_before_another_one_starts(leave):
             assert len(server.creates) == 2
 
 
+@pytest.mark.parametrize("quiet", [True, False])
+async def test_openai_renews_in_a_pause_or_just_before_expiry(quiet):
+    async with wire(OpenAILive) as (h, server):
+        assert await h.join(ALICE) == "joined"
+        h.clock.now = time.monotonic()  # This server announces a 600 s expiry.
+        server.allow_closed.clear()
+        await h.let(580)
+        assert h.call.state is S.ACTIVE
+        h.speak(ALICE, frames=32)
+        await h.settle()
+        await h.let(6)
+        assert h.call.state is S.ACTIVE  # Within the margin, but Alice is talking.
+        if quiet:
+            h.output.state = "playing"
+            h.speak(frames=40)
+            await h.settle()
+            await h.let(1)
+            assert h.call.state is S.ACTIVE  # The answer is playing.
+            h.output.state = "idle"
+            await h.let(1)
+        else:
+            await h.let(12)
+        assert h.call.state is S.CLOSING and h.people == {ALICE}
+        await wait_until(server.close_received.is_set)
+        assert len(server.connections) == 1
+        server.frames.clear()
+        h.speak(ALICE, frames=16)
+        await h.settle()
+        server.allow_closed.set()
+        await wait_until(lambda: h.call.state is S.ACTIVE and any(sounds(server)))
+        assert [c.state.name for c in server.connections] == ["CLOSED", "OPEN"]
+
+
+async def test_a_content_refusal_while_renewing_is_final():
+    async with wire(OpenAILive) as (h, server):
+        h.clock.now = time.monotonic()
+        assert await h.join(ALICE) == "joined"
+        server.allow_closed.clear()
+        await h.let(590)
+        assert h.call.state is S.CLOSING
+        await wait_until(server.close_received.is_set)
+        await server.send(
+            {
+                "type": "session.closed",
+                "event_id": "closed",
+                "session": {
+                    "id": "sess_1",
+                    "status": "active",
+                    "model": "gpt-live-1.1",
+                    "expires_at": int(time.time()) + 600,
+                },
+                "reason": "content",
+                "usage": {"seconds": 590},
+            }
+        )
+        await h.call.wait_idle()
+        assert not h.people and len(server.connections) == 1
+        assert CallFailed("content", True) in h.notices
+
+
 async def test_gemini_that_wants_a_new_connection_takes_nobody_in_on_the_old_one():
     async with wire(GeminiLive) as (h, server):
         assert await h.join(ALICE) == "joined"
         server.allow_completed.clear()
+        h.speak(ALICE, frames=32)
+        await h.settle()
         await server.send({"event_type": "interaction.requires_reconnection"})
         await wait_until(lambda: h.call.state is S.CLOSING)
         joining = h.join(BOB)

@@ -68,6 +68,7 @@ TROUBLE_AFTER_S = 1.0  # An error that ends the call does so sooner than this.
 BLAME_WITHIN_S = 10.0  # A later end has another cause.
 RETRY_DELAYS_S = (1.0, 2.0, 4.0)
 STABLE_S = 30.0
+RENEW_BY_S = 2.0  # Stop waiting for quiet this far ahead of a known expiry.
 
 # A vendor refusal is final unless we know it's temporary. Readers and writers
 # also report the type of a transport exception through the same health event.
@@ -181,6 +182,7 @@ class _Connection:
     quarantine: bool = False
     ended: CloseReason | None = None  # The vendor hung up before we had the session.
     active_since: float | None = None
+    expires_at: float | None = None
     failure: str | None = None  # Why it did not open, if the provider knows.
     error: tuple[str, float] | None = None  # The vendor's last code, and when.
     # Since when each code came up, None once it was told.
@@ -822,6 +824,9 @@ class LiveCall:
             result.finalized,
             result.usage_seconds,
         )
+        # A final refusal can cross our request to renew.
+        if result.server_reason == "content" and self._retry_at is not None:
+            self._fail(CallFailed("content", True))
         self._gone(conn)
 
     def _gone(self, conn: _Connection) -> None:
@@ -855,6 +860,7 @@ class LiveCall:
                 self._record(conn, event)
             case WindowStartedEvent():
                 conn.stored, conn.ended = event.stored, None
+                conn.expires_at = event.expires_at_mono
                 self._emit_status()
             case WindowClosingEvent() if session is None:
                 conn.ended = event.reason
@@ -1010,6 +1016,16 @@ class LiveCall:
         )
         for person in self._roster.tick(now, paused=paused):
             self.leave(person.user_id, "idle")
+        if (
+            conn
+            and conn.state is LiveWindowState.ACTIVE
+            and conn.expires_at is not None
+        ):
+            left = conn.expires_at - now
+            quiet = not paused and not self._anybody_speaks
+            if left <= RENEW_BY_S or (quiet and left <= self.settings.expiry_margin_s):
+                self._replace("expired", CallFailed("expired", True))
+                return
         if not self._quiet_told and self._roster.quiet_s >= QUIET_HINT_S:
             self._quiet_told = True
             self._notify(CallQuiet(QUIET_HINT_S))
