@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import re
 from collections.abc import Callable
 from typing import Any
@@ -18,6 +19,7 @@ from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
+APPROVAL_MINUTES = 15
 MILESTONE: dict[TaskProgress, str] = {
     "started": "Starting / 正在启动",
     "working": "Working / 处理中",
@@ -45,15 +47,23 @@ def scrub(text: str) -> str:
     return text
 
 
-def safe_card(text: str) -> str:
+def _escaped(text: str) -> str:
     text = re.sub(
         r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]",
         " ",
-        scrub(text),
+        text,
     )
     text = "\n".join(escape_inline(line) for line in text.splitlines())
     text = text.replace("@", "@\u200b").replace("<", "‹").replace("`", "ˋ")
-    return text.encode("utf-16-le")[:3800].decode("utf-16-le", errors="ignore")
+    return text
+
+
+def safe_card(text: str) -> str:
+    return (
+        _escaped(scrub(text))
+        .encode("utf-16-le")[:3800]
+        .decode("utf-16-le", errors="ignore")
+    )
 
 
 async def _render(text: str) -> str:
@@ -81,56 +91,84 @@ def task_channel(deps: SessionDeps):
 
 
 class BoardCard(discord.ui.View):
-    """A single revision. Only a click on this exact message can decide."""
+    """One message per task. Only posting it gates execution."""
 
     def __init__(
         self,
-        guild_id: int,
-        job_id: str,
+        number: int,
         text: str,
-        waiting: bool,
+        owner_id: int | None,
         act: Callable[[str, discord.Member | discord.User], str],
     ):
         super().__init__(timeout=None)
-        self.guild_id = guild_id
+        self.number = number
+        self.request = f"\n```\n{text}\n```"
+        self.owner_id = owner_id
         self.act = act
         self.message: discord.Message | None = None
-        if not waiting:
+        if not owner_id:
             self.remove_item(self.run)
             self.remove_item(self.reject)
-        status = "Waiting for owner approval" if waiting else "Accepted"
-        self.content = f"Task {job_id} · {status}\n```\n{text}\n```"
 
-    async def publish(
-        self, channel: discord.abc.Messageable, previous: discord.Message | None
-    ) -> None:
+    async def publish(self, channel: discord.abc.Messageable) -> None:
         mentions = discord.AllowedMentions.none()
-        async with asyncio.timeout(3):
-            if previous:
-                self.message = previous
-                self.message = await previous.edit(
-                    content=self.content, view=self, allowed_mentions=mentions
-                )
-            else:
-                self.message = await channel.send(
-                    self.content,
-                    view=self,
-                    allowed_mentions=mentions,
-                    suppress_embeds=True,
-                )
-        if self.message.content != self.content:
+        status = "Accepted"
+        if self.owner_id:
+            status = f"Waiting for owner approval · <@{self.owner_id}> · {APPROVAL_MINUTES} min"
+            mentions.users = [discord.Object(id=self.owner_id)]
+        content = f"Task {self.number} · {status}{self.request}"
+        async with asyncio.timeout(15):
+            self.message = await channel.send(
+                content,
+                view=self,
+                allowed_mentions=mentions,
+                suppress_embeds=True,
+            )
+        if self.message.content != content:
             raise ValueError("Task card changed")
 
-    async def finish(self, job_id: str, result: str) -> bool:
+    async def working(self) -> None:
+        assert self.message
+        self.run.disabled = self.reject.disabled = True
+        try:
+            async with asyncio.timeout(3):
+                await self.message.edit(
+                    content=f"Task {self.number} · Working{self.request}",
+                    view=self,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+        except Exception as exc:
+            log_unexpected(logger, "Task status update failed", exc=exc)
+
+    async def finish(self, first_line: str, result: str) -> bool:
         if not self.message:
             return False
-        content = f"Task {job_id} · {await _render(result)}"
-        # An edit is safe to retry. A post or a prompt is not.
-        for _ in range(2):
+        header = f"Task {self.number}\n```\n{first_line}\n```\n"
+        body = (await asyncio.to_thread(_escaped, result)).encode("utf-16-le")
+        room = 4000 - len(header.encode("utf-16-le"))
+        long = len(body) > room
+        if long:
+            body = body[: room - 64]
+        preview = header + body.decode("utf-16-le", errors="ignore")
+        # If attachments aren't allowed, the second edit still shows a preview.
+        for attempt in range(2):
+            content = preview
+            files = []
+            if long and not attempt:
+                content += "… (full result attached)"
+                files.append(
+                    discord.File(
+                        io.BytesIO(result.encode("utf-8", errors="replace")),
+                        filename=f"task-{self.number}.txt",
+                    )
+                )
+            elif long:
+                content += "… (cut)"
             try:
                 async with asyncio.timeout(3):
                     await self.message.edit(
                         content=content,
+                        attachments=files,
                         allowed_mentions=discord.AllowedMentions.none(),
                         view=None,
                         suppress=True,
@@ -141,19 +179,10 @@ class BoardCard(discord.ui.View):
         return False
 
     async def _click(self, interaction: discord.Interaction, action: str) -> None:
-        message = interaction.message
-        if (
-            not self.is_finished()
-            and self.message
-            and interaction.guild_id == self.guild_id
-            and interaction.channel_id == self.message.channel.id
-            and message
-            and message.id == self.message.id
-            and message.content == self.content
-        ):
-            answer = self.act(action, interaction.user)
-        else:
+        if self.is_finished():
             answer = "This task card is no longer active."
+        else:
+            answer = self.act(action, interaction.user)
         await interaction.response.send_message(answer, ephemeral=True)
 
     @discord.ui.button(label="Run", style=discord.ButtonStyle.success)
