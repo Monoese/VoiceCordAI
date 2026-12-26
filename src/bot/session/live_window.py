@@ -65,6 +65,7 @@ from src.audio.contracts import (
 )
 from src.bot.session.conversation_memory import ConversationMemory, ScopeKey
 from src.bot.session.live_policy import (
+    BusyReason,
     Actions,
     Admission,
     CloseWindowAction,
@@ -73,6 +74,7 @@ from src.bot.session.live_policy import (
     LiveWindowSettings,
     LiveWindowState,
     OpenWindowAction,
+    OwnerSpeech,
     RejectAction,
 )
 from src.bot.session.notices import SAFE_CODE
@@ -124,7 +126,8 @@ class BusyNotice:
 
     user_id: int
     active_owner_user_id: int | None
-    reason: str = "busy"
+    reason: BusyReason = "call"
+    source: ConsentSource = "ptt"  # What `user_id` tried.
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +265,7 @@ class TaskWindow:
     current: Callable[[], bool]
     apply: Callable[[ControlEvent], None]
     one_question: bool = False  # A manual press: no user input follows.
+    speech: Callable[[], OwnerSpeech] = lambda: OwnerSpeech(0, False)
 
     @property
     def owner(self) -> WindowOwner:
@@ -287,9 +291,11 @@ class _Tail:
     contributors: frozenset[int]
     handle: PlaybackStreamHandle
 
-    def depends_on(self, grant: ConsentGrant) -> bool:
-        return grant.token == self.owner.grant_token or (
-            grant.source == "wake_word" and grant.user_id in self.contributors
+    def depends_on(
+        self, user_id: int, source: ConsentSource, token: int | None
+    ) -> bool:
+        return token == self.owner.grant_token or (
+            source == "wake_word" and user_id in self.contributors
         )
 
 
@@ -654,7 +660,10 @@ class LiveWindowRuntime:
             accepted = (
                 ctx.epoch == self._policy.window_epoch
                 and self._policy.on_owner_vad(
-                    event.identity, event.speaking, self._clock()
+                    event.identity,
+                    event.speaking,
+                    self._clock(),
+                    heard_at=event.observed_at,
                 )
             )
         if accepted and self._provider.capabilities.interruption_signal == "none":
@@ -703,17 +712,33 @@ class LiveWindowRuntime:
         # withdrawal: fence audio, but keep continuity.
         return "ptt_released", False
 
-    def discard_history(self) -> None:
-        """An open or closing call must not write its history back."""
+    def withdraw_sync(self, user_id: int | None = None) -> None:
+        """End the wake consent of one person, or of everyone, with or without a grant.
+
+        A lit reaction can be missing in the ledger, after an outage or a click that
+        was refused. Its removal then reaches no revoke listener.
+        """
         with self._consent.publication_lock:
-            if self._ctx is not None:
-                self._ctx.discard_memory = True
+            people = {user_id} if user_id is not None else set[int]()
+            if user_id is None:
+                if self._ctx is not None:
+                    self._ctx.discard_memory = True
+                for call in (self._ctx, self._tail):
+                    people |= call.contributors if call is not None else set()
+                with self._lock:
+                    if (pending := self._policy.pending_handoff) is not None:
+                        people.add(pending[0].user_id)
+            for person in people:
+                self._end_consent(person, "wake_word", None)
 
     def _on_consent_revoked_sync(self, grant: ConsentGrant) -> None:
-        """Registry revoke listener: synchronous fence, zero awaits.
+        """Registry revoke listener. May run on any thread, under its lock."""
+        self._end_consent(grant.user_id, grant.source, grant.token)
 
-        May run on any thread while the registry's publication lock is held.
-        """
+    def _end_consent(
+        self, user_id: int, source: ConsentSource, token: int | None
+    ) -> None:
+        """Synchronous fence, zero awaits. `token` is None if no grant was recorded."""
         if self._closed:
             return
         snap = self._consent.snapshot
@@ -723,16 +748,14 @@ class LiveWindowRuntime:
             self._memory.clear_guild(self.guild_id)
             guild_wiped = True
         cleared_keys: set[ScopeKey] = set()
-        if grant.source == "wake_word":
-            cleared_keys = self._memory.clear_user(self.guild_id, grant.user_id)
-        if self._tail is not None and self._tail.depends_on(grant):
+        if source == "wake_word":
+            cleared_keys = self._memory.clear_user(self.guild_id, user_id)
+        if self._tail is not None and self._tail.depends_on(user_id, source, token):
             self._flush_tail()
         ctx = self._ctx
         key_cleared = ctx is not None and (guild_wiped or ctx.key in cleared_keys)
         owner_wake_revoked = (
-            ctx is not None
-            and grant.source == "wake_word"
-            and grant.user_id == ctx.owner.user_id
+            ctx is not None and source == "wake_word" and user_id == ctx.owner.user_id
         )
         if ctx is not None and (owner_wake_revoked or key_cleared):
             # Even a PTT or shared-channel window must not retain history after
@@ -742,11 +765,14 @@ class LiveWindowRuntime:
                 # A new channel owner is not in participant_tokens until settlement.
                 self._memory.wipe(ctx.key)
         with self._lock:
-            # Like a manual window, a manual press that waits ends with either consent.
-            both = grant.source == "wake_word" and self._policy.manual_ptt
-            self._policy.drop_pending_handoff(
-                grant.user_id, None if both else grant.token
-            )
+            pending = self._policy.pending_handoff
+            if pending is not None and (
+                pending[0].grant_token == token
+                or source == "wake_word"
+                # Like a manual window, a manual press that waits ends with either.
+                and (self._policy.manual_ptt or pending[0].consent_source == source)
+            ):
+                self._policy.drop_pending_handoff(user_id)
         self._drop_lost_press()
         if ctx is not None and owner_wake_revoked and ctx.manual:
             # Nothing is held while the answer comes, so this is how to stop it.
@@ -754,15 +780,15 @@ class LiveWindowRuntime:
             return
         owner_hit = (
             ctx is not None
-            and grant.user_id == ctx.owner.user_id
-            and grant.token == ctx.owner.grant_token
+            and user_id == ctx.owner.user_id
+            and token == ctx.owner.grant_token
         )
         stale_epoch = (
             ctx is not None and snap.disclosure_epoch != ctx.owner.disclosure_epoch
         )
         continuity_tainted = (
             ctx is not None
-            and grant.source == "wake_word"
+            and source == "wake_word"
             and _plan_has_history(ctx.plan)
             and (owner_wake_revoked or key_cleared)
         )
@@ -771,7 +797,7 @@ class LiveWindowRuntime:
         if continuity_tainted and not owner_hit:
             self._revoke_window_sync(ctx, "consent_revoked", True)
             return
-        reason, quarantine = self._revocation_kind(ctx, grant.source)
+        reason, quarantine = self._revocation_kind(ctx, source)
         self._revoke_window_sync(ctx, reason, quarantine)
 
     def _revoke_window_sync(
@@ -1056,7 +1082,12 @@ class LiveWindowRuntime:
                     self._start_close(action)
                 case RejectAction():
                     if self._on_busy is not None:
-                        notice = BusyNotice(action.user_id, action.active_owner_user_id)
+                        notice = BusyNotice(
+                            action.user_id,
+                            action.active_owner_user_id,
+                            action.reason,
+                            action.source,
+                        )
                         self._spawn(self._on_busy(notice), "live-busy")
                 case DelegationExpiredAction():
                     if action.background:
@@ -1359,6 +1390,7 @@ class LiveWindowRuntime:
                     ),
                     self._event_sink,
                     self._policy.manual,
+                    lambda: self._policy.speech(self._clock()),
                 )
             early, ctx.admission.early = ctx.admission.early, []
             for event in early:
@@ -1657,7 +1689,11 @@ class LiveWindowRuntime:
                 with self._consent.publication_lock:
                     if self._ctx is ctx and not ctx.fenced and not ctx.discard_memory:
                         self._memory.record_transcript_delta(
-                            ctx.key, event.role, event.delta, now=now
+                            ctx.key,
+                            event.role,
+                            event.delta,
+                            now=now,
+                            speaker=(ctx.owner.user_id, ctx.continuity_token),
                         )
             case WindowHealthEvent():
                 if event.kind != "unknown_event":

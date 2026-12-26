@@ -6,16 +6,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from collections.abc import Callable, Iterable
-from typing import Literal
 
 import discord
 
 from src.ai_services.registry import ProviderSpec
+from src.bot.session.context import ConnectionIssue
 from src.bot.session.live_policy import LiveWindowState
 from src.bot.session.live_window import LiveWindowStatus
-from src.bot.session.notices import code_span_safe, escape_inline
+from src.bot.session.notices import code_span_safe, escape_inline, wake_word_name
 from src.config.config import Config
 from src.core.consent import (
     is_stored_disclosure,
@@ -28,18 +27,10 @@ from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
-type ConnectionIssue = Literal["voice", "control"]
-
 EDIT_RETRY_S = 2.0
 EDIT_RETRY_MAX_S = 60.0
 DELETE_TIMEOUT_S = 3.0
 CREATE_TIMEOUT_S = 10.0  # Leaving voice waits for a card that `/set` is posting.
-
-
-def wake_word_name() -> str:
-    """Derive display name of the configured wake word from its model filename."""
-    model_filename = os.path.basename(Config.WAKE_WORD_MODEL_PATH)
-    return model_filename.split("_")[0].capitalize()
 
 
 class SessionUIManager:
@@ -48,7 +39,7 @@ class SessionUIManager:
     disclosure_version: str = live_disclosure(stored=False, local=False)
     message_epoch: int = 0
     live_status: LiveWindowStatus | None = None
-    # Which transport put the card in CONNECTION_ERROR; None means unknown.
+    # What put the card in CONNECTION_ERROR; None means unknown.
     connection_issue: ConnectionIssue | None = None
 
     def __init__(
@@ -112,7 +103,7 @@ class SessionUIManager:
         if reason in ("expired", "window_cap"):
             return "hit the session time limit"
         if reason == "voice_lost":
-            return "ended when the voice connection dropped"
+            return "ended when the connection to Discord dropped"
         if reason == "error":
             return "ended on a connection error" if opened else "couldn't connect"
         if reason == "open_cancelled":
@@ -122,6 +113,35 @@ class SessionUIManager:
         if reason == "consent_revoked":
             return "ended because consent was withdrawn"
         return "ended"
+
+    def _privacy_lines(self) -> str:
+        """What happens to audio and requests. Every version of the card shows it."""
+        spec = self._spec_lookup()
+        vendor = spec.vendor_label if spec is not None else "the AI provider"
+        if not is_stored_disclosure(self.disclosure_version):
+            storage = "session storage there is off"
+        else:
+            storage = (spec.stored_retention_notice if spec is not None else None) or (
+                f"**{vendor} may retain session audio & transcripts**"
+            )
+        lines = (
+            f"- **Privacy**: The wake word is detected on the bot's own machine. "
+            f"Your audio goes to {vendor} only during a call; {storage}.\n"
+        )
+
+        if is_local_disclosure(self.disclosure_version):
+            destination = (
+                f"channel {Config.TASK_CARD_CHANNEL}"
+                if Config.TASK_CARD_CHANNEL
+                else "this channel"
+            )
+            lines += (
+                "- **Local tasks**: Pi can execute commands on the host. Requests plus up to 6 recent "
+                "user/assistant lines from this call (1,500 characters) go to Pi and its configured services. "
+                f"Results appear in {destination}. Ending a call does not cancel a task. "
+                f"Use `{Config.COMMAND_PREFIX}cancel` or Cancel on your card, revoke {Config.REACTION_GRANT_CONSENT} or leave voice to stop.\n"
+            )
+        return lines
 
     def _get_status_content(self) -> str:
         """Generates the UI content for the current session status."""
@@ -150,7 +170,9 @@ class SessionUIManager:
             src = ls.consent_source if ls is not None else None
             trigger = wake_word if src == "wake_word" else Config.REACTION_TRIGGER_PTT
             ai_info = (
-                f"🟡 Connecting: you can speak now, it's buffered ({trigger}) for {name}"
+                f"🟡 Connecting: the question of {name} is saved and sent next"
+                if ls is not None and ls.answering
+                else f"🟡 Connecting: you can speak now, it's buffered ({trigger}) for {name}"
             )[:100]
         elif state == BotStateEnum.LIVE_ACTIVE:
             auth_user = self.bot_state.get_authority_user_name()
@@ -185,31 +207,6 @@ class SessionUIManager:
             ai_info = f"{phase} {name}{extra} · {end_hint}"[:100]
         elif state == BotStateEnum.LIVE_CLOSING:
             ai_info = "🟠 Ending the call..."
-
-        vendor = spec.vendor_label if spec is not None else "the AI provider"
-        if not is_stored_disclosure(self.disclosure_version):
-            storage = "session storage there is off"
-        else:
-            storage = (spec.stored_retention_notice if spec is not None else None) or (
-                f"**{vendor} may retain session audio & transcripts**"
-            )
-        disclosure_lines = (
-            f"- **Privacy**: The wake word is detected on the bot's own machine. "
-            f"Your audio goes to {vendor} only during a call; {storage}.\n"
-        )
-
-        if is_local_disclosure(self.disclosure_version):
-            destination = (
-                f"channel {Config.TASK_CARD_CHANNEL}"
-                if Config.TASK_CARD_CHANNEL
-                else "this channel"
-            )
-            disclosure_lines += (
-                "- **Local tasks**: Pi can execute commands on the host. Requests plus up to 6 recent "
-                "user/assistant lines from this call (1,500 characters) go to Pi and its configured services. "
-                f"Results appear in {destination}. Ending a call does not cancel a task. "
-                f"Use `{Config.COMMAND_PREFIX}cancel` or Cancel on your card, revoke {Config.REACTION_GRANT_CONSENT} or leave voice to stop.\n"
-            )
 
         stale_ptt_line = ""
         last_call_line = ""
@@ -263,7 +260,7 @@ class SessionUIManager:
             f"---\n"
             f"{ptt_line}"
             f"{wake_line}"
-            f"{disclosure_lines}"
+            f"{self._privacy_lines()}"
             f"{stale_ptt_line}"
             f"{last_call_line}"
             f"---\n"
@@ -278,22 +275,25 @@ class SessionUIManager:
             current = self.bot_state.active_ai_provider_name
             prefix = Config.COMMAND_PREFIX
             reconnect_voice = f"`{prefix}disconnect` then `{prefix}connect`"
-            if self.connection_issue == "control":
+            if self.connection_issue == "reader":
+                details = "I stopped receiving audio. This does not recover by itself."
+                advice = f"**To fix it**: Use {reconnect_voice}"
+            else:
                 details = (
                     "Lost the control connection to Discord, so I can't see reactions. "
                     "Nothing is recorded until it is back. Reconnecting automatically..."
+                    if self.connection_issue == "control"
+                    else "Lost the voice connection. Reconnecting automatically. "
+                    "If that fails, the session ends."
                 )
-            else:
-                details = (
-                    "Lost the voice connection (or stopped receiving audio). "
-                    "Reconnecting automatically..."
-                )
+                advice = f"**If it doesn't recover**: Use {reconnect_voice}"
             return (
                 f"**⚠️ Voice Chat Session: connection problem**\n\n"
                 f"---\n"
                 f"- **State**: `{self.bot_state.current_state.value}`\n"
                 f"- **Details**: {details}\n"
-                f"- **If it doesn't recover**: Use {reconnect_voice}.\n"
+                f"- {advice}.\n"
+                f"{self._privacy_lines()}"
                 f"---\n"
                 f"### 🤖 AI Provider: `{current.upper()}`"
             )
@@ -311,6 +311,12 @@ class SessionUIManager:
         budget = 2000 - len(status_content) - len(shared_content) - 1
         users = self._get_consented_user_list(budget)
         return f"{status_content}{users}\n{shared_content}"[:2000]
+
+    def show_connection(self, issue: ConnectionIssue | None) -> None:
+        """The state may stay CONNECTION_ERROR while its cause changes."""
+        if issue != self.connection_issue:
+            self.connection_issue = issue
+            self.schedule_update()
 
     def schedule_update(self) -> None:
         self._dirty.set()

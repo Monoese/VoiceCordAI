@@ -726,8 +726,10 @@ class VoiceCog(commands.Cog):
 
     async def cog_check(self, ctx: commands.Context) -> bool:
         """Only allow-listed roles or users may control the bot."""
-        if ctx.command is self.cancel_command:
-            return True
+        return ctx.command is self.cancel_command or self._may_control(ctx)
+
+    @staticmethod
+    def _may_control(ctx: commands.Context) -> bool:
         author = ctx.author
         member = author if isinstance(author, discord.Member) else None
         return current_access_policy().is_allowed(
@@ -839,8 +841,11 @@ class VoiceCog(commands.Cog):
     async def cancel_command(self, ctx: commands.Context) -> None:
         """Removal, not control. Never acknowledge someone else's task."""
         session = self.session_for(ctx)
-        if session:
-            session.live.cancel_task(ctx.author.id)
+        stopped = session is not None and session.live.cancel_task(ctx.author.id)
+        if stopped:
+            await ctx.send("Stopping your Pi task. What it already did stays done.")
+        elif self._may_control(ctx):  # Others get no reply, as with any command.
+            await ctx.send("You have no running Pi task.")
 
     @commands.command(name="brain", ignore_extra=False)
     @commands.guild_only()

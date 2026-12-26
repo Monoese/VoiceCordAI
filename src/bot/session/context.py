@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import discord
 
@@ -115,6 +115,20 @@ class SessionDeps:
             self.ensure_detector(user_id)
 
 
+type ConnectionIssue = Literal["voice", "control", "reader"]
+
+
+def connection_issue(
+    flags: SessionFlags, connection: VoiceConnectionManager
+) -> ConnectionIssue | None:
+    """What keeps the bot from hearing people, the first thing to recover first."""
+    if flags.control_link_down:
+        return "control"
+    if not flags.voice_ok or not connection.is_connected():
+        return "voice"
+    return None if flags.reader_ok else "reader"
+
+
 def in_voice_channel(
     connection: VoiceConnectionManager,
     user_id: int,
@@ -150,11 +164,13 @@ def may_interact(
     return policy.is_allowed(member, Action.INTERACT, user_id=user_id)
 
 
-def add_denied(
+def refusal(
     flags: SessionFlags,
     guild: discord.Guild,
     user_id: int,
     member: discord.Member | discord.User | None = None,
-) -> bool:
-    """New grants and permits are refused mid-switch and outside the access policy."""
-    return flags.switching_provider or not may_interact(guild, user_id, member)
+) -> Literal["access", "switching"] | None:
+    """Why a new grant or permit is refused. A removal never is."""
+    if not may_interact(guild, user_id, member):
+        return "access"
+    return "switching" if flags.switching_provider else None

@@ -79,6 +79,8 @@ class GeminiTurnSession(GeminiLiveWindowSession):
         self._uplink.call_on_loop(self._drop_reply)
 
     def _tool_call(self, event: Any) -> None:
+        if self._muted:
+            return  # Its result would never be spoken, and it may repeat a stopped task.
         if self._reply is not None:
             self._reply.begun = True
         super()._tool_call(event)

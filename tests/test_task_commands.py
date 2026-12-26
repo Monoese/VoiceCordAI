@@ -122,6 +122,7 @@ async def test_cancel_after_access_loss_and_block_switch(monkeypatch):
         assert await cog.cog_check(ctx)
         await cog.cancel_command.callback(cog, ctx)
         assert job.abort == "user_cancel"
+        assert "Stopping your Pi task" in ctx.send.await_args.args[0]
         await h.gateway.wait_settled()
         h.cards[0].delete.assert_awaited_once()
     finally:

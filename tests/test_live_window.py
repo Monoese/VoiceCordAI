@@ -101,7 +101,9 @@ def test_policy_rejects_second_user_in_every_busy_state():
     p = LiveWindowPolicy(SETTINGS)
     p.request_open(owner(), 0.0)
     bob = owner(BOB, token=12)
-    assert p.request_open(bob, 0.1).actions == (RejectAction(BOB, ALICE),)
+    assert p.request_open(bob, 0.1).actions == (
+        RejectAction(BOB, ALICE, "call", "wake_word"),
+    )
     p.on_open_succeeded(1, 0.2)
     decision = p.request_open(bob, 0.3)  # ACTIVE but not idle long enough.
     assert decision.admission == "busy"
@@ -311,7 +313,7 @@ def test_policy_same_owner_during_quarantine_is_busy_and_marks_stale_ptt():
         assert p.state is S.QUARANTINE_CLOSE
         d = p.request_open(owner(source=source, token=31), 1.5)
         assert d.admission == "busy"
-        assert d.actions == (RejectAction(ALICE, ALICE),)
+        assert d.actions == (RejectAction(ALICE, ALICE, "ending", source),)
         assert p.pending_handoff is None
         assert p.stale_ptt_user_id == stale
         p.on_window_closed(1, closed_result("consent_revoked"), 2.0)
@@ -324,7 +326,8 @@ def test_policy_same_owner_does_not_override_other_users_handoff():
     d = p.request_open(bob, 8.0)
     assert d.admission == "handoff" and p.state is S.CLOSING
     d = p.request_open(owner(), 8.5)
-    assert d.admission == "busy" and d.actions == (RejectAction(ALICE, ALICE),)
+    assert d.admission == "busy"
+    assert d.actions == (RejectAction(ALICE, BOB, "queued", "wake_word"),)
     assert p.pending_handoff == (bob, None)
     accepted, actions = p.on_window_closed(1, closed_result("handoff"), 9.0)
     assert accepted and actions == (OpenWindowAction(2, bob, None),)
@@ -666,7 +669,7 @@ async def test_channel_new_owner_revocation_wipes_unsettled_transcript_synchrono
     await h.open_active(BOB)
     h.emit(TranscriptDeltaEvent(h.rt.window_epoch, 1, "user", "Bob", None, None))
     entry = h.memory.entry(key)
-    assert entry.settled and set(entry.participant_tokens) == {ALICE}
+    assert entry.settled and set(entry.participant_tokens) == {ALICE, BOB}
     assert entry.open_segment is not None
 
     h.consent.revoke_sync(BOB)
@@ -915,7 +918,7 @@ async def test_busy_rejection_and_soft_handoff_at_runtime():
     bob = h.consent.grant(BOB)
     assert h.rt.on_wake_word_detected(BOB, bob.token) == "busy"
     await h.settle()
-    assert h.busy == [BusyNotice(BOB, ALICE)]
+    assert h.busy == [BusyNotice(BOB, ALICE, "call", "wake_word")]
     assert h.rt.status.owner_user_id == ALICE
     h.clock.advance(SETTINGS.handoff_idle_s)
     h.rt.tick()

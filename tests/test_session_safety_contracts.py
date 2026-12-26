@@ -287,6 +287,7 @@ async def test_failing_reader_after_hook_ends_the_call_and_recovers():
     # A report that waited behind a restart is about the replaced reader.
     session.deps.on_reader_stopped()
     session.flags.reader_epoch += 1
+    session.flags.reader_ok = True
     await session.wait_quiescent()
     assert session.reader_ok and call.gated
     session.deps.on_reader_stopped()

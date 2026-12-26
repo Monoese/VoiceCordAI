@@ -120,7 +120,7 @@ class LiveContinuityEntry:
 
     `grant_token`, `config_fingerprint` and `disclosure_epoch` describe the
     window that last settled the entry. `participant_tokens` maps each owner
-    who settled a window here to the grant token they used. Under ``user``
+    of a window here to the grant token they used. Under ``user``
     scope it holds only one user. `settled` is False until the first
     `record_window_closed`. An unsettled entry is never replayed.
     """
@@ -223,6 +223,7 @@ class ConversationMemory:
         delta: str,
         *,
         now: float | None = None,
+        speaker: tuple[int, int] | None = None,
     ) -> None:
         """Merge `delta` into the open segment, or start a new one.
 
@@ -230,13 +231,16 @@ class ConversationMemory:
         within `SEGMENT_GAP_S` of the previous delta. Otherwise the open
         segment is sealed and a new message starts. Whitespace-only deltas
         never start a segment, but are kept inside one, because they are
-        word separators.
+        word separators. `speaker` is the owner of the call and their grant
+        token: from the first word on, only their withdrawal concerns it.
         """
         if not delta:
             return
         at = time.monotonic() if now is None else now
         with self._lock:
             entry = self._entries.get(key)
+            if entry is not None and speaker is not None:
+                entry.participant_tokens[speaker[0]] = speaker[1]
             segment = entry.open_segment if entry is not None else None
             if (
                 segment is not None
@@ -255,6 +259,8 @@ class ConversationMemory:
                 return
             if entry is None:
                 entry = LiveContinuityEntry(updated_at=at)
+                if speaker is not None:
+                    entry.participant_tokens[speaker[0]] = speaker[1]
                 self._entries[key] = entry
             entry.flush()
             text = delta.lstrip()
@@ -397,7 +403,7 @@ class ConversationMemory:
 
         Under channel scope, any shared entry the user contributed to is
         wiped, because their speech is interleaved with everyone else's. So is
-        any entry still collecting its first window, whose owner is unknown.
+        any entry whose contributors are unknown.
         """
         with self._lock:
             doomed = {
@@ -408,7 +414,10 @@ class ConversationMemory:
                     (self.scope == "user" and key[1] == user_id)
                     or (
                         self.scope == "channel"
-                        and (user_id in entry.participant_tokens or not entry.settled)
+                        and (
+                            user_id in entry.participant_tokens
+                            or not entry.participant_tokens
+                        )
                     )
                 )
             }

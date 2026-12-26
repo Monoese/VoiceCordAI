@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 import discord
 
+from src.bot.session.context import in_voice_channel, may_interact
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from src.utils.logger import get_logger
@@ -236,7 +237,16 @@ class LinkRecovery:
             grants=before.grants.keys() - consenting,
             holding=holding,
         )
-        return outcome is not None
+        if outcome is None:
+            return False
+        # Added while nobody told us. REST cannot say when, so it grants nothing.
+        missed = consenting - read.ears - before.grants.keys()
+        for uid in missed - self._deps.consent.snapshot.grants.keys():
+            if in_voice_channel(self._deps.voice, uid) and may_interact(
+                self._deps.guild, uid
+            ):
+                self._deps.notices.ignored(uid, "ear", "missed")
+        return True
 
     async def _fail_closed(self, before: ConsentSnapshot, read: _Read) -> bool:
         """Discard every grant and permit we could not verify."""
