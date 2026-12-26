@@ -374,7 +374,7 @@ def test_failed_router_still_stops_and_reports_its_own_reader(recv_client):
             time.sleep(0.001)
         raise ValueError("secret")
 
-    with patch.object(dave_adapter, "_route_packets", fail_once_started):
+    with patch.object(voice_recv_router.PacketRouter, "_do_run", fail_once_started):
         recv_client.listen(NullSink(), after=after)
         assert done.wait(2)
     assert isinstance(reported[0], ValueError)
@@ -411,7 +411,7 @@ def test_reader_that_fails_while_starting_is_stopped(recv_client):
         raise ValueError("secret")
 
     with (
-        patch.object(dave_adapter, "_route_packets", fail),
+        patch.object(voice_recv_router.PacketRouter, "_do_run", fail),
         patch.object(voice_recv_reader.UDPKeepAlive, "start", slow_start),
     ):
         recv_client.pending_error = SimpleNamespace(reader=SimpleNamespace(error=None))
@@ -501,7 +501,7 @@ def test_router_loses_only_missing_or_late_speech(incoming, arrivals, expected):
     )
 
 
-def test_stop_while_decoding_after_a_gap_does_not_deliver_late(incoming, recv_client):
+def test_late_decode_cannot_refill_a_stopped_reader(incoming, recv_client):
     sink, send = incoming
     owner = sink.open_owner(identity(sink, sink.registry.issue_ptt_permit(7)))
     send(1, expect_write=False)
@@ -511,24 +511,22 @@ def test_stop_while_decoding_after_a_gap_does_not_deliver_late(incoming, recv_cl
     router = recv_client.router()
     decoder = router.get_decoder(99)
     pop = decoder.pop_data
-    decoded, resume = threading.Event(), threading.Event()
+    decoded, closed = threading.Event(), threading.Event()
+    sink.on_close(closed.set)
 
     def delayed_pop():
         data = pop()
         decoded.set()
-        assert resume.wait(2)
+        assert closed.wait(2)
         return data
 
     decoder.pop_data = delayed_pop
-    try:
-        send(5, expect_write=False)
-        assert decoded.wait(1)
-        router.stop()
-    finally:
-        resume.set()
+    send(5, expect_write=False)
+    assert decoded.wait(1)
+    recv_client.stop_listening()
     router.join(2)
     assert not router.is_alive() and router.reader.error is None
-    assert [p.seq for p in owner.pending] == [1, 2]
+    assert sink.closed and not owner.pending
 
 
 def test_grant_changes_while_speech_is_waiting_after_a_gap(incoming):
