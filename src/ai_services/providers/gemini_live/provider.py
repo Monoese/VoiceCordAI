@@ -33,7 +33,7 @@ from .turn_session import GeminiTurnSession
 
 logger = get_logger(__name__)
 
-REAP_TIMEOUT_S = 60.0  # The SDK itself never gives up on a request.
+REAP_TIMEOUT_S = 15.0  # The SDK itself never gives up on a request.
 
 
 class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
@@ -104,6 +104,20 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
             ),
             cancel_signal,
         )
+
+    async def wait_for_pending_creates(self, signal: AttemptCancelSignal) -> None:
+        if not self._reapers:
+            return
+        # Leaving cancels the wait, never the cleanup of the previous interaction.
+        stop = asyncio.create_task(signal.wait())
+        try:
+            for reaper in tuple(self._reapers):
+                await asyncio.wait((reaper, stop), return_when=asyncio.FIRST_COMPLETED)
+                if signal.cancelled:
+                    break
+        finally:
+            stop.cancel()
+            await asyncio.gather(stop, return_exceptions=True)
 
     async def _cancel_opened(
         self, session: GeminiLiveWindowSession, signal: AttemptCancelSignal

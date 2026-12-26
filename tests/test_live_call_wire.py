@@ -2,11 +2,13 @@
 
 import asyncio
 import base64
+import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
 import numpy as np
 import pytest
+from google.genai.interactions import APIWebSocketError, InteractionWebSocketConnection
 
 from src.ai_services.registry import PROVIDERS
 from src.bot.session.live_call import CallFailed
@@ -20,15 +22,24 @@ BOTH = pytest.mark.parametrize("model", [OpenAILive, GeminiLive])
 
 
 @asynccontextmanager
-async def wire(model, *, provider_close_s=2.0, **settings):
+async def wire(model, *, provider_close_s=2.0, start_s=5.0, **settings):
     async with model.Server() as server:
-        config = replace(model(server).settings(), close_timeout_s=provider_close_s)
+        config = replace(
+            model(server).settings(),
+            close_timeout_s=provider_close_s,
+            start_timeout_s=start_s,
+        )
         provider = PROVIDERS[model.name].factory(service_config=config)
         h = CallHarness(provider=provider, **settings)
         try:
             yield h, server
         finally:
-            for name in ("allow_closed", "allow_completed", "allow_started"):
+            for name in (
+                "allow_closed",
+                "allow_completed",
+                "allow_started",
+                "allow_create",
+            ):
                 if (barrier := getattr(server, name, None)) is not None:
                     barrier.set()
             await h.close()
@@ -110,16 +121,147 @@ async def test_openai_never_has_two_connections_even_if_one_does_not_close():
         assert [c.state.name for c in server.connections] == ["CLOSED", "OPEN"]
 
 
+@pytest.mark.parametrize("kind", ["input.audio.append", "function_result"])
+async def test_gemini_drops_while_the_writer_is_waiting(monkeypatch, caplog, kind):
+    async with wire(GeminiLive) as (h, server):
+        # Break the real socket on a write. Let the writer report the loss first.
+        dropped, written = asyncio.Event(), asyncio.Event()
+        send = InteractionWebSocketConnection.send
+        receive = InteractionWebSocketConnection.receive
+
+        async def interrupted(conn, frame):
+            if frame["event_type"] == kind and not dropped.is_set():
+                await server.drop()
+                await dropped.wait()
+                try:
+                    return await send(conn, frame)
+                finally:
+                    written.set()
+            return await send(conn, frame)
+
+        async def read_later(conn):
+            try:
+                async for event in receive(conn):
+                    yield event
+            except APIWebSocketError:
+                dropped.set()
+                await written.wait()
+                raise
+
+        monkeypatch.setattr(InteractionWebSocketConnection, "send", interrupted)
+        monkeypatch.setattr(InteractionWebSocketConnection, "receive", read_later)
+        assert await h.join(ALICE) == "joined"
+        if kind == "input.audio.append":
+            h.speak(ALICE)
+        else:
+            call = {"call_id": "c", "name": "run_task", "arguments": {}}
+            await server.send({"event_type": "function_call"} | call)
+        await wait_until(written.is_set)
+        await h.call.wait_idle()
+        assert h.people == {ALICE} and "APIWebSocketError" not in caplog.text
+        await h.let(1)
+        await wait_until(lambda: h.call.state is S.ACTIVE)
+        assert len(server.connections) == 2
+
+
+@pytest.mark.parametrize("leave", [False, True])
+async def test_a_late_create_is_retired_before_another_one_starts(leave):
+    async with wire(GeminiLive, start_s=0.3, open_timeout_s=0.5) as (h, server):
+        server.allow_create.clear()
+        assert await h.join(ALICE) == "failed"
+        assert len(server.creates) == 1
+        joining = h.join(BOB)
+        await asyncio.sleep(0.55)  # Longer than both opening deadlines.
+        assert not joining.done() and len(server.creates) == 1
+        if leave:
+            h.call.leave(BOB)
+            await asyncio.wait_for(h.call.wait_idle(), 0.3)
+            assert await joining == "left"
+        server.allow_create.set()
+        assert await server.wait_for_cancel(1) == "int_1"
+        if leave:
+            assert len(server.creates) == 1
+        else:
+            assert await joining == "joined"
+            assert len(server.creates) == 2
+
+
+@pytest.mark.parametrize("quiet", [True, False])
+async def test_openai_renews_in_a_pause_or_just_before_expiry(quiet):
+    async with wire(OpenAILive) as (h, server):
+        assert await h.join(ALICE) == "joined"
+        h.clock.now = time.monotonic()  # This server announces a 600 s expiry.
+        server.allow_closed.clear()
+        await h.let(580)
+        assert h.call.state is S.ACTIVE
+        h.speak(ALICE, frames=32)
+        await h.settle()
+        await h.let(6)
+        assert h.call.state is S.ACTIVE  # Within the margin, but Alice is talking.
+        if quiet:
+            h.speak(frames=40)
+            await h.settle()
+            await h.let(1)
+            assert h.call.state is S.ACTIVE  # The model is still thinking.
+            h.output.state = "playing"
+            await h.let(1)
+            assert h.call.state is S.ACTIVE  # The answer is playing.
+            h.output.state = "idle"
+            await h.let(2)
+            assert h.call.state is S.ACTIVE
+            await h.let(1)
+        else:
+            await h.let(12)
+        assert h.call.state is S.CLOSING and h.people == {ALICE}
+        await wait_until(server.close_received.is_set)
+        assert len(server.connections) == 1
+        server.frames.clear()
+        h.speak(ALICE, frames=16)
+        await h.settle()
+        server.allow_closed.set()
+        await wait_until(lambda: h.call.state is S.ACTIVE and any(sounds(server)))
+        assert [c.state.name for c in server.connections] == ["CLOSED", "OPEN"]
+
+
+async def test_a_content_refusal_while_renewing_is_final():
+    async with wire(OpenAILive) as (h, server):
+        h.clock.now = time.monotonic()
+        assert await h.join(ALICE) == "joined"
+        server.allow_closed.clear()
+        await h.let(590)
+        assert h.call.state is S.CLOSING
+        await wait_until(server.close_received.is_set)
+        await server.send(
+            {
+                "type": "session.closed",
+                "event_id": "closed",
+                "session": {
+                    "id": "sess_1",
+                    "status": "active",
+                    "model": "gpt-live-1.1",
+                    "expires_at": int(time.time()) + 600,
+                },
+                "reason": "content",
+                "usage": {"seconds": 590},
+            }
+        )
+        await h.call.wait_idle()
+        assert not h.people and len(server.connections) == 1
+        assert CallFailed("content", True) in h.notices
+
+
 async def test_gemini_that_wants_a_new_connection_takes_nobody_in_on_the_old_one():
     async with wire(GeminiLive) as (h, server):
         assert await h.join(ALICE) == "joined"
         server.allow_completed.clear()
+        h.speak(ALICE, frames=32)
+        await h.settle()
         await server.send({"event_type": "interaction.requires_reconnection"})
-        await wait_until(lambda: not h.people)
+        await wait_until(lambda: h.call.state is S.CLOSING)
         joining = h.join(BOB)
         await server.wait_for("interaction.complete")
         assert not joining.done()
-        assert CallFailed("expired", True) in h.notices
+        assert h.people == {ALICE, BOB} and len(server.connections) == 1
         server.allow_completed.set()
         assert await joining == "joined" and len(server.connections) == 2
 

@@ -137,6 +137,19 @@ class History:
         for session in tuple(self.room.vendor.connected):
             session.hang_up(self.rng.choice(["expired", "error", "disconnect"]))
 
+    async def drop_and_recover(self, uid):
+        room = self.room
+        await self.vendor_answers(uid)
+        room.vendor.error = None
+        await room.settle()
+        for session in tuple(room.vendor.connected):
+            session.hang_up("disconnect")
+        await room.settle()
+        if room.inside:
+            assert not any(p.connected for p in room.call.status.people)
+            await room.talk(uid)
+            await room.let(5)
+
     async def switch(self, uid):
         room = self.room
         # A connection that never settles would hold up the switch, as it should.
@@ -165,6 +178,10 @@ class History:
         """Given time and a vendor that answers, nothing hangs."""
         await self.vendor_answers(0)
         await self.discord_answers(0)
+        for delay in (1, 2, 4):
+            if not self.room.call.status.reconnecting:
+                break
+            await self.room.let(delay)
         await asyncio.wait_for(self.room.session.wait_quiescent(), 2)
         await self.room.settle()
         self.check()
@@ -197,7 +214,9 @@ async def run(seed: int, monkeypatch) -> None:
     room.session.ui_manager.fetch_status_message = read
     try:
         for step in range(60):
-            name = rng.choice([*OPERATIONS, "join", "join", "talk", "talk"])
+            name = rng.choice(
+                [*OPERATIONS, "join", "join", "talk", "talk", "break_off"]
+            )
             done.append(name)
             await getattr(history, name)(rng.choice(PEOPLE))
             history.check()

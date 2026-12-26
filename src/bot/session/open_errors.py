@@ -73,4 +73,6 @@ def classify_open_error(exc: BaseException) -> OpenErrorCategory:
         return "not_found"
     if 429 in codes or has(_RATE_LIMIT_NAMES):
         return "rate_limited"
+    if codes & {400, 422}:
+        return "config"
     return "connection"
