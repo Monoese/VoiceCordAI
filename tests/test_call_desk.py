@@ -230,14 +230,16 @@ async def test_the_mic_reaction_points_to_the_button(room):
     assert "press **Join**" in text and not room.inside
 
 
-async def test_a_long_silence_is_mentioned_once_and_ends_with_a_word(room):
+async def test_cost_reminder_at_ten_minutes_and_idle_exit_at_fifteen(room):
     await room.click(ALICE)
-    await room.let(119)
+    room.call.tick()
+    await room.let(599)
     assert not room.told
-    await room.let(300)
+    await room.let(1)
     (hint,) = room.told
-    assert "2 min" in hint and "connected to OpenAI" in hint
-    await room.let(500)
+    assert "10 min" in hint and "connected to OpenAI" in hint
+    assert "cost" in hint and "Leave" in hint
+    await room.let(300)
     assert not room.inside
     assert "said nothing for 15 min" in room.told[-1] and len(room.told) == 2
 
@@ -501,24 +503,26 @@ async def test_an_error_that_does_not_end_the_call_is_told_once(room):
     assert "the connection broke" in room.told[-1]
 
 
-async def test_the_reminder_counts_the_silence_of_the_call(room):
+async def test_remind_once_per_call_after_everyone_is_quiet(room):
     await room.click(ALICE)
-    await room.let(100)
-    await room.click(BOB)  # A silent arrival, or a second click, is no speech.
-    await room.click(ALICE)
-    await room.let(30)
-    assert len(room.told) == 1
-    await room.talk(BOB)
-    await room.let(119)
+    await room.click(BOB)
+    await room.let(400)
     await room.talk(BOB)
     await room.click(BOB, "Leave")
-    await room.let(10)
-    assert len(room.told) == 1  # Bob is gone, but he did speak just now.
+    await room.let(400)
+    assert not room.told  # Bob left, but his speech still counts.
+    await room.click(ALICE)  # Renew her time, not the call's silence.
+    await room.let(201)
+    assert len(room.told) == 1
+    await room.talk(ALICE)
+    await room.command(ALICE, room.session.live.clear_history)
+    await room.let(605)
+    assert len(room.told) == 1  # A new connection in the same call.
     await room.click(ALICE, "Leave")
     await room.settle()
     await room.click(CAROL)
-    await room.let(125)
-    assert len(room.told) == 2  # Another call has a reminder of its own.
+    await room.let(605)
+    assert len(room.told) == 2
 
 
 @pytest.mark.parametrize("opted_in", [False, True])
@@ -629,12 +633,12 @@ async def test_every_error_of_a_call_is_told_even_if_it_keeps_coming(room):
 
 async def test_every_call_has_a_reminder_of_its_own_after_a_switch(room):
     await room.click(ALICE)
-    await room.let(130)
+    await room.let(605)
     await room.click(ALICE, "Leave")
     await room.settle()
     await room.command(ALICE, lambda c: room.session.set_provider(c, "gemini-live"))
     await room.click(ALICE)
-    await room.let(130)
+    await room.let(605)
     assert ["OpenAI" in t for t in room.told] == [True, False]
 
 

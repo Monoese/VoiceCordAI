@@ -614,19 +614,11 @@ async def test_whatever_happens_the_call_stays_consistent(seed):
         assert h.vendor.sessions
 
 
-async def test_a_silence_that_everybody_shares_is_told_once_until_somebody_speaks():
+async def test_speaking_again_does_not_restart_the_cost_reminder():
     async with call() as h:
-
-        def told():
-            return sum(isinstance(notice, CallQuiet) for notice in h.notices)
-
-        await h.joined(ALICE, BOB)
-        await h.let(100)
-        await h.talk(BOB)
-        await h.let(100)
-        assert not told()  # Alice was silent all the time, but Bob was not.
-        await h.let(200)
-        assert told() == 1
+        await h.joined(ALICE)
+        await h.let(605)
         await h.talk(ALICE)
-        await h.let(130)
-        assert told() == 2
+        await h.let(605)
+        assert h.people == {ALICE}
+        assert [n for n in h.notices if isinstance(n, CallQuiet)] == [CallQuiet(600)]
