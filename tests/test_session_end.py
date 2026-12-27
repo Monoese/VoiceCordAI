@@ -6,6 +6,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from src.audio.output import OutputController
+from src.bot.session.voice_connection_manager import VoiceConnectionManager
+from tests.support.sessions import make_guild_and_channel
+
 from src.ai_services.events import WindowClosedEvent
 from src.audio.contracts import OutputProfile, PlaybackStreamHandle
 from src.bot.cogs import voice_cog
@@ -19,7 +23,6 @@ from tests.support.live_harness import closed_result
 from tests.support.live_sessions import ask, live_session, open_call
 from tests.support.sessions import (
     Click,
-    make_guild_and_channel,
     make_session,
     wait_until,
 )
@@ -261,3 +264,14 @@ async def test_unload_in_the_tick_in_which_a_cleanup_ends(monkeypatch):
     assert task.done() and task in tasks
     monkeypatch.setattr(voice_cog.asyncio, "gather", bounded)
     await cog.cog_unload()
+
+
+async def test_an_ending_session_silences_a_sound_that_is_playing():
+    """Read by the player as Discord's audio thread does, without a stream."""
+    guild, *_ = make_guild_and_channel()
+    output = OutputController(guild)
+    connection = VoiceConnectionManager(guild, output)
+    output.source.set_cue(b"\x01\x02" * (48000 * 2 // 10))
+    assert output.is_playing_cue() and any(output.source.read())
+    connection.stop_playback()
+    assert not output.is_playing_cue() and not any(output.source.read())

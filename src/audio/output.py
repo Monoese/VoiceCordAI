@@ -1135,6 +1135,11 @@ class OutputController:
             self._priming_timer.cancel()
             self._state = "idle"
 
+    def silence(self) -> None:
+        """Drop everything that is still to be heard, a cue as well."""
+        self._source.set_cue(b"")
+        self.flush()
+
     def flush(self, handle: PlaybackStreamHandle | None = None) -> int | None:
         if handle is None:
             target = self._active

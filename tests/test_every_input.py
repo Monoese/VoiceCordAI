@@ -41,17 +41,20 @@ async def test_no_input_is_missing_here():
 
 
 # ------------------------------------------------------------- a shared call
-@no_connection_needed
+@every_input
 @pytest.mark.parametrize("who", [ALICE, BOB])
 async def test_a_word_said_before_it(shared, what, who):
     each = INPUTS[what]
+    others = {CAROL} if each.needs_connection else set()
+    for uid in others:
+        await shared.room.click(uid)
     recognized = await shared.room.said_alexa(who)
     await each.drive(shared)
     await shared.settle()
-    before = {ALICE} if each.joins else set()
+    before = others | ({ALICE} if each.joins else set())
     assert shared.inside == before
     await recognized()
-    assert (who in shared.inside) is (who in each.words | before)
+    assert shared.inside == before | ({who} & each.words)
     assert shared.over is each.ends_session
     if not shared.over:
         await shared.room.ear(who)

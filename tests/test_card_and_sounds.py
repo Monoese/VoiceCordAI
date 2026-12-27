@@ -2,6 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -11,9 +12,11 @@ from src.bot.session.live_policy import LiveWindowState
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.support import probe
+from tests.support.inputs import Server
 from tests.support.live_sessions import ask, live_session, open_call
 from tests.support.sessions import wait_until
 from tests.support.shared_call import ALICE, BOB
+from tests.support.shared_room import EAR, MIC
 
 pytestmark = pytest.mark.asyncio
 S = LiveWindowState
@@ -62,6 +65,13 @@ async def stage(monkeypatch):
     provider.may_close.set()
     provider.resolve_all()
     await session.cleanup()
+
+
+@pytest_asyncio.fixture
+async def server(monkeypatch):
+    server = await Server.open(monkeypatch, manual=False)
+    yield server
+    await server.close()
 
 
 async def test_the_card_names_whoever_has_the_turn_while_an_action_is_slow(stage):
@@ -185,3 +195,80 @@ async def test_a_mic_somebody_left_on_does_not_hide_how_the_last_call_ended(stag
     del session.voice_connection.current_channel.return_value.voice_states[BOB]
     card = session.ui_manager.get_message_content()
     assert "still on" not in card and "**Last call**" in card
+
+
+async def test_a_link_that_is_back_at_once_brings_no_late_sound(stage):
+    session = stage.session
+    await open_call(session, stage.provider, ALICE)
+    stage.sounds.clear()
+    await session.handle_voice_connection_update(7, None)
+    await session.handle_voice_connection_update(None, 7)
+    await stage.reach(S.STANDBY)
+    await session.wait_quiescent()
+    assert stage.sounds == []
+
+
+async def test_a_session_that_ends_invites_nobody_to_speak(stage):
+    session = stage.session
+    await open_call(session, stage.provider, ALICE)
+    session.ui_manager.schedule_update = MagicMock()
+    session.fence_cleanup()
+    await stage.turn()
+    session.ui_manager.schedule_update.assert_not_called()
+
+
+async def test_the_card_says_when_a_switch_keeps_people_from_speaking(server):
+    """And a switch that outlives its session reports no success."""
+    session, ui = server.session, server.session.ui_manager
+    adding, added = asyncio.Event(), asyncio.Event()
+
+    async def add(emoji):
+        adding.set()
+        await added.wait()
+        ui.standby_message.reactions.append(emoji)
+
+    for ends in (False, True):
+        adding.clear()
+        added.clear()
+        ui.standby_message.add_reaction = AsyncMock(side_effect=add)
+        ctx = SimpleNamespace(send=AsyncMock())
+        switch = asyncio.create_task(session.set_provider(ctx, "openai"))
+        await asyncio.wait_for(adding.wait(), 2)
+        card = ui.get_message_content()
+        assert "Switching to another model" in card and "waiting for" not in card
+        if ends:
+            session.fence_cleanup()
+        added.set()
+        await switch
+        assert ctx.send.await_count == (0 if ends else 1)
+        if not ends:
+            await server.settle()
+            assert "waiting for" in server.room.card
+            await session.set_provider(server.room.ctx, "openai-live")
+
+
+async def test_a_model_change_while_reactions_come_back_leaves_no_wrong_mic(server):
+    session, card = server.session, server.session.ui_manager.standby_message
+    for slow in (EAR, MIC):
+        await session.set_provider(server.room.ctx, "openai")
+        card.reactions.clear()
+        adding, added = asyncio.Event(), asyncio.Event()
+
+        async def add(emoji, slow=slow, adding=adding, added=added):
+            if emoji == slow:
+                adding.set()
+                await added.wait()
+            card.reactions.append(emoji)
+
+        async def remove(emoji, _whose):
+            if emoji in card.reactions:
+                card.reactions.remove(emoji)
+
+        card.add_reaction = AsyncMock(side_effect=add)
+        card.remove_reaction = AsyncMock(side_effect=remove)
+        restoring = asyncio.create_task(server.reaction("on_raw_reaction_clear"))
+        await asyncio.wait_for(adding.wait(), 2)
+        await session.set_provider(server.room.ctx, "openai-live")
+        added.set()
+        await restoring
+        assert card.reactions == [EAR]

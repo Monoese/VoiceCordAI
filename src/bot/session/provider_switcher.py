@@ -135,6 +135,7 @@ class ProviderSwitcher:
 
         ticket = object()
         refused = None
+        voice_connected = False
         async with self._deps.lock:
             if self._flags.closed or self._flags.control_lost:
                 return
@@ -147,8 +148,10 @@ class ProviderSwitcher:
                     "the session changed meanwhile", provider_name, mode
                 )
             else:
+                voice_connected = (
+                    self._flags.voice_ok and self._deps.voice.is_connected()
+                )
                 self._switch_ticket = ticket
-            voice_connected = self._flags.voice_ok and self._deps.voice.is_connected()
         if refused is not None:
             await ctx.send(refused)
             return
@@ -219,7 +222,7 @@ class ProviderSwitcher:
                     await ctx.send(self._cancelled(cancel_reason, provider_name, mode))
                 return
             result = await asyncio.shield(handoff)
-            if result is None:
+            if result is None or self._flags.closed or self._flags.control_lost:
                 return
             if not result:
                 await ctx.send(
@@ -317,3 +320,4 @@ class ProviderSwitcher:
             self._flags.switching_provider = False
             self._switch_ticket = None
             self._handoff = None
+            self._deps.ui.schedule_update()
