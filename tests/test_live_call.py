@@ -470,7 +470,20 @@ async def test_a_tool_just_after_losing_the_link_or_listener_starts_nothing(lost
         else:
             h.present.remove(ALICE)
         session.request("one", "write notes")
-        assert not tasks.done and not h.people
+        await h.settle()
+        assert not tasks.done
+        if lost == "link":
+            assert h.people == {ALICE} and session.open
+            (answer,) = session.replies
+            assert "Nothing was done" in answer
+            before = len(session.queue)
+            await h.talk(ALICE)
+            assert len(session.queue) == before
+            h.link_ok = True
+            await h.let(1)
+            assert h.call.hears(ALICE) and not tasks.done
+        else:
+            assert not h.people
 
 
 async def test_a_late_function_does_not_use_the_next_speakers_words():
@@ -523,7 +536,7 @@ async def test_results_wait_for_speech_an_owed_answer_and_playback_then_take_tur
         assert "c" not in tasks.done
 
 
-@pytest.mark.parametrize("interrupt", ["speech", "search", "playback"])
+@pytest.mark.parametrize("interrupt", ["speech", "search", "playback", "link"])
 async def test_an_announcement_rechecks_for_speech_or_an_answer_before_writing(
     interrupt,
 ):
@@ -538,6 +551,8 @@ async def test_an_announcement_rechecks_for_speech_or_an_answer_before_writing(
         await h.let(5)
         if interrupt == "speech":
             h.speak(ALICE, frames=20)
+        elif interrupt == "link":
+            h.link_ok = False
         elif interrupt == "search":
             session.request("search")
         else:
@@ -546,6 +561,9 @@ async def test_an_announcement_rechecks_for_speech_or_an_answer_before_writing(
         session.may_announce.set()
         await h.settle()
         assert not session.announcements
+        if interrupt == "link":
+            assert h.people == {ALICE} and session.open
+            h.link_ok = True
         if interrupt == "search":
             session.answered("search")
         h.output.state = "idle"
@@ -770,6 +788,7 @@ async def test_only_thirty_unbroken_seconds_restore_all_three_tries():
         (429, "rate_limited"),
         (400, "config"),
         (ConfigurationError("bad setting"), "config"),
+        (AIConnectionError("refused", code="invalid_model"), "connection"),
         (AIConnectionError("refused", code="insufficient_quota"), "connection"),
     ],
 )

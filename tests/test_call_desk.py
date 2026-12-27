@@ -91,7 +91,8 @@ async def test_tasks_in_a_shared_call_speak_the_same_line_as_history(room, local
     job.finish()
     await room.session.board.wait_settled()
     await room.let(5)
-    (line,) = room.session.conversation_memory.current.lines
+    started, line = room.session.conversation_memory.current.lines
+    assert started.text == 'Task 1 started: "Take notes"'
     assert "Saved /notes. [redacted]" in line.text and "More details" not in line.text
     assert call.announcements == [line.text]
     assert (
@@ -164,6 +165,18 @@ async def test_result_after_clear_reaches_only_the_card(room, local):
     assert not room.session.conversation_memory.current.lines
 
 
+async def test_replacement_knows_the_task_started_without_saying_it(room, local):
+    first, job = local
+    first.hang_up("disconnect")
+    await room.let(1)
+    second = room.vendor.sessions[-1]
+    (started,) = second.history
+    assert started.text == 'Task 1 started: "Take notes"'
+    await room.let(5)
+    assert not first.announcements and not second.announcements
+    job.finish()
+
+
 async def test_returning_after_a_task_ended_gets_history_not_an_announcement(
     room, local
 ):
@@ -176,7 +189,8 @@ async def test_returning_after_a_task_ended_gets_history_not_an_announcement(
     assert len(room.vendor.sessions) == 1 and not first.announcements
     await room.click(ALICE)
     second = room.vendor.sessions[-1]
-    assert len(second.history) == 1 and "Done" in second.history[0].text
+    started, result = second.history
+    assert "started" in started.text and "Done" in result.text
     await room.let(20)
     assert not second.announcements
 
@@ -200,7 +214,8 @@ async def test_after_switching_to_turns_the_next_question_can_ask_if_it_is_done(
     assert not first.announcements
     assert session.conversation_memory.current.begin()
     window = await open_call(session, manual, uid=ALICE)
-    (line,) = manual.calls[0]["history"]
+    started, line = manual.calls[0]["history"]
+    assert started.text == 'Task 1 started: "Take notes"'
     assert "Done" in line.text
     await ask(session, window, uid=ALICE)
     manual.sink()(
@@ -325,7 +340,7 @@ async def test_only_one_ready_sound_if_the_first_connection_dies_before_join(roo
     await room.ear(ALICE)
     await room.say_alexa(ALICE)
     await room.let(1)
-    assert room.cues == ["live_end", "live_start"]
+    assert room.cues == ["live_start"]
 
 
 async def test_no_sound_for_somebody_who_left_before_the_call_was_ready(room):
@@ -426,6 +441,7 @@ async def test_cost_reminder_at_ten_minutes_and_idle_exit_at_fifteen(room):
     assert "cost" in hint and "Leave" in hint
     await room.let(300)
     assert not room.inside
+    assert not room.cues
     assert "said nothing for 15 min" in room.told[-1] and len(room.told) == 2
 
 
@@ -441,6 +457,7 @@ async def test_a_call_by_word_ends_quietly_after_30_s(room):
     [
         ("content", None, "content"),
         ("disconnect", "invalid_request_error", "rejected a command"),
+        ("error", "invalid_model", "invalid_model"),
         ("error", "insufficient_quota", "out of quota"),
         ("disconnect", "insufficient_quota", "out of quota"),  # As the readers end.
         ("error", "INVALID_ARGUMENT", "INVALID_ARGUMENT"),
@@ -458,6 +475,7 @@ async def test_a_refusal_ends_the_call_for_everybody(room, reason, code, text):
     await room.settle()
     (told,) = room.told
     assert "ended for everybody" in told and text in told
+    assert room.cues == ["live_end"]
     assert not room.inside and text in room.card
     assert "You're in" in (await room.click(ALICE)).answer
 
@@ -475,6 +493,14 @@ async def test_unfamiliar_errors_get_the_same_three_tries(room, code, caplog):
     assert len(room.vendor.sessions) == 4 and not room.inside
     assert "3 tries" in room.card
     assert "secret" not in caplog.text + room.card + room.told[-1]
+
+
+async def test_two_connected_calls_with_the_same_failure_each_report_it(room):
+    for _ in range(2):
+        await room.click(ALICE)
+        room.vendor.sessions[-1].hang_up("content")
+        await room.settle()
+    assert len(room.told) == 2 and room.cues == ["live_end"] * 2
 
 
 async def test_switching_during_reconnect_keeps_the_retry_delay_and_the_participants(
@@ -520,6 +546,7 @@ async def test_three_failed_retries_leave_a_reason_and_join_works_again(room):
     for pause in (1, 2, 4):
         await room.let(pause)
     assert room.call.status.window_epoch == 4 and not room.inside
+    assert room.cues == ["live_end"] and len(room.told) == 1
     assert "3 tries" in room.card and "couldn't reach" in room.card
     assert "Press **Join**" in room.told[-1]
     room.vendor.error = None
@@ -565,8 +592,15 @@ async def test_reconnection_never_claims_to_hear_a_missing_voice(room, loss):
         room.session.notices.server_restricted(SimpleNamespace(mute=False, deaf=True))
     room.vendor.may_open.set()
     await room.settle()
-    assert click.task.done() and "I hear you" not in click.answer
     assert room.cues == ["live_end"]
+    if loss == "link":
+        assert not click.task.done() and not room.call.hears(ALICE)
+        room.session.voice_connection.is_connected.return_value = True
+        await room.let(1)
+        assert room.call.hears(ALICE) and "I hear you" in click.answer
+        assert room.cues == ["live_end", "live_start"]
+    else:
+        assert click.task.done() and "I hear you" not in click.answer
 
 
 async def test_a_mixer_lost_after_reconnecting_cannot_confirm_a_delayed_click(room):
@@ -594,6 +628,41 @@ async def test_lost_speech_is_reported_once_per_outage(room):
         assert len(room.vendor.sessions[-1].queue) == Config.LIVE_PREROLL_MAX_MS // 40
 
 
+@pytest.mark.parametrize("loss", ["voice", "reconnecting", "reader_first"])
+async def test_a_lost_voice_link_reports_the_end_once_on_return(room, loss):
+    await room.click(ALICE)
+    await room.click(BOB)
+    if loss == "reconnecting":
+        room.vendor.sessions[-1].hang_up("disconnect")
+        await room.settle()
+    session = room.session
+    session.voice_connection.is_connected.return_value = False
+    if loss == "reader_first":
+        session.deps.on_reader_stopped()
+    await session.handle_voice_connection_update(7, None)
+    await room.settle()
+    assert not room.inside and not room.told
+    assert room.cues == (["live_end"] if loss == "reconnecting" else [])
+    session.voice_connection.is_connected.return_value = True
+    await session.handle_voice_connection_update(None, 7)
+    await room.settle()
+    (post,) = room.told
+    assert "The call has ended. Press **Join**" in post
+    assert room.cues == ["live_end"]
+
+
+async def test_a_voice_blink_does_not_leave_connecting_on_the_card(room):
+    await room.click(ALICE)
+    await room.click(BOB)
+    room.session.voice_connection.is_connected.return_value = False
+    await room.click(BOB, "Leave")
+    assert "(connecting)" in room.listed
+    room.session.voice_connection.is_connected.return_value = True
+    await room.let(1)
+    assert "(connecting)" not in room.listed and room.call.hears(ALICE)
+    assert not room.cues and not room.told
+
+
 async def test_a_lost_gateway_ends_the_call_and_says_how_to_go_on(room, monkeypatch):
     monkeypatch.setattr(link_recovery, "GATEWAY_GRACE_S", 0)
     await room.click(ALICE)
@@ -601,6 +670,7 @@ async def test_a_lost_gateway_ends_the_call_and_says_how_to_go_on(room, monkeypa
     await asyncio.sleep(0.01)
     await room.settle()
     assert not room.inside and not room.vendor.connected
+    assert room.cues == ["live_end"]
     assert "reconnecting to Discord" in (await room.click(ALICE)).answer
     message = room.session.ui_manager.standby_message
     Card(room.session)
@@ -609,6 +679,7 @@ async def test_a_lost_gateway_ends_the_call_and_says_how_to_go_on(room, monkeypa
     assert "Press **Join**" in room.told[-1]
     await room.settle()
     assert "connection to Discord dropped" in room.card
+    assert room.cues == ["live_end"] and len(room.told) == 1
 
 
 @pytest.mark.parametrize("target", ["gemini-live", "openai"])
@@ -802,7 +873,8 @@ async def test_a_delegation_outlives_a_switch_but_the_old_connection_cannot_star
     job.finish()
     await room.session.board.wait_settled()
     await room.let(20)
-    (line,) = room.session.conversation_memory.current.lines
+    started, line = room.session.conversation_memory.current.lines
+    assert started.text == 'Task 1 started: "Take notes"'
     assert "Done" in line.text and not first.announcements
     assert room.vendor.sessions[-1].announcements == [line.text]
 

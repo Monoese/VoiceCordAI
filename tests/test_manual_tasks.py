@@ -137,6 +137,15 @@ async def test_three_tasks_share_one_question_and_the_answer_does_not_wait(peer)
         assert all("Accepted" in text for text in server.outputs)
         await wait_until(lambda: len(h.runner.jobs) == 3)
         assert [j.request.text for j in h.runner.jobs] == ["one", "two", "three"]
+        assert [
+            line.text
+            for line in h.session.deps.memory.current.lines
+            if line.role == "assistant"
+        ] == [
+            'Task 1 started: "one"',
+            'Task 2 started: "two"',
+            'Task 3 started: "three"',
+        ]
         await server.speak_result()
         await wait_until(lambda: closed(h))
         assert (
@@ -308,6 +317,7 @@ async def test_a_late_result_goes_to_the_card_and_only_the_original_conversation
         else:
             assert replay == [
                 "notes",
+                'Task 1 started: "count changes"',
                 'Result of task 1 ("count changes"): Two changes. [redacted]',
             ]
     finally:

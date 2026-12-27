@@ -162,6 +162,7 @@ async def test_result_after_switch_is_available_without_a_new_agreement():
         h.consent.revoke_sync(43)
         assert [m.text for m in talk.begin()] == [
             "the list",
+            'Task 1 started: "List changes"',
             'Result of task 1 ("List changes"): Done',
         ]
     finally:
