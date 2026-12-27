@@ -52,8 +52,9 @@ class ScanQueue:
 
     def __init__(self, grant: ConsentGrant, capacity: int):
         self.grant = grant
-        self.started_at = grant.granted_at  # Nothing that arrived earlier counts.
-        self.last_at = grant.granted_at  # Arrival of the newest packet it took.
+        # Nothing earlier counts: they may have left the channel and come back since.
+        self.started_at = max(grant.granted_at, time.monotonic())
+        self.last_at = self.started_at  # Arrival of the newest packet it took.
         self.pending: deque[tuple[int, IngressPacket]] = deque(maxlen=capacity)
         self.preroll: deque[PrerollFrame] = deque(maxlen=PREROLL_FRAMES)
         self.serial = 0

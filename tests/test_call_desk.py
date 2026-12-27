@@ -363,7 +363,7 @@ async def test_no_sound_for_somebody_who_leaves_in_the_same_moment(room):
     scan = room.session.live.wake_pool.scans[ALICE]
     await room.talk(ALICE, frames=2)
     room.session.live.on_wake_detected(ALICE, scan.grant.token, scan.serial)
-    assert room.call.leave(ALICE)  # Before the loop comes to the answer.
+    assert room.call.stop_user(ALICE)  # Before the loop comes to the answer.
     await room.settle()
     assert room.cues == ["live_start"]
 

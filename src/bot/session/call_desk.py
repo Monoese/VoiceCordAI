@@ -117,12 +117,14 @@ class CallDesk:
         flags: SessionFlags,
         provider: LiveProvider,
         on_capture_lost: Callable[[int], None],
+        stop_user: Callable[[int], bool],
         *,
         submit_tool: SubmitTool | None,
         text_channel: TextChannel,
     ) -> None:
         self._deps = deps
         self._flags = flags
+        self._stop_user = stop_user
         self._since: int | None = None
         self._since_epoch = 0  # Which connection that was.
         self._last = ""
@@ -178,10 +180,12 @@ class CallDesk:
 
     async def leave_clicked(self, interaction: discord.Interaction) -> None:
         """Always possible, also for somebody who may not join any more."""
-        await self._answer(interaction, self._leave(interaction.user.id))
+        user_id = interaction.user.id
+        left = self._stop_user(user_id)
+        await self._answer(interaction, self._left_text(user_id, left))
 
-    def _leave(self, user_id: int) -> str:
-        if not self.call.leave(user_id):
+    def _left_text(self, user_id: int, left: bool) -> str:
+        if not left:
             return "You are not in the call, so nothing you say is sent."
         text = "You left. Nothing you say is sent any more."
         if user_id in self._deps.consent.snapshot.grants:
@@ -283,12 +287,11 @@ class CallDesk:
         if self.call.hangup("handoff"):
             self._interrupted()
 
-    async def hangup(self, ctx: commands.Context) -> None:
-        """`/hangup` takes out only whoever sends it."""
-        others = bool(self.call.status.people)
-        if ctx.author.id in self.call:
-            await ctx.send(self._leave(ctx.author.id))
-        elif others:
+    async def answer_hangup(self, ctx: commands.Context, left: bool) -> None:
+        """`/hangup` took out only whoever sent it."""
+        if left:
+            await ctx.send(self._left_text(ctx.author.id, left))
+        elif self.call.status.people:
             await ctx.send(
                 "You are not in the call. "
                 f"`{Config.COMMAND_PREFIX}disconnect` ends it for everybody."

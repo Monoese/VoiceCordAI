@@ -158,7 +158,7 @@ async def test_a_stop_in_any_phase_asks_for_nothing_more(phase, stop):
         case "hangup":
             h.rt.hangup()
         case "left":
-            h.rt.on_member_left(ALICE)
+            h.rt.stop_user(ALICE, "member_left")
         case "voice":
             h.rt.on_voice_lost()
         case "disconnect":
@@ -257,7 +257,7 @@ async def test_stopping_a_waiting_wake_capture_drops_its_first_words(stop):
     assert [(n.kind, n.user_id) for n in h.health] == [("replaced", ALICE)]
     match stop:
         case "leave":
-            h.rt.on_member_left(BOB)
+            h.rt.stop_user(BOB, "member_left")
         case "revoke":
             h.consent.revoke_sync(BOB)
         case "clear":
@@ -397,9 +397,9 @@ async def test_only_the_waiting_speaker_can_hang_up_the_waiting_question():
     h = await make_harness()
     await queue_bob(h)
     await release(h, BOB)
-    assert not h.rt.hangup_turn(ALICE)
+    assert not h.rt.stop_user(ALICE)
     assert h.rt.answers(BOB)
-    assert h.rt.hangup_turn(BOB)
+    assert h.rt.stop_user(BOB)
     assert not h.rt.answers(BOB)
     h.provider.may_close.set()
     await h.settle()
@@ -503,7 +503,7 @@ async def test_a_stop_during_the_close_forgets_the_waiting_press(released, stop)
         case "hangup":
             h.rt.hangup()
         case "left":
-            h.rt.on_member_left(ALICE)
+            h.rt.stop_user(ALICE, "member_left")
         case "voice":
             h.rt.on_voice_lost()
     assert h.pump.identity is None  # Recording stops before anything is awaited.
@@ -729,7 +729,7 @@ async def test_a_waiting_speaker_who_stops_or_leaves_sends_nothing(stop):
     if stop == "abort":
         h.consent.revoke_ptt_permit_sync(BOB)
     else:
-        h.rt.on_member_left(BOB)
+        h.rt.stop_user(BOB, "member_left")
     assert h.pump.identity is None
     h.provider.may_close.set()
     await h.settle()
@@ -760,7 +760,7 @@ async def test_clearing_drops_the_question_that_waits_for_its_turn(released):
 async def test_a_caller_who_leaves_does_not_cancel_who_is_next():
     h = await make_harness()
     await queue_bob(h)
-    h.rt.on_member_left(ALICE)
+    h.rt.stop_user(ALICE, "member_left")
     assert h.pump.identity.user_id == BOB
     h.provider.may_close.set()
     await h.settle()
@@ -999,7 +999,7 @@ async def test_random_interleavings_never_send_without_permission():
                 case 14:
                     h.pump.vad(rng.choice([True, False]), h.clock())
                 case 15:
-                    h.rt.on_member_left(user)
+                    h.rt.stop_user(user, "member_left")
                 case 0 | 1:
                     if user not in held:
                         held.add(user)
@@ -1028,7 +1028,7 @@ async def test_random_interleavings_never_send_without_permission():
                     h.clock.advance(rng.choice([0.1, 5, 31]))
                     h.rt.tick()
                 case 9:
-                    h.rt.hangup_turn(user)
+                    h.rt.stop_user(user)
                 case 11:
                     if h.provider.may_close.is_set():
                         h.provider.may_close.clear()

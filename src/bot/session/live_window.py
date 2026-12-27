@@ -672,7 +672,7 @@ class LiveWindowRuntime:
         """End capture and playback, including any waiting recording. Keep memory."""
         return self._close_now(reason)
 
-    def hangup_turn(self, user_id: int, reason: CloseReason = "user_hangup") -> bool:
+    def stop_user(self, user_id: int, reason: CloseReason = "user_hangup") -> bool:
         """Stop only this person's recording or remaining playback."""
         with self._consent.publication_lock:
             if self._recording is not None and self._recording.owner.user_id == user_id:
@@ -682,9 +682,6 @@ class LiveWindowRuntime:
                 self._flush_tail()
                 return True
             return False
-
-    def on_member_left(self, user_id: int) -> None:
-        self.hangup_turn(user_id, "member_left")
 
     def on_voice_lost(self) -> None:
         """``A -> None`` reconnect: close, keep memory for a later ``A -> A``."""

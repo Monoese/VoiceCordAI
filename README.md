@@ -163,7 +163,7 @@ All four models can speak a short answer and post details in the status channel.
 - **Agree once per session:** 👂, 🎙️ or Join covers every AI company on the status card and local tasks if enabled. `/set` and `/brain` keep the card and 👂 grants.
 - **One shared conversation:** any model may hear earlier words and task summaries, even after someone withdraws or leaves. History stays in RAM until `/clear` or session end, dropping the oldest lines as it fills.
 - **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — others get a private refusal in the menu, no reply to text commands and one short notice for reactions. You can still remove your reactions and use `/hangup` for yourself.
-- **Removing a role** counts from the next command, reaction or button press. It doesn't stop an open mic. Remove the person's 👂 or 🎙️ reaction to stop that input immediately. Join is separate: that person can press Leave or use `/hangup`. `/disconnect` stops everyone immediately.
+- **Removing a role** counts from the next command, reaction or button press. For `"Alexa"` it can take longer: Discord doesn't tell the bot about the change until it next sends that member. It doesn't stop an open mic. Remove the person's 👂 or 🎙️ reaction to stop that input immediately. Join is separate: that person can press Leave or use `/hangup`. `/disconnect` stops everyone immediately.
 - **Fail-closed boundaries:** clearing status reactions revokes consent/PTT (Join is no reaction, use Leave); deleting the status message or moving the bot to another voice channel ends the session immediately.
 
 ---
