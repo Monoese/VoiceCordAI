@@ -24,7 +24,6 @@ from src.audio.ingress import VoiceIngress
 from src.audio.owner_pump import OwnerStreamPump
 from src.bot.session import link_recovery
 from src.bot.session.live_policy import LiveWindowSettings, LiveWindowState as S
-from src.bot.state import BotStateEnum
 from tests.support import probe
 from tests.support.ingress import tick, write
 from tests.support.live_harness import (
@@ -1068,20 +1067,18 @@ async def test_random_interleavings_never_send_without_permission():
 # ------------------------------------------------------------------ status card
 @pytest.mark.asyncio
 async def test_the_card_says_what_removing_the_reaction_does():
-    session, _provider = await manual_session()
+    session, provider = await manual_session()
     session.ai_coordinator.provider_specs["openai"] = spec("openai", manual_turns=True)
     card = session.ui_manager.get_message_content
     assert "remove it to get the answer" in card() and "keep it on" not in card()
 
     await session.handle_pushtotalk_reaction(1, True)
     runtime = session.live.runtime
-    await wait_until(lambda: runtime.state is not S.STANDBY)
-    await session.bot_state.set_state(BotStateEnum.LIVE_OPENING)
-    await session.bot_state.set_state(BotStateEnum.LIVE_ACTIVE)
-    session.ui_manager.live_status = runtime.status
+    await wait_until(lambda: provider.pending)
+    provider.resolve_all()
+    await wait_until(lambda: runtime.state is S.ACTIVE)
     assert f"remove {MIC} to get the answer" in card()
     await session.handle_pushtotalk_reaction(1, False)
-    session.ui_manager.live_status = runtime.status
     assert "⏳ Answering" in card()
     await session.cleanup()
 

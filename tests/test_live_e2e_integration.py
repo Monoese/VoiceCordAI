@@ -167,26 +167,13 @@ async def test_b3_consent_reaction_during_handoff(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_repeated_press_keeps_the_question_and_the_state_follows_the_owner():
-    """B4 + NB1: a duplicate add changes nothing, and LIVE_CLOSING may lead straight into the next question."""
+async def test_a_repeated_press_keeps_the_question():
     session, provider = await live_session()
-    state = session.bot_state
     try:
         await open_call(session, provider)
         await session.handle_pushtotalk_reaction(1, True)
         await session.wait_quiescent()
         assert session.live.runtime.state is LiveWindowState.ACTIVE
-        assert state.current_state is BotStateEnum.LIVE_ACTIVE
-
-        for step, uid, name in (
-            (BotStateEnum.LIVE_CLOSING, 1, "Alice"),
-            (BotStateEnum.LIVE_OPENING, 99, "Bob"),
-            (BotStateEnum.LIVE_ACTIVE, 99, "Bob"),
-            (BotStateEnum.LIVE_ACTIVE, 101, "Carol"),  # Only the owner changes.
-        ):
-            assert await state.set_live_state(step, user_id=uid, user_name=name)
-            assert state.current_state is step and state.authority_user_id == uid
-            assert state.get_authority_user_name() == name
     finally:
         await session.cleanup()
 

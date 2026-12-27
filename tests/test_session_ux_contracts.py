@@ -17,7 +17,7 @@ from src.bot.session.live_window import LiveHealthNotice, LiveWindowStatus
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.support.live_sessions import live_session, open_call, session_on_fakes
-from tests.support.sessions import make_guild_and_channel, make_session, wait_until
+from tests.support.sessions import make_guild_and_channel, make_session
 from tests.support.providers import spec
 
 
@@ -290,9 +290,6 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
         # PTT open plays cached ready cue once and renders PTT Live trigger copy.
         provider = session.ai_coordinator.active_ai_service_manager
         await open_call(session, provider, member.id)
-        await wait_until(
-            lambda: session.bot_state.current_state is BotStateEnum.LIVE_ACTIVE
-        )
         assert session.live.cued_epoch == 1
         assert session.audio_playback_manager.is_playing_cue() is True
         active_card = session.ui_manager.get_message_content()
@@ -300,7 +297,7 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
         assert f"remove {Config.REACTION_TRIGGER_PTT}" in active_card
 
         # Verify wake-opened card copy and STANDBY truthful stale tip.
-        session.ui_manager.live_status = LiveWindowStatus(
+        session.ui_manager.turn_status = lambda: LiveWindowStatus(
             state=LiveWindowState.ACTIVE,
             owner_user_id=member.id,
             owner_user_name="Alice",
@@ -317,7 +314,7 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
 
         # A waiting mic may still be lit after someone else’s call ended.
         await session.live.hangup_live_window(ctx)
-        session.ui_manager.live_status = LiveWindowStatus(
+        session.ui_manager.turn_status = lambda: LiveWindowStatus(
             state=LiveWindowState.STANDBY,
             owner_user_id=None,
             owner_user_name=None,

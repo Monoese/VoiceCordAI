@@ -43,7 +43,6 @@ CREATE_TIMEOUT_S = 10.0
 class SessionUIManager:
     """Manages the UI components of a GuildSession, primarily the standby message."""
 
-    live_status: LiveWindowStatus | None = None
     call_card: CallCard | None = None
     # What put the card in CONNECTION_ERROR; None means unknown.
     connection_issue: ConnectionIssue | None = None
@@ -64,7 +63,7 @@ class SessionUIManager:
         self.guild_id = guild.id
         self.bot_state = bot_state
         self.standby_message: discord.Message | None = None
-        self.live_status: LiveWindowStatus | None = None
+        self.turn_status: Callable[[], LiveWindowStatus | None] = lambda: None
         self.call_card: CallCard | None = None  # Of a call that everybody shares.
         self.connection_issue: ConnectionIssue | None = None
         self.deafened = False  # By a moderator.
@@ -185,81 +184,62 @@ class SessionUIManager:
 
     def _get_status_content(self) -> str:
         """The card of a model that answers one person at a time."""
-        state = self.bot_state.current_state
         wake_word = wake_word_name()
-        ls = self.live_status
+        ls = self.turn_status()
+        name = trigger = ""
+        if ls is not None and ls.owner_user_id is not None:
+            name = code_span_safe(ls.owner_user_name or str(ls.owner_user_id), limit=32)
+            by_word = ls.consent_source == "wake_word"
+            trigger = wake_word if by_word else Config.REACTION_TRIGGER_PTT
         # Two separate connections: a Live provider is attached only during a call.
         voice_info = "🟢 In channel"
-        ai_info = "Initializing..."
+        idle = ls is None or ls.state is LiveWindowState.STANDBY
 
-        if state == BotStateEnum.IDLE:
-            voice_info = "Initializing..."
-        elif state == BotStateEnum.STANDBY:
+        if self.bot_state.current_state is BotStateEnum.IDLE:
+            voice_info = ai_info = "Initializing..."
+        elif ls is None or idle:
             voice_info = (
                 f"🟢 In channel, waiting for '{wake_word}' "
                 f"or {Config.REACTION_TRIGGER_PTT}"
             )
             ai_info = "⚪ Not connected, no audio is sent"
-        elif state == BotStateEnum.LIVE_OPENING:
-            auth_user = self.bot_state.get_authority_user_name()
-            name = code_span_safe(
-                str(auth_user or self.bot_state.authority_user_id), limit=32
-            )
-            src = ls.consent_source if ls is not None else None
-            trigger = wake_word if src == "wake_word" else Config.REACTION_TRIGGER_PTT
+        elif ls.state is LiveWindowState.OPENING:
             ai_info = (
                 f"🟡 Connecting: the question of {name} is saved and sent next"
-                if ls is not None and ls.answering
+                if ls.answering
                 else f"🟡 Connecting: you can speak now, it's buffered ({trigger}) for {name}"
             )[:100]
-        elif state == BotStateEnum.LIVE_ACTIVE:
-            auth_user = self.bot_state.get_authority_user_name()
-            name = code_span_safe(
-                str(auth_user or self.bot_state.authority_user_id), limit=32
-            )
-            src = ls.consent_source if ls is not None else None
-            trigger = wake_word if src == "wake_word" else Config.REACTION_TRIGGER_PTT
-            if src == "wake_word":
+        elif ls.state is LiveWindowState.ACTIVE:
+            if ls.consent_source == "wake_word":
                 end_hint = f"{Config.COMMAND_PREFIX}hangup to end"
-            elif ls is not None and ls.answering:
+            elif ls.answering:
                 end_hint = f"{trigger} again asks something new"
             else:
                 end_hint = f"remove {trigger} to get the answer"
             extra = (
-                f" ({int(ls.usage_seconds)}s)"
-                if ls and ls.usage_seconds is not None
-                else ""
+                f" ({int(ls.usage_seconds)}s)" if ls.usage_seconds is not None else ""
             )
-            answering = ls is not None and ls.answering
-            phase = "⏳ Answering" if answering else f"🟢 In a call ({trigger}) with"
+            phase = "⏳ Answering" if ls.answering else f"🟢 In a call ({trigger}) with"
             ai_info = f"{phase} {name}{extra} · {end_hint}"[:100]
-        elif state == BotStateEnum.LIVE_CLOSING:
-            if ls and ls.owner_user_id is not None:
-                name = code_span_safe(
-                    ls.owner_user_name or str(ls.owner_user_id), limit=32
-                )
-                ai_info = (
-                    f"🟡 Connecting: question saved for {name}"
-                    if ls.answering
-                    else f"🟡 Listening to {name} while connecting"
-                )
-            else:
-                ai_info = "🟠 Ending the call..."
+        elif name:  # The last connection closes, and somebody is next.
+            ai_info = (
+                f"🟡 Connecting: question saved for {name}"
+                if ls.answering
+                else f"🟡 Listening to {name} while connecting"
+            )
+        else:
+            ai_info = "🟠 Ending the call..."
 
         idle_mic_line = ""
         last_call_line = ""
-        if (
-            state == BotStateEnum.STANDBY
-            and ls is not None
-            and ls.state is LiveWindowState.STANDBY
-        ):
-            if idle := self.idle_mics():
+        if ls is not None and idle:
+            if mics := self.idle_mics():
                 names = [
                     escape_inline(member_display_name(self.guild, uid))
-                    for uid in idle[:3]
+                    for uid in mics[:3]
                 ]
-                if len(idle) > 3:
-                    names.append(f"{len(idle) - 3} more")
+                if len(mics) > 3:
+                    names.append(f"{len(mics) - 3} more")
                 idle_mic_line = (
                     f"- **Tip**: {Config.REACTION_TRIGGER_PTT} is still on for {', '.join(names)}, "
                     "but does nothing now. Remove it and add it again to speak.\n"

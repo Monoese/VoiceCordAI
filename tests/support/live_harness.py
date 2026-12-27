@@ -404,7 +404,7 @@ class Harness:
 async def make_harness(
     *,
     settings: LiveWindowSettings = SETTINGS,
-    status_hook: Callable[[LiveWindowStatus], Awaitable[None]] | None = None,
+    status_hook: Callable[[], None] | None = None,
     health_hook: Callable[[LiveHealthNotice], Awaitable[None]] | None = None,
     is_member_present: Callable[[int], bool] | None = None,
     memory: ConversationMemory | None = None,
@@ -428,10 +428,10 @@ async def make_harness(
         pump=pump,
     )
 
-    async def on_status(status: LiveWindowStatus) -> None:
-        h.statuses.append(status)
+    def on_status() -> None:
+        h.statuses.append(h.rt.status)
         if status_hook is not None:
-            await status_hook(status)
+            status_hook()
 
     async def on_busy(notice: BusyNotice) -> None:
         h.busy.append(notice)
