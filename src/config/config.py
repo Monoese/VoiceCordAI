@@ -30,14 +30,18 @@ _CREDENTIALS = {"DISCORD_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY"}
 
 _REMOVED = (
     "AUDIO_OUTPUT_BACKEND",
+    "CHECK_LATEST_MODELS",
     "GEMINI_REQUEST_TIMEOUT",
     "GEMINI_SESSION_SETUP_TIMEOUT",
+    "LIVE_CONTEXT_SCOPE",
     "LIVE_CONTEXT_TTL_S",
     "LIVE_FORK_TIMEOUT_MS",
     "LIVE_HANDOFF_IDLE_S",
     "LIVE_STORE_SESSIONS",
     "LIVE_WINDOW_MAX_SECONDS",
     "MAX_RECORDING_SECONDS",
+    "MAX_WAKE_WORD_DETECTORS_GLOBAL",
+    "MAX_WAKE_WORD_DETECTORS_PER_GUILD",
     "OPENAI_SESSION_SETUP_TIMEOUT",
     "VAD_GRACE_PERIOD_MS",
     "VAD_NO_SPEECH_TIMEOUT_MS",
@@ -52,6 +56,11 @@ _DEFAULT_SYSTEM_INSTRUCTION = (
     "with no markdown or lists. "
     "Before you search the web or use a tool, briefly say you're checking."
 )
+
+
+def _name_env(name: str, default: str) -> str:
+    """A blank model, voice or reaction selects the default."""
+    return os.getenv(name, "").strip() or default
 
 
 def _resolve_path(value: str | None, default: Path) -> Path:
@@ -230,7 +239,7 @@ class Config:
     DELEGATION_MODE = os.getenv("DELEGATION_MODE", "cloud").strip().lower()
     TASK_APPROVAL = os.getenv("TASK_APPROVAL", "off").strip().lower()
     PI_COMMAND = os.getenv("PI_COMMAND", "pi")
-    PI_MODEL = os.getenv("PI_MODEL", "")
+    PI_MODEL = _name_env("PI_MODEL", "")
     PI_WORKDIR = _local_setting(_workdir, Path())
     PI_AGENT_DIR = _agent_dir()
     PI_CLEAN_CONTEXT = _local_setting(
@@ -256,8 +265,8 @@ class Config:
     )
 
     # --- UI/UX Settings ---
-    REACTION_GRANT_CONSENT: str = os.getenv("REACTION_GRANT_CONSENT", "👂")
-    REACTION_TRIGGER_PTT: str = os.getenv("REACTION_TRIGGER_PTT", "🎙️")
+    REACTION_GRANT_CONSENT: str = _name_env("REACTION_GRANT_CONSENT", "👂")
+    REACTION_TRIGGER_PTT: str = _name_env("REACTION_TRIGGER_PTT", "🎙️")
 
     # --- Access Control ---
     # Comma-separated Discord role and user IDs allowed to run commands and to
@@ -310,10 +319,10 @@ class Config:
     LIVE_START_TIMEOUT_S: float = parse_positive_float_env(
         "LIVE_START_TIMEOUT_S", "5", max_value=15.0
     )
-    LIVE_MODEL: str = os.getenv("LIVE_MODEL", "gpt-live-1.2")
+    LIVE_MODEL: str = _name_env("LIVE_MODEL", "gpt-live-1.2")
     LIVE_SPEECH_EAGERNESS: str = os.getenv("LIVE_SPEECH_EAGERNESS", "").strip().lower()
-    LIVE_VOICE: str = os.getenv("LIVE_VOICE", "marin")
-    LIVE_BACKEND_MODEL: str = os.getenv("LIVE_BACKEND_MODEL", "gpt-6-luna").strip()
+    LIVE_VOICE: str = _name_env("LIVE_VOICE", "marin")
+    LIVE_BACKEND_MODEL: str = _name_env("LIVE_BACKEND_MODEL", "gpt-6-luna")
     LIVE_BACKEND_REASONING_EFFORT: str = (
         os.getenv("LIVE_BACKEND_REASONING_EFFORT", "low").strip().lower()
     )
@@ -336,14 +345,14 @@ class Config:
     LIVE_BARGE_UNDUCK_MS: int = 300
 
     # --- openai and gemini ---
-    OPENAI_REALTIME_MODEL_NAME: str = os.getenv(
+    OPENAI_REALTIME_MODEL_NAME: str = _name_env(
         "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-2.1-mini"
     )
     # Bounded wait for the server to accept a finished push-to-talk question.
     OPENAI_REQUEST_TIMEOUT: float = parse_positive_float_env(
         "OPENAI_REQUEST_TIMEOUT", "10.0"
     )
-    GEMINI_REALTIME_MODEL_NAME: str = os.getenv(
+    GEMINI_REALTIME_MODEL_NAME: str = _name_env(
         "GEMINI_REALTIME_MODEL_NAME", "gemini-live-1"
     )
     # Off: Google's terms want its search suggestions shown to whoever asked, and
@@ -352,10 +361,8 @@ class Config:
         "GEMINI_ENABLE_GOOGLE_SEARCH", False
     )
     # --- Gemini Live Duplex Window Settings ---
-    GEMINI_LIVE_MODEL: str = os.getenv(
-        "GEMINI_LIVE_MODEL", "gemini-live-duplex-1"
-    ).strip()
-    GEMINI_LIVE_VOICE: str = os.getenv("GEMINI_LIVE_VOICE", "Kore").strip()
+    GEMINI_LIVE_MODEL: str = _name_env("GEMINI_LIVE_MODEL", "gemini-live-duplex-1")
+    GEMINI_LIVE_VOICE: str = _name_env("GEMINI_LIVE_VOICE", "Kore")
     GEMINI_LIVE_ENABLE_GOOGLE_SEARCH: bool = parse_bool_env(
         "GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", False
     )
@@ -503,6 +510,11 @@ class Config:
         warnings = []
         if unused := [name for name in _REMOVED if os.getenv(name)]:
             warnings.append(f"No longer used, please remove: {', '.join(unused)}.")
+        if not cls.WAKE_WORD_MODEL_PATH.is_file():
+            warnings.append(
+                "No model file at WAKE_WORD_MODEL_PATH. The wake word won't work. "
+                "Use Join or push-to-talk instead."
+            )
         budget_ms = cls.LIVE_START_TIMEOUT_S * 1000
         if cls.LIVE_PREROLL_MAX_MS < budget_ms:
             warnings.append(
