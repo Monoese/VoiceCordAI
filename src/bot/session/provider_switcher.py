@@ -273,6 +273,9 @@ class ProviderSwitcher:
             self._deps.on_ui_control_lost()
             return None
         finally:
+            # Detectors go on during a switch between shared models. What they still
+            # recognize was said to the old one.
+            self._live.forget_wake()
             self._flags.switching_provider = False
             self._switch_ticket = None
             self._handoff = None

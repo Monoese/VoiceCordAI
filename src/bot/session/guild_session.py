@@ -251,6 +251,9 @@ class GuildSession:
                 self.flags.voice_epoch += 1
                 self.flags.voice_ok = False
             return True
+        lost = before_channel_id is not None and after_channel_id is None
+        if lost and not self.flags.closed:
+            self.links.voice_lost()  # At once: the lock may be held for seconds.
         restarted_reader = False
         async with self._action_lock:
             if self.flags.closed or before_channel_id == after_channel_id:

@@ -21,20 +21,6 @@ async def room(monkeypatch):
     await room.close()
 
 
-async def said_alexa(room, uid):
-    """She said it, but the detector has not answered yet."""
-    await room.ear(uid)
-    await room.talk(uid, frames=2)
-    scan = room.session.live.wake_pool.scans[uid]
-    grant, serial = scan.grant, scan.serial
-
-    async def recognized():
-        room.session.live.on_wake_detected(uid, grant.token, serial)
-        await room.settle()
-
-    return recognized
-
-
 async def hang_up(room):
     await room.command(ALICE, room.session.live.hangup_live_window)
 
@@ -65,7 +51,7 @@ STOPS = [hang_up, press_leave, leave_and_return, move_away_and_back]
 async def test_a_stop_covers_a_word_still_being_recognized(room, stop, bob_talks):
     if bob_talks:
         await room.click(BOB)
-    recognized = await said_alexa(room, ALICE)
+    recognized = await room.said_alexa(ALICE)
     await stop(room)
     await recognized()
     assert room.inside == ({BOB} if bob_talks else set())
@@ -75,7 +61,7 @@ async def test_a_stop_covers_a_word_still_being_recognized(room, stop, bob_talks
 
 @pytest.mark.parametrize("stop", STOPS)
 async def test_a_stop_leaves_the_word_of_somebody_else_alone(room, stop):
-    recognized = await said_alexa(room, BOB)
+    recognized = await room.said_alexa(BOB)
     await stop(room)
     await recognized()
     assert room.inside == {BOB}
@@ -106,7 +92,7 @@ async def test_whoever_only_added_the_ear_may_hang_up_without_access(
 ):
     monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {42})
     room.people[ALICE].roles = [SimpleNamespace(id=42)]
-    recognized = await said_alexa(room, ALICE)
+    recognized = await room.said_alexa(ALICE)
     room.people[ALICE].roles = []
     bot = await command_bot(session=room.session)
     if menu:

@@ -217,6 +217,21 @@ class Room:
         self._remember()
         await self.settle()
 
+    async def said_alexa(self, uid):
+        """They said it, but the detector answers only when the result is awaited."""
+        await self.ear(uid)
+        await self.talk(uid, frames=2)
+        live = self.session.live
+        scan = live.wake_pool.scans[uid]
+        token, serial = scan.grant.token, scan.serial
+
+        async def recognized() -> None:
+            live.on_wake_detected(uid, token, serial)
+            self._remember()
+            await self.settle()
+
+        return recognized
+
     def _remember(self) -> None:
         for vendor in self.vendors:
             for permit in self.session.consent_registry.snapshot.calls.values():
