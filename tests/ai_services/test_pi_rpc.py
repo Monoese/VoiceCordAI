@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -38,12 +39,30 @@ def build(tmp_path, scenario, timeout=10):
     return runner, job, req, log
 
 
-@pytest.mark.parametrize("scenario", ["normal", "frames", "handled", "crash"])
-async def test_rpc(tmp_path, scenario, caplog):
+def check_log(caplog, stage, outcome, status):
+    (line,) = [r.message for r in caplog.records if r.name == pi_rpc.__name__]
+    assert re.fullmatch(
+        rf"Pi stage={stage} outcome={outcome} exit_status={status} elapsed_ms=\d+", line
+    )
+    assert "MARKER" not in caplog.text and "do it" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "scenario,stage,outcome,status",
+    [
+        ("normal", "run", "completed", 0),
+        ("frames", "run", "completed", 0),
+        ("handled", "prompt", "handled", 0),
+        ("exit", "prompt", "eof", 2),
+        ("crash", "run", "eof", 1),
+    ],
+)
+async def test_rpc(tmp_path, scenario, stage, outcome, status, caplog):
+    caplog.set_level("INFO", logger=pi_rpc.__name__)
     runner, job, req, log = build(tmp_path, scenario)
     try:
         result = await asyncio.wait_for(job.run(), 4)
-        if scenario in {"handled", "crash"}:
+        if outcome != "completed":
             assert result.detail == OUTCOME_UNKNOWN
             assert "Check before repeating" in result.card_md
             assert "Please retry" not in result.card_md
@@ -53,7 +72,8 @@ async def test_rpc(tmp_path, scenario, caplog):
             assert result.card_md.endswith("A\u2028B\u2029C")
         await job.aclose()
         assert not runner.jobs and not (tmp_path / "jobs" / "testjob").exists()
-        assert "MARKER" not in caplog.text + repr(req) + repr(result)
+        check_log(caplog, stage, outcome, status)
+        assert "MARKER" not in repr(req) + repr(result)
         if scenario in {"normal", "frames"}:
             assert log.read_text().endswith("EOF\n")
     finally:
@@ -83,11 +103,12 @@ async def test_abort_ladder(tmp_path, error, monkeypatch):
         await runner.aclose()
 
 
-async def test_timeout(tmp_path):
-    runner, job, *_ = build(tmp_path, "stubborn", 0.2)
+async def test_timeout(tmp_path, caplog):
+    runner, job, *_ = build(tmp_path, "stubborn", 1)
     assert "timed out" in (await job.run()).card_md
     await runner.aclose()
     assert not runner.jobs
+    check_log(caplog, "run", "timeout", -9)
 
 
 async def test_cancel_spawn(tmp_path):
@@ -226,17 +247,18 @@ async def test_eof_grace_and_abort_preemption(tmp_path, abort):
         await runner.aclose()
 
 
-async def test_prompt_ack_timeout_is_not_job_deadline(tmp_path, monkeypatch):
+async def test_prompt_ack_timeout_is_not_job_deadline(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(pi_rpc, "ACK_TIMEOUT_S", 0.1)
     runner, job, *_ = build(tmp_path, "silent")
     result = await job.run()
     await runner.aclose()
     assert result.detail == OUTCOME_UNKNOWN
     assert "timed out" not in result.card_md
+    check_log(caplog, "prompt", "delivery_timeout", 0)
 
 
 @pytest.mark.parametrize("case", ["refused", "never_sent"])
-async def test_only_a_prompt_that_never_left_invites_a_retry(tmp_path, case):
+async def test_only_a_prompt_that_never_left_invites_a_retry(tmp_path, case, caplog):
     """Pi runs input extensions before it refuses, so a refusal proves nothing."""
     runner, job, req, *_ = build(tmp_path, case)
     if case == "never_sent":
@@ -246,6 +268,8 @@ async def test_only_a_prompt_that_never_left_invites_a_retry(tmp_path, case):
     result = await asyncio.wait_for(job.run(), 5)
     await runner.aclose()
     sent = case == "refused"
+    if sent:
+        check_log(caplog, "prompt", "refused", 0)
     assert result.detail == (OUTCOME_UNKNOWN if sent else NOT_STARTED)
     assert ("Please retry" in result.card_md) is not sent
     assert ("may have run" in result.card_md) is sent

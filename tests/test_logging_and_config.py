@@ -281,13 +281,16 @@ def test_a_wrong_setting_stops_the_bot_with_one_clear_line(setting):
 
 
 @pytest.mark.asyncio
-async def test_main_configures_logging_before_startup(monkeypatch, caplog):
+async def test_main_configures_logging_before_startup(monkeypatch, caplog, tmp_path):
     configure = Mock()
     bot = AsyncMock()
     bot.__aenter__.side_effect = configure.assert_called_once_with
     monkeypatch.setattr(main, "configure_logging", configure)
     monkeypatch.setattr(main, "bot", bot)
     monkeypatch.setattr(Config, "OPENAI_API_KEY", "fake")
+    monkeypatch.setattr(main, "verify_dave_receive_environment", Mock())
+    monkeypatch.setattr(main, "verify_opus_available", Mock())
+    monkeypatch.setattr(Config, "WAKE_WORD_MODEL_PATH", tmp_path / "missing.onnx")
     # With Discord stubbed out, startup should not contact anyone.
     with (
         patch("socket.getaddrinfo", side_effect=OSError) as resolve,
@@ -299,6 +302,9 @@ async def test_main_configures_logging_before_startup(monkeypatch, caplog):
     bot.add_cog.assert_awaited_once()
     bot.start.assert_awaited_once_with(Config.DISCORD_TOKEN)
     assert "AI providers registered" in caplog.text
+    assert caplog.text.count("WAKE_WORD_MODEL_PATH") == 1
+    assert "Join" in caplog.text and "missing.onnx" not in caplog.text
+    assert not bot.add_cog.await_args.args[0].voice_preflight_error
 
 
 @pytest.mark.asyncio
@@ -398,6 +404,35 @@ def test_system_instruction_default_and_override():
     )
 
 
+@pytest.mark.parametrize("blank", ["", "  \t"])
+def test_blank_models_voices_and_reactions_use_defaults(blank):
+    names = (
+        "LIVE_MODEL",
+        "LIVE_BACKEND_MODEL",
+        "LIVE_VOICE",
+        "GEMINI_LIVE_MODEL",
+        "GEMINI_LIVE_VOICE",
+        "OPENAI_REALTIME_MODEL_NAME",
+        "GEMINI_REALTIME_MODEL_NAME",
+        "PI_MODEL",
+        "REACTION_GRANT_CONSENT",
+        "REACTION_TRIGGER_PTT",
+    )
+    defaults = {name: vars(Config)[name] for name in names}
+    run_python(
+        f"""
+        from src.config.config import Config
+        for name, value in {defaults!r}.items():
+            assert vars(Config)[name] == value, name
+        assert Config.LOG_FILE == Config.SYSTEM_INSTRUCTION == ""
+        """,
+        Config.BASE_DIR,
+        LOG_FILE="",
+        SYSTEM_INSTRUCTION="",
+        **dict.fromkeys(defaults, blank),
+    )
+
+
 def test_default_startup_has_no_budget_warning():
     run_python(
         """
@@ -457,17 +492,22 @@ def test_old_session_storage_settings_only_get_a_removal_hint(timeout):
 
 def test_removed_settings_are_named_at_startup(monkeypatch):
     monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 60_000)
-    monkeypatch.setenv("AUDIO_OUTPUT_BACKEND", "ffmpeg")
-    monkeypatch.setenv("MAX_RECORDING_SECONDS", "60")
-    monkeypatch.setenv("LIVE_CONTEXT_TTL_S", "unused")
-    monkeypatch.setenv("LIVE_HANDOFF_IDLE_S", "8")
-    monkeypatch.setenv("LIVE_WINDOW_MAX_SECONDS", "unused")
+    names = [
+        "AUDIO_OUTPUT_BACKEND",
+        "CHECK_LATEST_MODELS",
+        "LIVE_CONTEXT_SCOPE",
+        "LIVE_CONTEXT_TTL_S",
+        "LIVE_HANDOFF_IDLE_S",
+        "LIVE_WINDOW_MAX_SECONDS",
+        "MAX_RECORDING_SECONDS",
+        "MAX_WAKE_WORD_DETECTORS_GLOBAL",
+        "MAX_WAKE_WORD_DETECTORS_PER_GUILD",
+    ]
+    for name in names:
+        monkeypatch.setenv(name, "unused")
     (warning,) = Config.startup_warnings()
-    assert (
-        "AUDIO_OUTPUT_BACKEND, LIVE_CONTEXT_TTL_S, LIVE_HANDOFF_IDLE_S, LIVE_WINDOW_MAX_SECONDS, MAX_RECORDING_SECONDS"
-        in warning
-    )
-    assert "ffmpeg" not in warning  # Names only, never values.
+    assert ", ".join(names) in warning
+    assert "unused" not in warning  # Names only, never values.
 
 
 @pytest.mark.asyncio
@@ -622,8 +662,12 @@ def test_chunk_sizes_are_derived_from_formats():
         samples_for_ms(44100, 1)  # 44.1 samples is not a whole sample
 
 
-def test_log_provider_content_is_boolean():
-    assert isinstance(Config.LOG_PROVIDER_CONTENT, bool)
+def test_provider_content_is_opt_in_and_warns_about_exception_text():
+    assert Config.LOG_PROVIDER_CONTENT is False
+    example = (Config.BASE_DIR / ".env.example").read_text()
+    before, setting, _ = example.partition("LOG_PROVIDER_CONTENT=0")
+    warning = before.split("\n\n")[-1].lower()
+    assert setting and "exception" in warning and "all levels" in warning
 
 
 @pytest.mark.parametrize("value", ["0", "-5", "1.5", "101", "ten"])

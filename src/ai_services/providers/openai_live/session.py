@@ -6,6 +6,7 @@ import asyncio
 import base64
 import math
 import re
+import secrets
 import time
 from collections.abc import Callable
 from typing import Any, TypeGuard, cast
@@ -81,6 +82,9 @@ class OpenAILiveWindowSession:
         self._model = config.model
         self._steps = ResponseSteps(self._epochs, events)
         self._submit = asyncio.Lock()
+        # Recognize this session's commentary errors without keeping pending replies.
+        self._commentary_prefix = f"commentary_{secrets.token_hex(8)}_"
+        self._commentary_count = 0
         self._conn: AsyncLiveConnection | None = None
         self._reader: asyncio.Task[None] | None = None
         self._writer: asyncio.Task[None] | None = None
@@ -298,7 +302,12 @@ class OpenAILiveWindowSession:
                 or not can_publish()
             ):
                 return False
-            await self._conn.session.commentary.append(content=text, delegation_id=None)
+            self._commentary_count += 1
+            await self._conn.session.commentary.append(
+                content=text,
+                delegation_id=None,
+                event_id=f"{self._commentary_prefix}{self._commentary_count}",
+            )
             return True
 
     async def _receive(self) -> Any:
@@ -334,6 +343,16 @@ class OpenAILiveWindowSession:
             for value in fields
         )
         safe_detail = code or category or "error"
+        client_id = getattr(error, "client_event_id", None) or getattr(
+            event, "client_event_id", None
+        )
+        if _identifier(client_id) and client_id.startswith(self._commentary_prefix):
+            logger.warning(
+                "OpenAI Live window=%s.%s commentary refused code=%s.",
+                *self._epochs,
+                safe_detail,
+            )
+            return safe_detail
         logger.warning(
             "OpenAI Live window=%s.%s server error code=%s type=%s param=%s.",
             self.window_epoch,
@@ -457,11 +476,12 @@ class OpenAILiveWindowSession:
                 if code := self._error_code(event):
                     self._events(WindowHealthEvent(*self._epochs, "error", code))
                     return
-            case (
-                "session.instructions.appended"
-                | "session.commentary.appended"
-                | "session.thinking.appended"
-            ):
+            case "session.commentary.appended":
+                logger.info(
+                    "OpenAI Live window=%s.%s commentary accepted.", *self._epochs
+                )
+                return
+            case "session.instructions.appended" | "session.thinking.appended":
                 return
         self._unknown(kind)
 

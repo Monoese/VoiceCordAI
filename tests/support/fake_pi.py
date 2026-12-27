@@ -97,6 +97,8 @@ for line in sys.stdin.buffer:
             (path / "f").touch()
             (path / "link").symlink_to(trace.parent)
             path.chmod(0o500)
+        if scenario == "exit":
+            sys.exit(2)
         if scenario == "silent":
             continue
         if scenario == "handled":
