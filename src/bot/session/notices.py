@@ -61,6 +61,16 @@ def escape_inline(text: str) -> str:
     return discord.utils.escape_markdown(_single_line(text))
 
 
+def discord_length(text: str) -> int:
+    """Discord counts UTF-16 units: most emoji are two."""
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def clip(text: str, limit: int) -> str:
+    units = text.encode("utf-16-le", errors="surrogatepass")
+    return units[: 2 * limit].decode("utf-16-le", errors="ignore")
+
+
 def wake_word_name() -> str:
     """Derive display name of the configured wake word from its model filename."""
     model_filename = os.path.basename(Config.WAKE_WORD_MODEL_PATH)

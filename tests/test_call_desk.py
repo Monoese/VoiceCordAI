@@ -976,7 +976,7 @@ async def test_the_card_of_a_shared_call_is_plain_and_fits(name, monkeypatch):
     consent = ConsentRegistry()
     state = BotState(consent)
     await state.set_state(BotStateEnum.STANDBY)
-    members = {n: SimpleNamespace(display_name=f"_{n}_" * 8) for n in range(40)}
+    members = {n: SimpleNamespace(display_name=f"🐙{n}_" * 8) for n in range(40)}
     guild = SimpleNamespace(id=1, get_member=members.get)
     ui = SessionUIManager(
         guild, state, spec_lookup=lambda: model, local_tasks_on=lambda: True
@@ -989,7 +989,11 @@ async def test_the_card_of_a_shared_call_is_plain_and_fits(name, monkeypatch):
     status = CallStatus(LiveWindowState.OPENING, people, 1)
     ui.call_card = CallCard(status, 1_800_000_000, "x" * 100)
     card = ui.get_message_content()
-    assert len(card) <= 2000 and card.count("more") == 2 and "Use `" in card
+    assert (
+        len(card.encode("utf-16-le")) <= 2 * 2000
+        and card.count("more") == 2
+        and "Use `" in card
+    )
     assert f"microphones of people in the call go to {model.vendor_label}" in card
     assert "the whole channel hears the answers" in card
     assert (

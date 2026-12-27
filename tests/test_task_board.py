@@ -183,6 +183,8 @@ async def test_unavailable_never_opens(room, problem, monkeypatch):
         ("Use bearer " + "b" * 24, "password or key"),
         ("Use configured-key", "password or key"),
         ("password: abcdefghijklmnopqrstuvwxyz", "password or key"),
+        ("passwd=abcdefghijklmnopqrstuvwxyz", "password or key"),
+        ("aws_secret_key=abcdefghijklmnopqrstuvwxyz", "password or key"),
         ("jump\u202e left", "hidden"),
         ("hide\u200b this", "hidden"),
         ("close ``` early", "code fences"),

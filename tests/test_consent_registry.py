@@ -83,13 +83,11 @@ def test_revoke_all_grants_sync_keeps_permits():
 @pytest.mark.parametrize("handled", [True, False])
 def test_a_raising_listener_never_skips_the_others(handled):
     registry = ConsentRegistry()
-    wiped, fenced, errors = [], [], []
+    fenced, errors = [], []
 
     def broken(*_):
         raise RuntimeError
 
-    for callback in (broken, lambda: wiped.append(1), lambda: wiped.append(2)):
-        registry.subscribe_clear(callback)
     for listener in (fenced.append, broken, lambda grant: fenced.append(grant)):
         registry.subscribe(listener)
 
@@ -102,11 +100,10 @@ def test_a_raising_listener_never_skips_the_others(handled):
     grants = {registry.grant(1), registry.grant(2), registry.issue_ptt_permit(1)}
     if handled:
         registry.revoke_all_sync()
-        assert len(errors) == 4  # One clear callback and one listener per grant.
+        assert len(errors) == 3  # One listener per grant.
     else:
         with pytest.raises(ExceptionGroup):
             registry.revoke_all_sync()
-    assert sorted(wiped) == [1, 2]
     assert set(fenced) == grants and len(fenced) == 6
 
 

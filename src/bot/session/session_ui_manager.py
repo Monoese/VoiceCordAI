@@ -22,6 +22,8 @@ from src.bot.session.context import ConnectionIssue
 from src.bot.session.live_policy import LiveWindowState
 from src.bot.session.live_window import LiveWindowStatus
 from src.bot.session.notices import (
+    clip,
+    discord_length,
     code_span_safe,
     escape_inline,
     member_display_name,
@@ -38,6 +40,7 @@ EDIT_RETRY_S = 2.0
 EDIT_RETRY_MAX_S = 60.0
 DELETE_TIMEOUT_S = 3.0
 CREATE_TIMEOUT_S = 10.0
+CARD_LIMIT = 2000
 
 
 class SessionUIManager:
@@ -327,9 +330,9 @@ class SessionUIManager:
                 "- **⚠️ I'm server-deafened**: I can't hear anyone until somebody "
                 f"undeafens me.\n{shared_content}"
             )
-        budget = 2000 - len(status_content) - len(shared_content) - 1
+        budget = CARD_LIMIT - discord_length(status_content + shared_content) - 1
         users = self._get_consented_user_list(budget)
-        return f"{status_content}{users}\n{shared_content}"[:2000]
+        return clip(f"{status_content}{users}\n{shared_content}", CARD_LIMIT)
 
     def show_connection(self, issue: ConnectionIssue | None) -> None:
         """The state may stay CONNECTION_ERROR while its cause changes."""

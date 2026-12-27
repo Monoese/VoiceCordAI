@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from src.bot.session.live_call import CallStatus, Participant
 from src.bot.session.live_policy import LiveWindowState
-from src.bot.session.notices import escape_inline, wake_word_name
+from src.bot.session.notices import discord_length, escape_inline, wake_word_name
 from src.config.config import Config
 
 JOIN, LEAVE = "Join", "Leave"
@@ -33,7 +33,7 @@ def join_names(names: Iterable[str], budget: int) -> str:
     for index, name in enumerate(names):
         rest = len(names) - index - 1
         suffix = f", +{rest} more" if rest else ""
-        if len(", ".join([*shown, name]) + suffix) > budget:
+        if discord_length(", ".join([*shown, name]) + suffix) > budget:
             shown.append(f"+{rest + 1} more")
             break
         shown.append(name)
