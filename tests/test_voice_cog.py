@@ -129,6 +129,7 @@ async def test_disconnect_grace_expiry_posts_notice(monkeypatch, notice_error):
     session.cleanup.assert_awaited_once()
     calls = [call[0] for call in session.mock_calls]
     assert [name for name in calls if "voice_connection" not in name] == [
+        "fence_cleanup",
         "send_notice",
         "start_cleanup",
         "cleanup",

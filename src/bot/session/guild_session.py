@@ -102,6 +102,7 @@ class GuildSession:
             self.deps,
             self.flags,
             self.live,
+            self.board,
             request_end=self._request_end,
         )
         self.switcher = ProviderSwitcher(self.deps, self.flags, self.live)
@@ -145,14 +146,11 @@ class GuildSession:
         return self._cleanup_task is not None and self._cleanup_task.done()
 
     def fence_cleanup(self) -> None:
-        """Revoke immediately, even while initial resource acquisition is pending."""
+        """Stop everything now, even while initial resource acquisition is pending."""
         if not self.flags.closed:
             self.flags.closed = True
-            self.fence.run(
-                self.links.close,
-                self.board.close_sync,
-                self.consent_registry.revoke_all_sync,
-            )
+            self.fence.close_sync()
+            self.fence.run(self.links.close)
 
     def start_cleanup(self) -> asyncio.Task:
         """Start or reuse the owned teardown after initialization exits."""
@@ -234,14 +232,14 @@ class GuildSession:
     async def handle_voice_connection_update(
         self, before_channel_id: int | None, after_channel_id: int | None
     ) -> bool:
-        """Fail closed on moves away from the origin channel. Return True to end the session."""
+        """Fail closed if the bot was in another channel. Return True to end the session."""
         origin = self.origin_channel_id
-        if (
-            after_channel_id is not None
-            and origin is not None
-            and after_channel_id != origin
-            and not self.flags.closed
-        ):
+        moved = after_channel_id not in (None, origin) or (
+            # Moved away and back at once: discord.py then reports only the return.
+            # Before there is a runtime, this is /connect fetching the bot.
+            before_channel_id not in (None, origin) and self.live.runtime is not None
+        )
+        if moved and origin is not None and not self.flags.closed:
             logger.warning(
                 "Bot moved out of its session channel in guild %s; ending the session.",
                 self.guild.id,

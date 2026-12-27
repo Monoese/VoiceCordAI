@@ -187,7 +187,6 @@ class VoiceCog(commands.Cog):
         # Fence every guild before yielding. The same guild lock as /connect
         # protects final cleanup from a late voice join or status send.
         for guild_id, session in tuple(self._sessions.items()):
-            session.fence_cleanup()
             self._request_end(guild_id, session, "cog unload")
         while self._cleanup_tasks:
             await asyncio.shield(
@@ -253,6 +252,7 @@ class VoiceCog(commands.Cog):
         self, guild_id: int, session: GuildSession, reason: str, notice: str
     ) -> None:
         """Post why the session ends. A failed or stuck notice never keeps it alive."""
+        session.fence_cleanup()  # Everything is silent before the goodbye is posted.
         try:
             async with asyncio.timeout(NOTICE_TIMEOUT_S):
                 await session.send_notice(notice)
@@ -273,6 +273,7 @@ class VoiceCog(commands.Cog):
         notice: str | None = None,
     ) -> asyncio.Task:
         """End `session` from a non-command path, tracked so unload joins it."""
+        session.fence_cleanup()  # Not only once the guild lock is free.
 
         async def run() -> None:
             async with self._session_lock(guild_id):
@@ -305,6 +306,7 @@ class VoiceCog(commands.Cog):
             exc=error,
             level=logging.CRITICAL,
         )
+        session.fence_cleanup()
         async with self._session_lock(guild_id):
             await self._end_session(guild_id, session, "unrecoverable state error")
 
@@ -504,6 +506,8 @@ class VoiceCog(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         """The bot was removed from a guild: drop its session immediately."""
+        if (session := self._sessions.get(guild.id)) is not None:
+            session.fence_cleanup()  # A connection attempt may hold the lock.
         async with self._session_lock(guild.id):
             session = self._sessions.get(guild.id)
             if session is not None:
@@ -612,8 +616,6 @@ class VoiceCog(commands.Cog):
                     ):
                         continue
                     del self._empty_channel_timers[guild.id]
-                    # No approval may start a job while the goodbye is in flight.
-                    session.board.close_sync()
                     logger.info("Leaving empty voice channel in guild %s.", guild.id)
                     await self._announce_and_end(
                         guild.id,
@@ -755,6 +757,8 @@ class VoiceCog(commands.Cog):
     def _end_orphaned_sessions(self) -> None:
         """READY starts a new gateway session, unlike RESUMED.
 
+        `connect` follows it at once, `ready` only when all guilds have loaded.
+
         discord.py then replaces every guild and forgets every voice client, so an
         older session can neither see its members nor get its voice events.
         """
@@ -774,6 +778,10 @@ class VoiceCog(commands.Cog):
     async def on_disconnect(self) -> None:
         for session in self._sessions.values():
             session.links.gateway_lost()
+
+    @commands.Cog.listener()
+    async def on_connect(self) -> None:
+        self._end_orphaned_sessions()
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
