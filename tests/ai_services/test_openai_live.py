@@ -246,12 +246,62 @@ async def test_announcement_is_independent_and_preserves_links_and_punctuation(w
         "session.commentary.append",
         "session.close",
     ]
-    assert window.server.frames[1] == {
+    frame = window.server.frames[1].copy()
+    assert frame.pop("event_id")
+    assert frame == {
         "type": "session.commentary.append",
         "content": content,
         "delegation_id": None,
     }
     assert window.server.frames[2]["content"] == "查" * 399 + "…"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [True, False])
+async def test_only_server_replies_confirm_or_refuse_commentary(window, caplog, nested):
+    caplog.set_level("DEBUG", logger="src")
+    window.config = replace(
+        window.config, delegation_mode="local", log_provider_content=True
+    )
+    session = await window.open()
+    server = window.server
+    for _ in range(2):
+        assert await session.announce("SECRETMARKER", can_publish=lambda: True)
+    await server.wait_frames(3)
+    first, second = (frame["event_id"] for frame in server.frames[1:])
+    assert first and second and first != second
+    assert "commentary accepted" not in caplog.text
+
+    error = {
+        "code": "invalid_value",
+        "type": "invalid_request_error",
+        "message": "SECRETMARKER",
+    }
+    await server.send(
+        {
+            "type": "error",
+            "event_id": "other",
+            "client_event_id": "commentary_other",
+            "error": error,
+        }
+    )
+    refused = {"type": "error", "event_id": "refused", "error": error}
+    (error if nested else refused)["client_event_id"] = second
+    await server.send(refused)
+    await server.send(
+        {
+            "type": "session.commentary.appended",
+            "event_id": "accepted",
+            "client_event_id": first,
+            "start_ms": 20,
+            "end_ms": 20,
+        }
+    )
+    await session.close("idle")
+    assert caplog.text.count("commentary accepted") == 1
+    assert caplog.text.count("commentary refused") == 1
+    assert caplog.text.count("server error") == 1
+    assert "SECRETMARKER" not in caplog.text
 
 
 @pytest.mark.parametrize("search", [True, False])
