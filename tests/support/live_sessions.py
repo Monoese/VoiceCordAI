@@ -4,6 +4,8 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import discord
+
 from src.ai_services.registry import PROVIDERS
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_policy import LiveWindowState
@@ -21,6 +23,7 @@ class Card:
 
     def __init__(self, session, *, ear=(), mic=()):
         self.ear, self.mic = set(ear), set(mic)
+        self.super_mic: set[int] = set()  # Super reactions are listed separately.
         self.reading = asyncio.Event()
         self.release = asyncio.Event()
         self.release.set()
@@ -32,7 +35,8 @@ class Card:
         session.ui_manager.fetch_status_message = self._fetch
 
     async def _fetch(self):
-        ear, mic = set(self.ear), set(self.mic)  # What Discord saw at request time.
+        # What Discord saw at request time.
+        ear, mic, super_mic = set(self.ear), set(self.mic), set(self.super_mic)
         self.reading.set()
         await self.release.wait()
         if self.error is not None:
@@ -46,8 +50,14 @@ class Card:
 
         return SimpleNamespace(
             reactions=[
-                SimpleNamespace(emoji=EAR, users=lambda: users(ear)),
-                SimpleNamespace(emoji=MIC, users=lambda: users(mic)),
+                SimpleNamespace(
+                    emoji=emoji,
+                    burst_count=len(burst),
+                    users=lambda type=None, n=normal, b=burst: users(
+                        b if type is discord.ReactionType.burst else n
+                    ),
+                )
+                for emoji, normal, burst in ((EAR, ear, set()), (MIC, mic, super_mic))
             ]
         )
 

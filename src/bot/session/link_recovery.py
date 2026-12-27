@@ -166,7 +166,7 @@ class LinkRecovery:
             generation = self._generation
         if self._ended:
             return False
-        alive = await self._reread_card()
+        alive = await self._reread_card(generation)
         if alive:
             await self._gateway_verified(generation)
         return alive
@@ -176,7 +176,7 @@ class LinkRecovery:
         for read in self._reads:
             (read.ears if source == "wake_word" else read.mics).add(user_id)
 
-    async def _reread_card(self) -> bool:
+    async def _reread_card(self, generation: int) -> bool:
         """Act only on grants and presses that existed before the read began.
 
         Reactions keep arriving while the REST calls run, so anything newer than
@@ -187,13 +187,14 @@ class LinkRecovery:
         read = _Read(next(self._read_numbers))
         self._reads.add(read)
         try:
-            return await self._compare_card(read)
+            return await self._compare_card(read, generation)
         finally:
             self._reads.discard(read)
 
-    async def _compare_card(self, read: _Read) -> bool:
+    async def _compare_card(self, read: _Read, generation: int) -> bool:
         ui = self._deps.ui
         before = self._deps.consent.snapshot
+        lit = frozenset(self._live.lit_mics)
         try:
             message = await ui.fetch_status_message()
         except (discord.NotFound, discord.Forbidden):
@@ -225,6 +226,9 @@ class LinkRecovery:
         )
         if outcome is None:
             return False
+        if read.number == self._newest_read and generation == self._generation:
+            # Taken off unseen, so the next add is a new press.
+            self._live.mics_off(lit - holding - read.mics)
         # Added while nobody told us. REST cannot say when, so it grants nothing.
         missed = consenting - read.ears - before.grants.keys()
         for uid in missed - self._deps.consent.snapshot.grants.keys():

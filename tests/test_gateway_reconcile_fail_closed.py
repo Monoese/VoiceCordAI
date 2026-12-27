@@ -21,13 +21,13 @@ def _break_reconcile(session, failure: str) -> None:
         )
         return
 
-    async def broken():
+    async def broken(type=None):
         raise RuntimeError("http 500")
         yield  # pragma: no cover
 
     session.ui_manager.fetch_status_message = AsyncMock(
         return_value=SimpleNamespace(
-            reactions=[SimpleNamespace(emoji="👂", users=broken)]
+            reactions=[SimpleNamespace(emoji="👂", burst_count=0, users=broken)]
         )
     )
 

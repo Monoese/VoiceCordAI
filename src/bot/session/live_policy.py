@@ -124,7 +124,6 @@ class LiveWindowPolicy:
         self.window_epoch = 0
         self.owner: WindowOwner | None = None
         self._reset_speech(0.0)
-        self.stale_ptt_user_id: int | None = None
         # Outcome of the most recently settled window. Kept across `_begin_open`
         # (the UI shows it only in STANDBY; the next settlement overwrites it).
         self.last_close_reason: CloseReason | None = None
@@ -194,8 +193,6 @@ class LiveWindowPolicy:
         actions = self.request_close("handoff", now)
         self.owner = owner
         self._reset_speech(now)
-        if owner.manual and self.stale_ptt_user_id == owner.user_id:
-            self.stale_ptt_user_id = None
         if self.state is LiveWindowState.STANDBY:
             return AdmissionDecision("opened", self._begin_open(now))
         return AdmissionDecision("handoff", actions)
@@ -224,10 +221,6 @@ class LiveWindowPolicy:
         """Seal once, even while a previous socket drains."""
         if not self.manual or self.owner is None or self.owner.user_id != user_id:
             return False
-        if automatic:
-            self.stale_ptt_user_id = user_id
-        elif self.stale_ptt_user_id == user_id:
-            self.stale_ptt_user_id = None
         if self.awaiting_since is not None:
             return False
         self.awaiting_since = now
@@ -240,27 +233,15 @@ class LiveWindowPolicy:
         self.waiting_for_reply = True
 
     def ptt_released(self, user_id: int, now: float) -> Actions:
-        if self.stale_ptt_user_id == user_id:
-            self.stale_ptt_user_id = None
         if self.owner is not None and self.owner.user_id == user_id and self.manual:
             return self.request_close("ptt_released", now)
         return ()
-
-    def _drop_floor(self, reason: CloseReason | None) -> None:
-        if (
-            self.owner is not None
-            and self.manual
-            and self.awaiting_since is None
-            and reason not in ("ptt_released", "consent_revoked")
-        ):
-            self.stale_ptt_user_id = self.owner.user_id
-        self.owner = None
 
     def request_close(
         self, reason: CloseReason, now: float, *, quarantine: bool = False
     ) -> Actions:
         """End the recording. The connection can already be closing."""
-        self._drop_floor(reason)
+        self.owner = None
         if self.state in _OPEN_STATES or (
             self.state is LiveWindowState.CLOSING
             and quarantine
@@ -303,7 +284,7 @@ class LiveWindowPolicy:
 
     def _settle(self, now: float) -> Actions:
         if self.state in _OPEN_STATES:
-            self._drop_floor(self.close_reason)
+            self.owner = None
         self.last_close_reason = self.close_reason
         self.last_close_opened = self.activated
         if self.owner is not None:

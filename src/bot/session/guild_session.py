@@ -360,8 +360,8 @@ class GuildSession:
         if kind in (None, "consent"):
             self._revoke_sync(wake_only=True)
         if kind in (None, "ptt"):
-            for user_id in tuple(self.consent_registry.snapshot.permits):
-                self.live.abort_push_to_talk(user_id)
+            self.live.mics_off(tuple(self.live.lit_mics))
+            self.live.abort_all_push_to_talk()
         self.ui_manager.schedule_update()
         await self.ui_manager.restore_reactions()
 
@@ -388,11 +388,18 @@ class GuildSession:
         added: bool,
         member: discord.Member | discord.User | None = None,
     ) -> None:
-        if added:  # A removal always counts.
+        """One add is one press, also a refused one, until the reaction is removed."""
+        if self.flags.closed or self.flags.control_lost:
+            return
+        if added:
+            self.links.reaction_seen(user_id, "ptt")
+            if not self.live.mic_lit(user_id):
+                return
             if why := context.refusal(self.flags, self.guild, user_id, member):
                 self.notices.ignored(user_id, "ptt", why, member)
                 return
-            self.links.reaction_seen(user_id, "ptt")
+        else:  # A removal always counts.
+            self.live.mics_off((user_id,))
         self.live.handle_pushtotalk_reaction(user_id, added, member)
 
     async def handle_member_voice_update(

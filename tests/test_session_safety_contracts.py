@@ -545,11 +545,13 @@ async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_messag
         reactions=[
             SimpleNamespace(
                 emoji=Config.REACTION_GRANT_CONSENT,
-                users=lambda: _users([999, 1]),
+                burst_count=0,
+                users=lambda type: _users([999, 1]),
             ),
             SimpleNamespace(
                 emoji=Config.REACTION_TRIGGER_PTT,
-                users=lambda: _users([999]),
+                burst_count=0,
+                users=lambda type: _users([999]),
             ),
         ],
     )

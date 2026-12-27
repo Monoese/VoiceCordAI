@@ -80,11 +80,11 @@ async def test_gateway_reconcile_normalizes_variation_selector_and_enumeration_f
     session, provider = await live_session()
     await open_call(session, provider)
 
-    async def _users_one():
+    async def _users_one(type=None):
         yield SimpleNamespace(id=1)
 
     fake_msg = SimpleNamespace(
-        reactions=[SimpleNamespace(emoji="\U0001f399", users=_users_one)]
+        reactions=[SimpleNamespace(emoji="\U0001f399", burst_count=0, users=_users_one)]
     )
     session.ui_manager.standby_message = MagicMock()
     session.ui_manager.fetch_status_message = AsyncMock(return_value=fake_msg)
@@ -97,12 +97,12 @@ async def test_gateway_reconcile_normalizes_variation_selector_and_enumeration_f
     # Now test enumeration error -> fails closed on consent and mentions PTT re-add.
     session.consent_registry.grant(2)
 
-    async def _broken_users():
+    async def _broken_users(type=None):
         raise RuntimeError("discord http 500")
         yield  # pragma: no cover
 
     broken_msg = SimpleNamespace(
-        reactions=[SimpleNamespace(emoji="👂", users=_broken_users)]
+        reactions=[SimpleNamespace(emoji="👂", burst_count=0, users=_broken_users)]
     )
     session.ui_manager.fetch_status_message = AsyncMock(return_value=broken_msg)
     assert await session.reconcile_after_gateway_reset() is True
@@ -175,7 +175,6 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     # Wake-opened Live call + PTT add explains /hangup
     fake_rt = MagicMock()
     fake_rt.wait_idle = AsyncMock()
-    fake_rt.mic_timed_out.return_value = False
     fake_rt.answers.return_value = False
     fake_rt.on_ptt_added = MagicMock(return_value="already_owner")
     fake_rt.status = LiveWindowStatus(
@@ -185,7 +184,6 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
         consent_source="wake_word",
         session_id="s1",
         usage_seconds=1.0,
-        stale_ptt_hint=False,
     )
     session.live.turns = fake_rt
     await session.handle_pushtotalk_reaction(
@@ -309,8 +307,6 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             consent_source="wake_word",
             session_id="s1",
             usage_seconds=5.0,
-            stale_ptt_hint=True,
-            stale_ptt_user_id=member.id,
             last_close_reason="idle",
             last_close_opened=True,
         )
@@ -328,8 +324,6 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             consent_source=None,
             session_id=None,
             usage_seconds=None,
-            stale_ptt_hint=True,
-            stale_ptt_user_id=member.id,
             last_close_reason="handoff",
             last_close_opened=True,
         )
@@ -338,7 +332,7 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
         assert "**Voice**: `🟢 In channel, waiting" in standby_card
         assert "**AI**: `⚪ Not connected" in standby_card
         assert (
-            f"Alice's {Config.REACTION_TRIGGER_PTT} is still on but does nothing now."
+            f"{Config.REACTION_TRIGGER_PTT} is still on for Alice, but does nothing now."
             in standby_card
         )
         assert "Remove it and add it again to speak." in standby_card

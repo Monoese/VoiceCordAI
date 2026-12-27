@@ -112,7 +112,7 @@ async def test_a_press_gets_one_answer_and_closes_when_it_has_played(slow_connec
     assert h.rt.state is S.STANDBY
     assert session.close_calls == [("answered", False)]
     assert not h.consent.snapshot.permits  # Used up, without a revocation.
-    assert not h.rt.status.stale_ptt_hint and not h.health
+    assert not h.health
     assert [line.text for line in h.memory.current.lines] == ["hello"]
     assert not h.provider.violations
     await h.rt.shutdown()
@@ -311,7 +311,7 @@ async def test_silence_releases_once_even_when_the_real_release_races(release):
     h.rt.tick()
     await h.settle()
     assert h.rt.state is S.STANDBY
-    assert h.rt.status.stale_ptt_hint is (release == "never")
+    assert not h.consent.snapshot.permits  # Used up.
     assert not h.health
     await h.rt.shutdown()
 
@@ -335,7 +335,7 @@ async def test_a_forgotten_mic_uses_the_pumps_speech_decision(speech):
     else:
         assert call.ended_after is None
     assert [n.kind for n in h.health] == ["no_answer" if speech else "no_speech"]
-    assert h.rt.state is S.STANDBY and h.rt.status.stale_ptt_user_id == ALICE
+    assert h.rt.state is S.STANDBY and not h.consent.snapshot.permits
     await h.rt.shutdown()
 
 
@@ -427,7 +427,6 @@ async def test_a_missing_answer_ends_the_window_only_after_silence():
     assert h.rt.state is S.STANDBY
     assert [n.kind for n in h.health] == ["no_answer"]
     assert await press(h) == "opened"
-    assert not h.rt.status.stale_ptt_hint
     await h.rt.shutdown()
 
 
@@ -751,8 +750,7 @@ async def test_clearing_drops_the_question_that_waits_for_its_turn(released):
     h.provider.may_close.set()
     await h.settle()
     assert h.rt.state is S.STANDBY and len(h.provider.calls) == 1
-    assert h.rt.status.stale_ptt_user_id == (None if released else BOB)
-    assert (BOB in h.consent.snapshot.permits) is not released
+    assert not h.consent.snapshot.permits  # Used up.
     await h.rt.shutdown()
 
 

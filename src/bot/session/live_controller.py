@@ -6,6 +6,7 @@ import asyncio
 import logging
 import secrets
 from collections import deque
+from collections.abc import Iterable
 from typing import Literal
 
 import discord
@@ -69,6 +70,10 @@ class LiveModeController:
         self.wake_pool: WakeWordPool | None = None
         self.turns: LiveWindowRuntime | None = None
         self.desk: CallDesk | None = None
+        # Whose 🎙️ is on the card. Adding it is one press, so only taking it off makes
+        # the next one possible, whatever became of the first. Loop only.
+        self.lit_mics: set[int] = set()
+        deps.ui.idle_mics = self._idle_mics
         self._board = board
         self._text_channel = TextChannel(deps)
         self._health_noticed_epochs: deque[int] = deque(maxlen=32)
@@ -434,8 +439,7 @@ class LiveModeController:
         elif self.turns is not None:
             self.turns.hangup("handoff")
         # A press ends with this turn. Neither Join nor a new press is implied.
-        for uid in tuple(self._deps.consent.snapshot.permits):
-            self.abort_push_to_talk(uid)
+        self.abort_all_push_to_talk()
         return False
 
     async def start_live_mode(self, provider: LiveProvider) -> bool:
@@ -622,6 +626,24 @@ class LiveModeController:
         ):
             self.wake_pool.add_user(user_id, grant.token)
 
+    def mic_lit(self, user_id: int) -> bool:
+        """Record an add, before anything can refuse it. False if it is a repeat."""
+        if user_id in self.lit_mics:
+            return False
+        self.lit_mics.add(user_id)
+        self._deps.ui.schedule_update()
+        return True
+
+    def mics_off(self, user_ids: Iterable[int]) -> None:
+        self.lit_mics.difference_update(user_ids)
+        self._deps.ui.schedule_update()
+
+    def _idle_mics(self) -> list[int]:
+        """Whose 🎙️ is on for nothing, while nobody has a turn."""
+        return [
+            uid for uid in sorted(self.lit_mics) if may_interact(self._deps.guild, uid)
+        ]
+
     def handle_pushtotalk_reaction(
         self,
         user_id: int,
@@ -644,15 +666,12 @@ class LiveModeController:
             self._deps.notices.ignored(user_id, "ptt", why, member)
             return
         assert rt is not None  # Checked by _cannot_hear().
-        if rt.mic_timed_out(user_id):
-            return  # A repeated add is not a new press.
-        if rt.answers(user_id):
-            # A new press replaces the answer to the last one.
-            self._deps.consent.revoke_ptt_permit_sync(user_id)
-        if self._deps.consent.snapshot.permits.get(user_id) is None:
-            self._deps.consent.issue_ptt_permit(user_id)
+        # Ends the permit of the last press too, and so the answer to it.
+        permit = self._deps.consent.issue_ptt_permit(user_id)
         name = member_display_name(self._deps.guild, user_id, member)
         admission = rt.on_ptt_added(user_id, user_name=name)
+        if admission not in ("opened", "handoff"):
+            self._deps.consent.retire_permit(permit.token)  # It started nothing.
         if admission == "already_owner" and rt.status.consent_source == "wake_word":
             self._deps.notices.throttled_notice(
                 ("wake_ptt", user_id),
@@ -674,6 +693,10 @@ class LiveModeController:
 
     def answers(self, user_id: int) -> bool:
         return self.turns is not None and self.turns.answers(user_id)
+
+    def abort_all_push_to_talk(self) -> None:
+        for user_id in tuple(self._deps.consent.snapshot.permits):
+            self.abort_push_to_talk(user_id)
 
     def abort_push_to_talk(self, user_id: int) -> None:
         """Take the permission away: unlike a release, nothing may be answered."""

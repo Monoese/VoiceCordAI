@@ -470,7 +470,6 @@ async def test_new_live_runtime_cues_and_reports_failures_again(monkeypatch):
         consent_source="ptt",
         session_id="s1",
         usage_seconds=None,
-        stale_ptt_hint=False,
         window_epoch=1,
     )
     failed = LiveHealthNotice(1, "open_failed", "auth", user_id=1)
@@ -669,7 +668,7 @@ async def test_a_card_that_could_not_be_finished_accepts_no_clicks(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("how", ["release", "clear"])
-async def test_a_press_that_ends_during_the_handoff_leaves_no_permit(how):
+async def test_a_mic_taken_off_during_the_handoff_can_be_pressed_again(how):
     """During the change there is no runtime to receive a mic release."""
     session, provider = await live_session()
     session.ai_coordinator.provider_specs.update(
@@ -681,10 +680,11 @@ async def test_a_press_that_ends_during_the_handoff_leaves_no_permit(how):
         }
     )
     await open_call(session, provider)
-    session.live.runtime.hangup()  # The reaction, and with it the permit, stays.
+    session.live.runtime.hangup()  # The reaction stays, the permit does not.
     await session.live.runtime.wait_idle()
     await session.wait_quiescent()
-    assert session.consent_registry.snapshot.permits
+    assert not session.consent_registry.snapshot.permits
+    assert session.live.lit_mics == {1}
     start = session.live.start_live_mode
 
     async def start_live_mode(candidate):
@@ -700,6 +700,7 @@ async def test_a_press_that_ends_during_the_handoff_leaves_no_permit(how):
     await session.set_provider(ctx, "openai-live")
     assert _replies(ctx) == ["AI provider switched to 'OPENAI-LIVE'."]
     assert not session.consent_registry.snapshot.permits
+    assert not session.live.lit_mics
     await session.cleanup()
 
 
