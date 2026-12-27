@@ -68,9 +68,13 @@ class InteractionHandler:
             if kind is None:
                 continue
             target = consent if kind == "consent" else ptt
-            async for user in reaction.users():
-                if not self._is_bot(user.id):
-                    target.add(user.id)
+            kinds = [discord.ReactionType.normal]
+            if reaction.burst_count:  # Super reactions are listed separately.
+                kinds.append(discord.ReactionType.burst)
+            for each in kinds:
+                async for user in reaction.users(type=each):
+                    if not self._is_bot(user.id):
+                        target.add(user.id)
         return consent, ptt
 
     def _is_status_message(self, guild_id: int | None, message_id: int) -> bool:

@@ -103,13 +103,10 @@ class LiveWindowStatus:
     consent_source: ConsentSource | None
     session_id: str | None
     usage_seconds: float | None
-    stale_ptt_hint: bool
     window_epoch: int = 0
     close_reason: CloseReason | None = None
     last_close_reason: CloseReason | None = None
     last_close_opened: bool = False
-    # Set only when `stale_ptt_hint` is True: whose 🎙️ is lit but inert.
-    stale_ptt_user_id: int | None = None
     answering: bool = False  # A push-to-talk request was sent off.
 
 
@@ -264,7 +261,7 @@ class LiveWindowRuntime:
         self._ctx: _WindowContext | None = None
         self._capture: _CaptureBinding | None = None
         self._recording: _Recording | None = None
-        self._idle_mics: set[int] = set()  # Exact permits sealed before removal.
+        self._spent_permits: list[int] = []  # Retired once everything is gated.
         self._tail: _Tail | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._open_tasks: set[asyncio.Task[Any]] = set()
@@ -309,12 +306,9 @@ class LiveWindowRuntime:
 
     @property
     def status(self) -> LiveWindowStatus:
-        snap = self._consent.snapshot
         with self._lock:
             p = self._policy
             owner = p.owner
-            stale = p.stale_ptt_user_id
-            stale_hint = stale is not None and stale in snap.permits
             return LiveWindowStatus(
                 state=p.state,
                 owner_user_id=owner.user_id if owner else None,
@@ -322,12 +316,10 @@ class LiveWindowRuntime:
                 consent_source=owner.consent_source if owner else None,
                 session_id=p.session_id,
                 usage_seconds=p.usage_seconds,
-                stale_ptt_hint=stale_hint,
                 window_epoch=p.window_epoch,
                 close_reason=p.close_reason,
                 last_close_reason=p.last_close_reason,
                 last_close_opened=p.last_close_opened,
-                stale_ptt_user_id=stale if stale_hint else None,
                 answering=owner is not None and p.answers(owner.user_id),
             )
 
@@ -503,7 +495,6 @@ class LiveWindowRuntime:
         """
         if self._closed or grant.source == "call":  # This window has one speaker.
             return
-        self._idle_mics.discard(grant.token)
         if self._tail is not None and self._tail.owner.grant_token == grant.token:
             self._flush_tail()
         rec = self._recording
@@ -548,15 +539,11 @@ class LiveWindowRuntime:
             return "denied"
         return self._admit(grant, "wake_word", user_name, after_seq)
 
-    def mic_timed_out(self, user_id: int) -> bool:
-        grant = self._consent.snapshot.permits.get(user_id)
-        return grant is not None and grant.token in self._idle_mics
-
     def on_ptt_added(self, user_id: int, *, user_name: str = "") -> Admission:
         """PTT reaction added. Requires a live PTT permit in the registry."""
         snap = self._consent.snapshot
         grant = snap.permits.get(user_id)
-        if grant is None or grant.token in self._idle_mics:
+        if grant is None:
             return "denied"
         return self._admit(grant, "ptt", user_name, None)
 
@@ -604,6 +591,8 @@ class LiveWindowRuntime:
                 try:
                     self._activate(capture, owner, after_seq)
                 except (ValueError, RuntimeError):
+                    if owner.manual:
+                        self._spent_permits.append(owner.grant_token)
                     self._notify_health(
                         LiveHealthNotice(
                             self.window_epoch, "incomplete", user_id=owner.user_id
@@ -623,23 +612,18 @@ class LiveWindowRuntime:
             with self._lock:
                 if rec is None or rec.owner is self._policy.owner:
                     return
-                lit = self._policy.stale_ptt_user_id == rec.owner.user_id
             self._recording = None
             rec.capture.pump.gate_close_sync()
             rec.preroll.clear()
-            if (
-                rec.owner.manual
-                and not lit
-                and rec.owner.grant_token not in self._idle_mics
-            ):
-                self._consent.retire_permit(rec.owner.grant_token)
+            if rec.owner.manual:
+                self._spent_permits.append(rec.owner.grant_token)
 
     def answers(self, user_id: int) -> bool:
         with self._lock:
             return self._policy.answers(user_id)
 
     def on_ptt_released(self, user_id: int, *, automatic: bool = False) -> bool:
-        """A late removal only turns off the lit mic; it must not abort the answer."""
+        """The question ends here. False if this person was asking nothing."""
         with self._consent.publication_lock:
             with self._lock:
                 seal = self._policy.release_manual(
@@ -647,14 +631,8 @@ class LiveWindowRuntime:
                 )
                 if not seal and not self._policy.answers(user_id):
                     return False
-            if self._recording is not None:
-                token = self._recording.owner.grant_token
-                if automatic:
-                    self._idle_mics.add(token)
-                else:
-                    self._idle_mics.discard(token)
-                if seal:
-                    self._recording.capture.pump.finish_sync()
+            if seal and self._recording is not None:
+                self._recording.capture.pump.finish_sync()
         self._emit_status()
         return True
 
@@ -776,6 +754,10 @@ class LiveWindowRuntime:
                 case BusyNotice():
                     if self._on_busy is not None:
                         self._spawn(self._on_busy(action), "live-busy")
+        # Not earlier: until the connection is gated, a withdrawal must reach it.
+        spent, self._spent_permits = self._spent_permits, []
+        for token in spent:
+            self._consent.retire_permit(token)
         self._emit_status()
 
     def _spawn(

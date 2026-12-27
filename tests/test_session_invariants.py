@@ -20,11 +20,11 @@ from tests.support.sessions import make_session
 
 
 def _reaction_with_users(emoji: str, user_ids: list[int]):
-    async def _users():
+    async def _users(type=None):
         for uid in user_ids:
             yield SimpleNamespace(id=uid)
 
-    return SimpleNamespace(emoji=emoji, users=_users)
+    return SimpleNamespace(emoji=emoji, burst_count=0, users=_users)
 
 
 @pytest.mark.asyncio

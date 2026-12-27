@@ -233,11 +233,13 @@ async def run(seed: int, monkeypatch) -> None:
 
 
 def card_of(history):
-    async def users():
+    async def users(type=None):
         for uid in sorted(history.lit):
             yield SimpleNamespace(id=uid)
 
-    ear = SimpleNamespace(emoji=Config.REACTION_GRANT_CONSENT, users=users)
+    ear = SimpleNamespace(
+        emoji=Config.REACTION_GRANT_CONSENT, burst_count=0, users=users
+    )
     return SimpleNamespace(id=history.room.cards[-1].id, reactions=[ear])
 
 

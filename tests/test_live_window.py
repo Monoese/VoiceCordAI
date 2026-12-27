@@ -170,15 +170,13 @@ def test_policy_ptt_release_and_stale_release_noop():
     assert p.ptt_released(BOB, 1.0) == ()
     assert p.ptt_released(ALICE, 1.0) == (CloseWindowAction(1, "ptt_released", False),)
     p.on_window_closed(1, closed_result("ptt_released"), 2.0)
-    assert p.stale_ptt_user_id is None
-    # A close by the server leaves a stale PTT reaction behind.
+    # The 🎙️ may stay lit after a close by the server.
     p.request_open(dataclasses.replace(ptt, grant_token=21), 10.0)
     p.on_open_succeeded(2, 10.0)
     assert p.tick(39.0) == ()
     p.on_window_closed(2, closed_result("expired"), 40.5)
-    assert p.stale_ptt_user_id == ALICE
     assert p.ptt_released(ALICE, 41.0) == ()  # Clean no-op.
-    assert p.stale_ptt_user_id is None and p.state is S.STANDBY
+    assert p.state is S.STANDBY
 
 
 def test_policy_quarantine_upgrades_in_flight_close():
@@ -651,12 +649,11 @@ async def test_ptt_add_open_release_and_stale_release_noop():
     await h.settle()
     assert session2.close_calls == [("expired", False)]
     assert h.rt.state is S.STANDBY
-    assert h.rt.status.stale_ptt_hint is True
+    assert not h.consent.snapshot.permits  # Used up.
     assert h.rt.on_ptt_removed(ALICE) is False  # Stale removal: clean no-op.
     h.consent.revoke_ptt_permit_sync(ALICE)
     await h.settle()
     assert h.rt.state is S.STANDBY
-    assert h.rt.status.stale_ptt_hint is False
     assert h.memory.current
     await h.rt.shutdown()
 
@@ -998,23 +995,18 @@ async def test_open_failure_returns_to_standby_without_losing_the_text():
 
 
 @pytest.mark.asyncio
-async def test_status_exposes_last_close_and_stale_user():
+async def test_status_exposes_the_last_close():
     h = await make_harness()
     status = h.rt.status
     assert (status.last_close_reason, status.last_close_opened) == (None, False)
-    assert status.stale_ptt_user_id is None
     await h.open_active(ALICE, via="ptt")
     h.emit(WindowClosedEvent(h.rt.window_epoch, 1, closed_result("expired")))
     await h.settle()
     status = h.rt.status
     assert status.state is S.STANDBY
     assert status.last_close_reason == "expired" and status.last_close_opened is True
-    assert status.stale_ptt_hint is True and status.stale_ptt_user_id == ALICE
+    assert not h.consent.snapshot.permits  # Used up.
     assert h.statuses[-1] == status
-    h.consent.revoke_ptt_permit_sync(ALICE)  # The 🎙️ is gone: no hint, no user.
-    status = h.rt.status
-    assert status.stale_ptt_hint is False and status.stale_ptt_user_id is None
-    assert status.last_close_reason == "expired"
     await h.rt.shutdown()
 
 
@@ -1084,7 +1076,6 @@ async def test_same_owner_ptt_readd_during_close_reopens_at_runtime():
     assert h.rt.state is S.ACTIVE
     assert h.rt.status.owner_user_id == ALICE
     assert h.rt.status.last_close_reason == "ptt_released"
-    assert h.rt.status.stale_ptt_user_id is None
     assert h.busy == []
     assert h.provider.violations == []
     await h.rt.shutdown()
@@ -1114,7 +1105,6 @@ async def test_a_fresh_press_survives_a_quarantined_server_close():
     await h.settle()
     assert len(h.provider.calls) == 2
     assert h.rt.state is S.OPENING and h.rt.window_epoch == 2
-    assert not h.rt.status.stale_ptt_hint
     assert h.provider.violations == []
     await h.rt.shutdown()
 
@@ -1456,6 +1446,8 @@ async def test_ptt_owner_stops_a_reply_that_outlived_its_call():
     assert not h.output.flushed
     h.consent.revoke_sync(ALICE)  # The press is still held.
     assert not h.output.flushed
-    h.consent.revoke_ptt_permit_sync(ALICE)
+    h.consent.revoke_ptt_permit_sync(ALICE)  # The press is used up: no withdrawal.
+    assert not h.output.flushed
+    assert h.rt.stop_user(ALICE)
     assert h.output.flushed == [tail]
     await h.rt.shutdown()

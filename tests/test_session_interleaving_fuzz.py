@@ -15,7 +15,7 @@ import asyncio
 import logging
 import os
 import random
-from collections import Counter
+from collections import Counter, defaultdict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -56,11 +56,11 @@ USERS = (1, 2, 3)
 def _reaction_with_users(emoji: str, user_ids: set[int]):
     snapshot = sorted(user_ids)
 
-    async def _users():
+    async def _users(type=None):
         for uid in snapshot:
             yield SimpleNamespace(id=uid)
 
-    return SimpleNamespace(emoji=emoji, users=_users)
+    return SimpleNamespace(emoji=emoji, burst_count=0, users=_users)
 
 
 class _StateTransitionLogCatcher(logging.Handler):
@@ -121,6 +121,8 @@ async def _run_fuzz_seed(
     # Users whose remove/clear is in flight (ref-counted so overlapping ops don't clobber).
     inflight_ear_removals: Counter[int] = Counter()
     inflight_mic_removals: Counter[int] = Counter()
+    presses: Counter[int] = Counter()
+    turns: defaultdict[int, set[int]] = defaultdict(set)
     reconcile_fail_next = [False]
 
     def _sync_voice_states() -> None:
@@ -270,6 +272,13 @@ async def _run_fuzz_seed(
             f"{tag}: grants={set(snap.grants)} not <= model_ear={model_ear} | {inflight_ear}"
         )
 
+        # 2b. One press starts at most one turn.
+        for uid, permit in snap.permits.items():
+            turns[uid].add(permit.token)
+            assert len(turns[uid]) <= presses[uid], f"{tag}: {uid} spoke again"
+        if quiescent:
+            assert session.live.lit_mics == model_mic, tag
+
         # 3. Every BotState transition was legal.
         assert not log_catcher.errors, (
             f"{tag}: illegal state transition logged: {log_catcher.errors}"
@@ -369,6 +378,7 @@ async def _run_fuzz_seed(
                 _spawn(_do_consent_remove())
 
             elif op == "ptt_add":
+                presses[uid] += uid not in model_mic  # A repeat is no press.
                 model_mic.add(uid)
 
                 async def _do_ptt_add(u: int = uid, m=member) -> None:

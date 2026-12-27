@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 
 import discord
 
@@ -21,7 +21,12 @@ from src.bot.session.call_card import (
 from src.bot.session.context import ConnectionIssue
 from src.bot.session.live_policy import LiveWindowState
 from src.bot.session.live_window import LiveWindowStatus
-from src.bot.session.notices import code_span_safe, escape_inline, wake_word_name
+from src.bot.session.notices import (
+    code_span_safe,
+    escape_inline,
+    member_display_name,
+    wake_word_name,
+)
 from src.config.config import Config
 from src.bot.state import BotState, BotStateEnum
 from src.utils.logger import get_logger
@@ -63,6 +68,7 @@ class SessionUIManager:
         self.call_card: CallCard | None = None  # Of a call that everybody shares.
         self.connection_issue: ConnectionIssue | None = None
         self.deafened = False  # By a moderator.
+        self.idle_mics: Callable[[], Sequence[int]] = tuple
         self.make_buttons: Callable[[], discord.ui.View] | None = None
         self._buttons: discord.ui.View | None = None
         self._controls_changed = False
@@ -240,22 +246,23 @@ class SessionUIManager:
             else:
                 ai_info = "🟠 Ending the call..."
 
-        stale_ptt_line = ""
+        idle_mic_line = ""
         last_call_line = ""
         if (
             state == BotStateEnum.STANDBY
             and ls is not None
             and ls.state is LiveWindowState.STANDBY
         ):
-            if ls.stale_ptt_hint:
-                who = "Your"
-                if ls.stale_ptt_user_id is not None:
-                    member = self.guild.get_member(ls.stale_ptt_user_id)
-                    if member is not None:
-                        who = f"{escape_inline(member.display_name)}'s"
-                stale_ptt_line = (
-                    f"- **Tip**: {who} {Config.REACTION_TRIGGER_PTT} is still on but does nothing now. "
-                    "Remove it and add it again to speak.\n"
+            if idle := self.idle_mics():
+                names = [
+                    escape_inline(member_display_name(self.guild, uid))
+                    for uid in idle[:3]
+                ]
+                if len(idle) > 3:
+                    names.append(f"{len(idle) - 3} more")
+                idle_mic_line = (
+                    f"- **Tip**: {Config.REACTION_TRIGGER_PTT} is still on for {', '.join(names)}, "
+                    "but does nothing now. Remove it and add it again to speak.\n"
                 )
             elif ls.last_close_reason in {
                 "error",
@@ -286,7 +293,7 @@ class SessionUIManager:
             f"{ptt_line}"
             f"{wake_line}"
             f"{self._privacy_lines()}"
-            f"{stale_ptt_line}"
+            f"{idle_mic_line}"
             f"{last_call_line}"
             f"---\n"
             f"- **Voice**: `{voice_info}`\n"

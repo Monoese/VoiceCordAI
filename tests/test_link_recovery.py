@@ -12,6 +12,7 @@ from src.audio import wakeword
 from src.bot.cogs import voice_cog
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session import link_recovery
+from src.bot.session.live_policy import LiveWindowState
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.support import probe
@@ -792,8 +793,9 @@ async def test_an_older_read_cannot_undo_a_newer_one(error):
 
 
 @pytest.mark.asyncio
-async def test_a_press_during_the_read_keeps_its_call():
-    """The old press was still lit after a hang-up, and taken off unseen."""
+@pytest.mark.parametrize("removal_seen", [True, False])
+async def test_a_press_during_the_read_needs_a_removal(removal_seen):
+    """The old press was still lit after a hang-up. An add alone may be a repeat."""
     session, provider = await live_session()
     await open_call(session, provider)
     session.live.runtime.hangup()
@@ -803,8 +805,14 @@ async def test_a_press_during_the_read_keeps_its_call():
     card.release.clear()
     read = asyncio.create_task(session.reconcile_after_gateway_reset())
     await card.reading.wait()
-    call = await open_call(session, provider)
+    if removal_seen:
+        await session.handle_pushtotalk_reaction(1, False)
+        call = await open_call(session, provider)
+    else:
+        await session.handle_pushtotalk_reaction(1, True)
+        await session.wait_quiescent()
+        assert session.live.runtime.state is LiveWindowState.STANDBY
     card.release.set()
     assert await read
-    assert not call.gated
+    assert not removal_seen or not call.gated
     await session.cleanup()

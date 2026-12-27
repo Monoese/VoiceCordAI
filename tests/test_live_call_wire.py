@@ -627,7 +627,7 @@ async def test_gemini_that_wants_a_new_connection_takes_nobody_in_on_the_old_one
     ("trigger", "line"),
     [
         ("wake", "**Last call**: was ended by the provider"),
-        ("press", "Alice's 🎙️ is still on but does nothing now."),
+        ("press", "🎙️ is still on for Alice, but does nothing now."),
     ],
 )
 async def test_gemini_restart_on_the_turn_card(monkeypatch, trigger, line):
