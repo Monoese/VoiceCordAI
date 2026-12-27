@@ -83,6 +83,7 @@ _FINAL = {
     "permission_denied",
     "not_found",
     "model_not_found",
+    "invalid_model",
     "resource_exhausted",
     "insufficient_quota",
     "credit_balance_exhausted",
@@ -146,6 +147,10 @@ class SpeechLost(NamedTuple):
     """Some of the speech captured while connecting no longer fits."""
 
 
+class ToolFailed(NamedTuple):
+    """A request may never have reached the board."""
+
+
 class CallQuiet(NamedTuple):
     """Nobody has said anything for a while, and the connection still costs money."""
 
@@ -158,7 +163,9 @@ class CallTrouble(NamedTuple):
     code: str
 
 
-type CallNotice = PersonLeft | CallFailed | CallQuiet | CallTrouble | SpeechLost
+type CallNotice = (
+    PersonLeft | CallFailed | CallQuiet | CallTrouble | SpeechLost | ToolFailed
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,7 +247,7 @@ class _Connection:
     def state(self) -> LiveWindowState:
         if self.closing:
             return LiveWindowState.CLOSING
-        opening = self.session is None
+        opening = self.active_since is None
         return LiveWindowState.OPENING if opening else LiveWindowState.ACTIVE
 
 
@@ -418,6 +425,8 @@ class LiveCall:
             self._tell(self._on_capture_lost, capture.reader_epoch)
 
     def _on_chunk(self, chunk: CallChunk) -> None:
+        if not self._link_ok():
+            return
         now, conn = self._clock(), self._conn
         with self._consent.publication_lock:
             chunk, permits = self._permitted(chunk)
@@ -552,8 +561,9 @@ class LiveCall:
     def _check_listeners(self) -> bool:
         """Revalidate before opening, and again before sending kept voices."""
         capture = self._capture
+        # Discord can change voice servers without leaving the channel.
+        # A momentary disconnect blocks publication; on_voice_lost ends the call.
         if self._stopping or capture is None or not self._link_ok():
-            self._everybody_leaves("voice_lost")
             return False
         for person in self._roster:
             uid = person.user_id
@@ -908,6 +918,8 @@ class LiveCall:
                     self._clock(), event.response_id, conn.speech_ms if fresh else 0
                 )
             case DelegationFinishedEvent():
+                if event.status == "failed":
+                    self._notify(ToolFailed())
                 for key, wait in tuple(conn.waits.items()):
                     if key == event.delegation_id or (
                         wait.response_id is not None
@@ -936,7 +948,8 @@ class LiveCall:
                 and session.socket_epoch == event.socket_epoch
             )
 
-        if not current() or not self._check_listeners():
+        heard = self._check_listeners()
+        if not current():
             return
         wait = conn.waits.get(event.delegation_id) if event.delegation_id else None
         speech = wait.speech_ms if wait else 0
@@ -945,7 +958,7 @@ class LiveCall:
         def submit(call: ToolCall) -> str:
             nonlocal submitted, accepted
             submitted += 1
-            if not self._submit_tool:
+            if not heard or not self._submit_tool:
                 return NOT_AVAILABLE
             started, reply = self._submit_tool(
                 call,
@@ -958,7 +971,11 @@ class LiveCall:
             return reply
 
         replies = conn.posts.prepare(
-            event.calls, self._text_channel, conn.conversation, current, submit
+            event.calls,
+            self._text_channel if heard else None,
+            conn.conversation,
+            lambda: current() and self._check_listeners(),
+            submit,
         )
         logger.info(
             "Shared call %s tool batch: accepted=%d refused=%d text requests=%d.",
@@ -1134,6 +1151,15 @@ class LiveCall:
         if conn is None:
             self._ensure_connection()
         else:
+            # Discord may have been between voice servers when the vendor answered.
+            if conn.session is not None and conn.state is LiveWindowState.OPENING:
+                self._connected(conn)
+            elif (
+                self._waiting
+                and conn.state is LiveWindowState.ACTIVE
+                and self._check_listeners()
+            ):
+                self._confirm_joins()
             for key, wait in tuple(conn.waits.items()):
                 if now - wait.since >= self.settings.delegation_max_wait_s:
                     del conn.waits[key]
@@ -1163,6 +1189,7 @@ class LiveCall:
         if not self._quiet_told and self._roster.quiet_s >= QUIET_HINT_S:
             self._quiet_told = True
             self._notify(CallQuiet(QUIET_HINT_S))
+        self._emit_status()
 
     def _note_trouble(self, conn: _Connection, now: float) -> None:
         """An error that did not end the call may still have cost an answer."""

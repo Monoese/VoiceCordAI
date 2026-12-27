@@ -13,8 +13,16 @@ from src.ai_services.events import (
     ToolOutput,
 )
 from src.utils.logger import get_logger
+from src.utils.safe_log import safe_code
 
 logger = get_logger(__name__)
+
+
+def _failure_code(response: dict[str, Any]) -> str:
+    error = response.get("error")
+    return safe_code(
+        error.get("code") if isinstance(error, dict) else None, "response_failed"
+    )
 
 
 @dataclass(slots=True)
@@ -36,6 +44,7 @@ class ResponseSteps:
         self.seen: set[str] = set()
         self.responses: set[str] = set()
         self.calls: set[str] = set()
+        self.unmatched: set[str] = set()
         self.steps = 0
 
     def start(self, key: str, response: str | None) -> bool:
@@ -61,22 +70,33 @@ class ResponseSteps:
             s.response_id == response for s in self.active.values()
         )
 
-    def _retire(self, key: str) -> None:
+    def _retire(self, key: str) -> _Step:
         step = self.active.pop(key)
         self.calls.update(step.calls)
         if step.response_id:
             self.responses.add(step.response_id)
+        return step
 
-    def _finish(self, key: str, status: str) -> None:
-        response = self.active[key].response_id
-        logger.info(
-            "OpenAI Live window=%s.%s delegation finished status=%s after_ms=%d.",
-            *self.epochs,
-            status,
-            (time.monotonic() - self.active[key].started_at) * 1000,
+    def _finish(self, key: str | None, status: str, *, code: str | None = None) -> None:
+        step = self._retire(key) if key else None
+        if code:
+            logger.warning(
+                "OpenAI Live window=%s.%s delegation failed code=%s.",
+                *self.epochs,
+                code,
+            )
+        elif step:
+            logger.info(
+                "OpenAI Live window=%s.%s delegation finished status=%s after_ms=%d.",
+                *self.epochs,
+                status,
+                (time.monotonic() - step.started_at) * 1000,
+            )
+        self.emit(
+            DelegationFinishedEvent(
+                *self.epochs, key, step.response_id if step else None, status
+            )
         )
-        self._retire(key)
-        self.emit(DelegationFinishedEvent(*self.epochs, key, response, status))
 
     def expire(self, key: str) -> None:
         if key in self.active:
@@ -92,6 +112,8 @@ class ResponseSteps:
             for k in ("call_id", "name", "arguments")
         ):
             return False
+        if item["call_id"] in self.unmatched:
+            return True  # Never run an orphan if it reappears in a snapshot.
         call = ToolCall(item["call_id"], item["name"], item["arguments"])
         # Receipt order is only a fallback; explicit positions (including
         # completed snapshots) must be one-to-one and stable across replays.
@@ -119,6 +141,27 @@ class ResponseSteps:
         step.calls[call.call_id] = (index, call)
         return True
 
+    def _unmatched_tools(self, payload: dict[str, Any]) -> bool:
+        """Report a lost request once, whether granular or in the final snapshot."""
+        match payload:
+            case {"type": "response.output_item.done", "item": item}:
+                items = [item]
+            case {"type": "response.completed", "response": {"output": list(items)}}:
+                pass
+            case _:
+                return False
+        ids = {
+            call_id
+            for item in items
+            if isinstance(item, dict)
+            and item.get("type") == "function_call"
+            and isinstance(call_id := item.get("call_id"), str)
+        }
+        if ids - self.unmatched - self.calls:
+            self.unmatched.update(ids)
+            self._finish(None, "failed", code="unmatched_tool")
+        return bool(ids)
+
     def receive(self, key: str | None, payload: dict[str, Any]) -> bool:
         kind = payload.get("type")
         response = payload.get("response", {})
@@ -133,14 +176,20 @@ class ResponseSteps:
             key = next(
                 (k for k, s in self.active.items() if s.response_id == rid), None
             )
-            # The server may omit delegation_id after response.create. Never
-            # guess between continuations, or reassign an explicit ID.
-            if key is None:
+        if key not in self.active:
+            if key in self.seen or self._unmatched_tools(payload):
+                return True
+            # A continuation may omit delegation_id. Never infer speech
+            # authority for an unmatched tool, even with only one waiter.
+            if key is None and rid:
                 waiting = [k for k, s in self.active.items() if s.awaiting_continuation]
                 if len(waiting) == 1:
                     key = waiting[0]
         if not key or key not in self.active:
-            return bool(key and key in self.seen)
+            if kind != "response.failed":
+                return False
+            self._finish(None, "failed", code=_failure_code(response))
+            return True
         step = self.active[key]
         if rid and step.response_id != rid:
             if self._bound(rid) or (
@@ -153,7 +202,9 @@ class ResponseSteps:
                 self.responses.add(step.response_id)
             step.response_id = rid
             step.awaiting_continuation = False
-        if kind in {"response.failed", "response.incomplete", "error"}:
+        if kind == "response.failed":
+            self._finish(key, "failed", code=_failure_code(response))
+        elif kind in {"response.incomplete", "error"}:
             self._finish(key, kind.removeprefix("response."))
         elif step.batch_id:
             return True

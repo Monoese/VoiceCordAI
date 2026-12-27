@@ -33,6 +33,7 @@ from src.bot.session.live_call import (
     PersonLeft,
     SpeechLost,
     SubmitTool,
+    ToolFailed,
     WakeWord,
 )
 from src.bot.session.live_policy import LiveWindowState
@@ -126,6 +127,8 @@ class CallDesk:
         self._since_epoch = 0  # Which connection that was.
         self._last = ""
         self._reconnecting = False
+        self._heard = False
+        self._end_pending = False
         channel = deps.voice.current_channel()
         self.call = LiveCall(
             guild_id=deps.guild.id,
@@ -278,7 +281,7 @@ class CallDesk:
     # ------------------------------------------------------------- commands
     def end_for_switch(self) -> None:
         if self.call.hangup("handoff"):
-            self._cue("live_end")
+            self._interrupted()
 
     async def hangup(self, ctx: commands.Context) -> None:
         """`/hangup` takes out only whoever sends it."""
@@ -294,14 +297,26 @@ class CallDesk:
             await ctx.send("There is no call to end.")
 
     # ---------------------------------------------------------------- news
-    def _on_status(self, status: CallStatus) -> None:
-        if status.reconnecting and not self._reconnecting:
+    def _interrupted(self) -> None:
+        """One end sound per stretch of connected speech, even if recovery fails."""
+        if self._heard:
+            self._heard = False
+            self._end_pending = True
+            if self._flags.voice_ok and self._deps.voice.is_connected():
+                self.voice_restored()
+
+    def voice_restored(self) -> None:
+        if self._end_pending:
+            self._end_pending = False
             self._cue("live_end")
-        if (
-            self._reconnecting
-            and not self._flags.deafened
-            and any(p.connected for p in status.people)
-        ):
+
+    def _on_status(self, status: CallStatus) -> None:
+        if status.reconnecting:
+            self._interrupted()
+        connected = any(p.connected for p in status.people)
+        if connected or not status.people:
+            self._heard = connected
+        if self._reconnecting and not self._flags.deafened and connected:
             self._cue()
         self._reconnecting = status.reconnecting
         new = status.window_epoch != self._since_epoch
@@ -324,10 +339,15 @@ class CallDesk:
                     f"took you out of the call. Press **{JOIN}** to come back."
                 )
             case PersonLeft(_, "voice_lost"):
+                self._interrupted()
                 self._last = "ended when the connection to Discord dropped"
                 self._show(self.call.status)
             case PersonLeft():
                 pass  # They did it themselves, or everybody is told why.
+            case ToolFailed():
+                notices.spawn_notice(
+                    "The last request may not have reached the task list. Please check the cards."
+                )
             case SpeechLost():
                 notices.spawn_notice(
                     "I missed some words while connecting. Please repeat them when the card turns green."
@@ -375,6 +395,7 @@ class CallDesk:
         )
 
     def _broke_off(self, what: str, more: str) -> None:
+        self._interrupted()
         self._last = what
         self._show(self.call.status)
-        self._deps.notices.throttled_notice(("call_failed", what), what + more, 10.0)
+        self._deps.notices.spawn_notice(what + more)

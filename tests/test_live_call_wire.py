@@ -297,7 +297,9 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
     board = TaskBoard(deps, runner, owner_id=ALICE)
 
     try:
-        async with wire(OpenAILive, submit_tool=board.submit_tool) as (h, server):
+        async with wire(
+            OpenAILive, submit_tool=board.submit_tool, memory=deps.memory
+        ) as (h, server):
             assert await h.join(ALICE, "word") == "joined"
             assert await h.join(BOB) == "joined"
             await h.talk(ALICE)
@@ -341,12 +343,14 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
                     f["type"] == "session.commentary.append" for f in server.frames
                 )
             )
+            started, result = h.memory.current.lines
+            assert started.text == 'Task 1 started: "Write my notes"'
             assert [
                 f["content"]
                 for f in server.frames
                 if f["type"] == "session.commentary.append"
-            ] == [line.text for line in h.memory.current.lines]
-            assert "Done" in h.memory.current.lines[0].text
+            ] == [result.text]
+            assert "Done" in result.text
             assert "accepted=1 refused=1" in caplog.text
             assert (
                 caplog.text.count("task result sent") == 1
@@ -355,6 +359,60 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
             assert "Write my notes" not in caplog.text and "Done" not in caplog.text
     finally:
         await board.aclose()
+
+
+@pytest.mark.parametrize(
+    "code", ["unmatched_tool", "server_error", "response_failed", None]
+)
+async def test_openai_only_warns_about_lost_tools_and_failed_steps(
+    monkeypatch, caplog, code
+):
+    async with stack(OpenAILive, "press", monkeypatch) as bot:
+        await bot.open()
+        server = bot.model.server
+        bot.text.send = AsyncMock()
+        await server.parallel_tools("show_text", [{"title": "A", "text": "B"}])
+        await wait_until(
+            lambda: any(f["type"] == "response.create" for f in server.frames)
+        )
+
+        async def send(key=None, **event):
+            await server.send(
+                {"type": "response.event", "delegation_id": key, "event": event}
+            )
+
+        if code in {"server_error", "response_failed"}:
+            error = {
+                "code": "server_error" if code == "server_error" else "private words",
+                "message": "private words",
+            }
+            await send(
+                "d", type="response.failed", response={"id": "next", "error": error}
+            )
+        else:
+            item = {"type": "message"}
+            if code:
+                item = {
+                    "type": "function_call",
+                    "name": "run_task",
+                    "call_id": "private-id",
+                    "arguments": '{"text":"private words"}',
+                }
+            await send(type="response.output_item.done", item=item)
+            await send(type="response.completed", response={"id": "next", "output": []})
+        await server.send({"type": "session.input_transcript.delta", "delta": "after"})
+        await wait_until(
+            lambda: bot.session.conversation_memory.current.lines[-1].text == "after"
+        )
+        await bot.session.wait_quiescent()
+        assert bot.active and len(bot.model.outputs) == 1
+        assert "private" not in caplog.text
+        if code:
+            (post,) = bot.notices
+            assert "task list" in post and "cards" in post and "private" not in post
+            assert caplog.text.count("code=" + code) == 1
+        else:
+            assert not bot.notices
 
 
 async def test_openai_never_has_two_connections_even_if_one_does_not_close():

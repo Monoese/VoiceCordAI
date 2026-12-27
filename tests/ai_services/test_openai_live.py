@@ -818,6 +818,28 @@ async def test_settings_and_validation(window):
     await provider.aclose()
 
 
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_an_unmatched_tool_is_not_replayed_with_somebody_elses_id(snapshot, caplog):
+    events = []
+    steps = ResponseSteps((1, 1), events.append)
+    assert steps.start("d", "r")
+    item = {
+        "type": "function_call",
+        "call_id": "private-id",
+        "name": "run_task",
+        "arguments": "{}",
+    }
+    done = {"type": "response.completed", "response": {"id": "r", "output": [item]}}
+    orphan = done if snapshot else {"type": "response.output_item.done", "item": item}
+    assert steps.receive("unknown" if snapshot else None, orphan)
+    assert steps.receive("d", done)
+    assert not any(isinstance(e, ToolBatchRequestedEvent) for e in events)
+    assert sum(e.status == "failed" for e in events) == 1
+    assert (
+        caplog.text.count("code=unmatched_tool") == 1 and "private" not in caplog.text
+    )
+
+
 def test_a_new_delegation_is_not_assumed_to_continue_an_earlier_one(caplog):
     caplog.set_level("INFO")
     events = []
