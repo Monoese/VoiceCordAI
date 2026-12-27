@@ -51,12 +51,12 @@ def reply(seconds: float) -> str:
     return base64.b64encode(pcm).decode()
 
 
-def receive(session, member, seq, data):
+def receive(session, member, seq, data, slot=None):
     """One 20 ms packet of this member arrives from Discord."""
     ingress = session.live.ingress
     if ingress is None:
         return
-    packet = rtp(seq, ssrc=member.id)
+    packet = rtp(seq, None if slot is None else slot * 960, ssrc=member.id)
     ingress.arrivals.record(packet, member.id, asyncio.get_running_loop().time())
     ingress.write(member, SimpleNamespace(packet=packet, pcm=data))
 
@@ -393,6 +393,7 @@ class Stack:
             make_guild_and_channel(user_id=USER)
         )
         self.seq = 0
+        self.paused, self.spoke_at = 0, None
         self.pace = 0.002  # Ten times faster than real time.
         self.played = 0  # Frames of an answer that the channel has heard.
         self.notices = []
@@ -447,10 +448,16 @@ class Stack:
                     self.played += 1
 
     async def frames(self, *frames):
+        now = asyncio.get_running_loop().time
+        if self.spoke_at is not None:
+            # Discord's timestamps move on in a pause, its sequence numbers don't.
+            self.paused += int((now() - self.spoke_at) / 0.02)
         for data in frames:
             self.seq += 1
-            receive(self.session, self.member, self.seq, data)
+            slot = self.seq + self.paused
+            receive(self.session, self.member, self.seq, data, slot)
             await asyncio.sleep(self.pace)
+        self.spoke_at = now()
 
     async def speak(self):
         """Say something, and wait until the vendor has some of it."""

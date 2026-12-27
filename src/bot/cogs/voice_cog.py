@@ -983,11 +983,11 @@ class VoiceCog(commands.Cog):
         if mode == "cloud" and spec.local_tasks:
             hint = f"enable local tasks with `{Config.COMMAND_PREFIX}brain local`"
         if mode == "local":
-            ready = coord.active_pi_launch and (
+            configured = coord.active_pi_launch and (
                 Config.TASK_APPROVAL == "off" or session.board.owner_known
             )
             pi = (
-                f"Pi: {'ready' if ready else 'unavailable'} · approval: {Config.TASK_APPROVAL}"
+                f"Pi: {'configured' if configured else 'unavailable'} · approval: {Config.TASK_APPROVAL}"
                 f" · Pi profile: {'custom' if Config.PI_AGENT_DIR else 'default'}"
                 f" · Clean context: {'on' if Config.PI_CLEAN_CONTEXT else 'off'}\n"
             )
