@@ -138,6 +138,8 @@ class VoiceCog(commands.Cog):
         self._session_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
+        # The /connect of each guild that has not joined yet. A stop takes it out.
+        self._connecting: dict[int, commands.Context] = {}
         self._empty_channel_timers: dict[int, asyncio.Task] = {}
         self._disconnect_timers: dict[int, asyncio.Task] = {}
         self._cleanup_tasks: set[asyncio.Task] = set()
@@ -184,6 +186,7 @@ class VoiceCog(commands.Cog):
         logger.info("Unloading VoiceCog, cleaning up %s sessions.", len(self._sessions))
         for guild_id in set(self._empty_channel_timers) | set(self._disconnect_timers):
             self._cancel_timers(guild_id)
+        self._connecting.clear()
         # Fence every guild before yielding. The same guild lock as /connect
         # protects final cleanup from a late voice join or status send.
         for guild_id, session in tuple(self._sessions.items()):
@@ -332,17 +335,26 @@ class VoiceCog(commands.Cog):
         if guild is None:
             return
         lock = self._session_lock(guild.id)
-        if isinstance(ctx, MenuContext) and lock.locked():
+        if guild.id in self._connecting or (
+            isinstance(ctx, MenuContext) and lock.locked()
+        ):
             await ctx.send("A voice change is in progress. Try again shortly.")
             return
-        async with lock:
-            if guild.id in self._sessions:
-                notice = f"I'm already in a session in this server. Use `{prefix}disconnect` to end it first."
-            else:
-                session = self._get_or_create_session(guild)
-                notice = await self._initialize_session(ctx, guild.id, session)
-                if session.is_closed:
-                    notice = notice or session.end_notice
+        self._connecting[guild.id] = ctx
+        try:
+            async with lock:
+                if self._connecting.get(guild.id) is not ctx:
+                    notice = f"This `{prefix}connect` was cancelled."
+                elif guild.id in self._sessions:
+                    notice = f"I'm already in a session in this server. Use `{prefix}disconnect` to end it first."
+                else:
+                    session = self._get_or_create_session(guild)
+                    notice = await self._initialize_session(ctx, guild.id, session)
+                    if session.is_closed:
+                        notice = notice or session.end_notice
+        finally:
+            if self._connecting.get(guild.id) is ctx:
+                del self._connecting[guild.id]
         if notice:
             await self._safe_send(ctx, notice)
 
@@ -508,6 +520,7 @@ class VoiceCog(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         """The bot was removed from a guild: drop its session immediately."""
+        self._connecting.pop(guild.id, None)
         if (session := self._sessions.get(guild.id)) is not None:
             session.fence_cleanup()  # A connection attempt may hold the lock.
         async with self._session_lock(guild.id):
@@ -550,6 +563,7 @@ class VoiceCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_unavailable(self, guild: discord.Guild) -> None:
+        self._connecting.pop(guild.id, None)
         await self._control_plane_lost(guild.id, "guild unavailable")
 
     # --- Auto-leave when the voice channel is empty ---
@@ -764,6 +778,9 @@ class VoiceCog(commands.Cog):
         discord.py then replaces every guild and forgets every voice client, so an
         older session can neither see its members nor get its voice events.
         """
+        for guild_id, ctx in list(self._connecting.items()):
+            if self.bot.get_guild(guild_id) is not ctx.guild:
+                del self._connecting[guild_id]
         for guild_id, session in list(self._sessions.items()):
             if session.is_closed or self.bot.get_guild(guild_id) is session.guild:
                 continue
@@ -898,9 +915,11 @@ class VoiceCog(commands.Cog):
             )
             return
 
-        if isinstance(ctx, MenuContext):
-            await ctx.defer()
-        await self._switch(ctx, session, session.set_provider(ctx, provider_name, mode))
+        acknowledge = ctx.defer if isinstance(ctx, MenuContext) else None
+        switching = session.set_provider(
+            ctx, provider_name, mode, acknowledge=acknowledge
+        )
+        await self._switch(ctx, session, switching)
 
     async def _switch(
         self, ctx: commands.Context, session: GuildSession, switching: Awaitable[None]
@@ -967,9 +986,9 @@ class VoiceCog(commands.Cog):
             await ctx.send(f"Use `{Config.COMMAND_PREFIX}connect` first.")
             return
         if mode is not None:
-            if isinstance(ctx, MenuContext):
-                await ctx.defer()
-            await self._switch(ctx, session, session.switcher.set_brain(ctx, mode))
+            acknowledge = ctx.defer if isinstance(ctx, MenuContext) else None
+            switching = session.switcher.set_brain(ctx, mode, acknowledge=acknowledge)
+            await self._switch(ctx, session, switching)
             return
         prefs = session.ai_coordinator.preferences
         spec = session.ai_coordinator.active_spec
@@ -1078,25 +1097,37 @@ class VoiceCog(commands.Cog):
             return
         # The session lock may be held by a connection or teardown. Fence
         # the observed generation now, never a replacement found after waiting.
+        cancelled = self._connecting.pop(guild.id, None) is not None
+        unfinished = f"Cancelled the unfinished `{Config.COMMAND_PREFIX}connect`."
         session = self._sessions.get(guild.id)
         if session is None:
-            await ctx.send("The bot is not currently in a session in this server.")
+            await ctx.send(
+                unfinished
+                if cancelled
+                else "The bot is not currently in a session in this server."
+            )
             return
         had_tasks = bool(session.board.jobs())
         session.fence_cleanup()
+        ours = False  # Or whoever held the lock ended the session.
+        error = None
         try:
             if isinstance(ctx, MenuContext):
                 await ctx.defer(ephemeral=True)
             async with self._session_lock(guild.id):
-                if self._sessions.get(guild.id) is not session:
-                    return
-                error = await self._end_session(guild.id, session, "disconnect command")
+                if ours := self._sessions.get(guild.id) is session:
+                    error = await self._end_session(
+                        guild.id, session, "disconnect command"
+                    )
         finally:
             # Neither a failed acknowledgement nor cancellation while queued
             # may strand a fenced session.
             if self._sessions.get(guild.id) is session:
                 self._request_end(guild.id, session, "interrupted disconnect")
-        if isinstance(error, StateTransitionError):
+        if not ours:
+            if cancelled:
+                await ctx.send(unfinished)
+        elif isinstance(error, StateTransitionError):
             await ctx.send(
                 "An unexpected internal error occurred during cleanup. "
                 "The session has been forcefully removed."

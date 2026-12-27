@@ -54,7 +54,7 @@ async def test_brain_shows_or_switches_where_tasks_run():
     assert "cloud. Available: cloud, local." in ctx.send.await_args.args[0]
     session.switcher.set_brain.assert_not_awaited()
     await cog.brain_command.callback(cog, ctx, "local")
-    session.switcher.set_brain.assert_awaited_once_with(ctx, "local")
+    session.switcher.set_brain.assert_awaited_once_with(ctx, "local", acknowledge=None)
 
     probe.cog_sessions(cog).clear()
     await cog.brain_command.callback(cog, ctx)
@@ -447,7 +447,9 @@ class TestVoiceCogCommands:
 
         await voice_cog.set_provider_command.callback(voice_cog, mock_ctx, "openai")
 
-        mock_session.set_provider.assert_called_once_with(mock_ctx, "openai", None)
+        mock_session.set_provider.assert_called_once_with(
+            mock_ctx, "openai", None, acknowledge=None
+        )
 
     @pytest.mark.asyncio
     async def test_set_provider_command_state_transition_error(
@@ -780,7 +782,7 @@ class TestVoiceCogConcurrency:
 
     @pytest.mark.asyncio
     async def test_concurrent_connect_commands(self, voice_cog, mock_ctx):
-        """Test that concurrent connect commands are properly serialized."""
+        """A second /connect does not wait behind the first; it is refused."""
         entered = asyncio.Event()
         release = asyncio.Event()
         init_calls = 0
@@ -802,8 +804,9 @@ class TestVoiceCogConcurrency:
 
         assert init_calls == 1
         assert list(probe.cog_sessions(voice_cog).keys()) == [789]
-        mock_ctx.send.assert_awaited_once()
-        assert "already in a session" in mock_ctx.send.await_args.args[0]
+        mock_ctx.send.assert_awaited_once_with(
+            "A voice change is in progress. Try again shortly."
+        )
 
     @pytest.mark.asyncio
     async def test_concurrent_disconnect_commands(self, voice_cog, mock_ctx):

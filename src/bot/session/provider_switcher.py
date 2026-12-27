@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Awaitable, Callable
 
 from discord.ext import commands
 
@@ -21,6 +22,7 @@ from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
+IN_PROGRESS = "A provider switch is already in progress. Try again in a moment."
 SWITCH_CLOSE_S = 5.0  # Allow final transcripts through the adapters’ 3 s close.
 
 
@@ -39,12 +41,24 @@ class ProviderSwitcher:
         # Reserved for the whole of one `/set` (staging through Phase 2), so a
         # concurrent `/set` is refused instead of racing the first one.
         self._switch_ticket: object | None = None
+        self._newest_request: object | None = None  # Older ones do nothing.
         self._handoff: asyncio.Task[bool | None] | None = None
 
     async def wait_for_handoff(self) -> None:
         """Cleanup joins any committed switch before tearing down capture."""
         if self._handoff is not None:
             await asyncio.gather(asyncio.shield(self._handoff), return_exceptions=True)
+
+    @property
+    def _busy(self) -> bool:
+        return self._switch_ticket is not None or self._flags.switching_provider
+
+    @staticmethod
+    def _cancelled(why: str, provider_name: str) -> str:
+        return (
+            f"Provider switch cancelled: {why}. "
+            f"Try `{Config.COMMAND_PREFIX}set {provider_name}` again."
+        )
 
     @property
     def switch_ticket(self) -> object | None:
@@ -61,13 +75,29 @@ class ProviderSwitcher:
         self._deps.restore_detectors()
         return True
 
-    async def set_brain(self, ctx: commands.Context, mode: str) -> None:
-        await self.set_provider(ctx, self._deps.bot_state.active_ai_provider_name, mode)
+    async def set_brain(
+        self,
+        ctx: commands.Context,
+        mode: str,
+        *,
+        acknowledge: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        name = self._deps.bot_state.active_ai_provider_name
+        await self.set_provider(ctx, name, mode, acknowledge=acknowledge)
 
     async def set_provider(
-        self, ctx: commands.Context, provider_name: str, mode: str | None = None
+        self,
+        ctx: commands.Context,
+        provider_name: str,
+        mode: str | None = None,
+        *,
+        acknowledge: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
-        """Stage a candidate off-lock and promote only into the same voice session."""
+        """Stage a candidate off-lock and promote only into the same voice session.
+
+        The newest valid request wins. Its place is taken before the first await:
+        `acknowledge` tells Discord that a menu command arrived and can take seconds.
+        """
         provider_name = provider_name.lower()
         coord = self._deps.coordinator
         if provider_name not in coord.provider_specs:
@@ -81,37 +111,47 @@ class ProviderSwitcher:
                 f"Invalid provider name '{label}'. Valid options are: {valid}."
             )
             return
-
         spec = coord.provider_specs[provider_name]
+        try:
+            preferences = resolve_preferences(spec, coord.preferences, mode)
+        except ConfigurationError:
+            asked = mode or coord.preferences.requested_mode
+            if asked.strip().lower() != "local":
+                text = f"Background tasks run in one of: {', '.join(DELEGATION_MODES)}."
+            elif not spec.local_tasks:
+                text = NO_LOCAL_TASKS
+            else:
+                text = "Local tasks unavailable. Check ALLOWED_USER_IDS or ALLOWED_ROLE_IDS and Pi configuration on the host."
+            await ctx.send(text)
+            return
+        if self._busy:
+            await ctx.send(IN_PROGRESS)
+            return
+        self._newest_request = request = object()
+        voice_epoch = self._flags.voice_epoch
+        if acknowledge is not None:
+            await acknowledge()
+
         ticket = object()
+        refused = None
         async with self._deps.lock:
             if self._flags.closed or self._flags.control_lost:
                 return
-            in_progress = (
-                self._switch_ticket is not None or self._flags.switching_provider
-            )
-            if not in_progress:
+            if self._newest_request is not request:
+                refused = "A newer change of model or task mode replaced this one."
+            elif self._busy:
+                refused = IN_PROGRESS
+            elif voice_epoch != self._flags.voice_epoch:
+                refused = self._cancelled(
+                    "the session changed meanwhile", provider_name
+                )
+            else:
                 self._switch_ticket = ticket
-            voice_epoch = self._flags.voice_epoch
             voice_connected = self._flags.voice_ok and self._deps.voice.is_connected()
-        if in_progress:
-            await ctx.send(
-                "A provider switch is already in progress. Try again in a moment."
-            )
+        if refused is not None:
+            await ctx.send(refused)
             return
         try:
-            try:
-                preferences = resolve_preferences(spec, coord.preferences, mode)
-            except ConfigurationError:
-                asked = mode or coord.preferences.requested_mode
-                if asked.strip().lower() != "local":
-                    text = f"Background tasks run in one of: {', '.join(DELEGATION_MODES)}."
-                elif not spec.local_tasks:
-                    text = NO_LOCAL_TASKS
-                else:
-                    text = "Local tasks unavailable. Check ALLOWED_USER_IDS or ALLOWED_ROLE_IDS and Pi configuration on the host."
-                await ctx.send(text)
-                return
             mode_before = coord.preferences.delegation_mode
             try:
                 launch = await coord.preflight(preferences)
@@ -175,10 +215,7 @@ class ProviderSwitcher:
                     cancel_reason or "session ended",
                 )
                 if cancel_reason is not None and not self._flags.closed:
-                    await ctx.send(
-                        f"Provider switch cancelled: {cancel_reason}. "
-                        f"Try `{Config.COMMAND_PREFIX}set {provider_name}` again."
-                    )
+                    await ctx.send(self._cancelled(cancel_reason, provider_name))
                 return
             result = await asyncio.shield(handoff)
             if result is None:

@@ -259,7 +259,8 @@ async def test_switch_finishes_if_it_raises_or_the_session_ends(name, raises, ca
     request = Menu(SimpleNamespace(id=1))
     observed = []
 
-    async def ended(ctx, *args):
+    async def ended(ctx, *args, acknowledge):
+        await acknowledge()
         observed.append((request.response.defer.called, args))
         if raises:
             raise RuntimeError("private")
