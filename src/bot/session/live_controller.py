@@ -284,6 +284,11 @@ class LiveModeController:
                 after_seq=serial,
             )
 
+    def forget_wake(self) -> None:
+        """No "Alexa" said before now, by anybody, may start anything any more."""
+        if self.ingress is not None:
+            self.ingress.forget_wake()
+
     def suspend_wake(self) -> None:
         if self.ingress is not None:
             self.ingress.suspend_wake()
@@ -409,6 +414,7 @@ class LiveModeController:
 
     def change_provider(self, provider: LiveProvider) -> bool:
         """Fence the old model synchronously. Only a shared call can carry on."""
+        self.forget_wake()
         if (
             self.desk is not None
             and not provider.capabilities.manual_turns
@@ -574,8 +580,7 @@ class LiveModeController:
         People in a shared call stay in it and get a new connection.
         """
         runtime, memory = self.runtime, self._deps.memory
-        if self.ingress is not None:
-            self.ingress.forget_wake()  # A word said before must not call again.
+        self.forget_wake()
         known, ended = (memory.forget(), False) if runtime is None else runtime.forget()
         if not (known or ended):
             await ctx.send("There is no earlier conversation to forget.")
@@ -594,7 +599,8 @@ class LiveModeController:
         await ctx.send(text)
 
     def on_capture_lost(self) -> None:
-        """The voice reader died: a call nobody can be heard in must not stay open."""
+        """Voice or its reader is gone: a call nobody can be heard in must not stay open."""
+        self.forget_wake()
         if self.runtime is not None:
             self.runtime.on_voice_lost()
 
