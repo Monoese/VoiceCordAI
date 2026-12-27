@@ -18,6 +18,8 @@ from src.ai_services.events import (
     WindowCloseResult,
     WindowClosingEvent,
 )
+from src.ai_services.providers.gemini_live.config import GEMINI_LIVE_CAPABILITIES
+from src.ai_services.providers.openai_live.config import OPENAI_LIVE_CAPABILITIES
 from src.audio.call_mixer import CallMixer
 from src.audio.contracts import CallChunk
 from src.audio.ingress import VoiceIngress
@@ -26,10 +28,14 @@ from src.bot.session.live_call import LiveCall, WakeWord
 from src.bot.session.live_policy import LiveWindowSettings
 from src.core.consent import ConsentRegistry
 from tests.support.ingress import tick, write
-from tests.support.live_harness import LIVE_CAPS, FakeClock, FakeOutput
+from tests.support.live_harness import FakeClock, FakeOutput
 from tests.support.stack import VOICE
 
 ALICE, BOB, CAROL = 1, 2, 3
+MODELS = {
+    "openai-live": OPENAI_LIVE_CAPABILITIES,
+    "gemini-live": GEMINI_LIVE_CAPABILITIES,  # Listens at another sample rate.
+}
 SETTINGS = LiveWindowSettings(idle_timeout_s=30, button_idle_s=900, preroll_max_ms=4000)
 
 
@@ -177,11 +183,10 @@ class Session:
 
 
 class Vendor:
-    capabilities = LIVE_CAPS
-    processing_audio_format = (24000, 1)
-    response_audio_format = (24000, 1)
-
-    def __init__(self, consent: ConsentRegistry) -> None:
+    def __init__(self, consent: ConsentRegistry, model: str = "openai-live") -> None:
+        self.capabilities = MODELS[model]
+        self.processing_audio_format = self.capabilities.input_format
+        self.response_audio_format = self.capabilities.output_format
         self.consent = consent
         self.sessions: list[Session] = []
         self.connected: set[Session] = set()

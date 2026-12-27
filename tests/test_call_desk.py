@@ -26,6 +26,7 @@ from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
 from src.exceptions import AIConnectionError
+from src.core.preferences import SessionPreferences
 from src.core.consent import ConsentRegistry
 from src.core.tasks import TaskResult
 from tests.support.commands import Menu, command_bot, text_command
@@ -752,20 +753,24 @@ async def test_switch_discards_buffered_speech_at_a_different_rate(room):
     await room.settle()
     await room.talk(ALICE)
 
-    def slower(**kw):
-        vendor = room.vendor_of(**kw)
-        vendor.processing_audio_format = (16000, 1)
-        return vendor
-
-    room.session.ai_coordinator.provider_specs["gemini-live"] = spec(
-        "gemini-live", slower
-    )
     await room.session.set_provider(room.ctx, "gemini-live")
     await room.let(1)
     current = room.vendor.sessions[-1]
     assert not current.voices
     await room.talk(ALICE)
     assert current.voices == {ALICE} and {c.size for c in current.queue} == {1280}
+
+
+async def test_a_change_at_the_same_rate_sends_buffered_speech(room):
+    await room.click(ALICE)
+    room.vendor.sessions[-1].hang_up("disconnect")
+    await room.settle()
+    await room.talk(ALICE)
+    session = room.session
+    session.ai_coordinator.preferences = SessionPreferences("openai-live", "local")
+    await session.switcher.set_brain(room.ctx, "cloud")
+    await room.let(1)
+    assert room.vendor.sessions[-1].voices == {ALICE}
 
 
 async def test_new_model_waits_for_disposal_of_a_late_opening(room):
