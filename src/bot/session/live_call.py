@@ -568,9 +568,9 @@ class LiveCall:
         for person in self._roster:
             uid = person.user_id
             if not self._is_member_present(uid):
-                self.leave(uid, "member_left")
+                self.stop_user(uid, "member_left")
             elif not capture.mixer.hears(uid, self._identities[uid].grant_token):
-                self.leave(uid, "error")
+                self.stop_user(uid, "error")
         return bool(self._roster)
 
     def _confirm_joins(self) -> None:
@@ -585,7 +585,7 @@ class LiveCall:
             if not waiter.outcome.done():
                 waiter.outcome.set_result(outcome or waiter.success)
 
-    def leave(self, user_id: int, reason: CloseReason = "user_hangup") -> bool:
+    def stop_user(self, user_id: int, reason: CloseReason = "user_hangup") -> bool:
         """This person is out at once. False if they were not in the call."""
         if user_id not in self._roster:
             return False
@@ -595,7 +595,7 @@ class LiveCall:
 
     def _everybody_leaves(self, reason: CloseReason) -> None:
         for person in self._roster:
-            self.leave(person.user_id, reason)
+            self.stop_user(person.user_id, reason)
 
     def _on_permit_ended_sync(self, grant: ConsentGrant) -> None:
         """The registry's listener: under its lock, without an await.
@@ -1118,9 +1118,6 @@ class LiveCall:
         self._everybody_leaves(reason)
         return in_call
 
-    def on_member_left(self, user_id: int) -> None:
-        self.leave(user_id, "member_left")
-
     def on_voice_lost(self) -> None:
         self.detach_capture()
 
@@ -1173,7 +1170,7 @@ class LiveCall:
             or self._output.snapshot().speech_state != "idle"
         )
         for person in self._roster.tick(now, paused=paused):
-            self.leave(person.user_id, "idle")
+            self.stop_user(person.user_id, "idle")
         if (
             conn
             and conn.state is LiveWindowState.ACTIVE

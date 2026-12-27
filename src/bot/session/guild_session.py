@@ -398,6 +398,10 @@ class GuildSession:
             return
         # Use the stored channel: a departure during a voice reconnect counts too.
         if after.channel is not None and after.channel.id == self.origin_channel_id:
+            if before.channel is not None:
+                # They may have been here before that: discord.py reports two moves
+                # in one packet as A->A, which is dropped, and B->A.
+                self.live.on_member_left(member.id)
             self._ensure_detector(member.id)
             return
         if before.channel is None or before.channel.id != self.origin_channel_id:

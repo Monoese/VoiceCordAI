@@ -808,7 +808,8 @@ class VoiceCog(commands.Cog):
             return False
         desk = session.live.desk
         if desk is not None:
-            return ctx.author.id in desk.call
+            uid = ctx.author.id
+            return uid in desk.call or uid in session.consent_registry.snapshot.grants
         return session.live.turns is not None  # Also stops a pending wake word.
 
     @staticmethod

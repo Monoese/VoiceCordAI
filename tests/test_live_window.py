@@ -611,7 +611,7 @@ async def test_a_caller_who_leaves_ends_only_their_own_call():
     await h.settle()
     await h.open_active(BOB)
     assert h.output.flushed == [tail]  # The new caller interrupted the tail.
-    h.rt.on_member_left(BOB)
+    h.rt.stop_user(BOB, "member_left")
     await h.settle()
     assert h.rt.status.last_close_reason == "member_left"
     await h.rt.shutdown()
@@ -825,7 +825,7 @@ async def test_departed_handoff_requester_never_opens_even_if_leave_event_lags(n
     assert h.rt.on_wake_word_detected(BOB, bob.token) == "handoff"
     present.remove(BOB)
     if notify:
-        h.rt.on_member_left(BOB)
+        h.rt.stop_user(BOB, "member_left")
         assert h.rt.policy.owner is None
     await h.settle()
     assert h.rt.state is S.STANDBY
@@ -1424,9 +1424,9 @@ async def test_reply_after_a_server_close_stays_revocable(trigger, stops):
         case "next_speaker":
             await h.open_active(BOB)
         case "left":
-            h.rt.on_member_left(BOB)
+            h.rt.stop_user(BOB, "member_left")
             assert not h.output.flushed
-            h.rt.on_member_left(ALICE)
+            h.rt.stop_user(ALICE, "member_left")
         case "hangup":
             h.rt.hangup("voice_lost")
         case "clear":

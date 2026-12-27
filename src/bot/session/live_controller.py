@@ -11,7 +11,7 @@ from typing import Literal
 import discord
 from discord.ext import commands
 
-from src.ai_services.events import ToolCall
+from src.ai_services.events import CloseReason, ToolCall
 from src.ai_services.harness import PiSupervisor
 from src.ai_services.interface import LiveProvider
 from src.ai_services.local_tools import NOT_AVAILABLE
@@ -271,6 +271,9 @@ class LiveModeController:
         if self._flags.deafened:  # They said it before a moderator deafened me.
             self._deps.notices.ignored(user_id, "word", "deaf")
             return
+        if not may_interact(self._deps.guild, user_id):
+            self._deps.notices.ignored(user_id, "word", "access")
+            return
         if self.desk is not None:
             self.desk.said_wake_word(user_id, grant_token, serial)
         elif self.turns is not None:
@@ -445,6 +448,7 @@ class LiveModeController:
                 self._flags,
                 provider,
                 self._on_capture_lost,
+                self.stop_user_sync,
                 submit_tool=self._shared_tool if launch else None,
                 text_channel=self._text_channel,
             )
@@ -503,6 +507,7 @@ class LiveModeController:
                 await desk.leave_clicked(interaction)  # From an old card as well.
                 return
             if what == "leave":
+                self.stop_user_sync(interaction.user.id)
                 text = "You are not in the call, so nothing you say is sent."
             elif buttons.is_finished():
                 text = "This card is out of date. Press **Join** on the newest one."
@@ -531,16 +536,24 @@ class LiveModeController:
             await rt.shutdown()
             self._deps.ui.call_card = None  # Its last word is not about the next one.
 
+    def stop_user_sync(self, user_id: int, reason: CloseReason = "user_hangup") -> bool:
+        """The one stop for one person. False if they had no call and no turn.
+
+        It covers everything they said or pressed before, also a wake word that is
+        still being recognized. Call it on the loop, before any await.
+        """
+        if self.ingress is not None:
+            self.ingress.forget_wake(user_id)
+        return self.runtime is not None and self.runtime.stop_user(user_id, reason)
+
     async def hangup_live_window(self, ctx: commands.Context) -> None:
         """End one's own part. The bot stays in the channel and in STANDBY."""
+        ended = self.stop_user_sync(ctx.author.id)
         if self.desk is not None:
-            await self.desk.hangup(ctx)
+            await self.desk.answer_hangup(ctx, ended)
             return
-        uid = ctx.author.id
-        if self.ingress is not None:
-            self.ingress.forget_wake(uid)
         rt = self.turns
-        if rt is None or not rt.hangup_turn(uid):
+        if rt is None or not ended:
             if rt is not None and rt.status.owner_user_id is not None:
                 await ctx.send("It's someone else's turn. You can only end your own.")
             else:
@@ -586,8 +599,7 @@ class LiveModeController:
             self.runtime.on_voice_lost()
 
     def on_member_left(self, user_id: int) -> None:
-        if self.runtime is not None:
-            self.runtime.on_member_left(user_id)
+        self.stop_user_sync(user_id, "member_left")
         if self.wake_pool is not None:
             self.wake_pool.remove_user(user_id)
 

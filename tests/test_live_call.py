@@ -107,10 +107,10 @@ async def test_a_call_that_cannot_open_lets_everybody_know():
 
 # ------------------------------------------------------------------ leaving
 OUT = {
-    "leave": lambda h: h.call.leave(ALICE),
+    "leave": lambda h: h.call.stop_user(ALICE),
     "ear": lambda h: h.consent.revoke_sync(ALICE),
     "all ears": lambda h: h.consent.revoke_all_grants_sync(),
-    "left voice": lambda h: h.call.on_member_left(ALICE),
+    "left voice": lambda h: h.call.stop_user(ALICE, "member_left"),
 }
 
 
@@ -156,7 +156,7 @@ async def test_leaving_while_it_connects_sends_nothing():
         h.vendor.may_open.clear()
         outcome = h.join(ALICE)
         await h.talk(ALICE)
-        h.call.leave(ALICE)
+        h.call.stop_user(ALICE)
         assert outcome.result() == "left"
         await h.settle()
         assert h.call.state is S.STANDBY and not h.vendor.sessions
@@ -167,7 +167,7 @@ async def test_joining_while_the_last_call_closes_opens_the_next_one_after_it():
     async with call() as h:
         first = await h.joined(ALICE)
         h.vendor.may_close.clear()
-        h.call.leave(ALICE)
+        h.call.stop_user(ALICE)
         await h.settle()
         outcome = h.join(BOB)
         await h.talk(BOB)
@@ -183,7 +183,7 @@ async def test_leaving_and_joining_again_sends_nothing_from_before():
         await h.joined(ALICE, BOB)
         h.speak(ALICE, frames=16)
         await h.settle()
-        h.call.leave(ALICE)
+        h.call.stop_user(ALICE)
         old = set(h.vendor.whose)
         outcome = h.join(ALICE)
         await h.settle()
@@ -198,7 +198,7 @@ async def test_nobody_waits_for_ever_and_nobody_gets_a_second_connection():
     async with call(close_timeout_s=0.03) as h:
         await h.joined(ALICE)
         h.vendor.may_close.clear()
-        h.call.leave(ALICE)
+        h.call.stop_user(ALICE)
         waiting = h.join(BOB)
         assert await waiting == "failed"
         assert len(h.vendor.connected) == 1 and h.call.state is S.CLOSING
@@ -247,7 +247,7 @@ async def test_clearing_makes_an_ordinary_end_a_hard_one():
     async with call() as h:
         session = await h.joined(ALICE)
         h.vendor.may_close.clear()
-        h.call.leave(ALICE)
+        h.call.stop_user(ALICE)
         await h.settle()
         assert not session.quarantined
         h.call.forget()
@@ -357,7 +357,7 @@ async def test_a_listener_that_fails_changes_nothing_about_the_call():
 
         h.call._on_notice = fail
         await h.joined(ALICE, BOB)
-        h.call.leave(ALICE)
+        h.call.stop_user(ALICE)
         await h.settle()
         assert h.people == {BOB} and h.session.open
         assert [p.user_id for p in h.statuses[-1].people] == [BOB]
@@ -644,7 +644,7 @@ async def test_results_queued_and_late_never_follow_a_clear_or_an_empty_call(
         if end == "clear":
             h.call.forget()
         else:
-            h.call.leave(ALICE)
+            h.call.stop_user(ALICE)
         first.may_announce.set()
         await h.let(5)
         if end == "leave":
@@ -832,7 +832,7 @@ async def test_leaving_during_backoff_gives_the_next_call_its_own_retries():
         h.vendor.error = OSError()
         await h.let(1)
         await h.let(2)
-        assert h.call.leave(ALICE)
+        assert h.call.stop_user(ALICE)
         h.vendor.error = None
         fresh = await h.joined(BOB)
         fresh.hang_up("disconnect")
@@ -956,7 +956,7 @@ async def test_clearing_starts_over_and_nobody_has_to_join_again(state):
             session.say("assistant", "of the first call")
         if state == "closing":
             h.vendor.may_close.clear()
-            h.call.leave(ALICE)
+            h.call.stop_user(ALICE)
             await h.settle()
             h.join(ALICE)
         h.speak(ALICE, frames=16)  # Said before, still on its way.
@@ -1044,7 +1044,7 @@ async def test_whatever_happens_the_call_stays_consistent(seed):
                 case 2 | 3:
                     joins.append(h.join(uid, "word"))
                 case 4:
-                    h.call.leave(uid)
+                    h.call.stop_user(uid)
                 case 5:
                     h.consent.revoke_sync(uid)
                 case 6:

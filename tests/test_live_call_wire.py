@@ -149,7 +149,7 @@ async def test_text_and_a_job_in_one_batch_start_together(monkeypatch):
             await asyncio.wait_for(sending.wait(), 1)
             job = await runner.started()
             assert not OpenAILive(server).outputs
-            assert h.call.leave(BOB)  # The silent listener leaves, not the speaker.
+            assert h.call.stop_user(BOB)  # The silent listener leaves, not the speaker.
             release.set()
             await wait_until(
                 lambda: any(f["type"] == "response.create" for f in server.frames)
@@ -470,7 +470,7 @@ async def test_openai_never_has_two_connections_even_if_one_does_not_close():
     ):
         assert await h.join(ALICE) == "joined"
         server.allow_closed.clear()
-        h.call.leave(ALICE)
+        h.call.stop_user(ALICE)
         assert await h.join(BOB) == "failed"
         assert len(server.connections) == 1
         await h.call.wait_idle()  # The adapter gave up and dropped the socket.
@@ -531,7 +531,7 @@ async def test_a_late_create_is_retired_before_another_one_starts(leave):
         await asyncio.sleep(0.55)  # Longer than both opening deadlines.
         assert not joining.done() and len(server.creates) == 1
         if leave:
-            h.call.leave(BOB)
+            h.call.stop_user(BOB)
             await asyncio.wait_for(h.call.wait_idle(), 0.3)
             assert await joining == "left"
         server.allow_create.set()
