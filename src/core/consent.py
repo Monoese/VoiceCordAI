@@ -5,9 +5,8 @@ from __future__ import annotations
 import itertools
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence, Set
+from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
-from functools import partial
 from types import MappingProxyType
 from typing import Literal
 
@@ -55,7 +54,6 @@ class ConsentRegistry:
         self._ear_bound: set[int] = (
             set()
         )  # In a call by wake word: ends with that grant.
-        self._clear_listeners: set[Callable[[], None]] = set()
         self._listeners: set[Callable[[ConsentGrant], None]] = set()
         self.on_listener_error: Callable[[Sequence[Exception]], None] | None = None
         self._snapshot = ConsentSnapshot(MappingProxyType({}), MappingProxyType({}))
@@ -72,24 +70,13 @@ class ConsentRegistry:
         with self.publication_lock:
             self._listeners.discard(on_revoke)
 
-    def subscribe_clear(self, callback: Callable[[], None]) -> None:
-        """Clear also invalidates detached work with no remaining capture permit."""
-        with self.publication_lock:
-            self._clear_listeners.add(callback)
-
-    def unsubscribe_clear(self, callback: Callable[[], None]) -> None:
-        with self.publication_lock:
-            self._clear_listeners.discard(callback)
-
-    def _notify(
-        self, *grants: ConsentGrant, first: Iterable[Callable[[], None]] = ()
-    ) -> None:
-        """Run `first`, then every listener for every grant, even if some raise."""
+    def _notify(self, *grants: ConsentGrant) -> None:
+        """Run every listener for every grant, even if some raise."""
         listeners = tuple(self._listeners)
         errors: list[Exception] = []
-        for call in (*first, *(partial(f, g) for g in grants for f in listeners)):
+        for grant, listener in itertools.product(grants, listeners):
             try:
-                call()
+                listener(grant)
             except Exception as exc:
                 errors.append(exc)
         if not errors:
@@ -225,7 +212,6 @@ class ConsentRegistry:
                 *old.grants.values(),
                 *old.permits.values(),
                 *old.calls.values(),
-                first=tuple(self._clear_listeners),
             )
 
     def revoke_all_grants_sync(self) -> tuple[ConsentGrant, ...]:

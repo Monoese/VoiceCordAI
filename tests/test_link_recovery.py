@@ -688,7 +688,6 @@ async def test_a_broken_revocation_listener_ends_the_session(ending):
         raise RuntimeError
 
     session.consent_registry.subscribe(broken)
-    session.consent_registry.subscribe_clear(broken)
 
     if ending:
         session.fence_cleanup()

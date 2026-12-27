@@ -357,17 +357,20 @@ async def test_cancelled_disconnect_joins_owned_cleanup():
 
 
 @pytest.mark.asyncio
-async def test_status_message_bounded_and_escaped():
+@pytest.mark.parametrize("name", ["Unknown", "🐙🦑🐟 Fish"])
+async def test_status_message_bounded_and_escaped(name):
     """X16/C11/C12: 50 uncached users stay under Discord's limit; names are escaped."""
     consent = ConsentRegistry()
     state = BotState(consent)
     members = {1: SimpleNamespace(display_name="**@everyone** _x_")}
     ui = SessionUIManager(SimpleNamespace(id=1, get_member=members.get), state)
     for offset in range(50):
+        if "Unknown" not in name:
+            members[10**17 + offset] = SimpleNamespace(display_name=name * 3)
         consent.grant(10**17 + offset)
     consent.grant(1)
     content = ui.get_message_content()
-    assert len(content) <= 2000
+    assert len(content.encode("utf-16-le")) <= 2 * 2000
     assert "more" in content and "Use `" in content
     escaped = escape_inline("**@everyone** _x_")
     assert "@everyone" not in escaped and "\\*\\*" in escaped

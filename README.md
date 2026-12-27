@@ -114,7 +114,7 @@ yet or registration failed, the text commands still work.
 | --- | --- |
 | `/connect` | Joins your voice channel and posts the status card in standby (`$0` while idle). |
 | `/disconnect` | Stops all tasks, leaves voice and ends the session. |
-| `/set <provider> [cloud\|local]` | Switch even during a call. Shared → shared reconnects everyone. Other changes end the call: say “Alexa”, press 🎙️ again or Join. Select the current model to repair a broken connection. |
+| `/set <provider> [cloud\|local]` | Switch even during a call. Shared → shared reconnects everyone. Other changes end the call: say “Alexa”, press 🎙️ again or Join. |
 | `/hangup` | `openai-live`, `gemini-live`: takes only you out of the shared call. `openai`, `gemini`: stops only your own turn, including a waiting question. With every model it also cancels your "Alexa" that is still being recognized. Works even if you lost access. The bot stays in the channel. |
 | `/clear` | Forgets the shared conversation. In a shared call everybody stays and the bot connects again, because the old connection knows the conversation. In `openai` and `gemini` a running call ends, and a question that waits for its turn is dropped. Consent, running tasks and posted cards stay. |
 | `/brain [cloud\|local]` | Inspect or switch task mode. Same call rules as `/set`. |

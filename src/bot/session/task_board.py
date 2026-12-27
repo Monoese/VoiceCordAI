@@ -26,7 +26,7 @@ _UNAVAILABLE = "Local tasks are unavailable."
 _KEY = re.compile(
     r"""(?ix)(?<![\w-])(?:
     (?:sk-|gh[pousr]_|github_pat_|AIza|xox[baprs]-|bearer\s+
-    |[\w-]*(?:token|password|secret|passphrase|(?:api|private)[_-]?key)["']?\s*[:=]\s*["']?)
+    |[\w-]*(?:token|password|passwd|secret|passphrase|(?:api|secret|private)[_-]?key)["']?\s*[:=]\s*["']?)
     [a-z0-9_./+=-]{16,}
     |[\w-]{22,}\.[\w-]{6}\.[\w-]{25,}
     )"""
