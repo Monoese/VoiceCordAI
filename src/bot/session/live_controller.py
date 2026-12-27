@@ -413,8 +413,10 @@ class LiveModeController:
             )
 
     def change_provider(self, provider: LiveProvider) -> bool:
-        """Fence the old model synchronously. Only a shared call can carry on."""
-        self.forget_wake()
+        """Fence the old model synchronously. Only a shared call can carry on.
+
+        Wake words are refused until the switch is over, which then forgets them.
+        """
         if (
             self.desk is not None
             and not provider.capabilities.manual_turns

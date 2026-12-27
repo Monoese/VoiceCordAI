@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from src.audio.wakeword import WakeWordPool
 from src.bot.cogs.voice_cog import VoiceCog
 from src.core.consent import ConsentRegistry
 from src.bot.session.guild_session import GuildSession
@@ -96,6 +97,11 @@ def patch_fuzz_edges(monkeypatch: Any, clock: Any, pumps: list[Any]) -> None:
     monkeypatch.setattr(gs_mod.SessionNotices, "send_notice", AsyncMock())
 
 
+def word_was_found(pool: WakeWordPool, user_id: int) -> bool:
+    """The worker heard the wake word; its callback still waits for the event loop."""
+    return pool._users[user_id].callback_pending
+
+
 async def invoke_menu(bot, interaction):
     await bot.tree._call(interaction)
 
@@ -106,6 +112,10 @@ def cog_sessions(cog: VoiceCog) -> dict[int, GuildSession]:
 
 def cog_session_lock(cog: VoiceCog, guild_id: int) -> asyncio.Lock:
     return cog._session_lock(guild_id)
+
+
+def cog_cleanup_tasks(cog: VoiceCog) -> set[asyncio.Task]:
+    return cog._cleanup_tasks
 
 
 def cog_disconnect_timers(cog: VoiceCog) -> dict[int, asyncio.Task]:

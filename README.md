@@ -115,7 +115,7 @@ yet or registration failed, the text commands still work.
 | `/connect` | Joins your voice channel and posts the status card in standby (`$0` while idle). |
 | `/disconnect` | Stops all tasks, leaves voice and ends the session. |
 | `/set <provider> [cloud\|local]` | Switch even during a call. Shared → shared reconnects everyone. Other changes end the call: say “Alexa”, press 🎙️ again or Join. Select the current model to repair a broken connection. |
-| `/hangup` | `openai-live`, `gemini-live`: takes only you out of the shared call. `openai`, `gemini`: stops only your own turn, including a waiting question or an "Alexa" still being recognized. Works even if you lost access. The bot stays in the channel. |
+| `/hangup` | `openai-live`, `gemini-live`: takes only you out of the shared call. `openai`, `gemini`: stops only your own turn, including a waiting question. With every model it also cancels your "Alexa" that is still being recognized. Works even if you lost access. The bot stays in the channel. |
 | `/clear` | Forgets the shared conversation. In a shared call everybody stays and the bot connects again, because the old connection knows the conversation. In `openai` and `gemini` a running call ends, and a question that waits for its turn is dropped. Consent, running tasks and posted cards stay. |
 | `/brain [cloud\|local]` | Inspect or switch task mode. Same call rules as `/set`. |
 | `/cancel [number]` | Stop a task by its card number, or choose one. Anyone with access can do this. |
@@ -163,7 +163,7 @@ All four models can speak a short answer and post details in the status channel.
 - **Agree once per session:** 👂, 🎙️ or Join covers every AI company on the status card and local tasks if enabled. `/set` and `/brain` keep the card and 👂 grants.
 - **One shared conversation:** any model may hear earlier words and task summaries, even after someone withdraws or leaves. History stays in RAM until `/clear` or session end, dropping the oldest lines as it fills.
 - **Optional role / user allow-list:** leave `ALLOWED_ROLE_IDS` and `ALLOWED_USER_IDS` empty to allow everyone in the server. Set either to comma-separated Discord IDs to restrict commands and voice interaction — others get a private refusal in the menu, no reply to text commands and one short notice for reactions. You can still remove your reactions and use `/hangup` for yourself.
-- **Removing a role** counts from the next command, reaction or button press. For `"Alexa"` it can take longer: Discord doesn't tell the bot about the change until it next sends that member. It doesn't stop an open mic. Remove the person's 👂 or 🎙️ reaction to stop that input immediately. Join is separate: that person can press Leave or use `/hangup`. `/disconnect` stops everyone immediately.
+- **Removing a role** counts from the next command, reaction or button press. It doesn't stop an open mic. Remove the person's 👂 or 🎙️ reaction to stop that input immediately. Join is separate: that person can press Leave or use `/hangup`. `/disconnect` stops everyone immediately. For a new `"Alexa"`, a removed role can take longer to count: the bot learns of it only when Discord next sends that member.
 - **Fail-closed boundaries:** clearing status reactions revokes consent/PTT (Join is no reaction, use Leave); deleting the status message or moving the bot to another voice channel ends the session immediately.
 
 ---

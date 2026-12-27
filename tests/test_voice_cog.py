@@ -27,7 +27,8 @@ def session_mock():
     mock = AsyncMock()
     mock.fence_cleanup = MagicMock()
     mock.start_cleanup = MagicMock()
-    mock.voice_ok = False
+    mock.voice_ok = mock.is_closed = False
+    mock.end_notice = None
     mock.notices = MagicMock()
     mock.board = MagicMock(running_count=0, idle_since=0, wait_idle=AsyncMock())
     mock.board.jobs.return_value = ()

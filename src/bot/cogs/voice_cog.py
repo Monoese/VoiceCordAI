@@ -11,7 +11,7 @@ import asyncio
 import logging
 import time
 import weakref
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from typing import Any, cast
 
 import discord
@@ -188,10 +188,10 @@ class VoiceCog(commands.Cog):
         # protects final cleanup from a late voice join or status send.
         for guild_id, session in tuple(self._sessions.items()):
             self._request_end(guild_id, session, "cog unload")
-        while self._cleanup_tasks:
-            await asyncio.shield(
-                asyncio.gather(*tuple(self._cleanup_tasks), return_exceptions=True)
-            )
+        # A finished task stays in the set until its callback runs. Awaiting only
+        # those would never let the loop run it.
+        while tasks := [t for t in self._cleanup_tasks if not t.done()]:
+            await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
         logger.info("All active sessions cleaned up.")
 
     # --- Session teardown helpers ---
@@ -274,6 +274,8 @@ class VoiceCog(commands.Cog):
     ) -> asyncio.Task:
         """End `session` from a non-command path, tracked so unload joins it."""
         session.fence_cleanup()  # Not only once the guild lock is free.
+        # A /connect that holds the lock ends the session itself and answers with this.
+        session.end_notice = session.end_notice or notice
 
         async def run() -> None:
             async with self._session_lock(guild_id):
@@ -296,9 +298,9 @@ class VoiceCog(commands.Cog):
         except Exception:
             logger.warning("Failed to send command reply")
 
-    async def _end_session_for_error(
+    def _end_session_for_error(
         self, guild_id: int, session: GuildSession, error: Exception
-    ) -> None:
+    ) -> asyncio.Task:
         log_unexpected(
             logger,
             "Caught unrecoverable state error in guild %s",
@@ -306,9 +308,7 @@ class VoiceCog(commands.Cog):
             exc=error,
             level=logging.CRITICAL,
         )
-        session.fence_cleanup()
-        async with self._session_lock(guild_id):
-            await self._end_session(guild_id, session, "unrecoverable state error")
+        return self._request_end(guild_id, session, "unrecoverable state error")
 
     async def _handle_connect_command(self, ctx: commands.Context) -> None:
         """
@@ -339,15 +339,17 @@ class VoiceCog(commands.Cog):
             if guild.id in self._sessions:
                 notice = f"I'm already in a session in this server. Use `{prefix}disconnect` to end it first."
             else:
-                notice = await self._initialize_session(ctx, guild)
+                session = self._get_or_create_session(guild)
+                notice = await self._initialize_session(ctx, guild.id, session)
+                if session.is_closed:
+                    notice = notice or session.end_notice
         if notice:
             await self._safe_send(ctx, notice)
 
     async def _initialize_session(
-        self, ctx: commands.Context, guild: discord.Guild
+        self, ctx: commands.Context, guild_id: int, session: GuildSession
     ) -> str | None:
         """Serialize connection and rollback, not delivery of the command reply."""
-        session = self._get_or_create_session(guild)
         success = False
         try:
             if isinstance(ctx, MenuContext):
@@ -360,7 +362,7 @@ class VoiceCog(commands.Cog):
             log_unexpected(
                 logger,
                 "Caught unrecoverable state error in guild %s during connect",
-                guild.id,
+                guild_id,
                 exc=e,
                 level=logging.CRITICAL,
             )
@@ -371,7 +373,7 @@ class VoiceCog(commands.Cog):
             log_unexpected(
                 logger,
                 "Unexpected error during connect in guild %s",
-                guild.id,
+                guild_id,
                 exc=exc,
                 level=logging.ERROR,
             )
@@ -380,9 +382,9 @@ class VoiceCog(commands.Cog):
             if not success or session.is_closed is True:
                 logger.warning(
                     "Connection process failed for guild %s. Cleaning up session.",
-                    guild.id,
+                    guild_id,
                 )
-                await self._end_session(guild.id, session, "connect failed")
+                await self._end_session(guild_id, session, "connect failed")
         if isinstance(ctx, MenuContext) and success and not session.is_closed:
             return "I joined your voice channel and posted the status card."
         return None
@@ -640,7 +642,7 @@ class VoiceCog(commands.Cog):
         try:
             await action(session)
         except StateTransitionError as e:
-            await self._end_session_for_error(guild_id, session, e)
+            await asyncio.shield(self._end_session_for_error(guild_id, session, e))
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(
@@ -898,22 +900,21 @@ class VoiceCog(commands.Cog):
 
         if isinstance(ctx, MenuContext):
             await ctx.defer()
+        await self._switch(ctx, session, session.set_provider(ctx, provider_name, mode))
+
+    async def _switch(
+        self, ctx: commands.Context, session: GuildSession, switching: Awaitable[None]
+    ) -> None:
         try:
-            await session.set_provider(ctx, provider_name, mode)
+            await switching
         except StateTransitionError as e:
-            log_unexpected(
-                logger,
-                "Caught unrecoverable state error in guild %s during set provider",
-                guild.id,
-                exc=e,
-                level=logging.CRITICAL,
+            assert ctx.guild is not None  # Both commands are for servers only.
+            ending = self._end_session_for_error(ctx.guild.id, session, e)
+            await self._safe_send(
+                ctx,
+                "An unexpected internal error occurred. The session will now terminate.",
             )
-            await ctx.send(
-                "An unexpected internal error occurred. The session will now terminate."
-            )
-            async with self._session_lock(guild.id):
-                if self._sessions.get(guild.id) is session:
-                    await self._end_session(guild.id, session, "state error during set")
+            await asyncio.shield(ending)
 
     @set_provider_command.autocomplete("provider_name")
     async def provider_choices(
@@ -968,7 +969,7 @@ class VoiceCog(commands.Cog):
         if mode is not None:
             if isinstance(ctx, MenuContext):
                 await ctx.defer()
-            await session.switcher.set_brain(ctx, mode)
+            await self._switch(ctx, session, session.switcher.set_brain(ctx, mode))
             return
         prefs = session.ai_coordinator.preferences
         spec = session.ai_coordinator.active_spec

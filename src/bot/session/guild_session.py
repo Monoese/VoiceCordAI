@@ -53,6 +53,8 @@ class GuildSession:
         self.origin_channel_id: int | None = None
         # Set by the cog: asks it to end this session (fail-closed paths).
         self.on_session_lost: Callable[[str], object] | None = None
+        # Set by the cog: why it ended this session, if people should read that.
+        self.end_notice: str | None = None
         # Set by the cog: a completed reconnect ends the lost-voice deadline.
         self.on_voice_restored: Callable[[], None] = lambda: None
 
@@ -236,8 +238,9 @@ class GuildSession:
         origin = self.origin_channel_id
         moved = after_channel_id not in (None, origin) or (
             # Moved away and back at once: discord.py then reports only the return.
-            # Before there is a runtime, this is /connect fetching the bot.
-            before_channel_id not in (None, origin) and self.live.runtime is not None
+            # While IDLE, this is /connect fetching the bot.
+            before_channel_id not in (None, origin)
+            and self.bot_state.current_state is not BotStateEnum.IDLE
         )
         if moved and origin is not None and not self.flags.closed:
             logger.warning(
@@ -253,7 +256,9 @@ class GuildSession:
             return True
         lost = before_channel_id is not None and after_channel_id is None
         if lost and not self.flags.closed:
-            self.links.voice_lost()  # At once: the lock may be held for seconds.
+            # At once: another action may hold the lock.
+            self.flags.voice_ok = False  # First: keeps the end sound for the return.
+            self.links.voice_lost()
         restarted_reader = False
         async with self._action_lock:
             if self.flags.closed or before_channel_id == after_channel_id:

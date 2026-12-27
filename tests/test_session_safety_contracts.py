@@ -98,7 +98,7 @@ def mock_session(**kwargs):
     session = MagicMock(spec=GuildSession)
     session.cleanup = AsyncMock()
     session.send_notice = AsyncMock()
-    session.is_closed = False
+    session.is_closed, session.end_notice = False, None
     session.ui_manager = SimpleNamespace(channel_id=5, parent_channel_id=4)
     session.notices = MagicMock()
     for key, value in kwargs.items():
@@ -116,7 +116,7 @@ async def test_cog_ends_session_when_moved_to_another_channel():
         SimpleNamespace(channel=SimpleNamespace(id=7)),
         SimpleNamespace(channel=SimpleNamespace(id=8)),
     )
-    assert 1 not in cog._sessions
+    assert 1 not in probe.cog_sessions(cog)
     session.cleanup.assert_awaited_once()
     assert "moved out" in session.send_notice.await_args.args[0]
     assert not probe.cog_disconnect_timers(cog)
@@ -137,12 +137,12 @@ async def test_control_plane_loss_fails_closed(event):
     else:
         await cog.on_guild_unavailable(guild)
     if event == "other":
-        assert cog._sessions[1] is session
+        assert probe.cog_sessions(cog)[1] is session
         session.fence_control_lost.assert_not_called()
     else:
         session.fence_control_lost.assert_called_once()
         session.cleanup.assert_awaited_once()
-        assert 1 not in cog._sessions
+        assert 1 not in probe.cog_sessions(cog)
 
 
 @pytest.mark.asyncio
@@ -163,7 +163,7 @@ async def test_status_edit_loss_fails_closed(error):
     session.ui_manager.schedule_update()
     await asyncio.wait_for(await asyncio.wait_for(ended, 1), 1)
     assert session.flags.control_lost
-    assert 1 not in cog._sessions
+    assert 1 not in probe.cog_sessions(cog)
     assert session.is_cleaned_up
     assert message.edit.await_count == (2 if error is discord.Forbidden else 1)
 
@@ -307,7 +307,7 @@ async def test_connect_rollback_survives_send_failure_and_cancel(failure):
     ctx.guild.id = 1
     ctx.send = AsyncMock(side_effect=discord.DiscordException("send failed"))
     cog = cog_with(session)
-    cog._sessions.clear()
+    probe.cog_sessions(cog).clear()
     with patch("src.bot.cogs.voice_cog.GuildSession", return_value=session):
         task = asyncio.create_task(cog._handle_connect_command(ctx))
         if failure == "cancel":
@@ -317,7 +317,7 @@ async def test_connect_rollback_survives_send_failure_and_cancel(failure):
                 await task
         else:
             await task
-    assert 1 not in cog._sessions
+    assert 1 not in probe.cog_sessions(cog)
     session.cleanup.assert_awaited_once()
 
 
@@ -344,7 +344,7 @@ async def test_cancelled_disconnect_joins_owned_cleanup():
     command.cancel()
     await asyncio.sleep(0)
     assert not command.done() and not cleanup.done()
-    assert 1 not in cog._sessions and cog._cleanup_tasks
+    assert 1 not in probe.cog_sessions(cog) and probe.cog_cleanup_tasks(cog)
     joiner = asyncio.create_task(session.cleanup())
     gate.set()
     with pytest.raises(asyncio.CancelledError):
@@ -522,7 +522,7 @@ async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_messag
     cog = VoiceCog(bot, {})
 
     session, _provider = await live_session()
-    cog._sessions[session.guild.id] = session
+    probe.cog_sessions(cog)[session.guild.id] = session
     bot.get_guild.return_value = session.guild
     session.on_session_lost = lambda reason: cog._request_end(
         session.guild.id, session, reason
@@ -559,7 +559,7 @@ async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_messag
     await cog.on_ready()
     assert session.bot_state.get_consented_user_ids() == {1}
     assert not session.live.wake_pool.has_user(2)
-    assert session.guild.id in cog._sessions
+    assert session.guild.id in probe.cog_sessions(cog)
 
     # Now status message was deleted during outage -> NotFound fails closed and ends session.
     channel.fetch_message = AsyncMock(
@@ -568,10 +568,12 @@ async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_messag
         )
     )
     await cog.on_resumed()
-    if cog._cleanup_tasks:
-        await asyncio.gather(*tuple(cog._cleanup_tasks), return_exceptions=True)
+    if probe.cog_cleanup_tasks(cog):
+        await asyncio.gather(
+            *tuple(probe.cog_cleanup_tasks(cog)), return_exceptions=True
+        )
     assert session.is_closed is True
-    assert session.guild.id not in cog._sessions
+    assert session.guild.id not in probe.cog_sessions(cog)
 
 
 @pytest.mark.asyncio

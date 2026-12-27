@@ -2,19 +2,27 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from src.ai_services.events import WindowClosedEvent
 from src.audio.contracts import OutputProfile, PlaybackStreamHandle
+from src.bot.cogs import voice_cog
 from src.bot.cogs.voice_cog import VoiceCog
+from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
+from src.exceptions import StateTransitionError
 from tests.support import probe
 from tests.support.fake_runner import FakeRunner
 from tests.support.live_harness import closed_result
 from tests.support.live_sessions import ask, live_session, open_call
-from tests.support.sessions import Click, make_session, wait_until
+from tests.support.sessions import (
+    Click,
+    make_guild_and_channel,
+    make_session,
+    wait_until,
+)
 
 pytestmark = pytest.mark.asyncio
 OWNER = SimpleNamespace(id=99, roles=[])
@@ -135,3 +143,121 @@ async def test_a_replaced_server_ends_its_session_before_discord_is_ready():
     await cog.on_connect()
     assert call.gated
     await wait_until(lambda: session.is_cleaned_up)
+
+
+@pytest.mark.parametrize("command", ["set", "brain"])
+async def test_a_failed_switch_is_silent_before_it_answers(command):
+    """Also when Discord refuses the answer."""
+    session, provider = await live_session()
+    call = await open_call(session, provider)
+    cog = _cog(session)
+    error = AsyncMock(side_effect=StateTransitionError("x"))
+    session.set_provider = session.switcher.set_brain = error
+    gated = []
+
+    async def send(_text):
+        gated.append(call.gated)
+        raise RuntimeError("refused")
+
+    session.ai_coordinator = SimpleNamespace(active_spec=object())
+    ctx = SimpleNamespace(guild=session.guild, send=send)
+    callback = getattr(
+        cog, "set_provider_command" if command == "set" else "brain_command"
+    )
+    session.ai_coordinator.shutdown = AsyncMock()
+    await callback.callback(cog, ctx, "openai" if command == "set" else "cloud")
+    assert gated == [True] and session.is_cleaned_up
+
+
+async def test_an_error_in_an_event_stops_everything_before_it_waits():
+    session, provider = await live_session()
+    call = await open_call(session, provider)
+    cog = _cog(session)
+    session.interaction_handler.handle_raw_reaction = AsyncMock(
+        side_effect=StateTransitionError("x")
+    )
+    async with probe.cog_session_lock(cog, session.guild.id):
+        event = asyncio.create_task(
+            cog.on_raw_reaction_add(SimpleNamespace(guild_id=session.guild.id))
+        )
+        await asyncio.sleep(0)
+        assert call.gated and session.is_closed
+    await event
+    assert session.is_cleaned_up
+
+
+@pytest.mark.parametrize("cause", ["moved", "replaced"])
+async def test_a_connect_that_loses_its_session_says_why(cause):
+    """It holds the guild lock, so the ending that knows the reason comes too late."""
+    guild, voice, text, member, client = make_guild_and_channel()
+    client.disconnect = AsyncMock()
+    guild.voice_client = client
+    bot = MagicMock()
+    bot.user.id = 99
+    cog = VoiceCog(bot, {})
+    session = GuildSession(guild, bot, {})
+    session.notices.check_permissions = AsyncMock(return_value=True)
+    session.ai_coordinator.ensure_ready = AsyncMock(return_value=True)
+    session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
+    session.switcher.initialize_capture = AsyncMock(return_value=True)
+    posting, posted = asyncio.Event(), asyncio.Event()
+
+    async def create(_channel):
+        posting.set()
+        await posted.wait()
+        return True
+
+    session.ui_manager.create = create
+    ctx = SimpleNamespace(guild=guild, author=member, channel=text, send=AsyncMock())
+    with patch("src.bot.cogs.voice_cog.GuildSession", return_value=session):
+        connect = asyncio.create_task(cog.connect_command.callback(cog, ctx))
+        await asyncio.wait_for(posting.wait(), 2)
+        if cause == "moved":
+            event = cog.on_voice_state_update(
+                SimpleNamespace(id=99, guild=guild),
+                SimpleNamespace(channel=voice),
+                SimpleNamespace(channel=SimpleNamespace(id=1), mute=False, deaf=False),
+            )
+        else:
+            bot.get_guild.return_value = object()
+            event = cog.on_connect()
+        event = asyncio.create_task(event)
+        await wait_until(lambda: session.is_closed)
+        posted.set()
+        await asyncio.wait_for(asyncio.gather(connect, event), 2)
+    await cog.cog_unload()
+    (answer,) = (call.args[0] for call in ctx.send.await_args_list)
+    assert ("moved out" if cause == "moved" else "was reset") in answer
+
+
+@pytest.mark.parametrize("connected", [True, False])
+async def test_only_connect_may_fetch_the_bot_from_another_channel(connected):
+    """Also while a switch has no runtime for a moment."""
+    session = await make_session()
+    if not connected:
+        await session.bot_state.reset_to_idle()
+    assert session.live.runtime is None
+    assert await session.handle_voice_connection_update(8, 7) is connected
+    assert session.flags.control_lost is connected
+    await session.cleanup()
+
+
+async def test_unload_in_the_tick_in_which_a_cleanup_ends(monkeypatch):
+    """The finished task is still listed; waiting only for it never yields."""
+    cog = VoiceCog(MagicMock(), {})
+    tasks = probe.cog_cleanup_tasks(cog)
+    task = asyncio.create_task(asyncio.sleep(0))
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+    gather, calls = asyncio.gather, []
+
+    def bounded(*args, **kwargs):
+        calls.append(args)
+        assert len(calls) < 5, "cog_unload never lets the loop run"
+        return gather(*args, **kwargs)
+
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert task.done() and task in tasks
+    monkeypatch.setattr(voice_cog.asyncio, "gather", bounded)
+    await cog.cog_unload()
