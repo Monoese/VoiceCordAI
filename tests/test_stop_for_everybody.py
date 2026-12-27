@@ -109,3 +109,23 @@ async def test_a_switch_does_not_resume_what_a_lost_gateway_suspended(room):
     serial = scan.serial
     await room.talk(ALICE, frames=2)
     assert scan.serial == serial and not scan.pending
+
+
+@pytest.mark.parametrize("held", [False, True])
+async def test_the_end_sound_waits_for_the_link_to_return(room, held):
+    """discord.py still says `connected` until its own disconnect has finished."""
+    await room.click(BOB)
+    room.cues.clear()
+    lock = room.session.deps.lock
+    if held:
+        await lock.acquire()
+    lost = asyncio.create_task(room.session.handle_voice_connection_update(7, None))
+    await room.settle()
+    room.session.voice_connection.is_connected.return_value = False
+    if held:
+        lock.release()
+    await lost
+    await room.settle()
+    assert not room.cues
+    await voice(room, True)
+    assert room.cues == ["live_end"]
