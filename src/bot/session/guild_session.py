@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 
 import discord
 from discord.ext import commands
@@ -464,6 +464,13 @@ class GuildSession:
         return True
 
     async def set_provider(
-        self, ctx: commands.Context, provider_name: str, mode: str | None = None
+        self,
+        ctx: commands.Context,
+        provider_name: str,
+        mode: str | None = None,
+        *,
+        acknowledge: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
-        await self.switcher.set_provider(ctx, provider_name, mode)
+        await self.switcher.set_provider(
+            ctx, provider_name, mode, acknowledge=acknowledge
+        )
