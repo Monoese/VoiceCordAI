@@ -196,6 +196,7 @@ class FakeSession:
         self.session_id: str | None = session_id
         self.owner = owner
         self.pushes: list[bytes] = []
+        self.tool_outputs: list[tuple] = []
         self.ended_after: int | None = None  # Pushes before the end was requested.
         self.gated = False
         self.gate_calls: list[bool] = []
@@ -227,6 +228,15 @@ class FakeSession:
             return False
         self.ended_after = len(self.pushes)
         return True
+
+    async def submit_tool_outputs(self, batch_id, outputs, *, can_publish) -> bool:
+        if can_publish():
+            self.tool_outputs.append((batch_id, outputs))
+            return True
+        return False
+
+    def finish_delegation(self, delegation_id: str) -> None:
+        pass
 
     def gate_close_sync(self, *, quarantine: bool = False) -> None:
         self.gated = True

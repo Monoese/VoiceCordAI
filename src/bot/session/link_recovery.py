@@ -230,13 +230,20 @@ class LinkRecovery:
             # Taken off unseen, so the next add is a new press.
             self._live.mics_off(lit - holding - read.mics)
         # Added while nobody told us. REST cannot say when, so it grants nothing.
-        missed = consenting - read.ears - before.grants.keys()
-        for uid in missed - self._deps.consent.snapshot.grants.keys():
-            if in_voice_channel(self._deps.voice, uid) and may_interact(
-                self._deps.guild, uid
-            ):
-                self._deps.notices.ignored(uid, "ear", "missed")
+        ears = consenting - read.ears - before.grants.keys()
+        ears -= self._deps.consent.snapshot.grants.keys()
+        mics = holding - read.mics - lit if self._live.desk is None else set()
+        for uid in ears:
+            self._missed(uid, "ear")
+        for uid in mics:
+            self._missed(uid, "ptt")
         return True
+
+    def _missed(self, user_id: int, trigger: Literal["ear", "ptt"]) -> None:
+        if in_voice_channel(self._deps.voice, user_id) and may_interact(
+            self._deps.guild, user_id
+        ):
+            self._deps.notices.ignored(user_id, trigger, "missed")
 
     async def _fail_closed(self, before: ConsentSnapshot, read: _Read) -> bool:
         """Discard every grant and permit we could not verify."""

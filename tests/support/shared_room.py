@@ -11,6 +11,7 @@ from src.audio.ingress import ScanQueue
 from src.bot.session import call_desk, live_controller
 from src.bot.session.live_call import LiveCall
 from src.config.config import Config
+from tests.support.fake_runner import FakeRunner
 from tests.support.ingress import tick, write
 from tests.support.live_harness import FakeClock
 from tests.support.providers import spec
@@ -18,6 +19,7 @@ from tests.support.sessions import Click, make_session
 from tests.support.shared_call import ALICE, BOB, CAROL, MODELS, HandDrivenMixer, Vendor
 from tests.support.stack import VOICE
 
+EAR, MIC = Config.REACTION_GRANT_CONSENT, Config.REACTION_TRIGGER_PTT
 NAMES = {ALICE: "Alice", BOB: "Bob", CAROL: "Carol"}
 
 
@@ -67,7 +69,9 @@ class Room:
     """What people do in Discord, and what they get to see and hear."""
 
     @classmethod
-    async def open(cls, monkeypatch, name="openai-live", owner=None) -> Room:
+    async def open(
+        cls, monkeypatch, name="openai-live", *, owner=None, tasks=False
+    ) -> Room:
         room = cls()
         room.clock = FakeClock()
         monkeypatch.setattr(Config, "LIVE_READY_CUE", True)
@@ -110,7 +114,11 @@ class Room:
         room.text.send = AsyncMock(side_effect=room.post)
         room.ctx = SimpleNamespace(send=AsyncMock(), channel=room.text, author=None)
         coord.active_ai_service_manager = room.vendor_of(name)
+        if tasks:
+            monkeypatch.setattr(live_controller, "PiSupervisor", lambda _: FakeRunner())
+            coord.active_pi_launch = MagicMock()
         room.seq = 0
+        room.lit = {EAR: set(), MIC: set()}  # The reactions on the card.
         room.discord = asyncio.Event()  # Cleared: it takes our answers late.
         room.discord.set()
         await session.switcher.initialize_capture(room.ctx)  # type: ignore[arg-type]
@@ -213,6 +221,7 @@ class Room:
         return click
 
     async def ear(self, uid, on=True) -> None:
+        (self.lit[EAR].add if on else self.lit[EAR].discard)(uid)
         await self.session.handle_consent_reaction(uid, on, self.people[uid])
 
     async def say_alexa(self, uid) -> None:

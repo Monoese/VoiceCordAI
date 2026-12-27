@@ -54,10 +54,11 @@ class ProviderSwitcher:
         return self._switch_ticket is not None or self._flags.switching_provider
 
     @staticmethod
-    def _cancelled(why: str, provider_name: str) -> str:
+    def _cancelled(why: str, provider_name: str, mode: str | None) -> str:
+        wanted = f"{provider_name} {mode}" if mode else provider_name
         return (
-            f"Provider switch cancelled: {why}. "
-            f"Try `{Config.COMMAND_PREFIX}set {provider_name}` again."
+            f"The change was cancelled: {why}. "
+            f"Try `{Config.COMMAND_PREFIX}set {wanted}` again."
         )
 
     @property
@@ -143,7 +144,7 @@ class ProviderSwitcher:
                 refused = IN_PROGRESS
             elif voice_epoch != self._flags.voice_epoch:
                 refused = self._cancelled(
-                    "the session changed meanwhile", provider_name
+                    "the session changed meanwhile", provider_name, mode
                 )
             else:
                 self._switch_ticket = ticket
@@ -215,7 +216,7 @@ class ProviderSwitcher:
                     cancel_reason or "session ended",
                 )
                 if cancel_reason is not None and not self._flags.closed:
-                    await ctx.send(self._cancelled(cancel_reason, provider_name))
+                    await ctx.send(self._cancelled(cancel_reason, provider_name, mode))
                 return
             result = await asyncio.shield(handoff)
             if result is None:
