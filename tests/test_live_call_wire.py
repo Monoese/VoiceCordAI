@@ -281,11 +281,7 @@ async def test_no_retry_for_uncertain_send_or_forbidden_plain_text(
         assert not bot.session.conversation_memory.current.lines
 
 
-@pytest.mark.parametrize("delegation", ["d", None])
-async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
-    monkeypatch, delegation, caplog
-):
-    caplog.set_level("INFO", logger="src.bot.session.live_call")
+async def local_tasks(monkeypatch):
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
     deps = (await make_session()).deps
 
@@ -295,11 +291,20 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
     deps.ui.standby_message = SimpleNamespace(channel=SimpleNamespace(send=post))
     runner = FakeRunner()
     board = TaskBoard(deps, runner, owner_id=ALICE)
+    return board, runner, deps.memory
 
+
+@pytest.mark.parametrize("delegation", ["d", None])
+async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
+    monkeypatch, delegation, caplog
+):
+    caplog.set_level("INFO", logger="src.bot.session.live_call")
+    board, runner, memory = await local_tasks(monkeypatch)
     try:
-        async with wire(
-            OpenAILive, submit_tool=board.submit_tool, memory=deps.memory
-        ) as (h, server):
+        async with wire(OpenAILive, submit_tool=board.submit_tool, memory=memory) as (
+            h,
+            server,
+        ):
             assert await h.join(ALICE, "word") == "joined"
             assert await h.join(BOB) == "joined"
             await h.talk(ALICE)
@@ -361,6 +366,45 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
         await board.aclose()
 
 
+async def test_a_known_continuation_can_confirm_an_idless_second_task(monkeypatch):
+    board, runner, memory = await local_tasks(monkeypatch)
+    try:
+        async with wire(OpenAILive, submit_tool=board.submit_tool, memory=memory) as (
+            h,
+            server,
+        ):
+            await h.join(ALICE)
+            await h.talk(ALICE)
+            await wait_until(lambda: any(sounds(server)))
+            await server.parallel_tools("run_task", [{"text": "First"}])
+            await runner.started()
+            await wait_until(
+                lambda: any(f["type"] == "response.create" for f in server.frames)
+            )
+
+            async def send(**event):
+                await server.send(
+                    {"type": "response.event", "delegation_id": None, "event": event}
+                )
+
+            item = {
+                "type": "function_call",
+                "name": "run_task",
+                "call_id": "next-call",
+                "arguments": '{"text":"Second"}',
+            }
+            await send(type="response.created", response={"id": "next"})
+            await send(type="response.output_item.done", item=item)
+            await send(
+                type="response.completed", response={"id": "next", "output": [item]}
+            )
+            await wait_until(lambda: len(runner.jobs) == 2 or h.notices)
+            assert [job.request.text for job in runner.jobs] == ["First", "Second"]
+            assert not h.notices
+    finally:
+        await board.aclose()
+
+
 @pytest.mark.parametrize(
     "code", ["unmatched_tool", "server_error", "response_failed", None]
 )
@@ -398,6 +442,7 @@ async def test_openai_only_warns_about_lost_tools_and_failed_steps(
                     "call_id": "private-id",
                     "arguments": '{"text":"private words"}',
                 }
+            await send(type="response.created", response={"id": "next"})
             await send(type="response.output_item.done", item=item)
             await send(type="response.completed", response={"id": "next", "output": []})
         await server.send({"type": "session.input_transcript.delta", "delta": "after"})
@@ -409,7 +454,10 @@ async def test_openai_only_warns_about_lost_tools_and_failed_steps(
         assert "private" not in caplog.text
         if code:
             (post,) = bot.notices
-            assert "task list" in post and "cards" in post and "private" not in post
+            assert post == (
+                "The last request may not have worked. "
+                "If it was a task, check its card before you ask again."
+            )
             assert caplog.text.count("code=" + code) == 1
         else:
             assert not bot.notices

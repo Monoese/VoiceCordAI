@@ -346,7 +346,8 @@ class CallDesk:
                 pass  # They did it themselves, or everybody is told why.
             case ToolFailed():
                 notices.spawn_notice(
-                    "The last request may not have reached the task list. Please check the cards."
+                    "The last request may not have worked. "
+                    "If it was a task, check its card before you ask again."
                 )
             case SpeechLost():
                 notices.spawn_notice(

@@ -44,7 +44,10 @@ class ResponseSteps:
         self.seen: set[str] = set()
         self.responses: set[str] = set()
         self.calls: set[str] = set()
-        self.unmatched: set[str] = set()
+        # ID-less items carry no authority. Remember only their call IDs and
+        # which delegations were still open, never the names or arguments.
+        self.pending: dict[str, frozenset[str]] = {}
+        self.lost: set[str] = set()
         self.steps = 0
 
     def start(self, key: str, response: str | None) -> bool:
@@ -79,6 +82,12 @@ class ResponseSteps:
 
     def _finish(self, key: str | None, status: str, *, code: str | None = None) -> None:
         step = self._retire(key) if key else None
+        if step:
+            for call_id, candidates in tuple(self.pending.items()):
+                if candidates.isdisjoint(self.active):
+                    del self.pending[call_id]
+                    self.lost.add(call_id)
+                    status, code = "failed", code or "unmatched_tool"
         if code:
             logger.warning(
                 "OpenAI Live window=%s.%s delegation failed code=%s.",
@@ -112,7 +121,7 @@ class ResponseSteps:
             for k in ("call_id", "name", "arguments")
         ):
             return False
-        if item["call_id"] in self.unmatched:
+        if item["call_id"] in self.lost:
             return True  # Never run an orphan if it reappears in a snapshot.
         call = ToolCall(item["call_id"], item["name"], item["arguments"])
         # Receipt order is only a fallback; explicit positions (including
@@ -138,11 +147,12 @@ class ResponseSteps:
             return False
         if index is None:
             index = len(step.calls)
+        self.pending.pop(call.call_id, None)
         step.calls[call.call_id] = (index, call)
         return True
 
-    def _unmatched_tools(self, payload: dict[str, Any]) -> bool:
-        """Report a lost request once, whether granular or in the final snapshot."""
+    def _unmatched_tools(self, payload: dict[str, Any], *, idless: bool) -> bool:
+        """Only a bound response can confirm an item that arrived without IDs."""
         match payload:
             case {"type": "response.output_item.done", "item": item}:
                 items = [item]
@@ -157,8 +167,21 @@ class ResponseSteps:
             and item.get("type") == "function_call"
             and isinstance(call_id := item.get("call_id"), str)
         }
-        if ids - self.unmatched - self.calls:
-            self.unmatched.update(ids)
+        new = ids - self.lost - self.calls
+        for step in self.active.values():
+            new.difference_update(step.calls)
+        if (
+            new
+            and idless
+            and self.active
+            and payload["type"] == "response.output_item.done"
+        ):
+            for call_id in new:
+                self.pending.setdefault(call_id, frozenset(self.active))
+        elif new:
+            for call_id in new:
+                self.pending.pop(call_id, None)
+            self.lost.update(new)
             self._finish(None, "failed", code="unmatched_tool")
         return bool(ids)
 
@@ -177,7 +200,9 @@ class ResponseSteps:
                 (k for k, s in self.active.items() if s.response_id == rid), None
             )
         if key not in self.active:
-            if key in self.seen or self._unmatched_tools(payload):
+            if key in self.seen or self._unmatched_tools(
+                payload, idless=key is None and rid is None
+            ):
                 return True
             # A continuation may omit delegation_id. Never infer speech
             # authority for an unmatched tool, even with only one waiter.

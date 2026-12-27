@@ -868,11 +868,12 @@ async def test_settings_and_validation(window):
     await provider.aclose()
 
 
-@pytest.mark.parametrize("snapshot", [False, True])
-def test_an_unmatched_tool_is_not_replayed_with_somebody_elses_id(snapshot, caplog):
+@pytest.mark.parametrize("orphan", ["snapshot", "nothing_open", "expired"])
+def test_an_unmatched_tool_is_not_replayed_with_somebody_elses_id(orphan, caplog):
     events = []
     steps = ResponseSteps((1, 1), events.append)
-    assert steps.start("d", "r")
+    if orphan == "expired":
+        assert steps.start("earlier", "old")
     item = {
         "type": "function_call",
         "call_id": "private-id",
@@ -880,14 +881,46 @@ def test_an_unmatched_tool_is_not_replayed_with_somebody_elses_id(snapshot, capl
         "arguments": "{}",
     }
     done = {"type": "response.completed", "response": {"id": "r", "output": [item]}}
-    orphan = done if snapshot else {"type": "response.output_item.done", "item": item}
-    assert steps.receive("unknown" if snapshot else None, orphan)
+    if orphan == "snapshot":
+        assert steps.receive("unknown", done)
+    else:
+        assert steps.receive(None, {"type": "response.output_item.done", "item": item})
+    assert steps.start("d", "r")
+    if orphan == "expired":
+        assert not events
+        steps.expire("earlier")  # A later delegation cannot extend the wait.
+    assert caplog.text.count("code=unmatched_tool") == 1
     assert steps.receive("d", done)
     assert not any(isinstance(e, ToolBatchRequestedEvent) for e in events)
     assert sum(e.status == "failed" for e in events) == 1
     assert (
         caplog.text.count("code=unmatched_tool") == 1 and "private" not in caplog.text
     )
+
+
+def test_an_idless_item_belongs_to_the_response_that_lists_it():
+    events = []
+    steps = ResponseSteps((1, 1), events.append)
+    assert steps.start("a", "first") and steps.start("b", "second")
+    item = {
+        "type": "function_call",
+        "name": "run_task",
+        "call_id": "c",
+        "arguments": "{}",
+    }
+    assert steps.receive(None, {"type": "response.output_item.done", "item": item})
+    assert not events
+    assert steps.receive(
+        None, {"type": "response.completed", "response": {"id": "first", "output": []}}
+    )
+    assert events == [DelegationFinishedEvent(1, 1, "a", "first", "completed")]
+    assert steps.receive(
+        None,
+        {"type": "response.completed", "response": {"id": "second", "output": [item]}},
+    )
+    _, batch = events
+    assert isinstance(batch, ToolBatchRequestedEvent)
+    assert batch.delegation_id == "b" and batch.calls[0].call_id == "c"
 
 
 def test_a_new_delegation_is_not_assumed_to_continue_an_earlier_one(caplog):
