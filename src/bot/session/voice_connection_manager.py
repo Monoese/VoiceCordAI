@@ -189,7 +189,7 @@ class VoiceConnectionManager:
 
     def stop_playback(self) -> None:
         """Drop whatever is playing. The voice client keeps its audio source."""
-        self.audio_playback_manager.flush()
+        self.audio_playback_manager.silence()
 
     def is_registered(self) -> bool:
         """False once Discord dropped our client for good, e.g. after a kick."""

@@ -71,6 +71,7 @@ class GuildSession:
             ),
         )
         self.ui_manager.on_control_lost = self._on_ui_control_lost
+        self.ui_manager.switching = lambda: self.flags.switching_provider
         self.notices = SessionNotices(
             guild, self.ui_manager, self.flags, self.task_registry
         )
@@ -360,6 +361,7 @@ class GuildSession:
         if kind in (None, "consent"):
             self._revoke_sync(wake_only=True)
         if kind in (None, "ptt"):
+            self.links.mics_cleared()
             self.live.mics_off(tuple(self.live.lit_mics))
             self.live.abort_all_push_to_talk()
         self.ui_manager.schedule_update()
@@ -399,6 +401,7 @@ class GuildSession:
                 self.notices.ignored(user_id, "ptt", why, member)
                 return
         else:  # A removal always counts.
+            self.links.mic_removed(user_id)
             self.live.mics_off((user_id,))
         self.live.handle_pushtotalk_reaction(user_id, added, member)
 

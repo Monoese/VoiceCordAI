@@ -375,7 +375,7 @@ async def run_task(server: Server) -> None:
         call = server.models[-1].sessions[-1]
         await wait_until(lambda: call.ended_after is not None)
     else:
-        await server.room.talk(ALICE, frames=60)
+        await server.room.talk(*server.inside, frames=60)
     await server.calls_a_tool("run_task", text="Compare")
     assert len(server.session.board.jobs()) == 1
 

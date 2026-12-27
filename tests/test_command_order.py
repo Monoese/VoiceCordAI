@@ -280,3 +280,13 @@ async def test_a_reconnect_during_the_acknowledgement_cancels_the_switch(room):
     menu.go.set()
     await switch
     assert model(room) == "openai-live" and "changed meanwhile" in menu.public
+
+
+async def test_a_switch_that_breaks_early_does_not_block_the_next_one(room):
+    connected = room.session.voice_connection.is_connected
+    connected.side_effect = RuntimeError
+    with pytest.raises(RuntimeError):
+        await room.session.set_provider(room.ctx, "gemini-live")
+    connected.side_effect = None
+    await room.session.set_provider(room.ctx, "gemini-live")
+    assert "switched to" in room.ctx.send.await_args.args[0]

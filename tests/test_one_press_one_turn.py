@@ -252,6 +252,35 @@ async def test_a_press_nobody_told_us_about_is_answered(stage, known):
     told = [c.args[0] for c in session.notices.send_notice.await_args_list]
     assert any("reconnecting to Discord" in text for text in told) is not known
     assert (session.live.runtime.state is S.STANDBY) is not known
+    if not known:  # Discord can still send that add, or send it twice.
+        await clear(session, provider)
+        await nothing_starts(session, provider)
+        await mic(session, ALICE, False)
+        await open_call(session, provider)
+
+
+@pytest.mark.parametrize("how", ["removed", "cleared", "added_and_removed"])
+async def test_a_mic_taken_off_during_the_read_is_off(stage, how):
+    """Discord answered the read before that, so the answer still has the 🎙️."""
+    session, provider = stage
+    session.ui_manager.restore_reactions = AsyncMock()
+    card = Card(session, mic={ALICE})
+    card.release.clear()
+    session.links.gateway_lost()
+    read = asyncio.create_task(session.reconcile_after_gateway_reset())
+    await card.reading.wait()
+    if how == "cleared":
+        await session.handle_reactions_cleared("ptt")
+    else:
+        if how == "added_and_removed":
+            await open_call(session, provider)
+        await mic(session, ALICE, False)
+    card.release.set()
+    assert await read
+    assert not session.live.lit_mics
+    await hang_up(session, provider)
+    await standby(session)
+    await open_call(session, provider)
 
 
 async def test_a_press_after_a_removal_during_the_read_keeps_its_call(used_up):

@@ -36,11 +36,13 @@ VOICE_POLL_S = 0.1
 
 @dataclass(eq=False, slots=True)
 class _Read:
-    """One running re-read of the card, and the reactions added since it began."""
+    """One running re-read of the card, and what people did since it began."""
 
     number: int
     ears: set[int] = field(default_factory=set)
     mics: set[int] = field(default_factory=set)
+    mics_off: set[int] = field(default_factory=set)
+    mics_cleared: bool = False
 
 
 class LinkRecovery:
@@ -176,6 +178,14 @@ class LinkRecovery:
         for read in self._reads:
             (read.ears if source == "wake_word" else read.mics).add(user_id)
 
+    def mic_removed(self, user_id: int) -> None:
+        for read in self._reads:
+            read.mics_off.add(user_id)
+
+    def mics_cleared(self) -> None:
+        for read in self._reads:
+            read.mics_cleared = True
+
     async def _reread_card(self, generation: int) -> bool:
         """Act only on grants and presses that existed before the read began.
 
@@ -226,17 +236,21 @@ class LinkRecovery:
         )
         if outcome is None:
             return False
+        mics: set[int] = set()  # Put on unseen. Also used up: the next add is no press.
         if read.number == self._newest_read and generation == self._generation:
             # Taken off unseen, so the next add is a new press.
             self._live.mics_off(lit - holding - read.mics)
+            if not read.mics_cleared:
+                mics = holding - lit - read.mics - read.mics_off
+            self._live.lit_mics |= mics
         # Added while nobody told us. REST cannot say when, so it grants nothing.
         ears = consenting - read.ears - before.grants.keys()
         ears -= self._deps.consent.snapshot.grants.keys()
-        mics = holding - read.mics - lit if self._live.desk is None else set()
         for uid in ears:
             self._missed(uid, "ear")
-        for uid in mics:
-            self._missed(uid, "ptt")
+        if self._live.desk is None:
+            for uid in mics:
+                self._missed(uid, "ptt")
         return True
 
     def _missed(self, user_id: int, trigger: Literal["ear", "ptt"]) -> None:

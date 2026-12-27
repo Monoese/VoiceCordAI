@@ -91,6 +91,7 @@ new branch of a listener.
   gated (`retire_permit`) so withdrawal can still reach it.
 - No local call duration cap. Bound silence, unanswered questions and pending
   delegations; tell people when the vendor ends a turn at its limit.
+  `/hangup` works without access.
 - History keeps questions when transcripts arrive and only the played portion of
   manual answers (`heard_reply.py`).
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under

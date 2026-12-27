@@ -89,18 +89,15 @@ class LiveModeController:
 
     def on_turn_changed(self) -> None:
         """Show and sound how the turn is now. A runtime that was replaced has no say."""
+        if self._flags.closed or self._flags.control_lost:
+            return
         self._play_status_cue()
         self._deps.ui.schedule_update()
 
     def _play_status_cue(self) -> None:
         """One cue when a call is ready, one when that same call ends."""
         status = self._turn_status()
-        if (
-            status is None
-            or not Config.LIVE_READY_CUE
-            or self._flags.closed
-            or self._flags.control_lost
-        ):
+        if status is None or not Config.LIVE_READY_CUE:
             return
         if not self._flags.voice_ok or not self._deps.voice.is_connected():
             # Nobody could hear it, and once the link is back it is too late.
@@ -559,6 +556,8 @@ class LiveModeController:
     def on_capture_lost(self) -> None:
         """Voice or its reader is gone: a call nobody can be heard in must not stay open."""
         self.forget_wake()
+        if not self._flags.voice_ok:
+            self._open_cue_epoch = 0  # The link can be back before the news of the end.
         if self.runtime is not None:
             self.runtime.on_voice_lost()
 

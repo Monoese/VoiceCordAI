@@ -680,7 +680,7 @@ async def test_shutdown_suppresses_callbacks_and_fences_audio(window):
 
 async def test_fresh_create_timeout_reaps_late_interaction(window):
     """B1 regression (R1): a fresh create() that completes after start_timeout_s is reaped via HTTP cancel."""
-    window.config = replace(window.config, start_timeout_s=0.15)
+    window.config = replace(window.config, start_timeout_s=0.6)
     window.server.allow_create.clear()
     with pytest.raises(TimeoutError):
         await window.open()

@@ -96,6 +96,10 @@ class FakeOutput:
         self.flushed.append(handle)
         return None
 
+    def silence(self) -> None:
+        self.cue = False
+        self.flush()
+
     def get_played_ms(self, stream_id) -> int | None:  # pragma: no cover
         return None
 
@@ -297,11 +301,11 @@ class FakeProvider(LiveProvider):
 
     @property
     def processing_audio_format(self) -> tuple[int, int]:
-        return (24000, 1)
+        return self.capabilities.input_format
 
     @property
     def response_audio_format(self) -> tuple[int, int]:
-        return (24000, 1)
+        return self.capabilities.output_format
 
     def validate_ready(self) -> None:
         pass

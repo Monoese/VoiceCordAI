@@ -6,15 +6,28 @@ from unittest.mock import MagicMock
 
 import discord
 
-from src.ai_services.registry import PROVIDERS
+from src.ai_services.providers.gemini_live.config import (
+    GEMINI_LIVE_1_CAPABILITIES,
+    GEMINI_LIVE_CAPABILITIES,
+)
+from src.ai_services.providers.openai_live.config import OPENAI_LIVE_CAPABILITIES
+from src.ai_services.providers.openai_realtime.config import (
+    OPENAI_REALTIME_CAPABILITIES,
+)
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_policy import LiveWindowState
 from src.config.config import Config
 from tests.support import probe
-from tests.support.live_harness import MANUAL_CAPS, FakeProvider, capabilities
+from tests.support.live_harness import MANUAL_CAPS, FakeProvider
 from tests.support.providers import spec
 from tests.support.sessions import make_session, wait_until
 
+CAPABILITIES = {
+    "openai": OPENAI_REALTIME_CAPABILITIES,
+    "gemini": GEMINI_LIVE_1_CAPABILITIES,
+    "openai-live": OPENAI_LIVE_CAPABILITIES,
+    "gemini-live": GEMINI_LIVE_CAPABILITIES,
+}
 EAR, MIC = Config.REACTION_GRANT_CONSENT, Config.REACTION_TRIGGER_PTT
 
 
@@ -68,8 +81,7 @@ def session_on_fakes(guild, bot, *names) -> GuildSession:
     def fake(name):
         def factory(**_kwargs):
             provider = FakeProvider(session.consent_registry)
-            manual = PROVIDERS[name].manual_turns
-            provider.capabilities = capabilities(manual_turns=manual)
+            provider.capabilities = CAPABILITIES[name]
             return provider
 
         return spec(name, factory=factory, api_key=lambda: "offline")

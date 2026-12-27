@@ -41,6 +41,7 @@ EDIT_RETRY_MAX_S = 60.0
 DELETE_TIMEOUT_S = 3.0
 CREATE_TIMEOUT_S = 10.0
 CARD_LIMIT = 2000
+ALL_REACTIONS = (Config.REACTION_GRANT_CONSENT, Config.REACTION_TRIGGER_PTT)
 
 
 class SessionUIManager:
@@ -71,6 +72,7 @@ class SessionUIManager:
         self.connection_issue: ConnectionIssue | None = None
         self.deafened = False  # By a moderator.
         self.idle_mics: Callable[[], Sequence[int]] = tuple
+        self.switching: Callable[[], bool] = lambda: False  # Nothing can start.
         self.make_buttons: Callable[[], discord.ui.View] | None = None
         self._buttons: discord.ui.View | None = None
         self._controls_changed = False
@@ -200,6 +202,8 @@ class SessionUIManager:
 
         if self.bot_state.current_state is BotStateEnum.IDLE:
             voice_info = ai_info = "Initializing..."
+        elif self.switching():
+            ai_info = "🟡 Switching to another model. Wait before you speak"
         elif ls is None or idle:
             voice_info = (
                 f"🟢 In channel, waiting for '{wake_word}' "
@@ -419,8 +423,8 @@ class SessionUIManager:
                 self.standby_message = message
                 if self.get_message_content() != self._posted:
                     self.schedule_update()  # Nobody could edit it until now.
-                for emoji in self._reactions():
-                    await message.add_reaction(emoji)
+                for emoji in ALL_REACTIONS:
+                    await self._add_own(message, emoji)
             return True
         except (TimeoutError, discord.DiscordException) as e:
             log_unexpected(
@@ -527,14 +531,21 @@ class SessionUIManager:
         self.standby_message = fetched
         return fetched
 
+    async def _add_own(self, message: discord.Message, emoji: str) -> None:
+        """The model can change before and while Discord takes it."""
+        if emoji in self._reactions():
+            await message.add_reaction(emoji)
+            if emoji not in self._reactions():
+                await message.remove_reaction(emoji, message.author)
+
     async def restore_reactions(self) -> None:
         """Re-adds the bot's control reactions after they were cleared."""
         message = self.standby_message
         if message is None:
             return
-        for emoji in self._reactions():
+        for emoji in ALL_REACTIONS:
             try:
-                await message.add_reaction(emoji)
+                await self._add_own(message, emoji)
             except discord.DiscordException as e:
                 log_unexpected(
                     logger,
