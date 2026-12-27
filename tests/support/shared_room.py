@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,7 +15,7 @@ from tests.support.ingress import tick, write
 from tests.support.live_harness import FakeClock
 from tests.support.providers import spec
 from tests.support.sessions import Click, make_session
-from tests.support.shared_call import ALICE, BOB, CAROL, HandDrivenMixer, Vendor
+from tests.support.shared_call import ALICE, BOB, CAROL, MODELS, HandDrivenMixer, Vendor
 from tests.support.stack import VOICE
 
 NAMES = {ALICE: "Alice", BOB: "Bob", CAROL: "Carol"}
@@ -23,8 +24,9 @@ NAMES = {ALICE: "Alice", BOB: "Bob", CAROL: "Carol"}
 class HandDrivenWakePool:
     """Listens like the real one, but the test says when the word was heard."""
 
-    def __init__(self, ingress, **_) -> None:
+    def __init__(self, ingress, *, on_detector_failed, **_) -> None:
         self.ingress = ingress
+        self.on_detector_failed = on_detector_failed
         self.scans: dict[int, ScanQueue] = {}
         ingress.registry.subscribe(self._revoke)
 
@@ -48,6 +50,13 @@ class HandDrivenWakePool:
         if (scan := self.scans.pop(user_id, None)) is not None:
             self.ingress.remove_scan(scan)
 
+    def deliver(self, scan: ScanQueue, serial: int, heard) -> None:
+        """The last check before the session hears of it, as in the real pool."""
+        grant = scan.grant
+        current = self.scans.get(grant.user_id) is scan
+        if current and serial > scan.invalid_through:
+            heard(grant.user_id, grant.token, serial)
+
     def close(self) -> None:
         self.ingress.registry.unsubscribe(self._revoke)
         for user_id in tuple(self.scans):
@@ -58,7 +67,7 @@ class Room:
     """What people do in Discord, and what they get to see and hear."""
 
     @classmethod
-    async def open(cls, monkeypatch, name="openai-live") -> Room:
+    async def open(cls, monkeypatch, name="openai-live", owner=None) -> Room:
         room = cls()
         room.clock = FakeClock()
         monkeypatch.setattr(Config, "LIVE_READY_CUE", True)
@@ -71,10 +80,11 @@ class Room:
             lambda **kw: LiveCall(clock=room.clock, tick_interval_s=None, **kw),
         )
         room.vendors = []
-        room.session = session = await make_session(MagicMock())
+        room.session = session = await make_session(MagicMock(), task_owner_id=owner)
         coord = session.ai_coordinator
-        for model in ("openai-live", "gemini-live"):
-            coord.provider_specs[model] = spec(model, factory=room.vendor_of)
+        for model in MODELS:
+            make = partial(room.vendor_of, model)
+            coord.provider_specs[model] = spec(model, factory=make)
         await session.bot_state.set_active_ai_provider_name(name)
         room.people = {
             uid: SimpleNamespace(id=uid, display_name=who, name=who, roles=[])
@@ -99,7 +109,7 @@ class Room:
         room.tasks = []
         room.text.send = AsyncMock(side_effect=room.post)
         room.ctx = SimpleNamespace(send=AsyncMock(), channel=room.text, author=None)
-        coord.active_ai_service_manager = room.vendor_of()
+        coord.active_ai_service_manager = room.vendor_of(name)
         room.seq = 0
         room.discord = asyncio.Event()  # Cleared: it takes our answers late.
         room.discord.set()
@@ -108,8 +118,8 @@ class Room:
         session.ui_manager.start()
         return room
 
-    def vendor_of(self, **_) -> Vendor:
-        vendor = Vendor(self.session.consent_registry)
+    def vendor_of(self, model: str, **_) -> Vendor:
+        vendor = Vendor(self.session.consent_registry, model)
         self.vendors.append(vendor)
         self._remember()
         return vendor
@@ -222,11 +232,11 @@ class Room:
         await self.ear(uid)
         await self.talk(uid, frames=2)
         live = self.session.live
-        scan = live.wake_pool.scans[uid]
-        token, serial = scan.grant.token, scan.serial
+        pool = live.wake_pool
+        scan, serial = pool.scans[uid], pool.scans[uid].serial
 
         async def recognized() -> None:
-            live.on_wake_detected(uid, token, serial)
+            pool.deliver(scan, serial, live.on_wake_detected)
             self._remember()
             await self.settle()
 

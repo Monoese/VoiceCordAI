@@ -76,7 +76,7 @@ def set_brain(room):
 @pytest.mark.parametrize("change", [set_provider, set_brain])
 @pytest.mark.parametrize("disposing", [False, True])
 async def test_a_switch_covers_earlier_words(room, change, disposing):
-    """Both fake models use one sample rate, so the detectors go on meanwhile."""
+    """The detectors go on meanwhile, whether the sample rate changes or not."""
     await room.click(BOB)
     old = room.vendor
     if not disposing:

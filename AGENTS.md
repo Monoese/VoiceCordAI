@@ -7,7 +7,6 @@ delegate background tasks to local Pi. `openai-live` and `gemini-live` hold one 
 that everybody shares, mixed into one stream. `openai-live` can also delegate to Pi.
 Switch with `/set <provider>`. The same commands and access checks serve Discord's
 `/` menu and text messages (`COMMAND_PREFIX`, default `/`). Register once at login.
-Fence a stop before awaiting a menu acknowledgement.
 
 ## Where things live
 
@@ -28,6 +27,19 @@ Fence a stop before awaiting a menu acknowledgement.
   is what both offer. Also `ProviderSwitcher`, `SessionNotices`,
   `TaskBoard` / `BoardCard`, `LinkRecovery`, `SessionFence` (fail closed).
 
+## Five rules for every input
+
+1. Decide and record in the callback, before its first await. No queue.
+2. A stop acts at once and voids earlier starts, also an "Alexa" still being
+   recognized: one person's, or everybody's if it is global.
+3. After an await or another thread, check by token, epoch or serial that this
+   operation is still valid, not that the state looks right.
+4. Adding 🎙️ is one press, whatever became of it, until it is removed.
+5. The state decides what is sent, shown and sounded. No second copy.
+
+`tests/support/inputs.py` lists the inputs and whom each stops. Add new ones, also a
+new branch of a listener.
+
 ## Consent and privacy
 
 1. **Consent.** Unconsented audio must never leave the process. On withdrawal,
@@ -35,15 +47,13 @@ Fence a stop before awaiting a menu acknowledgement.
    await (`gate_close_sync` for Live). Never gate withdrawal on access. It ends the
    listening, not what was said before. Removing 👂 leaves 🎙️ and Join alone. PTT
    release is not withdrawal: the window asks and answers. After 30 s without
-   speech seal the same way, even before opening. A lit mic cannot start again
-   until removed and re-added. Its late removal must not cancel the answer.
+   speech seal the same way, even before opening. Removing
+   🎙️ after that must not cancel the answer.
 2. **Logging.** Never log credentials, user content, provider error messages or
    exception text. For unexpected exceptions use only
    `src.utils.safe_log.log_unexpected(..., exc=exc)`. Report exception types and
    places, not values.
 
-- Record reactions in the ledger before the first await. Waiting for a lock hides
-  changes from withdrawal and re-reads.
 - A session has one `Conversation`, shared by everybody and every model, in RAM only
   and bounded. One agreement (👂, 🎙️ or Join) covers the session, all configured
   companies and local tasks. Tell people this on the card. Withdrawal stops
@@ -52,16 +62,15 @@ Fence a stop before awaiting a menu acknowledgement.
   `/clear` ends the call and drops whatever was said for the next one;
   tasks go on. A shared call keeps its people and reconnects. A forgotten
   conversation ignores late writes.
-- Authorize audio by packet arrival, not callback time. After any await, reject
-  stale results: the same user may have a new grant, session or provider.
+- Authorize audio by packet arrival, not callback time.
 - The gateway (reactions, commands) and voice link fail independently. After 5 s
   without the gateway, `LinkRecovery` suspends capture, including wake audio, until
   the card's reactions are re-read. Revoke only entries older than that read.
   READY replaces guild objects, ending the session. A join event precedes the
   voice handshake.
 - Shared call: a person is in it exactly as long as the ledger holds their "call"
-  permit, which "Alexa" binds to 👂 and Join does not. Join is recorded before the
-  first await. Say or sound "joined" only once their voice reaches a connected call.
+  permit, which "Alexa" binds to 👂 and Join does not.
+  Say or sound "joined" only once their voice reaches a connected call.
   Buttons act on
   the call that exists when they are pressed, and an answer says how it is when it is
   sent. Everybody leaves for themselves, also without access; a connection without people closes, and there is
@@ -70,8 +79,8 @@ Fence a stop before awaiting a menu acknowledgement.
   30 s of stable service. `/clear` forgets history and speech, not the retry
   count. Renew near a known expiry after 3 s of quiet, or just before it if not.
   A provider restart without a deadline is immediate. A Discord outage still
-  ends the call. `LiveCall` runs on the event loop only, its callbacks are
-  synchronous, and the card reads `CallStatus`, not `BotState`.
+  ends the call. `LiveCall` runs on the event loop only and its callbacks are
+  synchronous. `BotState` only says whether the session is connected.
 - On turn-based models, protect a held 🎙️ or wake speech (including the first
   two seconds and two-second pauses), not the answer. Either trigger can replace
   the answer. Capture the new speaker immediately; only opening waits for the
@@ -82,8 +91,6 @@ Fence a stop before awaiting a menu acknowledgement.
   gated (`retire_permit`) so withdrawal can still reach it.
 - No local call duration cap. Bound silence, unanswered questions and pending
   delegations; tell people when the vendor ends a turn at its limit.
-  `/hangup` stops only the caller's turn, even without access, and invalidates
-  their pending wake audio, never other people's. System stops still fence all.
 - History keeps questions when transcripts arrive and only the played portion of
   manual answers (`heard_reply.py`).
 - Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under
@@ -94,7 +101,7 @@ Fence a stop before awaiting a menu acknowledgement.
   before disposal; never open on the new provider before disposal finishes.
   Shared → shared replaces only the connection. Keep people, retry budget
   and history, never PCM at a different rate. Otherwise end the turn or call
-  synchronously. No gesture from the old model starts a new one.
+  synchronously.
 - All models can `show_text` in the status channel. A pending post survives an
   individual departure while others remain, not the connection ending.
   Acknowledge only after Discord accepts; keep a scrubbed preview in history.
@@ -156,7 +163,7 @@ Fence a stop before awaiting a menu acknowledgement.
 uv run --no-sync ruff check --no-cache .
 uv run --no-sync ruff format --check --no-cache .
 uv run --no-sync pyright
-uv run --no-sync pytest -p no:cacheprovider -q
+uv run --no-sync pytest -p no:cacheprovider -q  # Faster: groups of files in parallel
 uv lock --check
 PYTHON_DOTENV_DISABLED=1 PYTHONDONTWRITEBYTECODE=1 DISCORD_TOKEN=test uv run --no-sync python -c "import main"
 ```
