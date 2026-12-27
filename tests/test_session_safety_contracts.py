@@ -61,8 +61,10 @@ async def test_offline_switch_and_same_provider_recovery(caplog):
         ([(7, 8)], True),
         ([(7, None), (None, 8)], True),
         ([(7, None), (None, 7)], False),
+        # Two moves in one packet: discord.py reports A->A, which is dropped, then B->A.
+        ([(8, 7)], True),
     ],
-    ids=["A-B", "A-disc-B", "A-disc-A"],
+    ids=["A-B", "A-disc-B", "A-disc-A", "A-B-A"],
 )
 async def test_channel_isolation(path, ends):
     """X03: only a return to the origin channel keeps the session."""
@@ -88,7 +90,7 @@ def cog_with(session, guild_id=1):
     bot = MagicMock()
     bot.user.id = 99
     cog = VoiceCog(bot, {})
-    cog._sessions[guild_id] = session
+    probe.cog_sessions(cog)[guild_id] = session
     return cog
 
 

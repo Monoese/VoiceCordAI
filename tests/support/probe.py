@@ -104,6 +104,10 @@ def cog_sessions(cog: VoiceCog) -> dict[int, GuildSession]:
     return cog._sessions
 
 
+def cog_session_lock(cog: VoiceCog, guild_id: int) -> asyncio.Lock:
+    return cog._session_lock(guild_id)
+
+
 def cog_disconnect_timers(cog: VoiceCog) -> dict[int, asyncio.Task]:
     return cog._disconnect_timers
 

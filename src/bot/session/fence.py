@@ -12,6 +12,7 @@ from src.utils.safe_log import attempt_all, log_unexpected
 if TYPE_CHECKING:
     from src.bot.session.context import SessionDeps, SessionFlags
     from src.bot.session.live_controller import LiveModeController
+    from src.bot.session.task_board import TaskBoard
 
 logger = get_logger(__name__)
 
@@ -24,12 +25,14 @@ class SessionFence:
         deps: SessionDeps,
         flags: SessionFlags,
         live: LiveModeController,
+        board: TaskBoard,
         *,
         request_end: Callable[[str], None],
     ) -> None:
         self._deps = deps
         self._flags = flags
         self._live = live
+        self._board = board
         self._request_end = request_end
         deps.consent.on_listener_error = self._on_revocation_failed
 
@@ -44,12 +47,9 @@ class SessionFence:
             self._fail()
 
     def close_sync(self) -> None:
-        """Synchronously mute and invalidate everything before the session ends."""
-        if self._flags.closed or self._flags.control_lost:
+        """The one stop for every way a session ends: call it before any await."""
+        if self._flags.control_lost:
             return
-        self._close_sync()
-
-    def _close_sync(self) -> None:
         self._flags.control_lost = True  # First: refuses new grants, stops recursion.
         deps, runtime = self._deps, self._live.runtime
         self.run(
@@ -57,6 +57,7 @@ class SessionFence:
             runtime.on_disconnect if runtime is not None else lambda: None,
             deps.memory.forget,
             deps.voice.stop_playback,
+            self._board.close_sync,
         )
 
     def _on_revocation_failed(self, errors: Sequence[Exception]) -> None:
@@ -73,5 +74,5 @@ class SessionFence:
 
     def _fail(self) -> None:
         if not self._flags.control_lost:  # Also when the session is already ending.
-            self._close_sync()
+            self.close_sync()
             self._request_end("consent withdrawal did not complete")
