@@ -17,6 +17,9 @@ from types import MappingProxyType
 from src.ai_services.interface import PublishCheck
 from src.config.config import Config
 from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN, TaskResult
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 MAX_RECORD = 8 * 1024 * 1024
 ACK_TIMEOUT_S = 15.0
@@ -188,6 +191,8 @@ class PiProcess:
         self._ready = asyncio.Event()
         self._transport: asyncio.SubprocessTransport | None = None
         self._abort_at = 0.0
+        self._began = 0.0
+        self._outcome: str | None = None
         self._started = False
         self._accepted = False
         self._sent = False  # The prompt may have reached Pi, so it may have acted.
@@ -284,6 +289,7 @@ class PiProcess:
                     if self.streaming or self._done.is_set():
                         self._ready.set()
         except (KeyError, ValueError, TypeError, RecursionError, OSError):
+            self._outcome = "rpc_error"
             self.abort_sync()
         finally:
             self._done.set()
@@ -316,7 +322,8 @@ class PiProcess:
             async with asyncio.timeout(ACK_TIMEOUT_S):
                 return await self._ack
         except TimeoutError:
-            return False  # RPC delivery timeout, not the outer job deadline.
+            self._outcome = "delivery_timeout"
+            return False
 
     async def _event(self, data: dict) -> None:
         kind = data.get("type")
@@ -327,11 +334,20 @@ class PiProcess:
                 and not self._ack.done()
             ):
                 result = data.get("data")
-                self._accepted = (
-                    data.get("success") is True
-                    and isinstance(result, dict)
-                    and result.get("disposition") == "started"
+                disposition = (
+                    result.get("disposition")
+                    if data.get("success") is True and isinstance(result, dict)
+                    else None
                 )
+                self._accepted = disposition == "started"
+                if not self._accepted:
+                    # Input hooks run before model/auth checks. A free-text
+                    # refusal doesn't prove that nothing ran.
+                    self._outcome = (
+                        disposition
+                        if disposition in ("handled", "queued")
+                        else "refused"
+                    )
                 self._ack.set_result(self._accepted)
             return
         if self._settled:
@@ -376,6 +392,7 @@ class PiProcess:
             raise RuntimeError("Job already consumed")
         if self._aborted.is_set():
             return TaskResult(self.job_id, "", detail=NOT_STARTED)
+        self._began = self._loop.time()
         self._spawn = asyncio.create_task(self._start())
         try:
             async with asyncio.timeout(self.launch.timeout_s):
@@ -389,17 +406,23 @@ class PiProcess:
                         and self._answer
                         and not self._aborted.is_set()
                     ):
+                        self._outcome = "completed"
                         return TaskResult(self.job_id, self._answer)
+                    if self._settled:
+                        self._outcome = "no_answer" if self._ok else "aborted"
         except asyncio.CancelledError:
             self.abort_sync()
             await self.aclose()
             raise
         except TimeoutError:
+            self._outcome = "timeout"
             self.abort_sync()
             return self._unfinished(timed_out=True)
         except (OSError, ValueError):
-            pass
+            self._outcome = "transport_error"
         if not self._settled:
+            if not self._aborted.is_set() and not self._outcome:
+                self._outcome = "eof"
             self.abort_sync()
         return self._unfinished()
 
@@ -459,6 +482,23 @@ class PiProcess:
             if child.stdin and not child.stdin.is_closing():
                 child.stdin.transport.abort()
 
+    def _log_exit(self) -> None:
+        child = self._child
+        stage = "run" if self._accepted else "prompt" if child else "spawn"
+        status = child.returncode if child else None
+        log = (
+            logger.info
+            if self._outcome == "completed" and status == 0
+            else logger.warning
+        )
+        log(
+            "Pi stage=%s outcome=%s exit_status=%s elapsed_ms=%d",
+            stage,
+            self._outcome or "aborted",
+            status,
+            (self._loop.time() - self._began) * 1000,
+        )
+
     async def _cleanup(self) -> None:
         try:
             if self._spawn:
@@ -502,6 +542,8 @@ class PiProcess:
                     await asyncio.to_thread(_remove_job, self._cwd)
             finally:
                 self._release(self)
+                if self._spawn:
+                    self._log_exit()
 
     async def aclose(self) -> None:
         if not self._reaper:

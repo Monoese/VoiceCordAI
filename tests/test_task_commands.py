@@ -67,7 +67,7 @@ async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch
         await cog.settings_command.callback(cog, ctx)
         assert (
             "SECRETMARKER" not in ctx.send.await_args.args[0]
-            and "Pi: ready" in ctx.send.await_args.args[0]
+            and "Pi: configured" in ctx.send.await_args.args[0]
             and "Clean context: on" in ctx.send.await_args.args[0]
             and "Pi profile: custom" in ctx.send.await_args.args[0]
             and str(tmp_path) not in ctx.send.await_args.args[0]
@@ -100,7 +100,7 @@ async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch
         assert "Available: cloud, local" in ctx.send.await_args.args[0]
         await cog.settings_command.callback(cog, ctx)
         assert (
-            "Pi: ready" in ctx.send.await_args.args[0]
+            "Pi: configured" in ctx.send.await_args.args[0]
             and "aloud" in ctx.send.await_args.args[0]
         )
         assert not job.abort
