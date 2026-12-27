@@ -247,7 +247,7 @@ class SessionUIManager:
                     f"- **Tip**: {Config.REACTION_TRIGGER_PTT} is still on for {', '.join(names)}, "
                     "but does nothing now. Remove it and add it again to speak.\n"
                 )
-            elif ls.last_close_reason in {
+            if ls.last_close_reason in {
                 "error",
                 "open_cancelled",
                 "expired",

@@ -240,6 +240,20 @@ async def test_a_read_that_proves_nothing_allows_no_press(used_up, case, monkeyp
     await nothing_starts(session, provider)
 
 
+@pytest.mark.parametrize("known", [False, True])
+async def test_a_press_nobody_told_us_about_is_answered(stage, known):
+    session, provider = stage
+    if known:
+        await open_call(session, provider)
+    session.links.gateway_lost()
+    Card(session, mic={ALICE})
+    assert await session.reconcile_after_gateway_reset()
+    await session.wait_quiescent()
+    told = [c.args[0] for c in session.notices.send_notice.await_args_list]
+    assert any("reconnecting to Discord" in text for text in told) is not known
+    assert (session.live.runtime.state is S.STANDBY) is not known
+
+
 async def test_a_press_after_a_removal_during_the_read_keeps_its_call(used_up):
     session, provider = await used_up()
     card = Card(session)

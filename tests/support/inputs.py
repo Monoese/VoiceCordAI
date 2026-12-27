@@ -17,26 +17,31 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import discord
+from discord.ext import commands
 
 import src.bot
 from main import VoiceBot
 from src.ai_services import local_tools
-from src.ai_services.events import ToolBatchRequestedEvent, ToolCall
+from src.ai_services.events import (
+    DelegationStartedEvent,
+    ToolBatchRequestedEvent,
+    ToolCall,
+)
 from src.audio.wakeword import WakeWordPool
-from src.bot.cogs.voice_cog import CancelPicker, VoiceCog
+from src.bot.cogs.voice_cog import CancelPicker
 from src.bot.session.live_policy import LiveWindowState
 from src.config.config import Config
 from src.core.preferences import SessionPreferences
 from tests.support.commands import command_bot, text_command
 from tests.support.fake_runner import FakeRunner
 from tests.support.live_harness import MANUAL_CAPS, FakeProvider
+from tests.support.probe import pretend_speech
 from tests.support.providers import spec
 from tests.support.sessions import Click, wait_until
 from tests.support.shared_call import ALICE, BOB
-from tests.support.shared_room import Room
+from tests.support.shared_room import EAR, MIC, Room
 
 BOT = 99
-EAR, MIC = Config.REACTION_GRANT_CONSENT, Config.REACTION_TRIGGER_PTT
 BOTH = frozenset({ALICE, BOB})
 ONLY_BOB = frozenset({BOB})
 NOBODY: frozenset[int] = frozenset()
@@ -49,7 +54,7 @@ class Server:
     async def open(cls, monkeypatch, *, manual: bool) -> Server:
         server = cls()
         server.manual = manual
-        server.room = room = await Room.open(monkeypatch, owner=ALICE)
+        server.room = room = await Room.open(monkeypatch, owner=ALICE, tasks=True)
         server.session = session = room.session
         session.guild.get_channel_or_thread = lambda _: room.text
         room.text.fetch_message = AsyncMock(side_effect=server.fetch_card)
@@ -66,9 +71,10 @@ class Server:
             await session.set_provider(room.ctx, "openai")
         else:
             server.old_card = None
-        session.board.runner = FakeRunner()
+        session.board.runner = FakeRunner()  # The switch to "openai" took it away.
         monkeypatch.setattr(VoiceBot, "user", SimpleNamespace(id=BOT))
-        monkeypatch.setattr(VoiceBot, "get_guild", lambda _self, _id: session.guild)
+        server.guild = session.guild  # What discord.py has in its cache.
+        monkeypatch.setattr(VoiceBot, "get_guild", lambda _self, _id: server.guild)
         server.bot = await command_bot(session=session)
         server.cog = server.bot.get_cog("VoiceCog")
         return server
@@ -82,10 +88,6 @@ class Server:
     async def fetch_card(self, _id):
         """The card as Discord has it: with the reactions people put there."""
         card = self.session.ui_manager.standby_message
-        lit = {
-            EAR: set(self.session.consent_registry.snapshot.grants),
-            MIC: set(self.session.live.lit_mics),
-        }
 
         async def users(ids):
             for uid in ids:
@@ -95,7 +97,7 @@ class Server:
             SimpleNamespace(
                 emoji=emoji, burst_count=0, users=lambda type, ids=ids: users(ids)
             )
-            for emoji, ids in lit.items()
+            for emoji, ids in self.room.lit.items()
         ]
         return SimpleNamespace(
             id=card.id,
@@ -142,6 +144,13 @@ class Server:
         await listener(*args)
 
     async def reaction(self, name: str, emoji: str | None = None, uid=ALICE) -> None:
+        for each in [emoji] if emoji else [EAR, MIC]:
+            if "clear" in name:
+                self.room.lit[each].clear()
+            elif name.endswith("add"):
+                self.room.lit[each].add(uid)
+            else:
+                self.room.lit[each].discard(uid)
         payload = SimpleNamespace(
             guild_id=self.session.guild.id,
             channel_id=self.room.text.id,
@@ -193,15 +202,22 @@ class Server:
             window = self.models[-1].sessions[-1]
             events = self.models[-1].sink()
         epochs = window.window_epoch, window.socket_epoch
+        if self.session.live.desk is not None:
+            events(DelegationStartedEvent(*epochs, "turn", "turn", "responses", 0))
         events(ToolBatchRequestedEvent(*epochs, "batch", "turn", "turn", (call,)))
         await self.settle()
 
 
 @dataclass(frozen=True)
 class Input:
-    """What is left after Alice did it. By default: everything."""
+    """What Alice starts with it, and what is left. By default: nothing, and all.
+
+    A driver also checks that its input had its effect.
+    """
 
     drive: Callable[[Server], Awaitable[object]]
+    joins: bool = False  # Alice is in the shared call then.
+    asks: bool = False  # Alice has the turn then.
     words: frozenset[int] = BOTH  # Whose "Alexa", said before it, still counts.
     call: frozenset[int] = BOTH  # Who is still in the shared call.
     turn: frozenset[int] = BOTH  # Whose turn goes on, if it was theirs.
@@ -334,8 +350,44 @@ async def alexa(server: Server) -> None:
 
 
 async def detector_failed(server: Server) -> None:
+    await server.reaction("on_raw_reaction_add", EAR)
     pool = server.session.live.wake_pool
-    pool.on_detector_failed(ALICE, 0)
+    pool.remove_user(ALICE)  # The real one lets go of it before it reports.
+    grant = server.session.consent_registry.snapshot.grants[ALICE]
+    pool.on_detector_failed(ALICE, grant.token)
+    await server.settle()
+    assert "can't listen for the wake word" in server.room.told[-1]
+
+
+async def show_text(server: Server) -> None:
+    posts = server.room.text.send.await_count
+    await server.calls_a_tool("show_text", title="A", text="B")
+    assert server.room.text.send.await_count == posts + 1
+
+
+async def run_task(server: Server) -> None:
+    """A model only gets a task from new words, so somebody says some first."""
+    if server.manual:
+        speaker = server.speaker
+        assert speaker is not None
+        pretend_speech(server.session)
+        await server.release_mic(speaker)
+        call = server.models[-1].sessions[-1]
+        await wait_until(lambda: call.ended_after is not None)
+    else:
+        await server.room.talk(ALICE, frames=60)
+    await server.calls_a_tool("run_task", text="Compare")
+    assert len(server.session.board.jobs()) == 1
+
+
+def new_connection(name: str):
+    """After READY discord.py has a new object for every server."""
+
+    async def drive(server: Server) -> None:
+        server.guild = SimpleNamespace(id=server.guild.id, voice_client=None)
+        await server.event(name)
+
+    return drive
 
 
 # --------------------------------------------------------------------- the list
@@ -357,7 +409,7 @@ INPUTS: dict[str, Input] = {
     "/help": Input(command("help")),
     # Reactions on the card
     "on_raw_reaction_add 👂": Input(ear_added),
-    "on_raw_reaction_add 🎙️": Input(reaction("on_raw_reaction_add", MIC)),
+    "on_raw_reaction_add 🎙️": Input(reaction("on_raw_reaction_add", MIC), asks=True),
     "on_raw_reaction_remove 👂": Input(
         reaction("on_raw_reaction_remove", EAR), words=ONLY_BOB
     ),
@@ -375,7 +427,7 @@ INPUTS: dict[str, Input] = {
         reaction("on_raw_reaction_clear_emoji", MIC), turn=NOBODY, takes_mics_off=True
     ),
     # Buttons and menus
-    "CallButtons.join_button": Input(press_join),
+    "CallButtons.join_button": Input(press_join, joins=True),
     "CallButtons.leave_button": Input(press_leave, **STOPS_ALICE),
     "BoardCard.run": Input(press_on_task("Run", approval=True)),
     "BoardCard.reject": Input(press_on_task("Reject", approval=True)),
@@ -394,21 +446,15 @@ INPUTS: dict[str, Input] = {
         card_deleted("on_raw_bulk_message_delete"), **ENDS
     ),
     "on_disconnect": Input(lambda server: server.event("on_disconnect")),
-    "on_connect": Input(lambda server: server.event("on_connect")),
-    "on_ready": Input(lambda server: server.event("on_ready")),
+    "on_connect": Input(new_connection("on_connect"), **ENDS),
+    "on_ready": Input(new_connection("on_ready"), **ENDS),
     "on_resumed": Input(lambda server: server.event("on_resumed")),
     # From the detector's thread
-    "WakeWordPool.on_detected": Input(alexa),
-    "WakeWordPool.on_detector_failed": Input(detector_failed),
+    "WakeWordPool.on_detected": Input(alexa, joins=True, asks=True),
+    "WakeWordPool.on_detector_failed": Input(detector_failed, words=ONLY_BOB),
     # What the model asks for
-    "show_text": Input(
-        lambda server: server.calls_a_tool("show_text", title="A", text="B"),
-        needs_connection=True,
-    ),
-    "run_task": Input(
-        lambda server: server.calls_a_tool("run_task", text="Compare"),
-        needs_connection=True,
-    ),
+    "show_text": Input(show_text, needs_connection=True),
+    "run_task": Input(run_task, needs_connection=True),
 }
 
 
@@ -420,15 +466,29 @@ def _reactions(name: str) -> list[str]:
     return [f"{name} {emoji}" for emoji in kinds]
 
 
+def _subclasses(*bases: type) -> set[type]:
+    found = {c for base in bases for c in base.__subclasses__()}
+    return found | _subclasses(*found) if found else found
+
+
 def inputs_in_the_source() -> set[str]:
-    """Commands, listeners, buttons, menus, detector callbacks and model tools."""
+    """Commands, listeners, buttons, menus, detector callbacks and model tools.
+
+    It cannot see a new branch in an old listener, nor a handler set on the bot itself.
+    """
     for module in pkgutil.walk_packages(src.bot.__path__, "src.bot."):
         import_module(module.name)
-    found = {f"/{command.name}" for command in VoiceCog.__cog_commands__}
-    for name, _ in VoiceCog.__cog_listeners__:
-        found.update(_reactions(name))
-    for view in discord.ui.View.__subclasses__():
+    found: set[str] = set()
+    for cog in _subclasses(commands.Cog):
+        if cog.__module__.startswith("src."):
+            found.update(f"/{command.name}" for command in cog.__cog_commands__)
+            for name, _ in cog.__cog_listeners__:
+                found.update(_reactions(name))
+    # Also a modal, which has no method per field: its name alone then has to be listed.
+    for view in _subclasses(discord.ui.View, discord.ui.LayoutView, discord.ui.Modal):
         if view.__module__.startswith("src."):
+            if issubclass(view, discord.ui.Modal):
+                found.add(view.__name__)
             found.update(
                 f"{view.__name__}.{name}"
                 for name, member in vars(view).items()

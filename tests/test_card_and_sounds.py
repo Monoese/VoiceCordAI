@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 
+from src.bot.session import link_recovery
 from src.bot.session.live_policy import LiveWindowState
 from src.bot.state import BotStateEnum
 from src.config.config import Config
@@ -155,3 +156,32 @@ async def test_a_turn_that_lost_its_model_is_off_the_card_at_once(stage):
     provider.may_close.set()
     await ending
     assert "Not connected" in stage.ai
+
+
+@pytest.mark.parametrize("lost", ["gateway", "reader"])
+async def test_a_turn_that_ends_while_people_can_still_hear_me_says_so(
+    stage, lost, monkeypatch
+):
+    monkeypatch.setattr(link_recovery, "GATEWAY_GRACE_S", 0)
+    session = stage.session
+    await open_call(session, stage.provider, ALICE)
+    if lost == "gateway":
+        session.links.gateway_lost()
+    else:
+        session.deps.on_reader_stopped()
+    await stage.reach(S.STANDBY)
+    await session.wait_quiescent()
+    assert [name for name, _ in stage.sounds] == ["live_start", "live_end"]
+
+
+async def test_a_mic_somebody_left_on_does_not_hide_how_the_last_call_ended(stage):
+    session, provider = stage.session, stage.provider
+    await session.handle_pushtotalk_reaction(BOB, True)
+    await wait_until(lambda: provider.pending)
+    provider.fail_all()
+    await stage.reach(S.STANDBY)
+    card = session.ui_manager.get_message_content()
+    assert "still on for Bob" in card and "**Last call**" in card
+    del session.voice_connection.current_channel.return_value.voice_states[BOB]
+    card = session.ui_manager.get_message_content()
+    assert "still on" not in card and "**Last call**" in card

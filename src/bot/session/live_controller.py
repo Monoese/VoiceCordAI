@@ -102,8 +102,9 @@ class LiveModeController:
             or self._flags.control_lost
         ):
             return
-        if connection_issue(self._flags, self._deps.voice):
-            self._open_cue_epoch = 0  # Too late for an end cue once recovered.
+        if not self._flags.voice_ok or not self._deps.voice.is_connected():
+            # Nobody could hear it, and once the link is back it is too late.
+            self._open_cue_epoch = 0
             return
         if status.state is LiveWindowState.ACTIVE:
             if status.window_epoch == self.cued_epoch:
@@ -592,7 +593,10 @@ class LiveModeController:
     def _idle_mics(self) -> list[int]:
         """Whose 🎙️ is on for nothing, while nobody has a turn."""
         return [
-            uid for uid in sorted(self.lit_mics) if may_interact(self._deps.guild, uid)
+            uid
+            for uid in sorted(self.lit_mics)
+            if in_voice_channel(self._deps.voice, uid)
+            and may_interact(self._deps.guild, uid)
         ]
 
     def handle_pushtotalk_reaction(
