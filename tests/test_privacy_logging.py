@@ -136,7 +136,7 @@ async def test_live_close_failure_logs_and_reports_type_only(caplog, monkeypatch
 
 @pytest.mark.asyncio
 async def test_live_status_callback_failure_logs_type_only(caplog):
-    async def failing_status(_status):
+    def failing_status():
         raise RuntimeError(MARKER)
 
     h = await make_harness(status_hook=failing_status)

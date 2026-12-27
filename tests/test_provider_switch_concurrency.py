@@ -12,7 +12,11 @@ from src.ai_services.interface import LiveProvider
 from src.audio import wakeword
 from src.bot.session import live_controller
 from src.bot.session.live_policy import LiveWindowState
-from src.bot.session.live_window import LiveHealthNotice, LiveWindowStatus
+from src.bot.session.live_window import (
+    LiveHealthNotice,
+    LiveWindowRuntime,
+    LiveWindowStatus,
+)
 from src.config.config import Config
 from src.exceptions import ConfigurationError
 from tests.support.live_harness import MANUAL_CAPS
@@ -472,18 +476,27 @@ async def test_new_live_runtime_cues_and_reports_failures_again(monkeypatch):
         usage_seconds=None,
         window_epoch=1,
     )
+
+    shown = active
+    monkeypatch.setattr(LiveWindowRuntime, "status", property(lambda _: shown))
+
+    def show(status):
+        nonlocal shown
+        shown = status
+        session.live.on_turn_changed()
+
     failed = LiveHealthNotice(1, "open_failed", "auth", user_id=1)
     try:
         for runtime in (1, 2):
             assert await session.live.start_live_mode(FakeLive())
             output.overlay_cue.reset_mock()
             for _ in range(2):  # Still deduplicated within one runtime.
-                await session.live.on_status_change(active)
+                show(active)
                 await session.live.on_health(failed)
             await session.wait_quiescent()
             output.overlay_cue.assert_called_once_with("live_start")
             for state in (LiveWindowState.CLOSING, LiveWindowState.STANDBY):
-                await session.live.on_status_change(
+                show(
                     replace(
                         active, state=state, owner_user_id=None, owner_user_name=None
                     )
@@ -494,19 +507,15 @@ async def test_new_live_runtime_cues_and_reports_failures_again(monkeypatch):
             ]
             # A call that never became ready ends silently.
             for state in (LiveWindowState.OPENING, LiveWindowState.CLOSING):
-                await session.live.on_status_change(
-                    replace(active, state=state, window_epoch=2)
-                )
+                show(replace(active, state=state, window_epoch=2))
             assert output.overlay_cue.call_count == 2
             # An end missed during a voice drop is not played into the next call.
-            await session.live.on_status_change(replace(active, window_epoch=3))
-            await session.live.on_status_change(
-                replace(active, state=LiveWindowState.OPENING, window_epoch=4)
-            )
+            show(replace(active, window_epoch=3))
+            show(replace(active, state=LiveWindowState.OPENING, window_epoch=4))
             assert output.overlay_cue.call_count == 3
             # A takeover already has its speaker before the old socket closes.
-            await session.live.on_status_change(replace(active, window_epoch=4))
-            await session.live.on_status_change(
+            show(replace(active, window_epoch=4))
+            show(
                 replace(
                     active,
                     state=LiveWindowState.CLOSING,

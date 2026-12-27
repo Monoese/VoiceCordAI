@@ -1,4 +1,4 @@
-from dataclasses import FrozenInstanceError
+import asyncio
 
 import pytest
 
@@ -17,14 +17,8 @@ def bot_state(consent) -> BotState:
     return BotState(consent)
 
 
-async def _in_a_call(state: BotState) -> None:
-    await state.set_state(BotStateEnum.STANDBY)
-    await state.set_live_state(BotStateEnum.LIVE_OPENING, user_id=42, user_name="Ada")
-
-
 def test_a_new_session_is_idle(bot_state):
     assert bot_state.current_state == BotStateEnum.IDLE
-    assert bot_state.authority_user_id == "anyone"
     assert bot_state.active_ai_provider_name is not None
 
 
@@ -36,19 +30,20 @@ async def test_set_state_reports_whether_anything_changed(bot_state):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("in_call", [False, True])
-async def test_reset_to_idle_withdraws_wake_consent(bot_state, consent, in_call):
+async def test_a_step_that_makes_no_sense_changes_nothing(bot_state):
+    with pytest.raises(StateTransitionError):
+        await bot_state.set_state(BotStateEnum.CONNECTION_ERROR)
+    assert bot_state.current_state == BotStateEnum.IDLE
+
+
+@pytest.mark.asyncio
+async def test_reset_to_idle_withdraws_wake_consent(bot_state, consent):
     await bot_state.set_state(BotStateEnum.STANDBY)
     consent.grant(7)
-    if in_call:
-        await bot_state.set_live_state(
-            BotStateEnum.LIVE_OPENING, user_id=7, user_name="Ada"
-        )
 
     await bot_state.reset_to_idle()
 
     assert bot_state.current_state == BotStateEnum.IDLE
-    assert bot_state.authority_user_id == "anyone"
     assert bot_state.get_consented_user_ids() == set()
     assert not consent.snapshot.grants
 
@@ -60,11 +55,10 @@ async def test_connection_error_and_recovery(bot_state):
     assert await bot_state.recover_to_standby() is False
     assert bot_state.current_state == BotStateEnum.IDLE
 
-    await _in_a_call(bot_state)
+    await bot_state.set_state(BotStateEnum.STANDBY)
     assert await bot_state.enter_connection_error_state() is True
     assert await bot_state.enter_connection_error_state() is False
     assert bot_state.current_state == BotStateEnum.CONNECTION_ERROR
-    assert bot_state.authority_user_id == "anyone"
 
     assert await bot_state.recover_to_standby() is True
     assert bot_state.current_state == BotStateEnum.STANDBY
@@ -78,20 +72,13 @@ async def test_set_active_ai_provider_name(bot_state):
 
 
 @pytest.mark.asyncio
-async def test_snapshot_published_before_notification(bot_state):
-    await bot_state.set_state(BotStateEnum.STANDBY)
-    with pytest.raises(StateTransitionError):
-        await bot_state.set_state(BotStateEnum.LIVE_ACTIVE)
+async def test_listeners_see_the_new_state(bot_state):
     seen = []
 
     async def observe():
-        seen.append(bot_state.snapshot)
+        seen.append(bot_state.current_state)
 
-    bot_state._notify_listeners = observe
-    await _in_a_call(bot_state)
-    await bot_state.enter_connection_error_state()
-    opening, error = seen
-    assert (opening.authority_user_id, opening.authority_user_name) == (42, "Ada")
-    assert error.authority_user_id == "anyone"
-    with pytest.raises(FrozenInstanceError):
-        opening.authority_user_id = 2
+    bot_state.subscribe_to_state_changes(observe)
+    await bot_state.set_state(BotStateEnum.STANDBY)
+    await asyncio.sleep(0)
+    assert seen == [BotStateEnum.STANDBY]

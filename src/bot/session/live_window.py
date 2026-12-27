@@ -32,7 +32,7 @@ import logging
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -140,7 +140,7 @@ class OwnerPumpPort(Protocol):
     def finish_sync(self) -> None: ...
 
 
-type StatusCallback = Callable[[LiveWindowStatus], Awaitable[None]]
+type StatusCallback = Callable[[], None]  # Read `status` for the news.
 type BusyCallback = Callable[[BusyNotice], Coroutine[Any, Any, None]]
 type HealthCallback = Callable[[LiveHealthNotice], Coroutine[Any, Any, None]]
 
@@ -268,8 +268,7 @@ class LiveWindowRuntime:
         self._ticker: asyncio.Task[None] | None = None
         self._closed = False
         self._last_status: LiveWindowStatus | None = None
-        self._status_pending: LiveWindowStatus | None = None
-        self._status_task: asyncio.Task[None] | None = None
+        self._status_due = False
         self.last_result: WindowCloseResult | None = None
         consent.subscribe(self._on_consent_revoked_sync)
 
@@ -1297,25 +1296,25 @@ class LiveWindowRuntime:
         if status == self._last_status:
             return
         self._last_status = status
-        if self._on_status_change is None or self._closed:
+        if self._on_status_change is None or self._closed or self._status_due:
             return
-        self._status_pending = status
-        if self._status_task is None or self._status_task.done():
-            self._status_task = self._spawn(self._deliver_status(), "live-status")
+        self._status_due = True
+        self._spawn(self._tell_status(), "live-status")
 
-    async def _deliver_status(self) -> None:
-        callback = self._on_status_change
-        while callback is not None and self._status_pending is not None:
-            status, self._status_pending = self._status_pending, None
-            try:
-                await callback(status)
-            except Exception as exc:
-                log_unexpected(
-                    logger,
-                    "Guild %s: Live status callback failed",
-                    self.guild_id,
-                    exc=exc,
-                )
+    async def _tell_status(self) -> None:
+        """Changes made in one go are one piece of news."""
+        self._status_due = False
+        if self._on_status_change is None:
+            return
+        try:
+            self._on_status_change()
+        except Exception as exc:
+            log_unexpected(
+                logger,
+                "Guild %s: Live status callback failed",
+                self.guild_id,
+                exc=exc,
+            )
 
     # =========================================================== lifecycle
     async def wait_idle(self) -> None:

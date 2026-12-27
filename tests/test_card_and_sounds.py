@@ -1,0 +1,157 @@
+"""The card and the sounds say how the turn is now, not how it was when news left."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+import pytest_asyncio
+
+from src.bot.session.live_policy import LiveWindowState
+from src.bot.state import BotStateEnum
+from src.config.config import Config
+from tests.support import probe
+from tests.support.live_sessions import ask, live_session, open_call
+from tests.support.sessions import wait_until
+from tests.support.shared_call import ALICE, BOB
+
+pytestmark = pytest.mark.asyncio
+S = LiveWindowState
+
+
+class Stage:
+    def __init__(self, session, provider):
+        self.session, self.provider = session, provider
+        self.sounds: list[tuple[str, LiveWindowState | None]] = []
+        session.voice_connection.audio_playback_manager.overlay_cue = self._play
+
+    def _play(self, sound: str) -> bool:
+        turns = self.session.live.turns
+        self.sounds.append((sound, turns and turns.state))
+        return True
+
+    @property
+    def state(self) -> LiveWindowState:
+        return self.session.live.turns.state
+
+    @property
+    def ai(self) -> str:
+        card = self.session.ui_manager.get_message_content()
+        return next(line for line in card.splitlines() if line.startswith("- **AI**"))
+
+    async def reach(self, state: LiveWindowState) -> None:
+        await wait_until(lambda: self.state is state)
+
+    async def turn(self) -> None:
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+
+@pytest_asyncio.fixture
+async def stage(monkeypatch):
+    monkeypatch.setattr(Config, "LIVE_READY_CUE", True)
+    session, provider = await live_session()
+    session.guild.get_member = lambda uid: SimpleNamespace(
+        id=uid, display_name={ALICE: "Alice", BOB: "Bob"}[uid], name=str(uid), roles=[]
+    )
+    session.voice_connection.current_channel.return_value.voice_states = {
+        ALICE: None,
+        BOB: None,
+    }
+    yield Stage(session, provider)
+    provider.may_close.set()
+    provider.resolve_all()
+    await session.cleanup()
+
+
+async def test_the_card_names_whoever_has_the_turn_while_an_action_is_slow(stage):
+    session = stage.session
+    call = await open_call(session, stage.provider, ALICE)
+    assert "In a call" in stage.ai and "Alice" in stage.ai
+    await ask(session, call, ALICE)
+    async with probe.action_lock(session):
+        assert "Answering" in stage.ai
+        session.live.handle_pushtotalk_reaction(BOB, True)
+        assert "Bob" in stage.ai and "Alice" not in stage.ai
+        await wait_until(lambda: stage.provider.pending)
+        await stage.turn()
+        assert stage.state is S.OPENING
+        assert "Connecting" in stage.ai and "Bob" in stage.ai
+        assert "Alice" not in stage.ai
+
+
+async def test_ready_sounds_only_while_the_turn_is_ready(stage):
+    """The news that it was ready used to wait for the lock, and then play too late."""
+    session, provider = stage.session, stage.provider
+    provider.may_close.clear()
+    session.live.handle_pushtotalk_reaction(ALICE, True)
+    await wait_until(lambda: provider.pending)
+    await stage.turn()
+    async with probe.action_lock(session):
+        provider.resolve_all()
+        await stage.reach(S.ACTIVE)
+        await stage.turn()
+        session.live.stop_user_sync(ALICE)
+        assert stage.state is S.CLOSING
+        await stage.turn()
+    await stage.turn()
+    assert all(state is S.ACTIVE for name, state in stage.sounds if name != "live_end")
+    provider.may_close.set()
+    await stage.reach(S.STANDBY)
+    await session.wait_quiescent()
+    assert "Not connected" in stage.ai
+
+
+async def test_each_turn_starts_and_ends_with_one_sound(stage):
+    session, provider = stage.session, stage.provider
+    for _ in range(2):
+        await open_call(session, provider, ALICE)
+        await session.handle_pushtotalk_reaction(ALICE, False)
+        session.live.stop_user_sync(ALICE)
+        await stage.reach(S.STANDBY)
+        await session.wait_quiescent()
+    assert [name for name, _ in stage.sounds] == ["live_start", "live_end"] * 2
+
+
+async def test_a_new_speaker_takes_over_without_an_end_sound(stage):
+    session, provider = stage.session, stage.provider
+    call = await open_call(session, provider, ALICE)
+    await ask(session, call, ALICE)
+    await open_call(session, provider, BOB)
+    assert [name for name, _ in stage.sounds] == ["live_start", "live_start"]
+
+
+async def test_a_lost_connection_ends_a_turn_without_a_sound(stage):
+    """Nobody would hear it now, and later it would be about something long over."""
+    session, provider = stage.session, stage.provider
+    await open_call(session, provider, ALICE)
+    stage.sounds.clear()
+    session.voice_connection.is_connected.return_value = False
+    async with probe.action_lock(session):
+        lost = asyncio.create_task(session.handle_voice_connection_update(7, None))
+        await stage.reach(S.STANDBY)
+        await stage.turn()
+        assert stage.sounds == []
+    await lost
+    assert session.bot_state.current_state is BotStateEnum.CONNECTION_ERROR
+    assert "connection problem" in session.ui_manager.get_message_content()
+    session.voice_connection.is_connected.return_value = True
+    await session.handle_voice_connection_update(None, 7)
+    await session.wait_quiescent()
+    assert session.bot_state.current_state is BotStateEnum.STANDBY
+    assert "Not connected" in stage.ai
+    session.live.mics_off([ALICE])
+    assert "dropped" in session.ui_manager.get_message_content()
+    assert stage.sounds == []
+
+
+async def test_a_turn_that_lost_its_model_is_off_the_card_at_once(stage):
+    session, provider = stage.session, stage.provider
+    await open_call(session, provider, ALICE)
+    provider.may_close.clear()
+    ending = asyncio.create_task(session.live.teardown_live_mode())
+    await stage.turn()
+    assert not ending.done()
+    assert "Alice" not in stage.ai and "Not connected" in stage.ai
+    provider.may_close.set()
+    await ending
+    assert "Not connected" in stage.ai

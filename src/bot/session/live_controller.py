@@ -44,7 +44,6 @@ from src.bot.session.notices import (
 from src.bot.session.runtime import CallRuntime
 from src.bot.session.show_text import TextChannel
 from src.bot.session.task_board import ResultCallback, TaskBoard
-from src.bot.state import BotStateEnum
 from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -74,6 +73,7 @@ class LiveModeController:
         # the next one possible, whatever became of the first. Loop only.
         self.lit_mics: set[int] = set()
         deps.ui.idle_mics = self._idle_mics
+        deps.ui.turn_status = self._turn_status
         self._board = board
         self._text_channel = TextChannel(deps)
         self._health_noticed_epochs: deque[int] = deque(maxlen=32)
@@ -84,75 +84,26 @@ class LiveModeController:
     def runtime(self) -> CallRuntime | None:
         return self.desk.call if self.desk is not None else self.turns
 
-    async def on_status_change(self, status: LiveWindowStatus) -> None:
-        """Mirror LiveWindowRuntime state onto BotState and UI."""
-        self._deps.ui.live_status = status
-        async with self._deps.lock:
-            if self._flags.closed or self._flags.control_lost:
-                return
-            current = self._deps.bot_state.current_state
-            if current in (BotStateEnum.IDLE, BotStateEnum.CONNECTION_ERROR):
-                self._open_cue_epoch = 0  # Too late for an end cue once recovered.
-                self._deps.ui.schedule_update()
-                return
-            target_map = {
-                LiveWindowState.STANDBY: BotStateEnum.STANDBY,
-                LiveWindowState.OPENING: BotStateEnum.LIVE_OPENING,
-                LiveWindowState.ACTIVE: BotStateEnum.LIVE_ACTIVE,
-                LiveWindowState.CLOSING: BotStateEnum.LIVE_CLOSING,
-            }
-            target = target_map[status.state]
-            try:
-                if target is BotStateEnum.STANDBY:
-                    if current is not BotStateEnum.STANDBY:
-                        await self._deps.bot_state.set_state(BotStateEnum.STANDBY)
-                elif current is not target or (
-                    status.owner_user_id is not None
-                    and self._deps.bot_state.authority_user_id != status.owner_user_id
-                ):
-                    owner_id = (
-                        status.owner_user_id
-                        if status.owner_user_id is not None
-                        else "anyone"
-                    )
-                    owner_name = status.owner_user_name or "anyone"
-                    if current is BotStateEnum.STANDBY and target in (
-                        BotStateEnum.LIVE_ACTIVE,
-                        BotStateEnum.LIVE_CLOSING,
-                    ):
-                        await self._deps.bot_state.set_live_state(
-                            BotStateEnum.LIVE_OPENING,
-                            user_id=owner_id,
-                            user_name=owner_name,
-                        )
-                    elif (
-                        current is BotStateEnum.LIVE_CLOSING
-                        and target is BotStateEnum.LIVE_ACTIVE
-                    ):
-                        await self._deps.bot_state.set_live_state(
-                            BotStateEnum.LIVE_OPENING,
-                            user_id=owner_id,
-                            user_name=owner_name,
-                        )
-                    await self._deps.bot_state.set_live_state(
-                        target,
-                        user_id=owner_id,
-                        user_name=owner_name,
-                    )
-            except Exception as exc:
-                logger.warning(
-                    "Failed Live BotState sync %s -> %s in guild %s (%s)",
-                    current,
-                    target,
-                    self._deps.guild.id,
-                    type(exc).__name__,
-                )
-        self._play_status_cue(status)
+    def _turn_status(self) -> LiveWindowStatus | None:
+        return None if self.turns is None else self.turns.status
+
+    def on_turn_changed(self) -> None:
+        """Show and sound how the turn is now. A runtime that was replaced has no say."""
+        self._play_status_cue()
         self._deps.ui.schedule_update()
 
-    def _play_status_cue(self, status: LiveWindowStatus) -> None:
+    def _play_status_cue(self) -> None:
         """One cue when a call is ready, one when that same call ends."""
-        if not Config.LIVE_READY_CUE or self._flags.closed or self._flags.control_lost:
+        status = self._turn_status()
+        if (
+            status is None
+            or not Config.LIVE_READY_CUE
+            or self._flags.closed
+            or self._flags.control_lost
+        ):
+            return
+        if connection_issue(self._flags, self._deps.voice):
+            self._open_cue_epoch = 0  # Too late for an end cue once recovered.
             return
         if status.state is LiveWindowState.ACTIVE:
             if status.window_epoch == self.cued_epoch:
@@ -492,7 +443,7 @@ class LiveModeController:
             output=self._deps.voice.audio_playback_manager,
             consent=self._deps.consent,
             memory=self._deps.memory,
-            on_status_change=self.on_status_change,
+            on_status_change=self.on_turn_changed,
             on_busy=self.on_busy,
             on_health=self.on_health,
             is_member_present=lambda uid: (
@@ -543,7 +494,7 @@ class LiveModeController:
     async def teardown_live_mode(self) -> None:
         rt, self.turns, self.desk = self.runtime, None, None
         self._stop_live_capture_sync()
-        self._deps.ui.live_status = self._deps.ui.call_card = None
+        self._deps.ui.call_card = None
         if rt is not None:
             await rt.shutdown()
             self._deps.ui.call_card = None  # Its last word is not about the next one.
