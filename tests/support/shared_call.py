@@ -236,10 +236,16 @@ class Vendor:
 
 class CallHarness:
     def __init__(
-        self, *, provider=None, submit_tool=None, text_channel=None, **settings
+        self,
+        *,
+        provider=None,
+        submit_tool=None,
+        text_channel=None,
+        memory=None,
+        **settings,
     ) -> None:
         self.consent = ConsentRegistry()
-        self.memory = ConversationMemory()
+        self.memory = memory if memory is not None else ConversationMemory()
         self.clock = FakeClock()
         self.output = FakeOutput()
         self.vendor = Vendor(self.consent)

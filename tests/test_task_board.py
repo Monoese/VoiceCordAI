@@ -232,6 +232,7 @@ async def test_one_decision_before_discord_answers(room, approval, first, second
     msg = await room.card()
     initial = msg.view
     assert f"<@{OWNER.id}>" in msg.content and "15 min" in msg.content
+    assert not room.deps.memory.current.lines
     assert room.board.running_count == 0
     await room.board.wait_idle()
     assert not room.runner.jobs
@@ -257,6 +258,9 @@ async def test_one_decision_before_discord_answers(room, approval, first, second
         job.finish()
     await room.board.wait_settled()
     assert len(room.runner.jobs) == int(first == "Run")
+    assert [line.text for line in room.deps.memory.current.lines] == (
+        ['Task 1 started: "Count the files"'] if first == "Run" else []
+    )
     assert initial.is_finished() and msg.view is None
     assert ("Rejected" if first == "Reject" else "Done") in msg.content
 
@@ -267,6 +271,19 @@ async def test_longest_request_fits_with_the_owner_and_history_notice(room, appr
     msg = await room.card()
     assert text in msg.content
     await Click(OWNER).press(msg, "Reject")
+
+
+async def test_acceptance_is_scrubbed_and_cannot_follow_a_clear(room, approval):
+    assert "approval" in room.submit("Notes token=private")
+    msg = await room.card()
+    await Click(OWNER).press(msg, "Run")
+    (line,) = room.deps.memory.current.lines
+    assert line.text == 'Task 1 started: "Notes [redacted]"'
+    assert "approval" in room.submit("Also write this", "b")
+    msg = await room.card(1)
+    room.deps.memory.forget()
+    await Click(OWNER).press(msg, "Run")
+    assert not room.deps.memory.current.lines
 
 
 async def test_only_owner_can_decide(room, approval):

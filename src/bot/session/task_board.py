@@ -56,8 +56,9 @@ class _Job:
     number: int
     request: PiJob
     key: str = field(repr=False)
-    approved: bool
+    remember: ResultCallback
     notify: ResultCallback | None
+    approved: bool = False
     decision: asyncio.Event = field(default_factory=asyncio.Event)
     working: bool = False
     handle: PiProcess | None = None
@@ -218,16 +219,25 @@ class TaskBoard:
         number = self._next
         self._next += 1
         job = _Job(
-            number, PiJob(secrets.token_hex(6), text), key, not waiting, on_result
+            number,
+            PiJob(secrets.token_hex(6), text),
+            key,
+            self._deps.memory.current.task_result_sink(),
+            on_result,
         )
         self._jobs[number] = job
-        if job.approved:
-            self._idle.clear()
+        if not waiting:
+            self._approve(job)
         task = asyncio.create_task(self._run(job, channel, self.runner))
         self._work.add(task)
         task.add_done_callback(self._work.discard)
         status = "Accepted" if job.approved else "Waiting for owner approval"
         return True, f"Task {number}: {status}."
+
+    def _approve(self, job: _Job) -> None:
+        job.approved = True
+        self._idle.clear()
+        job.remember(f'Task {job.number} started: "{job.first_line}"')
 
     def cancel(self, number: int, member: discord.Member | discord.User) -> bool:
         job = self._jobs.get(number)
@@ -253,8 +263,7 @@ class TaskBoard:
             return "No longer waiting for approval."
         job.decision.set()
         if action == "Run":
-            job.approved = True
-            self._idle.clear()
+            self._approve(job)
             return "Approved."
         job.result = "Rejected."
         return job.result

@@ -261,8 +261,7 @@ class GuildSession:
             self.flags.voice_ok = after_channel_id is not None
             if after_channel_id is None:
                 logger.warning("Voice connection lost for guild %s.", self.guild.id)
-                if self.live.runtime is not None:
-                    self.live.runtime.on_voice_lost()
+                self.links.voice_lost()
             elif self.voice_connection.is_connected():
                 restarted_reader = self.links.restore_capture_locked()
                 self.on_voice_restored()
@@ -294,7 +293,10 @@ class GuildSession:
             return
         # The callback belongs to the current reader. Nothing can be heard any more.
         self.flags.reader_ok = False
-        self.live.on_capture_lost()
+        if self.voice_connection.is_connected():
+            self.live.on_capture_lost()
+        else:
+            self.links.voice_lost()  # The reader can report it before the gateway.
         self.task_registry.spawn(self._handle_reader_lost(self.flags.reader_epoch))
 
     async def _handle_reader_lost(self, reader_epoch: int) -> None:

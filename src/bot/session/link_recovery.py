@@ -118,7 +118,6 @@ class LinkRecovery:
             self._deps.guild.id,
         )
         self._flags.control_link_down = True
-        self._interrupted = False
         self._fence.require(
             self._live.suspend_wake,
             self._hang_up,
@@ -150,9 +149,12 @@ class LinkRecovery:
             self._flags.control_link_down = False
             self._live.resume_wake()
             await self._deps.reconcile_under_lock()
-            interrupted, self._interrupted = self._interrupted, False
         logger.info("Gateway verified in guild %s.", self._deps.guild.id)
-        if interrupted:
+        await self._report_interruption()
+
+    async def _report_interruption(self) -> None:
+        if self._interrupted and not self._ended and not self._flags.control_link_down:
+            self._interrupted = False
             await self._deps.notices.gateway_reset(False, call=self._call(True))
 
     async def reconcile(self, generation: int | None = None) -> bool:
@@ -292,10 +294,18 @@ class LinkRecovery:
         return bool(revoked)
 
     # --------------------------------------------------------------- voice
+    def voice_lost(self) -> None:
+        self._interrupted |= bool(self._deps.consent.snapshot.calls)
+        self._live.on_capture_lost()
+
     def restore_capture_locked(self) -> bool:
         """Reattach or restart capture on a connected client. True if restarted."""
         assert self._deps.lock.locked(), "restore_capture_locked requires _action_lock"
         restarted = self._live.restore_capture_locked()
+        if self._live.desk is not None:
+            self._live.desk.voice_restored()
+            if self._interrupted:
+                self._deps.tasks.spawn(self._report_interruption())
         logger.info(
             "Voice connected again in guild %s; capture restarted=%s.",
             self._deps.guild.id,
