@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import threading
 import time
+from bisect import bisect_left
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from itertools import count
 from typing import TYPE_CHECKING, Literal
 
 from src.ai_services.events import ContinuityMessage as Line, History, WindowCloseResult
@@ -101,6 +103,8 @@ class _OpenLine:
     parts: list[str]
     size: int
     last_delta_at: float
+    started: int
+    position: int | None = None
 
     def sealed(self) -> Line | None:
         text = "".join(self.parts).strip()
@@ -113,6 +117,9 @@ class Conversation:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._lines: list[Line] = []
+        # (replay position, start). A sentence spanning a confirmed write sorts just before it.
+        self._positions: list[tuple[int, int]] = []
+        self._sequence = count()
         self._open: _OpenLine | None = None
         self._forgotten = False
         self._tasks: deque[TaskRecord] = deque(maxlen=20)
@@ -128,8 +135,10 @@ class Conversation:
     @property
     def lines(self) -> tuple[Line, ...]:
         with self._lock:
-            line = self._open.sealed() if self._open is not None else None
-            return (*self._lines, *((line,) if line else ()))
+            lines = self._lines.copy()
+            if self._open and (line := self._open.sealed()):
+                lines.insert(self._index(self._open.position), line)
+            return tuple(lines)
 
     # ----------------------------------------------------------------- write
     @property
@@ -152,25 +161,62 @@ class Conversation:
                 if self._forgotten:
                     return
                 result = Line("assistant", line)
-                self._lines = bound_lines([*self._lines, result])
+                self._insert(result)
             if on_line is not None:
                 on_line(result)
 
         return finish
 
-    def typed(self, text: str) -> None:
-        """Keep the message separate from speech on both sides."""
-        with self._lock:
-            if not self._forgotten:
-                self._seal()
-                self._lines = bound_lines([*self._lines, Line("user", text)])
+    def _index(self, position: int | None) -> int:
+        return (
+            len(self._lines)
+            if position is None
+            else bisect_left(self._positions, (position, position))
+        )
 
-    def note(self, line: str) -> None:
-        """What was just done about the question that people may still be asking."""
+    def _insert(
+        self, line: Line, position: int | None = None, started: int | None = None
+    ) -> None:
+        index = self._index(position)
+        if position is None:
+            position = next(self._sequence)
+        self._positions.insert(
+            index, (position, position if started is None else started)
+        )
+        self._lines.insert(index, line)
+        self._lines = bound_lines(self._lines)
+        del self._positions[: len(self._positions) - len(self._lines)]
+
+    def reserve_typed(self) -> int:
+        """Reserve write order, not content. Never split speech already underway."""
+        with self._lock:
+            return next(self._sequence)
+
+    def typed(self, text: str, position: int) -> None:
+        with self._lock:
+            if self._forgotten:
+                return
+            # Only confirmation changes ordering, even if a task result arrived
+            # mid-sentence. The older speech may have sealed while we waited.
+            line = self._open
+            if line and line.started < position:
+                if line.position is None or position < line.position:
+                    line.position = position
+            else:
+                for i, (sealed, started) in enumerate(self._positions):
+                    if started < position < sealed:
+                        self._positions.pop(i)
+                        self._insert(self._lines.pop(i), position, started)
+                        break
+            self._insert(Line("user", text), position)
+
+    def note(self, line: str | None) -> None:
+        """End the question now, even if its task card is still being posted."""
         with self._lock:
             if self._open is not None and self._open.role == "user":
                 self._seal()
-            self.task_result_sink()(line)
+            if line is not None:
+                self.task_result_sink()(line)
 
     def record(
         self,
@@ -196,7 +242,7 @@ class Conversation:
                 if not (delta := delta.lstrip()):
                     return
                 self._seal()
-                line = self._open = _OpenLine(role, [], 0, at)
+                line = self._open = _OpenLine(role, [], 0, at, next(self._sequence))
             line.parts.append(delta)
             line.size += len(delta.encode("utf-8"))
             line.last_delta_at = at
@@ -207,7 +253,7 @@ class Conversation:
     def _seal(self) -> None:
         line, self._open = self._open, None
         if line is not None and (sealed := line.sealed()) is not None:
-            self._lines = bound_lines([*self._lines, sealed])
+            self._insert(sealed, line.position, line.started)
 
     def settle(self, result: WindowCloseResult) -> None:
         """Seal the last line. Never replay content the vendor refused."""
@@ -222,6 +268,7 @@ class Conversation:
         with self._lock:
             self._forgotten = True
             self._lines.clear()
+            self._positions.clear()
             self._tasks.clear()
             self._open = None
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -12,9 +13,11 @@ from typing import Any, Literal
 import discord
 
 from src.ai_services.harness.pi_rpc import Delivery
+from src.bot.session.announcements import BACKGROUND, Ticket
 from src.bot.session.context import SessionDeps
 from src.bot.session.notices import RECEIPT_S, clip, discord_length
 from src.config.config import Config
+from src.core.tasks import RESULT_LINE_BYTES
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -40,6 +43,17 @@ def scrub(text: str) -> str:
         if value:
             text = text.replace(value, "[redacted]")
     return text
+
+
+def quoted_line(
+    head: str, text: str, tail: str = "", *, limit: int = RESULT_LINE_BYTES
+) -> str:
+    """Keep the public text quoted, even when clipping multibyte data."""
+    data = json.dumps(" ".join(text.split()), ensure_ascii=False)[1:-1]
+    room = limit - len((head + tail).encode()) - 2
+    if len(data.encode()) > room:
+        data = data.encode()[: room - 3].decode(errors="ignore").rstrip("\\") + "…"
+    return f'{head}"{data}"{tail}'
 
 
 def visible(text: str) -> str:
@@ -124,6 +138,7 @@ class TaskNote:
     text: str = field(repr=False)
     header: str = field(repr=False)
     allowed: Callable[[], bool] = field(repr=False)
+    source: Literal["voice", "text", "skip"]
     stage: Stage = "pending"
     message_id: int | None = None
 
@@ -134,6 +149,19 @@ class TaskNote:
     @property
     def may_have_changed(self) -> bool:
         return self.stage in ("writing", "queued", "read", "unknown")
+
+    def record(self, ticket: Ticket, task: int, *, answer: bool) -> None:
+        assert self.message_id is not None
+        if self.source == "skip":
+            line = f"Question for task {task} skipped."
+        else:
+            action = "Answer" if answer else "Change"
+            line = quoted_line(
+                f"{action} for task {task}: ",
+                scrub(self.text),
+                limit=RESULT_LINE_BYTES - len(BACKGROUND),
+            )
+        ticket.note(line, background=None if self.source == "voice" else line)
 
     def content(self, status: str) -> str:
         return f"{self.header}\n```\n{self.text}\n```\n{status}"

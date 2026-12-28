@@ -13,6 +13,7 @@ from src.utils.logger import get_logger
 logger = get_logger(__name__)
 KEEP_S = 120.0
 LIMIT = 8
+BACKGROUND = "Background, not a request. "
 
 
 class Ticket:
@@ -27,10 +28,25 @@ class Ticket:
         self.audience = audience
         self.result = conversation.task_result_sink(self.say)
 
+    def note(self, line: str, *, background: str | None = None) -> None:
+        """Tool replies already reach the model. Mirror only text actions silently."""
+        if background is None:
+            self.conversation.note(line)
+        else:
+            self.conversation.task_result_sink()(line)
+            if self.news.on_background and not self.conversation.forgotten:
+                self.news.on_background(self.conversation, BACKGROUND + background)
+
     def say(
-        self, line: Line, *, needed: Callable[[], bool] | None = None
+        self,
+        line: Line,
+        *,
+        local_prompt: str | None = None,
+        needed: Callable[[], bool] | None = None,
     ) -> Announcement:
-        item = Announcement(line, self, self.news.clock(), needed=needed)
+        item = Announcement(
+            line, self, self.news.clock(), local_prompt=local_prompt, needed=needed
+        )
         self.news.offer(item)
         return item
 
@@ -42,6 +58,7 @@ class Announcement:
     ready_at: float
     tried: bool = False
     claimed: bool = False
+    local_prompt: str | None = None
     needed: Callable[[], bool] | None = None
 
 
@@ -53,6 +70,7 @@ class Announcements:
         self._jobs: set[Ticket] = set()
         self._items: list[Announcement] = []
         self.on_empty: Callable[[], None] | None = None
+        self.on_background: Callable[[Conversation, str], None] | None = None
         self.on_ear_off: Callable[[], None] | None = None
         consent.subscribe(self.ear_off)
 

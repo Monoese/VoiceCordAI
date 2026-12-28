@@ -10,9 +10,14 @@ import discord
 from src.bot.session.announcements import Announcement, Ticket
 from src.bot.session.conversation_memory import Line
 from src.bot.session.notices import RECEIPT_S
-from src.bot.session.task_cards import TaskNote, clip_markdown, scrub, visible
+from src.bot.session.task_cards import (
+    TaskNote,
+    clip_markdown,
+    quoted_line,
+    scrub,
+    visible,
+)
 from src.config.config import Config
-from src.core.tasks import RESULT_LINE_BYTES
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -121,15 +126,17 @@ class Question(discord.ui.View):
 
     async def wait_for_answer(self) -> str | None:
         assert self.message
-        head = f'Task {self.number} asks: "'
-        room = RESULT_LINE_BYTES - len(head.encode()) - 1
-        text = " ".join(self.text.split())
-        if len(text.encode()) > room:
-            text = text.encode()[: room - 3].decode(errors="ignore") + "…"
-        line = head + text + '"'
+        line = quoted_line(f"Task {self.number} asks: ", self.text)
         self.ticket.conversation.note(line)
         self.item = self.ticket.say(
-            Line("assistant", line), needed=lambda: self.open and self.note is None
+            Line("assistant", line),
+            local_prompt=quoted_line(
+                f"The agent working on task {self.number} needs an answer from the people "
+                "in this call. Don't answer it yourself. Ask them now: ",
+                self.text,
+                " When somebody answers, delegate, so that the backend sends the answer with tell_task.",
+            ),
+            needed=lambda: self.open and self.note is None,
         )
         while self.open:
             await self.ready.wait()
@@ -145,6 +152,7 @@ class Question(discord.ui.View):
                     log_unexpected(logger, "Task answer post failed", exc=exc)
                 else:
                     if self.open and note.allowed():
+                        note.record(self.ticket, self.number, answer=True)
                         self.note = None
                         return note.text
             self._retire_line()  # Reopen for answers, not for another announcement.

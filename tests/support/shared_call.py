@@ -71,6 +71,7 @@ class Session:
         self.finished: list[str] = []
         self.replies: list[str] = []
         self.messages: list[str] = []
+        self.notes: list[str] = []
         self.announcements: list[str] = []
         self.may_announce = asyncio.Event()
         self.may_announce.set()
@@ -138,13 +139,18 @@ class Session:
             )
         )
 
-    async def typed(self, text, *, can_publish, on_accepted):
+    async def typed(self, text, *, can_publish, on_result):
         if not can_publish():
             return False
         assert self.open
         self.messages.append(text)
-        on_accepted()
+        on_result(True)
         return True
+
+    async def background(self, text, *, can_publish):
+        if can_publish():
+            assert self.open
+            self.notes.append(text)
 
     async def announce(self, text, *, can_publish):
         await self.may_announce.wait()
@@ -254,7 +260,7 @@ class CallHarness:
         self,
         *,
         provider=None,
-        submit_tool=None,
+        board=None,
         text_channel=None,
         deps=None,
         **settings,
@@ -285,7 +291,7 @@ class CallHarness:
             may_hear=self.present.__contains__,
             tick_interval_s=None,
             on_notice=self.notices.append,
-            submit_tool=submit_tool,
+            board=board,
             text_channel=text_channel,
             on_status_change=self.statuses.append,
         )

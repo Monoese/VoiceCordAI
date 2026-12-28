@@ -34,19 +34,17 @@ BOTH = pytest.mark.parametrize("model", [OpenAILive, GeminiLive])
 
 
 @asynccontextmanager
-async def wire(
-    model, *, provider_close_s=2.0, start_s=5.0, submit_tool=None, **settings
-):
+async def wire(model, *, provider_close_s=2.0, start_s=5.0, board=None, **settings):
     async with model.Server() as server:
         config = replace(
             model(server).settings(),
             close_timeout_s=provider_close_s,
             start_timeout_s=start_s,
         )
-        if submit_tool:
+        if board:
             config = replace(config, delegation_mode="local", enable_web_search=False)
         provider = PROVIDERS[model.name].factory(service_config=config)
-        h = CallHarness(provider=provider, submit_tool=submit_tool, **settings)
+        h = CallHarness(provider=provider, board=board, **settings)
         try:
             yield h, server
         finally:
@@ -139,7 +137,7 @@ async def test_text_and_a_job_in_one_batch_start_together(monkeypatch):
     try:
         async with wire(
             OpenAILive,
-            submit_tool=board.submit_tool,
+            board=board,
             text_channel=TextChannel(deps),
             deps=deps,
         ) as (h, server):
@@ -310,7 +308,7 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
     caplog.set_level("INFO")
     board, runner, deps = await local_tasks(monkeypatch)
     try:
-        async with wire(OpenAILive, submit_tool=board.submit_tool, deps=deps) as (
+        async with wire(OpenAILive, board=board, deps=deps) as (
             h,
             server,
         ):
@@ -371,6 +369,75 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
                 and "waited_s=" in caplog.text
             )
             assert "Write my notes" not in caplog.text and "Done" not in caplog.text
+    finally:
+        await board.aclose()
+
+
+@pytest.mark.parametrize("when", ["before", "opening", "active", "refused"])
+async def test_task_in_text_reaches_the_model_once_without_speech_or_credit(
+    monkeypatch, caplog, when
+):
+    board, runner, deps = await local_tasks(monkeypatch)
+    member = SimpleNamespace(id=BOB, display_name="PrivateName", roles=[])
+    deps.guild.get_member = lambda _: member
+
+    async def submit():
+        assert board.submit(
+            100, 'Write "verse" token=MARKER', by=member, fresh_speech=True
+        )[0]
+        await runner.started()
+
+    try:
+        async with wire(OpenAILive, board=board, deps=deps) as (h, server):
+            if when == "before":
+                await submit()
+            server.allow_started.clear()
+            joining = h.join(ALICE)
+            await server.wait_frames(1)
+            if when == "opening":
+                await submit()
+            server.allow_started.set()
+            assert await joining == "joined"
+            if when in ("active", "refused"):
+                await submit()
+            await h.call.wait_idle()
+            if when == "before":
+                assert "verse" in OpenAILive(server).told
+            else:
+                assert "verse" not in OpenAILive(server).told
+                await server.wait_frames(2)
+                note = server.frames[1]
+                assert note["type"] == "session.thinking.append"
+                assert note["content"] == (
+                    "Background, not a request. Somebody gave Pi this task in text: "
+                    'Task 1: "Write \\"verse\\" [redacted]"'
+                )
+                assert note["delegation_id"] is None
+                if when == "refused":
+                    await server.send(
+                        {
+                            "type": "error",
+                            "error": {
+                                "code": "invalid_value",
+                                "message": "MARKER",
+                                "client_event_id": note["event_id"],
+                            },
+                        }
+                    )
+                    await wait_until(lambda: "background note refused" in caplog.text)
+                else:
+                    await accept_message(server, note)
+            assert len(h.memory.current.lines) == 1
+            await server.parallel_tools("run_task", [{"text": "Unasked"}])
+            model = OpenAILive(server)
+            await wait_until(lambda: model.outputs)
+            assert "new speech" in model.outputs[0] and len(runner.jobs) == 1
+            await h.let(6)
+            assert not h.notices and h.call.state is S.ACTIVE
+            assert sum(
+                f["type"] == "session.thinking.append" for f in server.frames
+            ) == (when != "before")
+            assert "MARKER" not in caplog.text and "verse" not in caplog.text
     finally:
         await board.aclose()
 
@@ -458,11 +525,11 @@ async def test_a_leave_while_waiting_for_the_submit_lock_voids_the_write(monkeyp
 
 
 @pytest.mark.parametrize("outcome", ["accepted", "refused", "timeout", "closed"])
-async def test_only_an_accepted_message_can_start_a_task(monkeypatch, caplog, outcome):
+async def test_only_an_accepted_message_retains_credit(monkeypatch, caplog, outcome):
     caplog.set_level("INFO")
     board, runner, deps = await local_tasks(monkeypatch)
     try:
-        async with wire(OpenAILive, submit_tool=board.submit_tool, deps=deps) as (
+        async with wire(OpenAILive, board=board, deps=deps) as (
             h,
             server,
         ):
@@ -513,6 +580,83 @@ async def test_only_an_accepted_message_can_start_a_task(monkeypatch, caplog, ou
                 assert "new speech" in OpenAILive(server).outputs[0]
     finally:
         await board.aclose()
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_a_delegation_can_spend_the_write_before_acknowledgement(
+    monkeypatch, accepted
+):
+    board, runner, deps = await local_tasks(monkeypatch)
+    try:
+        async with wire(OpenAILive, board=board, deps=deps) as (h, server):
+            await h.join(ALICE)
+            pending = asyncio.create_task(h.call.say(BOB, "Count files"))
+            await server.wait_frames(2)
+            frame = server.frames[1]
+            await server.parallel_tools("run_task", [{"text": "Count files"}])
+            job = await runner.started()
+            assert not pending.done() and "Count files" not in [
+                m.text for m in h.memory.current.lines
+            ]
+            if accepted:
+                await accept_message(server, frame)
+                assert "Sent to the call" in await pending
+            else:
+                await server.send(
+                    {
+                        "type": "error",
+                        "client_event_id": frame["event_id"],
+                        "error": {"message": "No", "code": "invalid_value"},
+                    }
+                )
+                assert "Not sent" in await pending
+            assert not job.abort and len(runner.jobs) == 1
+            assert [m.text for m in h.memory.current.lines] == [
+                *(["Count files"] if accepted else []),
+                'Task 1 accepted: "Count files"',
+            ]
+            job.finish()
+            await board.wait_settled()
+    finally:
+        await board.aclose()
+
+
+@pytest.mark.parametrize("already_speaking", [True, False])
+async def test_late_acceptances_keep_write_order_without_splitting_an_answer(
+    already_speaking,
+):
+    async with wire(OpenAILive) as (h, server):
+        await h.join(ALICE)
+        talk = h.memory.current
+
+        async def say(words):
+            await server.send(
+                {"type": "session.output_transcript.delta", "delta": words}
+            )
+            await wait_until(lambda: any(m.text.endswith(words) for m in talk.lines))
+
+        if already_speaking:
+            await say("Already speaking")
+        first = asyncio.create_task(h.call.say(ALICE, "One"))
+        await server.wait_frames(2)
+        second = asyncio.create_task(h.call.say(BOB, "Two"))
+        await server.wait_frames(3)
+        if not already_speaking:
+            await say("Which colour")
+        assert len(talk.lines) == 1
+        await accept_message(server, server.frames[2])
+        assert "Sent to the call" in await second and not first.done()
+        await say(" do you like?")
+        await accept_message(server, server.frames[1])
+        assert "Sent to the call" in await first
+        expected = ["One", "Two"]
+        expected.insert(
+            0 if already_speaking else 2,
+            ("Already speaking" if already_speaking else "Which colour")
+            + " do you like?",
+        )
+        assert [m.text for m in talk.lines] == expected
+        assert [m.text for m in talk.begin()] == expected
 
 
 @pytest.mark.parametrize("newer", [True, False])
@@ -600,7 +744,7 @@ async def test_a_visit_sends_only_silence_and_one_commentary_then_closes():
 async def test_a_known_continuation_can_confirm_an_idless_second_task(monkeypatch):
     board, runner, deps = await local_tasks(monkeypatch)
     try:
-        async with wire(OpenAILive, submit_tool=board.submit_tool, deps=deps) as (
+        async with wire(OpenAILive, board=board, deps=deps) as (
             h,
             server,
         ):

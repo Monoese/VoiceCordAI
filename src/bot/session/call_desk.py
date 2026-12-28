@@ -24,6 +24,7 @@ from src.bot.session.context import (
     refusal,
 )
 from src.bot.session.show_text import TextChannel
+from src.bot.session.task_board import TaskBoard
 from src.bot.session.task_text import normalize, typed_refusal
 from src.bot.session.live_call import (
     CallFailed,
@@ -35,7 +36,6 @@ from src.bot.session.live_call import (
     Outcome,
     PersonLeft,
     SpeechLost,
-    SubmitTool,
     ToolFailed,
     WakeWord,
 )
@@ -144,7 +144,7 @@ class CallDesk:
         on_capture_lost: Callable[[int], None],
         stop_user: Callable[[int], tuple[bool, bool]],
         *,
-        submit_tool: SubmitTool | None,
+        board: TaskBoard,
         text_channel: TextChannel,
     ) -> None:
         self._deps = deps
@@ -174,7 +174,7 @@ class CallDesk:
             on_status_change=self._on_status,
             on_notice=self._on_notice,
             on_capture_lost=on_capture_lost,
-            submit_tool=submit_tool,
+            board=board,
             text_channel=text_channel,
         )
 

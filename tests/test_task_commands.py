@@ -542,6 +542,8 @@ async def test_task_outside_voice_names_the_author_only_on_the_card(
         header = r"Private\*Name"
         assert header in card.content and text in card.content
         assert not session.board.runner.jobs
+        call = room.vendor.sessions[-1]
+        assert not call.notes
         await Click(user).press(card, "Run")
         job = await session.board.runner.started()
         await room.settle()
@@ -552,6 +554,9 @@ async def test_task_outside_voice_names_the_author_only_on_the_card(
         )
         (line,) = session.conversation_memory.current.lines
         assert line.text == 'Task 1 accepted: "PrivateRequest"'
+        assert call.notes == [
+            'Background, not a request. Somebody gave Pi this task in text: Task 1: "PrivateRequest"'
+        ]
         job.finish()
         await session.board.wait_settled()
         assert header in card.content and "Done" in room.tasks[-1].content

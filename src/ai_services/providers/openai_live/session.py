@@ -94,6 +94,7 @@ class OpenAILiveWindowSession:
         self._typed: dict[str, Callable[[bool | None], None]] = {}
         # Recognize late errors without retaining completed requests.
         self._typed_prefix = f"typed_{secrets.token_hex(8)}_"
+        self._background_prefix = f"background_{secrets.token_hex(8)}_"
         self._commentary_prefix = f"commentary_{secrets.token_hex(8)}_"
         self._commentary_count = 0
         self._conn: AsyncLiveConnection | None = None
@@ -303,7 +304,7 @@ class OpenAILiveWindowSession:
         self._typed.clear()
 
     async def typed(
-        self, text: str, *, can_publish: PublishCheck, on_accepted: Callable[[], None]
+        self, text: str, *, can_publish: PublishCheck, on_result: Callable[[bool], None]
     ) -> bool | None:
         content = (
             "Somebody in the call typed this message (JSON string): "
@@ -315,9 +316,9 @@ class OpenAILiveWindowSession:
         def finish(sent: bool | None) -> None:
             if not reply.done():
                 reply.set_result(sent)
-                if sent:
+                if sent is not None:
                     # The reader may already have the next delegation buffered.
-                    on_accepted()
+                    on_result(sent)
 
         try:
             async with self._submit:
@@ -333,6 +334,16 @@ class OpenAILiveWindowSession:
             return await reply
         finally:
             self._typed.pop(event_id, None)
+
+    async def background(self, text: str, *, can_publish: PublishCheck) -> None:
+        async with self._submit:
+            if self._conn is None or not self._uplink.is_open or not can_publish():
+                return
+            await self._conn.session.thinking.append(
+                content=text,
+                delegation_id=None,
+                event_id=f"{self._background_prefix}{secrets.token_hex(8)}",
+            )
 
     async def announce(self, text: str, *, can_publish: PublishCheck) -> bool:
         """Invite speech independently of a tool call."""
@@ -514,6 +525,13 @@ class OpenAILiveWindowSession:
                     return
             case "session.thinking.appended" | "error":
                 client_id = _client_id(event)
+                if client_id.startswith(self._background_prefix):
+                    if kind == "error":
+                        logger.warning(
+                            "OpenAI Live window=%s.%s background note refused.",
+                            *self._epochs,
+                        )
+                    return
                 if client_id.startswith(self._typed_prefix):
                     if finish := self._typed.pop(client_id, None):
                         finish(kind == "session.thinking.appended")

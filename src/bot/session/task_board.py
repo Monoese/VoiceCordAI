@@ -120,7 +120,26 @@ class TaskBoard:
             f" {e.line}" for e in ended if e.conversation is current and e.line
         )
 
-    def submit_tool(self, call: ToolCall, *, fresh_speech: bool) -> TaskDecision:
+    def open_questions(self) -> dict[int, int]:
+        """Public question IDs at the start of one voice request."""
+        current = self._deps.memory.current
+        return {
+            job.number: q.message.id
+            for job in self._jobs.values()
+            if job.ticket.conversation is current
+            and (q := job.question)
+            and q.open
+            and q.message
+        }
+
+    def submit_tool(
+        self,
+        call: ToolCall,
+        *,
+        fresh_speech: bool,
+        questions: dict[int, int],
+        wake_onset: float | None = None,
+    ) -> TaskDecision:
         if self._closed or not self.runner or not current_access_policy().is_restricted:
             return TaskDecision(NOT_AVAILABLE)
         current = self._deps.memory.current
@@ -134,7 +153,13 @@ class TaskBoard:
                     self._calls.add(call.call_id)
                     return TaskDecision("Wait for new speech before changing a task.")
                 return self.tell(
-                    number, text, by=None, source_id=call.call_id, conversation=current
+                    number,
+                    text,
+                    by=None,
+                    source_id=call.call_id,
+                    conversation=current,
+                    question_id=questions.get(number),
+                    wake_onset=wake_onset,
                 )
             if call.name != "run_task":
                 return TaskDecision(NOT_AVAILABLE)
@@ -205,27 +230,46 @@ class TaskBoard:
         conversation: Conversation | None = None,
         question_id: int | None = None,
         skip: bool = False,
+        wake_onset: float | None = None,
     ) -> TaskDecision:
         job = self._jobs.get(number)
+        if (
+            job
+            and conversation is not None
+            and job.ticket.conversation is not conversation
+        ):
+            job = None
         question = job.question if job else None
         if question and not question.open:
             question = None
-        if question_id is not None and (
-            not question or not question.message or question.message.id != question_id
-        ):
+        target = question.message.id if question and question.message else None
+        if by is not None and question_id is not None and target != question_id:
             return TaskDecision(CLOSED)
         if source_id in self._calls:
             return TaskDecision("Already requested.")
         self._calls.add(source_id)
+        # Wake VAD and vendor turns need not agree. Don't steer with a late
+        # answer, even if a second onset erased the original question snapshot.
+        recently_closed = (
+            wake_onset is not None
+            and target is None
+            and job is not None
+            and (
+                (job.question is not None and job.question.message is not None)
+                or job.question_closed_at > wake_onset
+                or self._deps.news.clock() - job.question_closed_at < 3.0
+            )
+        )
+        if by is None and (target != question_id or recently_closed):
+            return TaskDecision(
+                "The question changed and nothing was sent; ask the person again."
+            )
         if (
             self._closed
             or not job
             or not job.card
             or job.result
             or (job.handle and job.handle.ended)
-            or (
-                conversation is not None and job.ticket.conversation is not conversation
-            )
         ):
             return TaskDecision("No such running task here.")
         if not current_access_policy().is_restricted:
@@ -262,7 +306,13 @@ class TaskBoard:
                 return TaskDecision("A task can take at most 10 changes.")
             index = len(job.changes) + 1
             action = f"Change {index}"
-        note = TaskNote(index, text, f"**Task {number} · {action} {author}**", allowed)
+        note = TaskNote(
+            index,
+            text,
+            f"**Task {number} · {action} {author}**",
+            allowed,
+            "skip" if skip else "text" if by else "voice",
+        )
         if not note.fits():
             return TaskDecision(TOO_LONG)
         if question:
@@ -366,14 +416,14 @@ class TaskBoard:
     def _approve(self, job: Job) -> None:
         job.approved = True
         self._idle.clear()
-        # Not "started": the card must be posted first, and can still fail.
-        job.ticket.conversation.note(f'Task {job.number} accepted: "{job.first_line}"')
+        job.note_accepted()
 
     def cancel(self, number: int, member: discord.Member | discord.User) -> bool:
         job = self._jobs.get(number)
         if (
             not job
             or job.result
+            or (job.handle and job.handle.ended)
             or not may_interact(self._deps.guild, member.id, member)
         ):
             return False
@@ -449,6 +499,8 @@ class TaskBoard:
         finally:
             timer.cancel()
             question.close()
+            if question.message:
+                job.question_closed_at = self._deps.news.clock()
             job.question = None
             job.progress("Working")
             job.dismissals.append(asyncio.create_task(question.dismiss()))
@@ -469,6 +521,8 @@ class TaskBoard:
             if not job.result:
                 await card.publish(channel)
                 job.card = card.message
+                if job.approved:
+                    job.note_accepted()
             if not job.approved and not job.result:
                 try:
                     async with asyncio.timeout(APPROVAL_SECONDS):

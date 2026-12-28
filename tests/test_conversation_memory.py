@@ -106,6 +106,25 @@ def test_a_line_that_never_ends_stays_bounded(delta):
     assert estimate_tokens(texts(talk)[0]) <= MAX_CONTINUITY_TOKENS
 
 
+@pytest.mark.parametrize("role", ["assistant", "user"])
+@pytest.mark.parametrize("confirmed", [False, True])
+@pytest.mark.parametrize("sealed", [False, True])
+def test_only_confirmation_can_reorder_a_result_during_speech(role, confirmed, sealed):
+    talk = Conversation()
+    talk.record(role, "Order AB", now=0)
+    position = talk.reserve_typed()
+    talk.task_result_sink()("Task result")
+    talk.record(role, "123", now=0.1)
+    if sealed:
+        settle(talk)
+    assert texts(talk) == ["Task result", "Order AB123"]
+    if confirmed:
+        talk.typed("Hello", position)
+        assert texts(talk) == ["Order AB123", "Hello", "Task result"]
+    snapshot = talk.lines
+    assert talk.begin() == snapshot
+
+
 def test_a_result_is_separate_from_speech():
     talk = Conversation()
     talk.record("user", "ideas", now=0)

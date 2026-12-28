@@ -124,7 +124,8 @@ class TaskHarness:
         guild, self.voice, self.channel, self.member, _ = make_guild_and_channel()
         self.voice.voice_states[43] = None
         self.member.roles = []
-        self.session = s = GuildSession(guild, MagicMock(), {})
+        self.clock = FakeClock()
+        self.session = s = GuildSession(guild, MagicMock(), {}, clock=self.clock)
         s.origin_channel_id = self.voice.id
         self.consent = s.consent_registry
         s.voice_connection.current_channel = lambda: self.voice
@@ -153,7 +154,6 @@ class TaskHarness:
             return msg
 
         self.channel.send = AsyncMock(side_effect=send)
-        self.clock = FakeClock()
         self.runner = FakeRunner()
         self.board = s.board
         self.board.runner = self.runner if local else None

@@ -79,9 +79,16 @@ type PublishCheck = Callable[[], bool]
 @runtime_checkable
 class TypedInputSession(Protocol):
     async def typed(
-        self, text: str, *, can_publish: PublishCheck, on_accepted: Callable[[], None]
+        self, text: str, *, can_publish: PublishCheck, on_result: Callable[[bool], None]
     ) -> bool | None:
-        """Report acceptance before any following delegation. None means unknown."""
+        """Report acceptance or refusal before the next event. None means unknown."""
+        ...
+
+
+@runtime_checkable
+class BackgroundSession(Protocol):
+    async def background(self, text: str, *, can_publish: PublishCheck) -> None:
+        """Supply context without asking for a response or waiting for one."""
         ...
 
 

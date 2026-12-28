@@ -167,6 +167,8 @@ class _Recording:
 
     owner: WindowOwner
     capture: _CaptureBinding
+    questions: dict[int, int]
+    wake_onset: float | None = None
     preroll: deque[bytes] = field(default_factory=deque)
     end: UtteranceEnd | None = None
 
@@ -452,15 +454,20 @@ class LiveWindowRuntime:
 
     def _on_owner_vad(self, binding: _CaptureBinding, event: OwnerVadChanged) -> None:
         with self._consent.publication_lock:
-            if self._recording_for(binding, event.identity) is None:
+            rec = self._recording_for(binding, event.identity)
+            if rec is None:
                 return
             with self._lock:
-                self._policy.on_owner_vad(
+                began = event.speaking and not self._policy.owner_speaking
+                accepted = self._policy.on_owner_vad(
                     event.identity,
                     event.speaking,
                     self._clock(),
                     heard_at=event.observed_at,
                 )
+                if accepted and began and not rec.owner.manual and self._board:
+                    rec.wake_onset = event.observed_at
+                    rec.questions = self._board.open_questions()
 
     # ============================================================ consent
     @staticmethod
@@ -600,7 +607,8 @@ class LiveWindowRuntime:
                     if decision.admission == "handoff":
                         self._request_close("error")
                 else:
-                    self._recording = _Recording(owner, capture)
+                    questions = self._board.open_questions() if self._board else {}
+                    self._recording = _Recording(owner, capture, questions)
             self._dispatch(decision.actions)
         return decision.admission
 
@@ -1149,7 +1157,12 @@ class LiveWindowRuntime:
 
         def submit(call: ToolCall) -> str:
             if self._board and present():
-                return self._board.submit_tool(call, fresh_speech=speech).text
+                return self._board.submit_tool(
+                    call,
+                    fresh_speech=speech,
+                    questions=ctx.recording.questions,
+                    wake_onset=ctx.recording.wake_onset,
+                ).text
             return NOT_AVAILABLE
 
         replies = ctx.posts.prepare(

@@ -12,10 +12,16 @@ import pytest
 import pytest_asyncio
 from discord.ui.view import ViewStore
 
-from src.ai_services.events import ToolCall
+from src.ai_services.events import (
+    DelegationStartedEvent,
+    ToolBatchRequestedEvent,
+    ToolCall,
+)
 from src.ai_services.harness import PiLaunch, PiSupervisor
 from src.bot.session import task_cards, task_question
 from src.config.config import Config
+from src.core.preferences import SessionPreferences
+from tests.support.commands import Menu
 from tests.support.inputs import ALICE, BOB, Server, task_click, task_reply
 from tests.support.sessions import wait_until
 
@@ -41,7 +47,159 @@ async def ask(server, job, text="Which file?"):
 
 def tool(server, name="read_task", key="one", **args):
     call = ToolCall(key, name, json.dumps(dict(number=1, **args)))
-    return server.session.board.submit_tool(call, fresh_speech=True)
+    board = server.session.board
+    return board.submit_tool(call, fresh_speech=True, questions=board.open_questions())
+
+
+@pytest.mark.parametrize("change", ["tell", "reply"])
+@pytest.mark.parametrize("answer", ["tell", "reply", "modal", "skip"])
+async def test_each_public_text_action_reaches_the_open_call_once(
+    server, change, answer
+):
+    room = server.room
+    await room.click(ALICE)
+    call = room.vendor.sessions[-1]
+    card = await server.task()
+    job = await server.session.board.runner.started()
+    if change == "tell":
+        await server.command("tell", "1 Use blue")
+    else:
+        await server.event("on_message", task_reply(server, card.id))
+    await wait_until(lambda: job.changes)
+    pending, question = await ask(server, job)
+    if answer == "tell":
+        await server.command("tell", "1 Use blue")
+    elif answer == "reply":
+        await server.event("on_message", task_reply(server, question.id, 901))
+    elif answer == "modal":
+        click = task_click(server)
+        await click.press(question, "Answer publicly")
+        modal = click.response.send_modal.await_args.args[0]
+        with patch.object(type(modal.answer), "value", "Use blue"):
+            await modal.on_submit(task_click(server, 951))
+    else:
+        await task_click(server).press(question, "Skip")
+    assert await asyncio.wait_for(pending, 1) == (
+        task_question.SKIP if answer == "skip" else "Use blue"
+    )
+    await server.settle()
+    expected = [
+        'Change for task 1: "Use blue"',
+        "Question for task 1 skipped."
+        if answer == "skip"
+        else 'Answer for task 1: "Use blue"',
+    ]
+    assert call.notes == ["Background, not a request. " + line for line in expected]
+    history = [line.text for line in server.session.conversation_memory.current.lines]
+    assert all(history.count(line) == 1 for line in expected)
+    assert not call.announcements and not call.messages
+
+
+@pytest.mark.parametrize("event", ["clear", "replace", "cloud"])
+async def test_silent_note_rechecks_the_connection_without_retrying(server, event):
+    room, session = server.room, server.session
+    await room.click(ALICE)
+    call = room.vendor.sessions[-1]
+    card = await server.task()
+    job = await session.board.runner.started()
+    ready, release = asyncio.Event(), asyncio.Event()
+    send = call.background
+
+    async def blocked(text, *, can_publish):
+        ready.set()
+        await release.wait()
+        await send(text, can_publish=can_publish)
+
+    call.background = blocked
+    await server.event("on_message", task_reply(server, card.id))
+    await asyncio.wait_for(ready.wait(), 1)
+    assert job.changes
+    if event == "clear":
+        room.call.forget()
+    elif event == "replace":
+        call.hang_up("disconnect")
+    else:
+        session.board.runner = None
+    release.set()
+    await room.let(2)
+    await server.settle()
+    assert not any(c.notes for c in room.vendor.sessions)
+    if event == "cloud":
+        assert call.open
+        await server.command("tell", "1 Use yellow")
+        await wait_until(lambda: len(job.changes) == 2)
+        await server.settle()
+        assert not call.notes
+    else:
+        new = room.vendor.sessions[-1]
+        assert new is not call
+        assert ("Use blue" in str(new.history)) == (event == "replace")
+
+
+async def test_silent_change_is_bounded_quoted_and_does_not_delay_a_result(server):
+    room = server.room
+    await room.click(ALICE)
+    call = room.vendor.sessions[-1]
+    await server.task()
+    board = server.session.board
+    job = await board.runner.started()
+    await room.let(5)
+    assert board.tell(
+        1, 'token=private "data" ' + "山" * 1500, by=room.people[ALICE], source_id=1
+    ).accepted
+    await wait_until(lambda: call.notes)
+    (note,) = call.notes
+    assert note.startswith(
+        'Background, not a request. Change for task 1: "[redacted] \\"data\\" '
+    )
+    assert note.endswith('…"') and len(note.encode()) <= 1200
+    job.finish()
+    await board.wait_settled()
+    await room.let(1)
+    assert len(call.announcements) == 1 and "Done" in call.announcements[0]
+
+
+@pytest.mark.parametrize("via", ["command", "button"])
+async def test_cancel_reports_one_outcome_not_a_second_silent_note(server, via):
+    room = server.room
+    await room.click(ALICE)
+    card = await server.task()
+    await server.session.board.runner.started()
+    if via == "command":
+        await server.command("cancel", "1")
+    else:
+        await task_click(server).press(card, "Cancel")
+    await server.session.board.wait_settled()
+    await room.let(16)
+    call = room.vendor.sessions[-1]
+    assert not call.notes
+    (outcome,) = call.announcements
+    assert "Cancelled" in outcome
+    assert [m.text for m in server.session.conversation_memory.current.lines].count(
+        outcome
+    ) == 1
+
+
+async def test_model_tool_replies_are_not_echoed_as_background(server):
+    room = server.room
+    await room.click(ALICE)
+    call = room.vendor.sessions[-1]
+    await room.talk(ALICE, frames=40)
+    await server.calls_a_tool("run_task", text="Book dinner")
+    job = await server.session.board.runner.started()
+    await room.talk(ALICE, frames=40)
+    await server.calls_a_tool("tell_task", number=1, text="Outside")
+    await wait_until(lambda: job.changes)
+    answer, _ = await ask(server, job)
+    await room.talk(ALICE, frames=40)
+    await server.calls_a_tool("tell_task", number=1, text="Four")
+    assert await asyncio.wait_for(answer, 1) == "Four"
+    await server.settle()
+    assert not call.notes and len(call.replies) == 3
+    assert (
+        server.session.conversation_memory.current.lines[-1].text
+        == 'Answer for task 1: "Four"'
+    )
 
 
 @pytest.mark.parametrize("via", ["ask", "files"])
@@ -144,6 +302,78 @@ async def test_only_a_posted_question_routes_an_unbound_answer(server, via):
     assert job.changes == ["Change 1 to this task:\nFirst"]
 
 
+@pytest.mark.parametrize("change", ["answered", "closed", "replaced", "opened", "none"])
+async def test_voice_target_is_bound_at_delegation(server, change):
+    await server.task()
+    job = await server.session.board.runner.started()
+    room = server.room
+    if change != "opened":
+        pending, question = await ask(server, job, "Which color?")
+        click = task_click(server)
+        await click.press(question, "Answer publicly")
+        modal = click.response.send_modal.await_args.args[0]
+
+    await room.click(BOB)
+    await room.talk(BOB, frames=40)
+    call = room.vendor.sessions[-1]
+    epoch = call.window_epoch, call.socket_epoch
+    call.events(DelegationStartedEvent(*epoch, "d", "d", "responses", 0))
+    if change == "closed":
+        question.view.close()
+        assert await pending == task_question.SKIP
+    if change in ("answered", "replaced"):
+        with patch.object(type(modal.answer), "value", "red"):
+            await modal.on_submit(task_click(server, 951))
+        assert await pending == "red"
+    if change in ("replaced", "opened"):
+        pending, question = await ask(server, job, "How many?")
+
+    tell = ToolCall("voice", "tell_task", '{"number":1,"text":"blue"}')
+    call.events(ToolBatchRequestedEvent(*epoch, "batch", "d", "d", (tell,)))
+    call.answered("d")
+    await server.settle()
+    assert not job.changes
+    if change == "none":
+        assert "Answer queued" in call.replies[-1] and await pending == "blue"
+    else:
+        assert "ask the person" in call.replies[-1]
+        assert not any("blue" in post.content for post in room.tasks)
+        if change in ("opened", "replaced"):
+            assert not pending.done() and not question.reply.called
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_private_task_request_needs_a_public_card_before_voice(
+    server, monkeypatch, rejected
+):
+    session, room = server.session, server.room
+    session.ai_coordinator.preferences = SessionPreferences("openai-live", "local")
+    await room.click(BOB)
+    await room.leave_voice(ALICE)
+    if rejected:
+        monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    else:
+        room.text.send.side_effect = PermissionError
+    await Menu(room.people[ALICE]).invoke(
+        server.bot, server.guild, "task", request="Review April figures"
+    )
+    if rejected:
+        await wait_until(lambda: room.tasks)
+        await task_click(server).press(room.tasks[0], "Reject")
+    await session.board.wait_settled()
+    talk = session.conversation_memory.current
+    assert not session.board.runner.jobs and not talk.tasks
+    await room.let(6)
+    expected = (
+        'Result of task 1 ("Review April figures"): Rejected. The owner declined.'
+        if rejected
+        else "Task 1 did not start."
+    )
+    assert room.vendor.sessions[-1].announcements == [expected]
+    assert not room.vendor.sessions[-1].notes
+    assert [line.text for line in talk.lines] == [expected]
+
+
 @pytest.mark.parametrize("first", ["answer", "skip"])
 async def test_only_one_claim_and_stale_targets_never_retarget(server, first):
     await server.task()
@@ -233,7 +463,7 @@ async def test_question_still_needed_at_the_voice_write(server, when):
     if when in ("answer", "skip"):
         assert await pending == ("Use blue" if when == "answer" else task_question.SKIP)
     await room.let(5)
-    assert not any("asks:" in line for line in voice.announcements)
+    assert not any("Which file?" in line for line in voice.announcements)
 
 
 @pytest.mark.parametrize("fails", [False, True])
@@ -295,6 +525,7 @@ async def test_repeat_only_withholds_the_result_after_an_answer(server, case):
 async def test_unverified_or_revoked_answer_reopens_the_same_question(
     server, failure, monkeypatch, caplog
 ):
+    await server.room.click(BOB)
     await server.task()
     job = await server.session.board.runner.started()
     board = server.session.board
@@ -329,6 +560,7 @@ async def test_unverified_or_revoked_answer_reopens_the_same_question(
     release.set()
     await server.settle()
     assert not pending.done() and question.view.open
+    assert not any(call.notes for call in server.room.vendor.sessions)
     assert (
         server.room.tasks[-1].content
         == "The answer did not reach Pi. The question is still open."

@@ -12,10 +12,9 @@ from typing import Literal
 import discord
 from discord.ext import commands
 
-from src.ai_services.events import CloseReason, ToolCall
+from src.ai_services.events import CloseReason
 from src.ai_services.harness import PiSupervisor
 from src.ai_services.interface import LiveProvider
-from src.ai_services.local_tools import NOT_AVAILABLE
 from src.audio.call_mixer import CallMixer
 from src.audio.ingress import VoiceIngress
 from src.audio.owner_pump import OwnerStreamPump
@@ -54,7 +53,7 @@ from src.bot.session.notices import (
 )
 from src.bot.session.runtime import CallRuntime
 from src.bot.session.show_text import TextChannel
-from src.bot.session.task_board import TaskBoard, TaskDecision
+from src.bot.session.task_board import TaskBoard
 from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -387,9 +386,7 @@ class LiveModeController:
         ):
             launch = self._deps.coordinator.active_pi_launch
             self._board.runner = PiSupervisor(launch) if launch else None
-            self.desk.call.change_provider(
-                provider, self._shared_tool if launch else None
-            )
+            self.desk.call.change_provider(provider)
             return True
         if self.desk is not None:
             self.desk.end_for_switch()
@@ -418,7 +415,7 @@ class LiveModeController:
                 provider,
                 self._on_capture_lost,
                 self.stop_user_sync,
-                submit_tool=self._shared_tool if launch else None,
+                board=self._board,
                 text_channel=self._text_channel,
             )
         self._deps.ui.make_buttons = self._make_buttons if self.desk else None
@@ -426,15 +423,6 @@ class LiveModeController:
             await self.teardown_live_mode()
             return False
         return True
-
-    def _shared_tool(self, call: ToolCall, *, fresh_speech: bool) -> TaskDecision:
-        # A mixed voice cannot tell us which participant made the request.
-        if not all(
-            may_interact(self._deps.guild, uid)
-            for uid in self._deps.consent.snapshot.calls
-        ):
-            return TaskDecision(NOT_AVAILABLE)
-        return self._board.submit_tool(call, fresh_speech=fresh_speech)
 
     def _start_turns(self, provider: LiveProvider) -> None:
         self.turns = LiveWindowRuntime(

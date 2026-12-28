@@ -1,6 +1,7 @@
 """A question hands off tasks and gets an acknowledgement, never a spoken result."""
 
 import asyncio
+import json
 import os
 import random
 from contextlib import asynccontextmanager
@@ -12,7 +13,7 @@ import pytest
 from src.ai_services.events import ReplyFinishedEvent
 from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
 from src.ai_services.providers.openai_realtime.provider import OpenAIRealtimeProvider
-from src.ai_services.local_tools import RUN_LOCAL_TASK
+from src.ai_services.local_tools import LOCAL_TOOLS
 from src.bot.session.live_policy import LiveWindowState as S
 from src.config.config import Config
 from src.core.tasks import TaskResult
@@ -63,7 +64,7 @@ class OpenAIPeer(RealtimeServer):
 
 class GeminiPeer(FakeGeminiLiveServer):
     def provider(self):
-        settings = gemini_settings(base_url=self.base_url, tools=(RUN_LOCAL_TASK,))
+        settings = gemini_settings(base_url=self.base_url, tools=LOCAL_TOOLS)
         return GeminiLiveProvider(settings)
 
     async def say(self, *events):
@@ -264,6 +265,198 @@ async def test_an_accepted_task_outlives_the_call(event, monkeypatch):
         job.finish()
         await h.board.wait_settled()
         assert "Done" in h.cards[0].reply.await_args.args[0]
+    finally:
+        await h.close()
+
+
+async def wake_speech(h, number):
+    assert h.pump.feed(chunk(number))
+    for speaking in (True, False):
+        assert h.pump.vad(speaking, h.clock())
+        await wait_until(lambda edge=speaking: h.rt.policy.owner_speaking is edge)
+        h.clock.advance(0.7)
+
+
+async def begin_answer(server, key):
+    if isinstance(server, OpenAIPeer):
+        await server.speech(key)
+        await server.committed(key)
+        await server.created(key)
+        await server.user(key)
+    else:
+        await server.status("in_progress")
+        await server.transcript(key, "user", "question " + key)
+
+
+async def request_tool(server, key, name, **args):
+    before = len(server.outputs)
+    call = {"call_id": "call_" + key, "name": name}
+    if isinstance(server, OpenAIPeer):
+        call.update(type="function_call", arguments=json.dumps(args))
+        await server.done(key, output=[call])
+    else:
+        await server.say(("function_call", call | {"arguments": args}))
+        await server.status("requires_action")
+    await wait_until(lambda: len(server.outputs) > before)
+    return server.outputs[-1]
+
+
+@pytest.mark.asyncio
+@both
+@pytest.mark.parametrize("second", ["answer", "answered_elsewhere", "change"])
+async def test_each_wake_utterance_has_its_own_questions(peer, second):
+    async with peer() as server:
+        h = TaskHarness(provider=server.provider())
+        try:
+            if second == "change":
+                assert h.board.submit("task", "Book dinner", fresh_speech=True)[0]
+                job = await h.runner.started()
+                answer = job.tool(question="How many?")
+                await wait_until(h.board.open_questions)
+            await h.open(wake=True)
+            await wake_speech(h, 1)
+            await begin_answer(server, "first")
+            if second == "change":
+                reply = await request_tool(
+                    server, "first", "tell_task", number=1, text="four"
+                )
+                assert "Answer queued" in reply and await answer == "four"
+            else:
+                reply = await request_tool(
+                    server, "first", "run_task", text="Book dinner"
+                )
+                assert "posting card" in reply
+            await server.speak_result()
+            h.clock.advance(3)
+            if second != "change":
+                job = await h.runner.started()
+                answer = job.tool(question="How many?")
+                await wait_until(h.board.open_questions)
+            await wake_speech(h, 2)
+            if second == "answered_elsewhere":
+                assert h.board.tell(1, "two", by=h.member, source_id=2).accepted
+                assert await answer == "two"
+            await begin_answer(server, "second")
+            text = "Outside" if second == "change" else "four"
+            reply = await request_tool(
+                server, "second", "tell_task", number=1, text=text
+            )
+            if second == "answered_elsewhere":
+                assert "ask the person" in reply and not job.changes
+            elif second == "change":
+                assert "Change 1 queued" in reply
+                await wait_until(lambda: job.changes)
+            else:
+                assert "Answer queued" in reply and await answer == text
+        finally:
+            await h.close()
+
+
+@pytest.mark.asyncio
+@both
+async def test_wake_refuses_a_recently_closed_answer_even_after_another_onset(peer):
+    async with peer() as server:
+        h = TaskHarness(provider=server.provider())
+        try:
+            assert h.board.submit("task", "Book dinner", fresh_speech=True)[0]
+            job = await h.runner.started()
+            answer = job.tool(question="How many?")
+            await wait_until(h.board.open_questions)
+            await h.open(wake=True)
+            await wake_speech(h, 1)
+            await begin_answer(server, "first")
+            await wait_until(
+                lambda: h.session.deps.memory.current.lines[-1].text == "question first"
+            )
+            assert h.board.tell(1, "two", by=h.member, source_id=2).accepted
+            assert await answer == "two"
+            await wake_speech(h, 2)
+            if isinstance(server, OpenAIPeer):
+                await server.speech("second")
+            else:
+                # Gemini can announce the tool before delivering its arguments.
+                await server.status("requires_action")
+            reply = await request_tool(
+                server, "first", "tell_task", number=1, text="four"
+            )
+            assert "ask the person" in reply and not job.changes
+        finally:
+            await h.close()
+
+
+@pytest.mark.asyncio
+@both
+@pytest.mark.parametrize("precursor", ["noise", "aside", "interrupted"])
+@pytest.mark.parametrize("competes", [False, True])
+async def test_latest_wake_onset_wins_even_without_a_previous_answer(
+    peer, precursor, competes
+):
+    async with peer() as server:
+        h = TaskHarness(provider=server.provider())
+        try:
+            assert h.board.submit("job", "Book dinner", fresh_speech=True)[0]
+            job = await h.runner.started()
+            await h.open(wake=True)
+            if precursor == "noise":
+                assert h.pump.vad(True, h.clock())
+                assert h.pump.vad(False, h.clock.advance(0.12))
+            else:
+                await wake_speech(h, 1)
+            if precursor == "interrupted":
+                await begin_answer(server, "first")
+            h.clock.advance(4)
+            answer = job.tool(question="How many?")
+            await wait_until(h.board.open_questions)
+            await wake_speech(h, 2)
+            if precursor == "interrupted":
+                if isinstance(server, OpenAIPeer):
+                    await server.done("first", status="cancelled")
+                else:
+                    await server.say(("output.interrupted", {}))
+                    await server.status("idle")
+            if competes:
+                assert h.board.tell(1, "two", by=h.member, source_id=2).accepted
+                assert await answer == "two"
+                h.clock.advance(
+                    4
+                )  # The question closed after this onset, not recently.
+            await begin_answer(server, "second")
+            reply = await request_tool(
+                server, "second", "tell_task", number=1, text="four"
+            )
+            if competes:
+                assert "ask the person" in reply and not job.changes
+            else:
+                assert "Answer queued" in reply and await answer == "four"
+        finally:
+            await h.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wake", [False, True])
+async def test_manual_answer_stays_bound_to_the_question_at_capture(wake):
+    h = TaskHarness()
+    try:
+        assert h.board.submit("task", "Pick a color", fresh_speech=True)[0]
+        job = await h.runner.started()
+        pending = job.tool(question="Which color?")
+        await wait_until(lambda: len(h.cards) == 2)
+        window = await h.open(wake=wake)
+        assert h.pump.feed(chunk(1))
+        if wake:
+            h.pump.vad(True, h.clock())
+        assert h.board.tell(1, "red", by=h.member, source_id=1).accepted
+        assert await pending == "red"
+        if wake:
+            h.clock.advance(1)
+        else:
+            assert h.rt.on_ptt_released(42)
+            h.pump.end(speech=True)
+            await wait_until(lambda: window.ended_after is not None)
+        window.request(FunctionCall("late", "tell_task", {"number": 1, "text": "blue"}))
+        await wait_until(lambda: window.responses)
+        assert "ask the person" in window.responses[0][0].output
+        assert not job.changes and not any("blue" in card.content for card in h.cards)
     finally:
         await h.close()
 

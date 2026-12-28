@@ -88,9 +88,10 @@ new branch of a listener.
   synchronous. `BotState` only says whether the session is connected.
 - `/say` needs access, presence and an active shared call with people; it
   opens nothing. At the write recheck the exact connection, conversation
-  and sender's stop token, even without a mic. Set `answer_due` then.
-  Only a successful, still current send enters history as a sealed user line,
-  restarts that person's timer and counts as fresh speech. Never retry.
+  and sender's stop token, even without a mic. Queue its answer and credit
+  speech then; withdraw unconfirmed credit without undoing accepted jobs.
+  Only a confirmed, still current send enters history in write order and
+  restarts that person's timer. Never retry.
 - On turn-based models, protect a held 🎙️ or wake speech (including the first
   two seconds and two-second pauses), not the answer. Either trigger can replace
   the answer. Capture the new speaker immediately; only opening waits for the
@@ -104,8 +105,8 @@ new branch of a listener.
   `/hangup` works without access.
 - History keeps questions when transcripts arrive and only the played portion of
   manual answers (`heard_reply.py`).
-- Live: keep `LiveWindowPolicy` pure. Only `_push` calls `session.push`, under
-  `publication_lock` with the exact grant. Take that lock before the policy lock.
+- Keep `LiveWindowPolicy` pure. Only manual `_push` and shared `LiveCall._send`
+  push audio. Check exact grants under `publication_lock`, before the policy lock.
 - Keep the same card and 👂 grants across provider and task-mode changes.
   Stage off-lock, recheck the voice epoch and finish promotion even if cancelled.
   Gate the old connection at once. Give its final transcript a bounded wait
@@ -126,12 +127,13 @@ new branch of a listener.
   Reply once to the verified card on settlement. Allow a completion ping only
   for the typed requester; never guess a speaker. Unconfirmed reply: edit the
   card without mentions. Never resend a possibly delivered reply.
-- One `TaskBoard` per session. A call answers each tool request immediately,
-  with one fresh-speech check per delegation. In a shared call, count speech
-  since the last accepted request, even without a pause. No connection waits
-  for a job.
+- One `TaskBoard` per session. Answer tools immediately. Shared `CallTurns`
+  checks fresh speech once per delegation since last acceptance, even without
+  a pause. Each playback start settles the oldest answer; a refusal drops
+  only its own.
 - Tell the `openai-live` front model each backend tool it has (`effective_instructions`):
   it sees no tool list, and history can come from a call with other tools.
+  Mirror verified text actions silently to that local call only, never as speech.
 - Require a user or role list. Pi runs unsandboxed with host privileges. Send
   only the posted request, changes and answers, after any required owner approval.
   Allowlist the environment; never log task content, bot credentials or raw RPC.
@@ -143,14 +145,15 @@ new branch of a listener.
 - Serialize up to ten changes per task. Verify each public note before steering
   Pi once. Only an exact user echo and a matching queued reply mean "read".
 - Pi's two tools use RPC input dialogs. Never await replies or handlers in the
-  reader. One open question per job: `/tell`, card replies and `tell_task` answer
-  it; modal, Skip and question replies never retarget. Same checks as changes.
+  reader. `/tell` and card replies answer the job’s one open question. Modal,
+  Skip, question replies and `tell_task` target the question at delegation,
+  press or latest wake onset. Wake also refuses changes for 3 s after a question closes.
   Verify a public note before answering, independently of pending changes.
   Use the result ticket for the question; retire its line when it closes.
   Send only bounded regular files opened by name relative to the job descriptor,
   without following links. Join all reads and dialogs before removing the directory.
-- Bind `conversation.task_result_sink()` at admission. The board labels the
-  scrubbed first paragraph with the request. `Announcements` keeps up to eight
+- Bind `task_result_sink()` at admission. Only verified cards get acceptance
+  notes and request labels on scrubbed first paragraphs. Keep up to eight
   lines for 120 s. Join or the wake word adds a listener; silence and lost links
   do not remove them. Leave, `/hangup` or losing the exact ear a listener depends
   on opts them out. Clear, moving and disconnect forget all tickets.
@@ -158,8 +161,8 @@ new branch of a listener.
   quiet for 15 s, then let the model pick a gap. Never send over a pending or
   playing answer. For a minute, refusing a repeat from the model
   also gives that line, only to the same conversation, unless the task changed.
-- Anyone with access can cancel. A task outlives a call, withdrawal, a lost link
-  and a provider or mode change. Never retry work Pi may have received.
+- With access, cancel until Pi settles. Jobs outlive calls, withdrawal, lost
+  links and model or mode changes. Never retry work Pi may have received.
 - Fence the board at session end and join `board.aclose()` in owned cleanup.
   Use `board.wait_settled()` in tests, not the session's short-work queue.
 

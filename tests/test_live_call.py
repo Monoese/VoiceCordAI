@@ -31,7 +31,7 @@ SEEDS = range(START, START + int(os.getenv("VCAI_FUZZ_SEEDS", "40")))
 
 @asynccontextmanager
 async def call(*, tasks=None, **kwargs):
-    h = CallHarness(submit_tool=tasks.submit if tasks else None, **kwargs)
+    h = CallHarness(board=tasks, **kwargs)
     if tasks:
         tasks.h = h
     try:
@@ -391,7 +391,10 @@ class Tasks:
     def __init__(self):
         self.done = {}
 
-    def submit(self, call, *, fresh_speech):
+    def open_questions(self):
+        return {}
+
+    def submit_tool(self, call, *, fresh_speech, questions):
         if not fresh_speech:
             return TaskDecision("Ask again by voice")
         if call.call_id in self.done:

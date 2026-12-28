@@ -102,12 +102,22 @@ def test_the_live_model_is_told_exactly_what_its_backend_can_do(mode, search):
         OPENAI_LIVE_BASE, delegation_mode=mode, enable_web_search=search
     )
     told = effective_instructions(settings)
-    tools = build_delegation_param(settings)["responses"]["tools"]
+    backend = build_delegation_param(settings)["responses"]
+    tools = backend["tools"]
+    assert ("even if the answer is one word" in told) is (mode == "local")
+    assert ("put the question to the people" in told) is (mode == "local")
+    assert ("People also give Pi tasks in text" in told) is (mode == "local")
+    assert ("call read_task without a number first" in backend["instructions"]) is (
+        mode == "local"
+    )
+    assert ("send it with tell_task at once" in backend["instructions"]) is (
+        mode == "local"
+    )
     assert told.startswith("Be brief.\n\n")
     assert [line.split(":")[0] for line in told.splitlines() if line[:2] == "- "] == [
         "- show_text",
         *(["- Web search"] if search else []),
-        *(["- Local tasks", "- tell_task", "- read_task"] if mode == "local" else []),
+        *(["- run_task", "- tell_task", "- read_task"] if mode == "local" else []),
     ]
     assert len(tools) == 1 + search + 3 * (mode == "local")
     assert "never conclude from them" in told  # A call in another mode came before.

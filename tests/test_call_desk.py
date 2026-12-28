@@ -32,7 +32,7 @@ from src.config.config import Config
 from src.exceptions import AIConnectionError
 from src.core.preferences import SessionPreferences
 from src.core.consent import ConsentRegistry
-from src.core.tasks import TaskResult
+from src.core.tasks import RESULT_LINE_BYTES, TaskResult
 from tests.support.commands import Menu, command_bot, text_command
 from tests.support.fake_runner import FakeRunner
 from tests.support.live_harness import MANUAL_CAPS, FakeProvider
@@ -99,12 +99,11 @@ async def test_say_does_not_join_and_keeps_the_question_separate(room, caplog):
     )
     assert menu.answer == "Sent to the call. Listen for the answer."
     assert menu.response.defer.await_args.kwargs["ephemeral"]
-    call.say("user", "After")
+    call.say("user", " and after")
     lines = room.session.conversation_memory.current.lines
     assert [(m.role, m.text) for m in lines] == [
-        ("user", "Before"),
+        ("user", "Before and after"),
         ("user", "PrivateMarker\nOne Two\nThree"),
-        ("user", "After"),
     ]
     await room.talk(ALICE, BOB)
     assert room.inside == call.voices == {BOB}
@@ -113,6 +112,29 @@ async def test_say_does_not_join_and_keeps_the_question_separate(room, caplog):
     call.hang_up("disconnect")
     await room.let(1)
     assert room.vendor.sessions[-1].history == lines
+
+
+@pytest.mark.parametrize("outcome", ["refused", "stopped", "unknown"])
+async def test_undelivered_say_does_not_split_another_speaker(room, outcome):
+    await room.click(ALICE)
+    call = room.vendor.sessions[-1]
+
+    async def write(text, *, can_publish, on_result):
+        assert can_publish()
+        if outcome == "unknown":
+            return None
+        if outcome == "stopped":
+            room.call.stop_user(BOB)
+        on_result(outcome == "stopped")
+        return outcome == "stopped"
+
+    call.typed = write
+    call.say("user", "Order AB")
+    await room.call.say(BOB, "Hi")
+    call.say("user", "123")
+    assert [m.text for m in room.session.conversation_memory.current.begin()] == [
+        "Order AB123"
+    ]
 
 
 async def test_say_requires_people_and_a_connected_call(room, waiting):
@@ -256,22 +278,20 @@ async def test_say_rechecks_the_sender_and_call_at_the_write(room, monkeypatch, 
 
 
 @pytest.mark.parametrize("outcome", ["stopped", "unknown", "success"])
-async def test_only_a_delivered_current_message_can_pay_for_a_task(
-    room, local, outcome
-):
+async def test_only_a_current_confirmation_keeps_unused_credit(room, local, outcome):
     call, job = local
     await room.talk(frames=40)
     await room.let(5)
     await _finish(room, job)
     release = asyncio.Event()
 
-    async def writing(text, *, can_publish, on_accepted):
+    async def writing(text, *, can_publish, on_result):
         assert can_publish()
         call.messages.append(text)
         await release.wait()
         if outcome == "unknown":
             return None
-        on_accepted()
+        on_result(True)
         return True
 
     call.typed = writing
@@ -279,13 +299,13 @@ async def test_only_a_delivered_current_message_can_pay_for_a_task(
     await room.settle()
     await room.let(1)
     assert call.messages == ["Read it"] and not call.announcements
-    call.request("early", "Too soon")
-    call.answered("early")
-    await room.settle()
-    assert "new speech" in call.replies[-1]
     if outcome == "stopped":
         await room.click(BOB, "Leave")
         await room.click(BOB)
+        call.request("early", "After leaving")
+        call.answered("early")
+        await room.settle()
+        assert "new speech" in call.replies[-1]
     release.set()
     answer = await pending
     if outcome == "success":
@@ -339,6 +359,40 @@ async def test_older_playback_cannot_spend_a_typed_requests_credit(
         output.state = "idle"
     await room.let(2)
     assert len(call.announcements) == 1
+
+
+@pytest.mark.parametrize("overlap", ["refusal", "commentary"])
+async def test_announcement_cannot_spend_an_unanswered_say(room, local, overlap):
+    call, job = local
+    await room.talk(frames=40)
+    await room.let(5)
+    await _finish(room, job)
+    if overlap == "commentary":
+        await room.let(1)
+        assert len(call.announcements) == 1
+        news = room.session.deps.news
+        ticket = news.expect(room.session.conversation_memory.current)
+        ticket.result("Another result")
+        news.close(ticket)
+    assert "Sent to the call" in await room.call.say(BOB, "Count items")
+    if overlap == "refusal":
+
+        async def refuse(text, *, can_publish, on_result):
+            assert can_publish()
+            return False
+
+        call.typed = refuse
+        assert "Not sent" in await room.call.say(ALICE, "Second")
+    else:
+        room.session.audio_playback_manager.state = "playing"
+        await room.let(2)
+        room.session.audio_playback_manager.state = "idle"
+    await room.let(1)
+    assert len(call.announcements) == (1 if overlap == "commentary" else 0)
+    call.request("next", "Count items")
+    call.answered("next")
+    await room.settle()
+    assert "posting card" in call.replies[-1]
 
 
 async def test_say_only_restarts_the_typists_own_silence_time(room):
@@ -817,7 +871,18 @@ async def test_a_question_and_result_share_the_ticket_not_the_attempt(
     visit.may_announce.set()
     await room.settle()
     await room.let(11)
-    assert visit.announcements == ([line.text] if answer == "after" else [])
+    prompt = (
+        "The agent working on task 1 needs an answer from the people in this call. "
+        'Don\'t answer it yourself. Ask them now: "Which file? [redacted]" '
+        "When somebody answers, delegate, so that the backend sends the answer with tell_task."
+    )
+    assert visit.announcements == ([prompt] if answer == "after" else [])
+    assert line in room.session.conversation_memory.current.lines
+    assert all(
+        "tell_task" not in m.text
+        for m in room.session.conversation_memory.current.lines
+    )
+    assert all("tell_task" not in m.content for m in room.tasks)
     assert not visit.voices and not visit.open
     await _finish(room, waiting)
     result = news.peek()
@@ -826,6 +891,46 @@ async def test_a_question_and_result_share_the_ticket_not_the_attempt(
     await room.let(1)
     assert room.vendor.sessions[-1].announcements == [result.line.text]
     assert "Result of task 1" in result.line.text
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+async def test_question_retry_keeps_quoted_data_and_only_local_voice_gets_instructions(
+    room, local, cloud
+):
+    call, job = local
+    await room.talk(frames=40)
+    await room.let(5)
+    job.tool(question='Which "file"? ' + "🌊" * 1200)
+    await room.settle()
+    history = room.session.conversation_memory.current
+    line = history.lines[-1].text
+    assert line.startswith('Task 1 asks: "Which \\"file\\"? ') and line.endswith('…"')
+    assert len(line.encode()) <= RESULT_LINE_BYTES
+    if cloud:
+        await room.session.switcher.set_brain(room.ctx, "cloud")
+        await room.settle()
+        call = room.vendor.sessions[-1]
+    announce = call.announce
+    attempts = []
+
+    async def refuse_once(text, *, can_publish):
+        attempts.append(text)
+        if len(attempts) == 1:
+            return False
+        return await announce(text, can_publish=can_publish)
+
+    call.announce = refuse_once
+    await room.let(16)
+    await room.let(1)
+    (spoken,) = call.announcements
+    assert attempts == [spoken, spoken]
+    assert len(spoken.encode()) <= RESULT_LINE_BYTES
+    if cloud:
+        assert spoken == line
+    else:
+        assert 'Ask them now: "Which \\"file\\"? ' in spoken
+        assert '…" When somebody answers' in spoken and spoken.endswith("tell_task.")
+    assert history.lines[-1].text == line
 
 
 async def test_two_results_share_one_visit_with_fresh_timers(room, local):

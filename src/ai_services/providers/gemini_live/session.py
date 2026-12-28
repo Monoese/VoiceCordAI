@@ -286,7 +286,7 @@ class GeminiLiveWindowSession:
         return True
 
     async def typed(
-        self, text: str, *, can_publish: PublishCheck, on_accepted: Callable[[], None]
+        self, text: str, *, can_publish: PublishCheck, on_result: Callable[[bool], None]
     ) -> bool | None:
         async with self._submit:
             if self._conn is None or not self._uplink.is_open or not can_publish():
@@ -296,7 +296,7 @@ class GeminiLiveWindowSession:
             except Exception:
                 return None
             # Gemini has no acknowledgement for this input; use the successful send.
-            on_accepted()
+            on_result(True)
             return True
 
     async def submit_tool_outputs(

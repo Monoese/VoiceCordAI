@@ -135,7 +135,7 @@ async def test_local_wire_and_privacy(window, search, caplog):
     assert "several people" in backend["instructions"]
     assert "asked the assistant" in backend["instructions"]
     assert ("- Web search:" in params["instructions"]) is search
-    assert "- Local tasks:" in params["instructions"]
+    assert "- run_task: give a task to Pi" in params["instructions"]
     assert "The result comes later." in RUN_LOCAL_TASK["description"]
     assert "commentary" in params["instructions"]
     await server.parallel_tools(

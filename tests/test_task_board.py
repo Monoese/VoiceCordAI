@@ -114,7 +114,9 @@ class Room:
 
     def tool(self, name="read_task", *, fresh=False, key="tool", **args):
         return self.board.submit_tool(
-            ToolCall(key, name, json.dumps(args)), fresh_speech=fresh
+            ToolCall(key, name, json.dumps(args)),
+            fresh_speech=fresh,
+            questions=self.board.open_questions(),
         )
 
     def read(self, number=1):
@@ -527,8 +529,8 @@ async def test_open_role_only_posts_before_running_and_reports_once(room):
     reply = room.submit(text)
     assert "posting card" in reply
     await wait_until(lambda: room.channel.send.called)
-    assert not room.runner.jobs
     gate.set()
+    assert not room.runner.jobs and not room.deps.memory.current.lines
     job = await room.runner.started()
     msg = await room.card()
     assert job.request.text == text and text in msg.content
@@ -601,7 +603,9 @@ async def test_post_failure_is_final(room, failure, caplog):
     room.submit()
     await room.board.wait_settled()
     assert not room.runner.jobs
-    assert "not start" in room.results[0]
+    assert [line.text for line in room.deps.memory.current.lines] == [
+        "Task 1 did not start."
+    ]
     assert "private error" not in caplog.text
     if failure != "altered":
         await wait_until(lambda: room.deps.notices.send_notice.called)
@@ -710,6 +714,20 @@ async def test_expired_approval_cannot_run(room, approval, monkeypatch):
     await run.callback(Click(OWNER))
     assert not room.runner.jobs
     assert "approval" in room.submit(call_id="b")
+
+
+@pytest.mark.parametrize("stop", ["cancel", "close"])
+async def test_cancel_after_pi_settles_keeps_the_result(room, stop):
+    room.submit()
+    job = await room.runner.started()
+    job.finish()  # The handle has ended but the board waiter has not resumed.
+    if stop == "cancel":
+        assert not room.board.cancel(1, FRIEND)
+    else:
+        room.board.close_sync()
+    await room.board.wait_settled()
+    assert job.closed and not job.abort
+    assert "Done" in room.replies[0].content and "Done" in room.results[0]
 
 
 @pytest.mark.parametrize("via", ["button", "id"])
@@ -877,10 +895,8 @@ async def test_history_never_says_that_a_task_without_a_card_started(room, caplo
     assert not room.runner.jobs
     assert [line.text for line in talk.lines] == [
         "Please count the files",
-        'Task 1 accepted: "Count the files"',
-        *room.results,
+        "Task 1 did not start.",
     ]
-    assert room.results == ['Result of task 1 ("Count the files"): Task did not start.']
     assert "Forbidden 403/50013" in caplog.text and "private" not in caplog.text
 
 

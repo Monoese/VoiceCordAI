@@ -20,6 +20,7 @@ from src.bot.session.conversation_memory import Conversation
 from src.bot.session.task_cards import (
     BoardCard,
     TaskNote,
+    quoted_line,
     report_changes,
     scrub,
     visible,
@@ -115,6 +116,7 @@ class Job:
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     question: Question | None = None
     questions: int = 0
+    question_closed_at: float = float("-inf")
     answered: bool = False
     files: int = 0
     dismissals: list[asyncio.Task[None]] = field(default_factory=list)
@@ -219,9 +221,7 @@ class Job:
             await note.update(message)
 
         try:
-            self.ticket.conversation.note(
-                f'Change for task {self.number}: "{scrub(note.text)}"'
-            )
+            note.record(self.ticket, self.number, answer=False)
             if not await handle.wait_streaming() or self.result:
                 note.stage = "late"
             elif not note.allowed():
@@ -253,8 +253,26 @@ class Job:
         line = scrub(self.request.text.lstrip().splitlines()[0])
         return line if len(line) <= 80 else line[:79] + "…"
 
+    def note_accepted(self) -> None:
+        typed = self.view.author is not None
+        if not self.card:
+            if not typed:
+                self.ticket.conversation.note(None)
+            return
+        self.ticket.note(
+            quoted_line(f"Task {self.number} accepted: ", self.first_line),
+            background=quoted_line(
+                f"Somebody gave Pi this task in text: Task {self.number}: ",
+                self.first_line,
+            )
+            if typed
+            else None,
+        )
+
     def result_line(self) -> str:
         """One plain line for history or voice. The card has the full result."""
+        if not self.card:
+            return f"Task {self.number} did not start."
         answer = _cut(_answer(self._summary()), 400, RESULT_LINE_BYTES)
         head = f"Result of task {self.number}"
         # The answer comes first when there is no room for all of the request.
@@ -275,7 +293,7 @@ class Job:
         return "working" if self.alive else "accepted"
 
     def cancel(self, message: str) -> None:
-        if self.result:
+        if self.result or (self.handle and self.handle.ended):
             return
         self.terminal = "Cancelled"
         self.result = message
