@@ -121,10 +121,56 @@ for line in sys.stdin.buffer:
             for size in [8 * 1024 * 1024, 8 * 1024 * 1024 + 1]:
                 print('"' + ("x" * (size - 2)) + '"', flush=True)
             emit("extension_ui_request", id="ui", method="confirm")
+        if scenario == "surrogate":
+            print(
+                json.dumps(
+                    {
+                        "type": "message_end",
+                        "message": {
+                            "role": "assistant",
+                            "stopReason": "stop",
+                            "content": "ok\ud83d",
+                        },
+                    }
+                )
+            )
+            emit("agent_settled", aborted=False)
         if scenario == "crash":
             sys.exit(1)
         if scenario in {"normal", "readonly", "slow_eof"}:
             finish()
+    elif kind == "steer":
+        assert cmd["message"] == "Change 1 to this task:\nMARKER "
+        if scenario == "steer_timeout":
+            continue
+        if scenario == "steer_refused":
+            emit("response", command=kind, id=cmd["id"], success=False, error="MARKER")
+        elif scenario == "steer_wrong_id":
+            ack(dict(cmd, id="other"), "queued")
+        elif scenario != "steer_reverse":
+            ack(cmd, "handled" if scenario == "steer_handled" else "queued")
+        if scenario == "steer_eof":
+            break
+        if scenario == "steer_abort":
+            continue
+        if scenario == "steer_delay":
+            for _ in range(400):
+                if trace.with_suffix(".release").exists():
+                    break
+                time.sleep(0.01)
+        if scenario != "steer_late":
+            text = cmd["message"]
+            if scenario == "steer_changed":
+                text = text.rstrip()
+            content = (
+                text
+                if scenario == "steer_reverse"
+                else [{"type": "text", "text": text}]
+            )
+            emit("message_end", message={"role": "user", "content": content})
+        if scenario == "steer_reverse":
+            ack(cmd, "queued")
+        finish()
     elif kind == "extension_ui_response":
         assert cmd["cancelled"] and cmd["id"] == "ui"
         finish()

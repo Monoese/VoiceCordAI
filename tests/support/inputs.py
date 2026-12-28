@@ -194,7 +194,7 @@ class Server:
         return self.room.tasks[-1]
 
     async def calls_a_tool(self, name: str, **arguments) -> None:
-        call = ToolCall("call", name, json.dumps(arguments))
+        call = ToolCall(name + json.dumps(arguments), name, json.dumps(arguments))
         if self.session.live.desk is not None:
             window = self.room.vendor.sessions[-1]
             events = window.events
@@ -366,7 +366,40 @@ async def show_text(server: Server) -> None:
     assert server.room.text.send.await_count == posts + 1
 
 
-async def run_task(server: Server) -> None:
+async def tell(server: Server) -> None:
+    await server.task()
+    await server.command("tell", "1 Use blue")
+    await check_change(server)
+
+
+def task_reply(server: Server, target: int, message_id=900):
+    return SimpleNamespace(
+        guild=server.session.guild,
+        author=server.room.people[ALICE],
+        webhook_id=None,
+        type=discord.MessageType.reply,
+        reference=SimpleNamespace(
+            type=discord.MessageReferenceType.default, message_id=target
+        ),
+        id=message_id,
+        content="Use blue",
+        reply=AsyncMock(),
+    )
+
+
+async def reply(server: Server) -> None:
+    card = await server.task()
+    await server.event("on_message", task_reply(server, card.id))
+    await check_change(server)
+
+
+async def check_change(server: Server) -> None:
+    job = await server.session.board.runner.started()
+    await wait_until(lambda: job.changes)
+    assert job.changes == ["Change 1 to this task:\nUse blue"]
+
+
+async def fresh_speech(server: Server) -> None:
     """A model only gets a task from new words, so somebody says some first."""
     if server.manual:
         speaker = server.speaker
@@ -377,6 +410,28 @@ async def run_task(server: Server) -> None:
         await wait_until(lambda: call.ended_after is not None)
     else:
         await server.room.talk(*server.inside, frames=60)
+
+
+async def tell_task(server: Server) -> None:
+    await server.task()
+    await fresh_speech(server)
+    await server.calls_a_tool("tell_task", number=1, text="Use blue")
+    await check_change(server)
+
+
+async def read_task(server: Server) -> None:
+    await server.task()
+    await server.calls_a_tool("read_task", number=1)
+    if server.manual:
+        window = server.models[-1].sessions[-1]
+        result = window.tool_outputs[-1][1][0].output
+    else:
+        result = server.room.vendor.sessions[-1].replies[-1]
+    assert "Compare the files" in result
+
+
+async def run_task(server: Server) -> None:
+    await fresh_speech(server)
     await server.calls_a_tool("run_task", text="Compare")
     assert len(server.session.board.jobs()) == 1
 
@@ -406,6 +461,8 @@ INPUTS: dict[str, Input] = {
     "/clear": Input(command("clear"), audience=NOBODY, **KEEPS_THE_CALL),
     "/hangup": Input(command("hangup"), audience=ONLY_BOB, **STOPS_ALICE),
     "/cancel": Input(cancel_task),
+    "/tell": Input(tell),
+    "on_message": Input(reply),
     "/settings": Input(command("settings")),
     "/help": Input(command("help")),
     # Reactions on the card
@@ -457,6 +514,8 @@ INPUTS: dict[str, Input] = {
     # What the model asks for
     "show_text": Input(show_text, needs_connection=True),
     "run_task": Input(run_task, needs_connection=True),
+    "tell_task": Input(tell_task, needs_connection=True),
+    "read_task": Input(read_task, needs_connection=True),
 }
 
 

@@ -694,6 +694,39 @@ class VoiceCog(commands.Cog):
             lambda s: s.interaction_handler.handle_raw_reaction_clear_emoji(payload),
         )
 
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message) -> None:
+        reference = message.reference
+        if (
+            not message.guild
+            or message.author.bot
+            or message.webhook_id is not None
+            or message.type is not discord.MessageType.reply
+            or not reference
+            or reference.type is not discord.MessageReferenceType.default
+            or not reference.message_id
+            or not message.content.strip()
+            or message.content.startswith(Config.COMMAND_PREFIX)
+        ):
+            return
+        session = self._sessions.get(message.guild.id)
+        if not session or session.guild is not message.guild or session.is_closed:
+            return
+        number = session.board.reply_to(reference.message_id)
+        if number is None:
+            return
+        reply = session.board.tell(
+            number, message.content, by=message.author, source_id=message.id
+        )
+        if reply.accepted:
+            return
+        try:
+            await message.reply(
+                reply.text, allowed_mentions=discord.AllowedMentions.none()
+            )
+        except Exception as exc:
+            log_unexpected(logger, "Task reply failed", exc=exc)
+
     async def _handle_deleted_messages(
         self, guild_id: int | None, channel_id: int, message_ids: set[int]
     ) -> None:
@@ -942,6 +975,23 @@ class VoiceCog(commands.Cog):
         session = self._sessions.get(ctx.guild.id) if ctx.guild else None
         return session if session and session.is_closed is not True else None
 
+    @commands.hybrid_command(name="tell")
+    @commands.guild_only()
+    @app_commands.describe(
+        number="Task number on the card", text="Public change to send to Pi"
+    )
+    async def tell_command(
+        self, ctx: commands.Context, number: int, *, text: str
+    ) -> None:
+        """Add to or correct a running task. The change appears on Discord."""
+        session = self.session_for(ctx)
+        if not session:
+            await ctx.send("There are no active tasks.")
+            return
+        source = ctx.interaction or ctx.message
+        reply = session.board.tell(number, text, by=ctx.author, source_id=source.id)
+        await ctx.send(reply.text)
+
     @commands.hybrid_command(name="cancel", ignore_extra=False)
     @commands.guild_only()
     @app_commands.describe(number="Task number on the card; leave blank to choose")
@@ -1056,6 +1106,8 @@ class VoiceCog(commands.Cog):
             "After a silence timeout, I can return to tell the channel without sending your voice. "
             f"Leave or `{p}hangup` opts you out. "
             "Pi can run commands on the host. "
+            f"To change a running task, reply to its card or use `{p}tell <number> <text>`. "
+            "Changes are public. In owner mode only the owner can make them. "
             f"Tasks continue after hangup. Use `{p}cancel [number]` or Cancel on a card. Disconnect stops them all."
         )
 

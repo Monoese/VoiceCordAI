@@ -94,7 +94,9 @@ class Room:
             coord.provider_specs[model] = spec(model, factory=make)
         await session.bot_state.set_active_ai_provider_name(name)
         room.people = {
-            uid: SimpleNamespace(id=uid, display_name=who, name=who, roles=[])
+            uid: SimpleNamespace(
+                id=uid, display_name=who, name=who, roles=[], bot=False
+            )
             for uid, who in NAMES.items()
         }
         session.guild.get_member = room.people.get
@@ -137,7 +139,10 @@ class Room:
 
     async def post(self, content, *, view=None, **kwargs):
         check_payload(content, **kwargs)
-        card = MagicMock(id=100 + len(self.cards), content=content, view=view)
+        card = MagicMock(
+            id=100 + len(self.cards) + len(self.tasks), content=content, view=view
+        )
+        card.reply = AsyncMock(side_effect=self.post)
         card.channel = self.text
 
         async def edit(*, content, **_):

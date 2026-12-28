@@ -119,8 +119,15 @@ new branch of a listener.
 - Tell the `openai-live` front model each backend tool it has (`effective_instructions`):
   it sees no tool list, and history can come from a call with other tools.
 - Require a user or role list. Pi runs unsandboxed with host privileges. Send
-  only the request on the card, after posting and any required owner approval.
+  only the posted request and changes, after any required owner approval.
   Allowlist the environment; never log task content, bot credentials or raw RPC.
+- `tell_task` needs the same speech and access as `run_task`. `read_task` needs
+  access, not speech. Only posted, approved tasks of this conversation are
+  visible, including its last 20 finished tasks. Clear also fences unsent voice
+  changes. People may still use `/tell` or reply to a task card or change note.
+  Recheck their access at the write. In owner mode changes must be typed by the owner.
+- Serialize up to ten changes per task. Verify each public note before steering
+  Pi once. Only an exact user echo and a matching queued reply mean "read".
 - Bind `conversation.task_result_sink()` at admission. The board labels the
   scrubbed first paragraph with the request. `Announcements` keeps up to eight
   lines for 120 s. Join or the wake word adds a listener; silence and lost links
@@ -129,7 +136,7 @@ new branch of a listener.
   Only `openai-live` can announce, once, after gateway verification. Wait for
   quiet for 15 s, then let the model pick a gap. Never send over a pending or
   playing answer. For a minute, refusing a repeat also gives that line, only
-  to the same conversation.
+  to the same conversation, unless the task changed.
 - Anyone with access can cancel. A task outlives a call, withdrawal, a lost link
   and a provider or mode change. Never retry work Pi may have received.
 - Fence the board at session end and join `board.aclose()` in owned cleanup.

@@ -16,7 +16,8 @@ from src.ai_services.providers.openai_live.config import (
     build_delegation_param,
     effective_instructions,
 )
-from src.ai_services.local_tools import SHOW_TEXT
+from src.ai_services.local_tools import LOCAL_TOOLS, SHOW_TEXT
+from src.core.preferences import SessionPreferences
 from src.config.config import Config
 from src.exceptions import ConfigurationError
 
@@ -106,10 +107,17 @@ def test_the_live_model_is_told_exactly_what_its_backend_can_do(mode, search):
     assert [line.split(":")[0] for line in told.splitlines() if line[:2] == "- "] == [
         "- show_text",
         *(["- Web search"] if search else []),
-        *(["- Local tasks"] if mode == "local" else []),
+        *(["- Local tasks", "- tell_task", "- read_task"] if mode == "local" else []),
     ]
-    assert len(tools) == 1 + search + (mode == "local")
+    assert len(tools) == 1 + search + 3 * (mode == "local")
     assert "never conclude from them" in told  # A call in another mode came before.
+
+
+def test_only_manual_gemini_offers_local_tools():
+    local = SessionPreferences("gemini", "local")
+    assert GeminiLiveSettings.from_gemini_config(local).tools == LOCAL_TOOLS
+    assert not GeminiLiveSettings.from_gemini_config().tools
+    assert not GeminiLiveSettings.from_config(local).tools
 
 
 def test_delegation_and_create_params_take_settings():

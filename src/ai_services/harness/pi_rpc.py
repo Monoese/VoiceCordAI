@@ -9,10 +9,11 @@ import shutil
 import signal
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
+from typing import Literal
 
 from src.ai_services.interface import PublishCheck
 from src.config.config import Config
@@ -171,6 +172,47 @@ def _text(message: dict) -> str:
     ).strip()
 
 
+type Delivery = Literal["read", "late", "unknown"]
+
+
+@dataclass(slots=True)
+class _Steer:
+    text: str = field(repr=False)
+    rpc_id: str = field(default_factory=lambda: secrets.token_hex(16))
+    ack: asyncio.Event = field(default_factory=asyncio.Event)
+    echoed: bool = False
+    result: asyncio.Future[Delivery] = field(default_factory=asyncio.Future)
+
+    def finish(self, outcome: Delivery) -> None:
+        if not self.result.done():
+            self.result.set_result(outcome)
+            self.ack.set()
+
+    def response(self, data: dict) -> None:
+        detail = data.get("data")
+        if (
+            data.get("success") is not True
+            or not isinstance(detail, dict)
+            or detail.get("disposition") != "queued"
+        ):
+            self.finish("unknown")
+        else:
+            self.ack.set()
+            if self.echoed:
+                self.finish("read")
+
+    def user_message(self, content: object) -> None:
+        match content:
+            case [{"type": "text", "text": text}]:
+                content = text
+        if content != self.text:
+            self.finish("unknown")
+        else:
+            self.echoed = True
+            if self.ack.is_set():
+                self.finish("read")
+
+
 class PiProcess:
     """run returns at settlement; aclose owns EOF, escalation and reaping."""
 
@@ -202,6 +244,7 @@ class PiProcess:
         self._answer = ""
         self._prompt_id = secrets.token_hex(16)
         self._ack = self._loop.create_future()
+        self._steer: _Steer | None = None
         self._done = asyncio.Event()
         self._spawn: asyncio.Task[None] | None = None
         self._reaper: asyncio.Task[None] | None = None
@@ -211,13 +254,12 @@ class PiProcess:
         self._cwd: Path | None = None
 
     @property
+    def ended(self) -> bool:
+        return self._done.is_set() or self._aborted.is_set()
+
+    @property
     def streaming(self) -> bool:
-        return (
-            self._started
-            and self._accepted
-            and not self._done.is_set()
-            and not self._aborted.is_set()
-        )
+        return self._started and self._accepted and not self.ended
 
     async def wait_streaming(self) -> bool:
         await self._ready.wait()
@@ -266,6 +308,8 @@ class PiProcess:
             for i, part in enumerate(parts):
                 if not discard and len(buf) + len(part) > MAX_RECORD:
                     discard = True
+                    if self._steer:
+                        self._steer.finish("unknown")
                     buf.clear()
                 if not discard:
                     buf.extend(part)
@@ -285,7 +329,7 @@ class PiProcess:
                     if len(line) > 65536
                     else json.loads(line)
                 )
-                if isinstance(data, dict):
+                if isinstance(data, dict) and not self._aborted.is_set():
                     await self._event(data)
                     if self.streaming or self._done.is_set():
                         self._ready.set()
@@ -300,8 +344,34 @@ class PiProcess:
     def _fail_pending(self) -> None:
         if not self._ack.done():
             self._ack.set_result(False)
+        if self._steer:
+            self._steer.finish("unknown")
 
-    async def _write(self, data: dict) -> None:
+    async def tell(
+        self, text: str, *, on_queued: Callable[[], Awaitable[None]] | None = None
+    ) -> Delivery:
+        """One change at a time. A queued response alone proves nothing."""
+        if not self.streaming and not await self.wait_streaming():
+            return "late"
+        if self._steer:
+            raise RuntimeError("Concurrent changes")
+        steer = _Steer(text)
+        try:
+            await self._write(
+                {"type": "steer", "id": steer.rpc_id, "message": text}, steer
+            )
+            async with asyncio.timeout(ACK_TIMEOUT_S):
+                await steer.ack.wait()
+            # Pi may spend minutes in a tool. Only the job deadline bounds the echo.
+            if not steer.result.done() and on_queued:
+                await on_queued()
+            return await steer.result
+        except (OSError, TimeoutError):
+            return "unknown" if self._steer else "late"
+        finally:
+            self._steer = None
+
+    async def _write(self, data: dict, steer: _Steer | None = None) -> None:
         payload = _frame(data)
         child = self._child
         if not child or not child.stdin or not self._can_send():
@@ -311,6 +381,8 @@ class PiProcess:
                 raise BrokenPipeError
             if data["type"] == "prompt":
                 self._sent = True
+            if steer:
+                self._steer = steer
             child.stdin.write(payload)
         async with asyncio.timeout(1):
             await child.stdin.drain()
@@ -329,6 +401,12 @@ class PiProcess:
     async def _event(self, data: dict) -> None:
         kind = data.get("type")
         if kind == "response":
+            if (
+                self._steer
+                and data.get("command") == "steer"
+                and data.get("id") == self._steer.rpc_id
+            ):
+                self._steer.response(data)
             if (
                 data.get("command") == "prompt"
                 and data.get("id") == self._prompt_id
@@ -377,15 +455,21 @@ class PiProcess:
                 if isinstance(message, dict):
                     if message.get("role") == "user":
                         self._answer = ""
+                        if self._steer:
+                            self._steer.user_message(message.get("content"))
                     elif message.get("role") == "assistant":
                         self._answer = (
-                            _text(message)[:12000]
+                            re.sub(r"[\ud800-\udfff]", "�", _text(message)[:12000])
                             if message.get("stopReason") == "stop"
                             else ""
                         )
             case "agent_settled":
                 self._settled = True
                 self._ok = data.get("aborted") is False
+                if self._steer:
+                    self._steer.finish(
+                        "late" if self._ok and not self._steer.echoed else "unknown"
+                    )
                 self._done.set()
 
     async def run(self) -> TaskResult:
@@ -548,5 +632,8 @@ class PiProcess:
 
     async def aclose(self) -> None:
         if not self._reaper:
+            self._done.set()
+            self._ready.set()
+            self._fail_pending()
             self._reaper = asyncio.create_task(self._cleanup())
         await asyncio.shield(self._reaper)

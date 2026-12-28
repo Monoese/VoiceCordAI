@@ -17,7 +17,7 @@ from src.ai_services.events import (
     WindowHealthEvent,
 )
 from src.ai_services.interface import TaskWindowSession
-from src.ai_services.local_tools import NO_RESULT, RUN_LOCAL_TASK, SHOW_TEXT, parse_task
+from src.ai_services.local_tools import LOCAL_TOOLS, NO_RESULT, SHOW_TEXT, parse_task
 from src.audio.contracts import PlaybackStreamHandle
 from tests.support.realtime_windows import CREATE, PCM, UPDATE, realtime_window
 
@@ -55,9 +55,9 @@ async def calling(window, *, spoken=False):
 async def test_a_task_is_offered_only_in_local_mode(window):
     session = await window.open()
     assert isinstance(session, TaskWindowSession)
-    display, tool = window.server.frames[0]["session"]["tools"]
-    assert display == SHOW_TEXT
-    assert tool == RUN_LOCAL_TASK and "strict" not in tool
+    tools = window.server.frames[0]["session"]["tools"]
+    assert tools == [SHOW_TEXT, *LOCAL_TOOLS]
+    assert all("strict" not in tool for tool in tools)
     params = replace(window.config, delegation_mode="cloud").session_params(True)
     assert params["tools"] == [SHOW_TEXT]
 

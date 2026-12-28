@@ -6,10 +6,12 @@ import asyncio
 import io
 import re
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 import discord
 
+from src.ai_services.harness.pi_rpc import Delivery
 from src.bot.session.context import SessionDeps
 from src.config.config import Config
 from src.utils.logger import get_logger
@@ -17,7 +19,7 @@ from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 APPROVAL_MINUTES = 15
-_RESULT_NOTICE = "Later models may see the summary."
+_RESULT_NOTICE = "AI may read this task."
 # Only start at a token boundary. A long word must never be scanned once per
 # suffix. Possessive quoted values also redact unterminated/truncated strings.
 _SECRET = re.compile(
@@ -80,6 +82,82 @@ def task_channel(deps: SessionDeps):
     return None
 
 
+type Stage = Delivery | Literal["pending", "writing", "queued", "denied", "not_posted"]
+_STATUS = {
+    "pending": "Sending…",
+    "writing": "Sending…",
+    "queued": "Pi reads it after its current step.",
+    "denied": "Not sent: access or conversation ended.",
+    "not_posted": "Not sent: could not post the note.",
+    "read": "Pi has read it.",
+    "late": "Too late: the task had already ended.",
+    "unknown": "I don't know whether Pi got it. Check before you repeat it.",
+}
+
+
+@dataclass(slots=True)
+class TaskNote:
+    number: int
+    text: str = field(repr=False)
+    header: str = field(repr=False)
+    allowed: Callable[[], bool] = field(repr=False)
+    stage: Stage = "pending"
+    message_id: int | None = None
+
+    @property
+    def status(self) -> str:
+        return _STATUS[self.stage]
+
+    @property
+    def may_have_changed(self) -> bool:
+        return self.stage in ("writing", "queued", "read", "unknown")
+
+    def content(self, status: str) -> str:
+        return f"{self.header}\n```\n{self.text}\n```\n{status}"
+
+    def fits(self) -> bool:
+        return len(self.content(_STATUS["unknown"]).encode("utf-16-le")) <= 4000
+
+    async def publish(self, card: discord.Message) -> discord.Message:
+        content = self.content(self.status)
+        async with asyncio.timeout(5):
+            message = await card.reply(
+                content,
+                allowed_mentions=discord.AllowedMentions.none(),
+                suppress_embeds=True,
+            )
+        if message.content != content:
+            raise ValueError("Task note changed")
+        self.message_id = message.id
+        return message
+
+    async def update(self, message: discord.Message) -> None:
+        try:
+            async with asyncio.timeout(3):
+                await message.edit(
+                    content=self.content(self.status),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+        except Exception as exc:
+            log_unexpected(logger, "Task note update failed", exc=exc)
+
+
+async def report_changes(
+    card: discord.Message, number: int, notes: list[TaskNote]
+) -> None:
+    """A change without a note still needs an answer, never its contents."""
+    lines = [f"Change {note.number}: {note.status}" for note in notes]
+    try:
+        async with asyncio.timeout(3):
+            await card.reply(
+                f"Task {number}\n" + "\n".join(lines),
+                allowed_mentions=discord.AllowedMentions.none(),
+                suppress_embeds=True,
+            )
+    except Exception as exc:
+        log_unexpected(logger, "Task change notice failed", exc=exc)
+
+
 class BoardCard(discord.ui.View):
     """One message per task. Only posting it gates execution."""
 
@@ -120,10 +198,14 @@ class BoardCard(discord.ui.View):
     async def working(self) -> None:
         assert self.message
         self.run.disabled = self.reject.disabled = True
+        content = f"Task {self.number} · Working{self.request}"
+        hint = "\nReply to change this task."
+        if len((content + hint).encode("utf-16-le")) <= 4000:
+            content += hint
         try:
             async with asyncio.timeout(3):
                 await self.message.edit(
-                    content=f"Task {self.number} · Working{self.request}",
+                    content=content,
                     view=self,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )

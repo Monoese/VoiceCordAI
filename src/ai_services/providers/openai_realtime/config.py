@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 
 from src.ai_services.events import ContinuityMessage, ProviderCapabilities
 from src.ai_services.group_prompt import with_voice_rules
-from src.ai_services.local_tools import RUN_LOCAL_TASK, SHOW_TEXT
+from src.ai_services.local_tools import LOCAL_TOOLS, SHOW_TEXT
 from src.config.config import Config
 from src.core.preferences import SessionPreferences
 from src.core.tasks import DelegationMode
@@ -84,7 +84,9 @@ class OpenAIRealtimeSettings:
         }
         params["tools"] = [cast("RealtimeFunctionToolParam", SHOW_TEXT)]
         if self.delegation_mode == "local":
-            params["tools"].append(cast("RealtimeFunctionToolParam", RUN_LOCAL_TASK))
+            params["tools"].extend(
+                cast("RealtimeFunctionToolParam", tool) for tool in LOCAL_TOOLS
+            )
         return params
 
 

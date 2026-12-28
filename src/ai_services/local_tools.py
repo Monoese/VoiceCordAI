@@ -39,6 +39,40 @@ RUN_LOCAL_TASK = {
     },
 }
 
+_NUMBER = {"type": "integer", "minimum": 1}
+READ_TASK = {
+    "type": "function",
+    "name": "read_task",
+    "description": (
+        "Use read_task before you answer about details of a task. "
+        "Omit number to list tasks in this conversation."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {"number": _NUMBER},
+        "additionalProperties": False,
+    },
+}
+TELL_TASK = {
+    "type": "function",
+    "name": "tell_task",
+    "description": (
+        "To add to or correct a running task use tell_task, not a new task. "
+        "Only on a new spoken request. The change will be public in Discord. "
+        "Queued does not mean the agent has read it."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "number": _NUMBER,
+            "text": {"type": "string", "minLength": 1, "maxLength": 1900},
+        },
+        "required": ["number", "text"],
+        "additionalProperties": False,
+    },
+}
+LOCAL_TOOLS = (RUN_LOCAL_TASK, READ_TASK, TELL_TASK)
+
 NO_RESULT = (
     "No result will be given in this call. If the task finishes, its card in the "
     "Discord channel shows the result. Tell the user that briefly if they wait for it."
@@ -55,33 +89,55 @@ def _unique(items: list[tuple[str, object]]) -> dict:
     return dict(items)
 
 
-def _arguments(raw: str, max_size: int, **limits: int) -> dict[str, str]:
+def _object(raw: str, max_size: int) -> dict:
     try:
         if len(raw) <= max_size:
             data = json.loads(raw, object_pairs_hook=_unique)
-            if (
-                isinstance(data, dict)
-                and data.keys() == limits.keys()
-                and all(
-                    isinstance(value, str)
-                    and value.strip()
-                    and len(value) <= limits[key]
-                    and not re.search(
-                        r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]", value
-                    )
-                    for key, value in data.items()
-                )
-            ):
+            if isinstance(data, dict):
                 return data
     except (ValueError, RecursionError):
         pass
     raise ValueError("Invalid tool arguments")
 
 
+def _arguments(data: dict, **limits: int) -> dict[str, str]:
+    if data.keys() == limits.keys() and all(
+        isinstance(value, str)
+        and value.strip()
+        and len(value) <= limits[key]
+        and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]", value)
+        for key, value in data.items()
+    ):
+        return data
+    raise ValueError("Invalid tool arguments")
+
+
 def parse_display(raw: str) -> tuple[str, str]:
-    data = _arguments(raw, 32768, title=120, text=12000)
+    data = _arguments(_object(raw, 32768), title=120, text=12000)
     return data["title"], data["text"]
 
 
 def parse_task(raw: str) -> str:
-    return _arguments(raw, 24000, text=1900)["text"]
+    return _arguments(_object(raw, 24000), text=1900)["text"]
+
+
+def _number(data: dict) -> int:
+    number = data.pop("number", None)
+    if type(number) is not int or number < 1:
+        raise ValueError("Invalid task number")
+    return number
+
+
+def parse_read(raw: str) -> int | None:
+    data = _object(raw, 256)
+    if not data:
+        return None
+    number = _number(data)
+    if data:
+        raise ValueError("Invalid lookup")
+    return number
+
+
+def parse_tell(raw: str) -> tuple[int, str]:
+    data = _object(raw, 24000)
+    return _number(data), _arguments(data, text=1900)["text"]

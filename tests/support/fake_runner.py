@@ -38,6 +38,17 @@ class FakeHandle:
         self.close_allowed = asyncio.Event()
         self.close_allowed.set()
         self.result = TaskResult(self.job_id, "Done")
+        self.changes = []
+        self.delivery = AsyncMock(return_value="read")
+
+    @property
+    def ended(self):
+        return self.done.is_set()
+
+    async def tell(self, text, *, on_queued):
+        assert self.streaming and self.can_send()
+        self.changes.append(text)
+        return await self.delivery()
 
     async def wait_streaming(self):
         await self.ready.wait()

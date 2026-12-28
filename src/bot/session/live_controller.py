@@ -49,7 +49,7 @@ from src.bot.session.notices import (
 )
 from src.bot.session.runtime import CallRuntime
 from src.bot.session.show_text import TextChannel
-from src.bot.session.task_board import TaskBoard
+from src.bot.session.task_board import TaskBoard, TaskDecision
 from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -425,13 +425,13 @@ class LiveModeController:
             return False
         return True
 
-    def _shared_tool(self, call: ToolCall, *, fresh_speech: bool) -> tuple[bool, str]:
+    def _shared_tool(self, call: ToolCall, *, fresh_speech: bool) -> TaskDecision:
         # A mixed voice cannot tell us which participant made the request.
         if not all(
             may_interact(self._deps.guild, uid)
             for uid in self._deps.consent.snapshot.calls
         ):
-            return False, NOT_AVAILABLE
+            return TaskDecision(NOT_AVAILABLE)
         return self._board.submit_tool(call, fresh_speech=fresh_speech)
 
     def _start_turns(self, provider: LiveProvider) -> None:

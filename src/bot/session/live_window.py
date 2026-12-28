@@ -1149,11 +1149,7 @@ class LiveWindowRuntime:
 
         def submit(call: ToolCall) -> str:
             if self._board and present():
-                _, reply = self._board.submit_tool(
-                    call,
-                    fresh_speech=speech,
-                )
-                return reply
+                return self._board.submit_tool(call, fresh_speech=speech).text
             return NOT_AVAILABLE
 
         replies = ctx.posts.prepare(

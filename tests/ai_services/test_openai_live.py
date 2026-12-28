@@ -31,7 +31,7 @@ from src.ai_services.events import (
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession
 from src.ai_services.group_prompt import VOICE
-from src.ai_services.local_tools import RUN_LOCAL_TASK, SHOW_TEXT
+from src.ai_services.local_tools import LOCAL_TOOLS, RUN_LOCAL_TASK, SHOW_TEXT
 from src.ai_services.providers.openai_live.provider import (
     OpenAILiveProvider,
 )
@@ -123,11 +123,12 @@ async def test_local_wire_and_privacy(window, search, caplog):
     assert params["store"] is False
     assert params["delegation"]["type"] == "responses"
     backend = params["delegation"]["responses"]
-    assert backend["tools"] == [SHOW_TEXT, RUN_LOCAL_TASK] + (
+    assert backend["tools"] == [SHOW_TEXT, *LOCAL_TOOLS] + (
         [{"type": "web_search"}] if search else []
     )
     assert backend["parallel_tool_calls"]
-    assert "run_task" in backend["instructions"]
+    for name in ("run_task", "tell_task", "read_task"):
+        assert name in backend["instructions"] and name in params["instructions"]
     assert "self-contained" in backend["instructions"]
     assert "several people" in backend["instructions"]
     assert "asked the assistant" in backend["instructions"]

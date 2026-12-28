@@ -174,8 +174,8 @@ class SessionUIManager:
             lines += (
                 "- **Local tasks** (now on): You also agree that "
                 f"Pi can execute commands on the host {approval}. "
-                "Anyone's words may influence tasks. Pi and its services get requests. "
-                f"Requests and results appear in {destination}. {spoken}"
+                "Anyone's words may influence tasks. Pi and its services get requests and changes. "
+                f"Voice models can read tasks. Requests, changes and results appear in {destination}. {spoken}"
                 f"Tasks continue after you leave. Use `{Config.COMMAND_PREFIX}cancel` to stop them.\n"
             )
         return lines

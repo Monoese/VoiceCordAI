@@ -20,11 +20,15 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from src.ai_services.events import ContinuityMessage as Line, History, WindowCloseResult
+
+if TYPE_CHECKING:
+    from src.bot.session.task_job import TaskRecord
 
 MAX_CONTINUITY_MESSAGES = 128
 """Hard cap on replayed messages, comfortably under ``SessionConfigParam.input`` limits."""
@@ -111,6 +115,7 @@ class Conversation:
         self._lines: list[Line] = []
         self._open: _OpenLine | None = None
         self._forgotten = False
+        self._tasks: deque[TaskRecord] = deque(maxlen=20)
 
     def __bool__(self) -> bool:
         with self._lock:
@@ -127,6 +132,16 @@ class Conversation:
             return (*self._lines, *((line,) if line else ()))
 
     # ----------------------------------------------------------------- write
+    @property
+    def tasks(self) -> tuple[TaskRecord, ...]:
+        with self._lock:
+            return tuple(self._tasks)
+
+    def remember_task(self, record: TaskRecord) -> None:
+        with self._lock:
+            if not self._forgotten and record.conversation is self:
+                self._tasks.append(record)
+
     def task_result_sink(
         self, on_line: Callable[[Line], object] | None = None
     ) -> Callable[[str], None]:
@@ -200,6 +215,7 @@ class Conversation:
         with self._lock:
             self._forgotten = True
             self._lines.clear()
+            self._tasks.clear()
             self._open = None
 
     # ------------------------------------------------------------------ read

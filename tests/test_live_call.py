@@ -11,6 +11,7 @@ import pytest
 
 from src.bot.session.live_call import CallFailed, CallQuiet, WakeWord
 from src.bot.session.live_policy import LiveWindowState as S
+from src.bot.session.task_board import TaskDecision
 from src.ai_services.events import (
     DelegationStartedEvent,
     ToolBatchRequestedEvent,
@@ -392,9 +393,9 @@ class Tasks:
 
     def submit(self, call, *, fresh_speech):
         if not fresh_speech:
-            return False, "Ask again by voice"
+            return TaskDecision("Ask again by voice")
         if call.call_id in self.done:
-            return False, "Already running"
+            return TaskDecision("Already running")
         ticket = self.h.news.expect(self.h.memory.current)
 
         def finish(line):
@@ -402,7 +403,7 @@ class Tasks:
             self.h.news.close(ticket)
 
         self.done[call.call_id] = finish
-        return True, "Accepted"
+        return TaskDecision("Accepted", accepted=True, spends_speech=True)
 
 
 async def test_all_tasks_for_one_utterance_share_its_speech_but_not_the_next_request():

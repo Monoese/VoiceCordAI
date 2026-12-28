@@ -10,10 +10,9 @@ from src.ai_services.group_prompt import (
     with_group_rules,
     with_voice_rules,
 )
-from src.ai_services.local_tools import RUN_LOCAL_TASK, SHOW_TEXT
+from src.ai_services.local_tools import LOCAL_TOOLS, SHOW_TEXT
 from src.config.config import Config
 from src.core.preferences import SessionPreferences
-from src.core.tasks import DelegationMode
 from src.exceptions import ConfigurationError
 
 
@@ -35,10 +34,6 @@ GEMINI_LIVE_1_CAPABILITIES = ProviderCapabilities(
     manual_turns=True,
 )
 API_VERSION = "v1beta"
-
-
-def _local_tools(mode: DelegationMode) -> tuple[Mapping[str, Any], ...]:
-    return (RUN_LOCAL_TASK,) if mode == "local" else ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +61,6 @@ class GeminiLiveSettings:
     @classmethod
     def from_config(cls, preferences: SessionPreferences | None = None) -> Self:
         return cls(
-            tools=_local_tools(preferences.delegation_mode if preferences else "cloud"),
             api_key=Config.GEMINI_API_KEY,
             model=Config.GEMINI_LIVE_MODEL,
             voice=Config.GEMINI_LIVE_VOICE,
@@ -80,7 +74,9 @@ class GeminiLiveSettings:
     def from_gemini_config(cls, preferences: SessionPreferences | None = None) -> Self:
         """Build settings for `gemini` (`gemini-live-1` over Live Interactions)."""
         return cls(
-            tools=_local_tools(preferences.delegation_mode if preferences else "cloud"),
+            tools=LOCAL_TOOLS
+            if preferences and preferences.delegation_mode == "local"
+            else (),
             api_key=Config.GEMINI_API_KEY,
             model=Config.GEMINI_REALTIME_MODEL_NAME.strip(),
             voice=Config.GEMINI_LIVE_VOICE,

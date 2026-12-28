@@ -4,6 +4,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import pytest
 
 from src.ai_services.registry import PROVIDERS
@@ -15,6 +16,7 @@ from tests.support import probe
 from tests.support.call_only_provider import FunctionCall
 from tests.support.commands import Menu, command_bot, text_command
 from tests.support.fake_runner import TaskHarness
+from tests.support.inputs import ALICE, BOB, Server, task_reply
 from tests.support.sessions import Click, wait_until
 from tests.support.providers import spec
 from tests.support.live_harness import MANUAL_CAPS, FakeProvider
@@ -288,13 +290,133 @@ async def test_session_end_stops_jobs_before_teardown(unload):
         await h.close()
 
 
+async def test_replies_only_to_this_sessions_card_or_notes_once(monkeypatch):
+    server = await Server.open(monkeypatch, manual=False)
+    try:
+        first = await server.task("first")
+        second = await server.task("second")
+        job, other = server.session.board.runner.jobs
+        message = task_reply(server, second.id)
+        await server.event("on_message", message)
+        message.reply.assert_not_called()
+        await server.event("on_message", message)
+        assert "Already" in message.reply.await_args.args[0]
+        await wait_until(lambda: other.changes)
+        note = server.room.tasks[-1]
+        assert note is not second
+        await server.event("on_message", task_reply(server, note.id, 901))
+        await wait_until(lambda: len(other.changes) == 2)
+        assert not job.changes
+        assert other.changes == [
+            "Change 1 to this task:\nUse blue",
+            "Change 2 to this task:\nUse blue",
+        ]
+
+        for i, fields in enumerate(
+            [
+                dict(content=Config.COMMAND_PREFIX + "cancel 2"),
+                dict(type=discord.MessageType.default),
+                dict(
+                    reference=SimpleNamespace(
+                        type=discord.MessageReferenceType.forward, message_id=first.id
+                    )
+                ),
+                dict(reference=None),
+                dict(author=SimpleNamespace(bot=True)),
+                dict(webhook_id=7),
+                dict(guild=SimpleNamespace(id=server.guild.id)),
+                dict(guild=None),
+            ]
+        ):
+            ignored = task_reply(server, first.id, 1000 + i)
+            vars(ignored).update(fields)
+            await server.event("on_message", ignored)
+            ignored.reply.assert_not_called()
+        await server.event("on_message", task_reply(server, 99999, 1100))
+        await server.settle()
+        assert not job.changes and len(other.changes) == 2
+    finally:
+        await server.close()
+
+
+async def test_tell_menu_and_text_share_the_same_task(monkeypatch):
+    server = await Server.open(monkeypatch, manual=False)
+    try:
+        await server.task()
+        request = Menu(server.room.people[BOB])
+        await request.invoke(server.bot, server.guild, "tell", number=1, text="One")
+        assert request.answer == "Queued for task 1."
+        await server.command("tell", "1 Another change")
+        job = await server.session.board.runner.started()
+        await wait_until(lambda: len(job.changes) == 2)
+        assert job.changes == [
+            "Change 1 to this task:\nOne",
+            "Change 2 to this task:\nAnother change",
+        ]
+    finally:
+        await server.close()
+
+
+async def test_lookup_and_change_need_everyones_access_but_only_change_spends_speech(
+    monkeypatch,
+    caplog,
+):
+    caplog.set_level("INFO")
+    server = await Server.open(monkeypatch, manual=False)
+    try:
+        await server.task()
+        for who in (ALICE, BOB):
+            await server.room.click(who)
+        await server.room.talk(ALICE, frames=60)
+        window = server.room.vendor.sessions[-1]
+        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE}))
+        await server.calls_a_tool("read_task")
+        await server.calls_a_tool("tell_task", number=1, text="No")
+        assert all("not available" in r for r in window.replies)
+        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
+        await server.calls_a_tool("read_task")
+        assert "Compare the files" in window.replies[-1]
+        assert caplog.text.count("accepted=0 refused=0 lookups=1") == 2
+        await server.calls_a_tool("tell_task", number=1, text="Yes")
+        assert window.replies[-1] == "Queued for task 1."
+        await server.calls_a_tool("run_task", text="No")
+        assert "new speech" in window.replies[-1]
+        job = await server.session.board.runner.started()
+        assert job.changes == ["Change 1 to this task:\nYes"]
+    finally:
+        await server.close()
+
+
+@pytest.mark.parametrize("manual", [False, True])
+async def test_a_forgotten_connection_cannot_use_the_new_conversations_task(
+    monkeypatch, manual
+):
+    server = await Server.open(monkeypatch, manual=manual)
+    try:
+        if manual:
+            await server.press_mic()
+            await server.turn_is_up(ALICE)
+        else:
+            await server.room.click(ALICE)
+        server.session.conversation_memory.forget()
+        await server.task("Only in the new conversation")
+        await server.calls_a_tool("read_task")
+        if manual:
+            result = server.models[-1].sessions[-1].tool_outputs[-1][1][0].output
+        else:
+            result = server.room.vendor.sessions[-1].replies[-1]
+        assert "not available" in result
+    finally:
+        await server.close()
+
+
 async def test_help_before_connect():
     cog = VoiceCog(MagicMock(), PROVIDERS)
     ctx = SimpleNamespace(send=AsyncMock())
     await cog.help_command.callback(cog, ctx)
     text = ctx.send.await_args.args[0]
     assert all(name in text for name in PROVIDERS)
-    assert "/cancel [number]" in text
+    assert "/cancel [number]" in text and "/tell <number> <text>" in text
     models = {
         line.split("`")[1]: line for line in text.splitlines() if line.startswith("•")
     }

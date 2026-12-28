@@ -57,6 +57,7 @@ from src.bot.session.conversation_memory import Conversation, ConversationMemory
 from src.bot.session.live_policy import LiveWindowSettings, LiveWindowState
 from src.bot.session.open_errors import classify_open_error
 from src.bot.session.show_text import PendingPosts, TextChannel, outputs
+from src.bot.session.task_board import TaskDecision
 from src.core.consent import ConsentGrant, ConsentRegistry
 from src.exceptions import AIConnectionError, ConfigurationError
 from src.utils.logger import get_logger
@@ -185,7 +186,7 @@ class SubmitTool(Protocol):
         call: ToolCall,
         *,
         fresh_speech: bool,
-    ) -> tuple[bool, str]: ...
+    ) -> TaskDecision: ...
 
 
 @dataclass(slots=True, eq=False)
@@ -997,21 +998,24 @@ class LiveCall:
             return
         wait = conn.waits.get(event.delegation_id) if event.delegation_id else None
         speech = wait.speech_ms if wait else 0
-        submitted = accepted = 0
+        accepted = refused = lookups = 0
 
         def submit(call: ToolCall) -> str:
-            nonlocal submitted, accepted
-            submitted += 1
-            if not heard or not self._submit_tool:
-                return NOT_AVAILABLE
-            started, reply = self._submit_tool(
-                call,
-                fresh_speech=bool(speech),
+            nonlocal accepted, refused, lookups
+            decision = (
+                self._submit_tool(call, fresh_speech=bool(speech))
+                if heard and self._submit_tool
+                else TaskDecision(NOT_AVAILABLE)
             )
-            if started:
-                accepted += 1
+            if decision.spends_speech:
                 conn.used_ms = max(conn.used_ms, speech)
-            return reply
+            if call.name == "read_task":
+                lookups += 1
+            elif decision.accepted:
+                accepted += 1
+            else:
+                refused += 1
+            return decision.text
 
         replies = conn.posts.prepare(
             event.calls,
@@ -1021,11 +1025,12 @@ class LiveCall:
             submit,
         )
         logger.info(
-            "Shared call %s tool batch: accepted=%d refused=%d text requests=%d.",
+            "Shared call %s tool batch: accepted=%d refused=%d lookups=%d text requests=%d.",
             conn.epoch,
             accepted,
-            submitted - accepted,
-            len(replies) - submitted,
+            refused,
+            lookups,
+            len(replies) - accepted - refused - lookups,
         )
 
         async def respond() -> None:

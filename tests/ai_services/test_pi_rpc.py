@@ -103,6 +103,82 @@ async def test_abort_ladder(tmp_path, error, monkeypatch):
         await runner.aclose()
 
 
+@pytest.mark.parametrize(
+    "scenario,expected",
+    [
+        ("normal", "read"),
+        ("reverse", "read"),
+        ("delay", "read"),
+        ("late", "late"),
+        ("wrong_id", "unknown"),
+        ("changed", "unknown"),
+        ("handled", "unknown"),
+        ("refused", "unknown"),
+        ("abort", "unknown"),
+        ("timeout", "unknown"),
+        ("eof", "unknown"),
+    ],
+)
+async def test_only_queued_and_exact_echo_mean_read(
+    tmp_path, scenario, expected, monkeypatch, caplog
+):
+    runner, job, _, log = build(tmp_path, "steer_" + scenario)
+    task = asyncio.create_task(job.run())
+    try:
+        assert await asyncio.wait_for(job.wait_streaming(), 3)
+        if scenario == "timeout":
+            monkeypatch.setattr(pi_rpc, "ACK_TIMEOUT_S", 0.1)
+        change = asyncio.create_task(job.tell("Change 1 to this task:\nMARKER "))
+        if scenario in ("delay", "abort"):
+            await wait_until(lambda: "steer" in log.read_text())
+            if scenario == "delay":
+                await asyncio.sleep(0.03)
+                assert not change.done()
+                log.with_suffix(".release").touch()
+            else:
+                job.abort_sync()
+        assert await asyncio.wait_for(change, 2) == expected
+        if scenario == "timeout":
+            job.abort_sync()
+        await asyncio.wait_for(task, 3)
+        assert await job.tell("after settlement") == "late"
+        assert log.read_text().splitlines().count("steer") == 1
+        assert "MARKER" not in caplog.text
+    finally:
+        await runner.aclose()
+        await task
+
+
+async def test_close_wakes_a_change_waiting_for_start(tmp_path):
+    runner, job, _, _ = build(tmp_path, "silent")
+    change = asyncio.create_task(job.tell("queued"))
+    await asyncio.sleep(0)
+    assert not change.done()
+    await job.aclose()
+    assert await asyncio.wait_for(change, 1) == "late"
+    await runner.aclose()
+
+
+async def test_abort_while_encoding_steer_prevents_the_write(tmp_path, monkeypatch):
+    runner, job, _, log = build(tmp_path, "steer_normal")
+
+    def frame(data):
+        if data["type"] == "steer":
+            job.abort_sync()
+        return _frame(data)
+
+    monkeypatch.setattr(pi_rpc, "_frame", frame)
+    task = asyncio.create_task(job.run())
+    try:
+        assert await asyncio.wait_for(job.wait_streaming(), 3)
+        assert await job.tell("Change 1 to this task:\nMARKER ") == "late"
+        await task
+        await job.aclose()
+        assert "steer" not in log.read_text()
+    finally:
+        await runner.aclose()
+
+
 async def test_timeout(tmp_path, caplog):
     runner, job, *_ = build(tmp_path, "stubborn", 1)
     assert "timed out" in (await job.run()).card_md

@@ -11,7 +11,7 @@ from typing import Any
 import discord
 
 from src.ai_services.events import ToolCall, ToolOutput
-from src.ai_services.local_tools import parse_display
+from src.ai_services.local_tools import NOT_AVAILABLE, parse_display
 from src.bot.session.context import SessionDeps
 from src.bot.session.conversation_memory import Conversation
 from src.bot.session.task_cards import message_parts, scrub
@@ -115,7 +115,9 @@ class PendingPosts:
         replies: Replies = []
         for call in calls:
             if call.name != "show_text":
-                replies.append((call.call_id, submit(call)))
+                # The board uses the current conversation in this synchronous step.
+                reply = NOT_AVAILABLE if conversation.forgotten else submit(call)
+                replies.append((call.call_id, reply))
             elif channel is None:
                 replies.append((call.call_id, FAILED))
             else:

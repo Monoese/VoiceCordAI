@@ -9,7 +9,7 @@ from typing import Any, Self
 
 from src.ai_services.events import ProviderCapabilities
 from src.ai_services.group_prompt import VOICE, with_group_rules
-from src.ai_services.local_tools import RUN_LOCAL_TASK, SHOW_TEXT
+from src.ai_services.local_tools import LOCAL_TOOLS, SHOW_TEXT
 from src.config.config import Config
 from src.core.tasks import DelegationMode
 from src.core.preferences import SessionPreferences
@@ -82,7 +82,9 @@ SHOW_TEXT_LINE = "- show_text: show text in the Discord text channel."
 SEARCH_LINE = "- Web search: look up current facts or anything you are not sure of."
 LOCAL_LINE = (
     "- Local tasks: use files and programs on the bot's computer, run code such as "
-    "Python, or do lengthy work."
+    "Python, or do lengthy work (run_task).\n"
+    "- tell_task: add to or correct a running task.\n"
+    "- read_task: look up a task before answering about its details."
 )
 DELEGATION_POLICY = (
     "Delegation policy:\nBackend tools:\n{tools}\n"
@@ -117,7 +119,9 @@ TASK_INSTRUCTIONS = (
     "Use run_task for requests to use local files or programs or do lengthy work. "
     "Write a self-contained request in text, including all necessary details: "
     "the agent cannot hear the conversation. Call once per task, only on a new "
-    "spoken request. Briefly relay the tool's reply and any result in it. Do not wait for the result."
+    "spoken request. To add to or correct a running task use tell_task, not a new task. "
+    "Use read_task before you answer about details of a task. "
+    "Briefly relay the tool's reply and any result in it. Do not wait for the result."
 )
 
 
@@ -150,7 +154,7 @@ def build_delegation_param(settings: OpenAILiveSettings) -> dict[str, Any]:
         "reasoning": {"effort": settings.backend_reasoning_effort},
     }
     if settings.delegation_mode == "local":
-        tools.append(dict(RUN_LOCAL_TASK))
+        tools.extend(dict(tool) for tool in LOCAL_TOOLS)
         responses["instructions"] += "\n" + TASK_INSTRUCTIONS
     if settings.enable_web_search:
         tools.append({"type": "web_search"})
