@@ -42,9 +42,8 @@ def log_unexpected(
 ) -> str:
     """Log `msg % args` plus the exception *type*, place and a reference id; never its text.
 
-    The traceback (which can contain provider payloads or credentials) is attached
-    only when the operator opted in with LOG_PROVIDER_CONTENT=1. Returns the ref id
-    so callers can show it to users.
+    The text can contain provider payloads or credentials, so no setting shows it.
+    Returns the ref id so callers can show it to users.
     """
     ref = secrets.token_hex(4)
     logger.log(
@@ -53,7 +52,6 @@ def log_unexpected(
         *args,
         describe_error(exc),
         ref,
-        exc_info=exc if Config.LOG_PROVIDER_CONTENT else None,
         stacklevel=2,
     )
     return ref

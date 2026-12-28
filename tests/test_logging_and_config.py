@@ -662,14 +662,6 @@ def test_chunk_sizes_are_derived_from_formats():
         samples_for_ms(44100, 1)  # 44.1 samples is not a whole sample
 
 
-def test_provider_content_is_opt_in_and_warns_about_exception_text():
-    assert Config.LOG_PROVIDER_CONTENT is False
-    example = (Config.BASE_DIR / ".env.example").read_text()
-    before, setting, _ = example.partition("LOG_PROVIDER_CONTENT=0")
-    warning = before.split("\n\n")[-1].lower()
-    assert setting and "exception" in warning and "all levels" in warning
-
-
 @pytest.mark.parametrize("value", ["0", "-5", "1.5", "101", "ten"])
 def test_invalid_whole_number_settings(monkeypatch, value):
     monkeypatch.setenv("SOME_LIMIT", value)

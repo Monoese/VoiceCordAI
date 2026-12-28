@@ -31,7 +31,7 @@ PCM_24KHZ = {"type": "audio/pcm", "rate": 24000}
 class OpenAILiveSettings:
     """Settings for one OpenAI Live provider, read from `Config` at build time.
 
-    Fields after `log_provider_content` have no `Config` source; tests set them
+    Fields after `instructions` have no `Config` source; tests set them
     with `dataclasses.replace`.
     """
 
@@ -46,7 +46,6 @@ class OpenAILiveSettings:
     start_timeout_s: float = 5.0
     close_timeout_s: float = 3.0
     instructions: str = ""
-    log_provider_content: bool = False
     websocket_base_url: str | None = None
     websocket_connection_options: Mapping[str, Any] = MappingProxyType({})
     safety_hmac_key: bytes | str | None = None
@@ -71,7 +70,6 @@ class OpenAILiveSettings:
             instructions=with_group_rules(
                 Config.SYSTEM_INSTRUCTION, "Delegate show_text to the backend."
             ),
-            log_provider_content=Config.LOG_PROVIDER_CONTENT,
         )
 
     def validate(self) -> None:

@@ -115,7 +115,6 @@ async def test_gateway_reconcile_normalizes_variation_selector_and_enumeration_f
 @pytest.mark.asyncio
 async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     """Speaker notices are throttled; provider messages stay private."""
-    monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
     session = await make_session()
     session.ai_coordinator.provider_specs["openai-live"] = spec("openai-live")
     await session.bot_state.set_active_ai_provider_name("openai-live")

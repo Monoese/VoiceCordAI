@@ -115,7 +115,6 @@ async def test_local_wire_and_privacy(window, search, caplog):
         window.config,
         delegation_mode="local",
         enable_web_search=search,
-        log_provider_content=True,
     )
     session = await window.open(HISTORY)
     server = window.server
@@ -260,9 +259,7 @@ async def test_announcement_is_independent_and_preserves_links_and_punctuation(w
 @pytest.mark.parametrize("nested", [True, False])
 async def test_only_server_replies_confirm_or_refuse_commentary(window, caplog, nested):
     caplog.set_level("DEBUG", logger="src")
-    window.config = replace(
-        window.config, delegation_mode="local", log_provider_content=True
-    )
+    window.config = replace(window.config, delegation_mode="local")
     session = await window.open()
     server = window.server
     for _ in range(2):
@@ -476,15 +473,15 @@ async def test_server_error_log_names_the_cause_but_never_the_content(window, ca
 
 
 @pytest.mark.asyncio
-async def test_error_message_is_logged_only_when_the_operator_opted_in(window, caplog):
-    caplog.set_level("DEBUG")
-    window.config = replace(window.config, log_provider_content=True)
+async def test_an_error_message_is_neither_logged_nor_passed_on(window, caplog):
+    caplog.set_level("DEBUG", logger="src")
     await window.open()
     await window.server.send(
         {"type": "error", "error": {"code": None, "message": "Audio was cut off."}}
     )
     await window.wait_for(WindowHealthEvent, 1)
-    assert "Audio was cut off." in caplog.text
+    assert "server error code=None" in caplog.text
+    assert "Audio was cut off." not in caplog.text
     assert "Audio was cut off." not in repr(window.events)  # Never sent to Discord.
 
 

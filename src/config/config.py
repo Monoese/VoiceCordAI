@@ -372,8 +372,6 @@ class Config:
     LOG_LEVEL: int | str = os.getenv("LOG_LEVEL", "INFO")
     LOG_CONSOLE_LEVEL: int | str = os.getenv("LOG_CONSOLE_LEVEL", "INFO")
     LOG_THIRD_PARTY_DEBUG: bool = parse_bool_env("LOG_THIRD_PARTY_DEBUG", False)
-    # Opt-in logging of transcripts and other provider payload content.
-    LOG_PROVIDER_CONTENT: bool = parse_bool_env("LOG_PROVIDER_CONTENT", False)
     LOG_MAX_SIZE: int = (
         5 * 1024 * 1024
     )  # Max size of a log file before rotation (in bytes)

@@ -71,7 +71,6 @@ class Window:
             voice="Kore",
             instructions="Be helpful",
             enable_google_search=True,
-            log_provider_content=False,
             close_timeout_s=1,
         )
         self.output = Mock(spec=OutputPort)
@@ -535,7 +534,8 @@ async def test_thread_safe_gate(window):
     ]
 
 
-async def test_function_health_and_expiry(window):
+async def test_function_health_and_expiry(window, caplog):
+    caplog.set_level("DEBUG", logger="src")
     server = window.server
     session = await window.open()
     for event in [
@@ -586,6 +586,8 @@ async def test_function_health_and_expiry(window):
         WindowHealthEvent(45, 1, "unknown_event", "future.event"),
         WindowHealthEvent(45, 1, "error", "requires_reconnection"),
     ]
+    assert "server error detail=bad" in caplog.text
+    assert "sensitive" not in caplog.text
 
 
 async def test_completion_timeout_aborts(window):
