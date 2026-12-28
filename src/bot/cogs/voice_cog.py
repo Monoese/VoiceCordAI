@@ -45,7 +45,7 @@ def _task_hint(spec: ProviderSpec) -> str:
     return (
         "local tasks: results on cards"
         if spec.manual_turns
-        else "local tasks: cards, may read results aloud"
+        else "local tasks: cards, may read questions and results aloud"
     )
 
 
@@ -712,13 +712,8 @@ class VoiceCog(commands.Cog):
         session = self._sessions.get(message.guild.id)
         if not session or session.guild is not message.guild or session.is_closed:
             return
-        number = session.board.reply_to(reference.message_id)
-        if number is None:
-            return
-        reply = session.board.tell(
-            number, message.content, by=message.author, source_id=message.id
-        )
-        if reply.accepted:
+        reply = session.board.reply_to(reference.message_id, message)
+        if not reply or reply.accepted:
             return
         try:
             await message.reply(
@@ -1017,12 +1012,12 @@ class VoiceCog(commands.Cog):
     @commands.hybrid_command(name="tell")
     @commands.guild_only()
     @app_commands.describe(
-        number="Task number on the card", text="Public change to send to Pi"
+        number="Task number on the card", text="Public answer or change to send to Pi"
     )
     async def tell_command(
         self, ctx: commands.Context, number: int, *, text: str
     ) -> None:
-        """Add to or correct a running task. The change appears on Discord."""
+        """Answer the task's open question, otherwise change the task. Both are public."""
         session = self.session_for(ctx)
         if not session:
             await ctx.send("There are no active tasks.")
@@ -1148,16 +1143,16 @@ class VoiceCog(commands.Cog):
             f"To hear a result, use Join or '{wake_word_name()}' on a model that reads results aloud. "
             "After a silence timeout, I can return to tell the channel without sending your voice. "
             "Leave or `/hangup` opts you out. "
-            "Pi can run commands on the host. "
-            "To change a running task, reply to its card or use `/tell <number> <text>`. "
-            "Changes are public. In owner mode only the owner can make them. "
+            "Pi can run commands on the host, post files and ask questions. "
+            "Reply to the card or use `/tell <number> <text>` to answer an open question, otherwise to change the task. "
+            "Both are public and owner-only in owner mode. "
             "Tasks continue after hangup. Use `/cancel [number]` or Cancel on a card. Disconnect stops them all."
         )
 
     @commands.hybrid_command(name="hangup", ignore_extra=False)
     @commands.guild_only()
     async def hangup_command(self, ctx: commands.Context) -> None:
-        """Leave the call or end your turn and opt out of spoken task results."""
+        """Leave the call or end your turn and opt out of task announcements."""
         session = self.session_for(ctx)
         if session is None:
             await ctx.send(

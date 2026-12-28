@@ -27,8 +27,10 @@ class Ticket:
         self.audience = audience
         self.result = conversation.task_result_sink(self.say)
 
-    def say(self, line: Line) -> Announcement:
-        item = Announcement(line, self, self.news.clock())
+    def say(
+        self, line: Line, *, needed: Callable[[], bool] | None = None
+    ) -> Announcement:
+        item = Announcement(line, self, self.news.clock(), needed=needed)
         self.news.offer(item)
         return item
 
@@ -40,6 +42,7 @@ class Announcement:
     ready_at: float
     tried: bool = False
     claimed: bool = False
+    needed: Callable[[], bool] | None = None
 
 
 class Announcements:
@@ -109,6 +112,7 @@ class Announcements:
             item in self._items
             and not item.ticket.conversation.forgotten
             and self.clock() - item.ready_at < KEEP_S
+            and (item.needed is None or item.needed())
         )
 
     def peek(self) -> Announcement | None:

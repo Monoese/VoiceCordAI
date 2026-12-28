@@ -21,7 +21,10 @@ from tests.support.sessions import make_guild_and_channel, wait_until
 
 
 class FakeHandle:
-    def __init__(self, request, can_send):
+    def __init__(self, request, can_send, on_request, on_progress):
+        self.on_request = on_request
+        self.on_progress = on_progress
+        self.requests = []
         self.job_id = request.job_id
         self.request = request
         self.can_send = can_send
@@ -50,6 +53,11 @@ class FakeHandle:
         self.changes.append(text)
         return await self.delivery()
 
+    def tool(self, tool="discord_ask", **args):
+        task = asyncio.create_task(self.on_request(tool, args))
+        self.requests.append(task)
+        return task
+
     async def wait_streaming(self):
         await self.ready.wait()
         return self.streaming
@@ -60,6 +68,7 @@ class FakeHandle:
         if not self.abort:
             assert self.can_send()
             self.streaming = True
+            self.on_progress("Working")
             self.ready.set()
             await self.done.wait()
         return self.result
@@ -68,6 +77,9 @@ class FakeHandle:
         self.streaming = False
         self.done.set()
         self.ready.set()
+        for task in self.requests:
+            if not task.cancelling():
+                task.cancel()
 
     def abort_sync(self):
         self.abort = True
@@ -77,6 +89,7 @@ class FakeHandle:
 
     async def aclose(self):
         self.closing.set()
+        await asyncio.gather(*self.requests, return_exceptions=True)
         await self.close_allowed.wait()
         self.closed = True
 
@@ -87,8 +100,8 @@ class FakeRunner:
         self.configure = lambda job: None
         self.closed = False
 
-    def reserve(self, request, *, can_send):
-        job = FakeHandle(request, can_send)
+    def reserve(self, request, *, can_send, on_request, on_progress):
+        job = FakeHandle(request, can_send, on_request, on_progress)
         assert can_send()
         self.configure(job)
         self.jobs.append(job)

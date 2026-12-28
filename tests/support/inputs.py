@@ -407,6 +407,41 @@ async def reply(server: Server) -> None:
     await check_change(server)
 
 
+def task_click(server: Server, source=950, uid=ALICE):
+    click = Click(server.room.people[uid])
+    click.id = source
+    click.response.send_modal = AsyncMock()
+    return click
+
+
+def answer(via: str):
+    async def drive(server: Server) -> None:
+        await server.task()
+        job = await server.session.board.runner.started()
+        request = job.tool(question="Which color?")
+        await wait_until(lambda: len(server.room.tasks) == 2)
+        question = server.room.tasks[-1]
+        click = task_click(server)
+        if via == "reply":
+            await server.event("on_message", task_reply(server, question.id))
+        elif via == "skip":
+            await click.press(question, "Skip")
+            assert "did not answer" in await request
+            return
+        else:
+            await click.press(question, "Answer")
+            modal = click.response.send_modal.await_args.args[0]
+            if via == "open":
+                assert modal.title == "Answer publicly"
+                return
+            with patch.object(type(modal.answer), "value", "Use blue"):
+                await modal.on_submit(task_click(server, 951))
+        assert await request == "Use blue"
+        assert not job.changes
+
+    return drive
+
+
 async def check_change(server: Server) -> None:
     job = await server.session.board.runner.started()
     await wait_until(lambda: job.changes)
@@ -479,6 +514,10 @@ INPUTS: dict[str, Input] = {
     "/say": Input(say, needs_connection=True),
     "/tell": Input(tell),
     "on_message": Input(reply),
+    "on_message (a task question)": Input(answer("reply")),
+    "Question.answer": Input(answer("open")),
+    "Question.skip": Input(answer("skip")),
+    "AnswerModal": Input(answer("submit")),
     "/settings": Input(command("settings")),
     "/help": Input(command("help")),
     # Reactions on the card

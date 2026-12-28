@@ -1,16 +1,30 @@
 """One local task and its result."""
 
 import asyncio
+import io
 import re
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field
 
 import discord
 
-from src.ai_services.harness.pi_rpc import PiJob, PiProcess, PiSupervisor
+from src.ai_services.harness.pi_rpc import (
+    PiJob,
+    PiProcess,
+    PiSupervisor,
+    RequestHandler,
+)
 from src.bot.session.announcements import Ticket
 from src.bot.session.conversation_memory import Conversation
-from src.bot.session.task_cards import BoardCard, TaskNote, report_changes, scrub
+from src.bot.session.task_cards import (
+    BoardCard,
+    TaskNote,
+    report_changes,
+    scrub,
+    visible,
+)
+from src.bot.session.task_question import Question
 from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN, RESULT_LINE_BYTES
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -63,14 +77,17 @@ class TaskRecord:
     changes: tuple[tuple[str, str], ...] = field(repr=False)
     result: str = field(repr=False)
     conversation: Conversation = field(repr=False)
+    question: str = field(repr=False)
 
     def describe(self, *, brief: bool) -> str:
         head = f"Task {self.number} · {self.state}"
         if brief:
             return f"{head}: {_cut(self.request.lstrip().splitlines()[0], 80, 320)}"
         lines = [head, f"Request: {self.request}"]
+        if self.question:
+            lines.append(f"Open question: {self.question}")
         # Keep room for every delivery status and the result, even after ten changes.
-        budget = 2600 // max(1, len(self.changes))
+        budget = (2600 - len(self.question)) // max(1, len(self.changes))
         for i, (change, status) in enumerate(self.changes, 1):
             if len(change) > budget:
                 change = change[:budget] + "… (cut)"
@@ -86,15 +103,60 @@ class Job:
     request: PiJob
     key: str = field(repr=False)
     ticket: Ticket = field(repr=False)
+    view: BoardCard = field(repr=False)
     approved: bool = False
     decision: asyncio.Event = field(default_factory=asyncio.Event)
-    working: bool = False
     handle: PiProcess | None = None
     result: str = field(default="", repr=False)
     prompted: bool = False
     card: discord.Message | None = None
     changes: list[TaskNote] = field(default_factory=list)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
+    question: Question | None = None
+    questions: int = 0
+    answered: bool = False
+    files: int = 0
+    dismissals: list[asyncio.Task[None]] = field(default_factory=list)
+
+    @property
+    def alive(self) -> bool:
+        return not self.result and self.handle is not None and self.handle.streaming
+
+    def progress(self, status: str) -> None:
+        if self.alive and not (self.question and self.question.open):
+            self.view.progress(status)
+
+    async def send_file(self, name: str, limit: int, caption: str = "") -> str:
+        if self.files >= 5:
+            return "File limit reached."
+        self.files += 1
+        assert self.handle and self.card
+        try:
+            data = await self.handle.read_file(name, min(limit, 25 * 1024 * 1024))
+        except OverflowError:
+            return "File too large."
+        except (OSError, ValueError):
+            return "No such file here."
+        if not self.alive:
+            return "Task ended."
+        try:
+            with (
+                io.BytesIO(data) as stream,
+                closing(discord.File(stream, filename=name)) as file,
+            ):
+                async with asyncio.timeout(30):
+                    await self.card.reply(
+                        visible(scrub(caption))[:300] or None,
+                        file=file,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                        suppress_embeds=True,
+                    )
+            return "Sent."
+        except discord.Forbidden:
+            return "I may not attach files here."
+        except Exception as exc:
+            log_unexpected(logger, "Task file post failed", exc=exc)
+            return "Unknown whether it was sent."
 
     def record(self) -> TaskRecord:
         return TaskRecord(
@@ -107,6 +169,7 @@ class Job:
             ),
             self.result,
             self.ticket.conversation,
+            self.question.text if self.question and self.question.open else "",
         )
 
     async def finish_changes(self) -> None:
@@ -120,12 +183,18 @@ class Job:
             await report_changes(self.card, self.number, missed)
 
     def repeat_line(self) -> str:
-        if not self.prompted or any(note.may_have_changed for note in self.changes):
+        if (
+            not self.prompted
+            or self.answered
+            or any(note.may_have_changed for note in self.changes)
+        ):
             return ""
         return self.result_line()
 
     async def _send(self, note: TaskNote, handle: PiProcess) -> None:
         assert self.card
+        if handle.ended:
+            return
         if not note.allowed():
             note.stage = "denied"
             await report_changes(self.card, self.number, [note])
@@ -194,23 +263,26 @@ class Job:
             return "ended"
         if not self.approved:
             return "waiting for approval"
-        return "working" if self.working else "accepted"
+        if self.question and self.question.open:
+            return "has a question"
+        return "working" if self.alive else "accepted"
 
     def cancel(self, message: str) -> None:
         if self.result:
             return
         self.result = message
         self.decision.set()
+        if self.question:
+            self.question.close()
+        self.view.progress("Stopping")
         if self.handle:
             self.handle.abort_sync()
 
-    async def _show_working(self, handle: PiProcess, card: BoardCard) -> None:
-        if await handle.wait_streaming() and not self.result:
-            self.working = True
-            await card.working()
-
     async def execute(
-        self, runner: PiSupervisor, card: BoardCard, allowed: Callable[[], bool]
+        self,
+        runner: PiSupervisor,
+        allowed: Callable[[], bool],
+        on_request: RequestHandler,
     ) -> None:
         def can_send() -> bool:
             # Once started, changes require their own author's access.
@@ -218,15 +290,21 @@ class Job:
                 bool(self.handle and self.handle.streaming) or allowed()
             )
 
-        self.handle = runner.reserve(self.request, can_send=can_send)
+        self.handle = runner.reserve(
+            self.request,
+            can_send=can_send,
+            on_progress=self.progress,
+            on_request=on_request,
+        )
         # An unexpected runner failure need not mean the prompt was lost.
         self.prompted = True
         async with asyncio.TaskGroup() as tasks:
-            update = tasks.create_task(self._show_working(self.handle, card))
             tasks.create_task(self._send_changes(self.handle))
             result = await self.handle.run()
-            if not self.working:
-                update.cancel()
+            if not self.result:
+                self.view.end_progress()
+            if self.question:
+                self.question.close()
             self.prompted = result.detail != NOT_STARTED
             if not self.result:
                 self.result = scrub(result.card_md) or "No result."

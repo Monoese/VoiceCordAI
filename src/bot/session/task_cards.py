@@ -20,6 +20,7 @@ from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 APPROVAL_MINUTES = 15
+EDIT_INTERVAL_S = 5.0
 _RESULT_NOTICE = "AI may read this task."
 # Only start at a token boundary. A long word must never be scanned once per
 # suffix. Possessive quoted values also redact unterminated/truncated strings.
@@ -41,7 +42,7 @@ def scrub(text: str) -> str:
     return text
 
 
-def _visible(text: str) -> str:
+def visible(text: str) -> str:
     """Keep the formatting. `AllowedMentions.none()` already stops pings."""
     return re.sub(
         r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]",
@@ -83,8 +84,11 @@ def task_channel(deps: SessionDeps):
     return None
 
 
-type Stage = Delivery | Literal["pending", "writing", "queued", "denied", "not_posted"]
+type Stage = (
+    Delivery | Literal["pending", "writing", "queued", "denied", "not_posted", "posted"]
+)
 _STATUS = {
+    "posted": "Posted on Discord.",
     "pending": "Sending…",
     "writing": "Sending…",
     "queued": "Pi reads it after its current step.",
@@ -177,6 +181,10 @@ class BoardCard(discord.ui.View):
         self.owner_id = owner_id
         self.act = act
         self.message: discord.Message | None = None
+        self._pending = ""
+        self._next_edit = 0.0
+        self._updater: asyncio.Task[None] | None = None
+        self._ended = asyncio.Event()
         if not owner_id:
             self.remove_item(self.run)
             self.remove_item(self.reject)
@@ -202,12 +210,36 @@ class BoardCard(discord.ui.View):
         if self.message.content != content:
             raise ValueError("Task card changed")
 
-    async def working(self) -> None:
+    def progress(self, status: str) -> None:
+        if self._ended.is_set() or not self.message:
+            return
+        self._pending = status
+        if not self._updater or self._updater.done():
+            self._updater = asyncio.create_task(self._update())
+
+    async def _update(self) -> None:
+        loop = asyncio.get_running_loop()
+        while self._pending and not self._ended.is_set():
+            if loop.time() < self._next_edit:
+                try:
+                    async with asyncio.timeout_at(self._next_edit):
+                        await self._ended.wait()
+                    return
+                except TimeoutError:
+                    if self._ended.is_set():
+                        return
+            status, self._pending = self._pending, ""
+            self._next_edit = loop.time() + EDIT_INTERVAL_S
+            await self._edit(status)
+
+    async def _edit(self, status: str) -> None:
         assert self.message
         self.run.disabled = self.reject.disabled = True
-        content = f"{self.title} · Working{self.request}"
-        hint = "\nReply to change this task."
-        if discord_length(content + hint) <= 2000:
+        content = f"{self.title} · {status}{self.request}"
+        if discord_length(content) > 2000:
+            content = f"Task {self.number} · {status}{self.request}"
+        hint = "\nReply to answer an open question or change this task."
+        if status != "Stopping" and discord_length(content + hint) <= 2000:
             content += hint
         try:
             async with asyncio.timeout(3):
@@ -219,13 +251,20 @@ class BoardCard(discord.ui.View):
         except Exception as exc:
             log_unexpected(logger, "Task status update failed", exc=exc)
 
+    def end_progress(self) -> None:
+        self._ended.set()
+
     async def finish(self, first_line: str, result: str) -> bool:
+        self.end_progress()
+        if self._updater:
+            await self._updater
+        self.stop()
         if not self.message:
             return False
         header = f"{self.title} · {_RESULT_NOTICE}\n```\n{first_line}\n```\n"
         preview, file = message_parts(
             header,
-            _visible(result),
+            visible(result),
             result,
             f"task-{self.number}.txt",
         )

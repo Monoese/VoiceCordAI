@@ -166,7 +166,7 @@ class SessionUIManager:
                 else "without approval"
             )
             spoken = (
-                "I may return to read results aloud after silence. Leave or "
+                "I may return to read questions or results aloud after silence. Leave or "
                 f"`{Config.COMMAND_PREFIX}hangup` opts you out. "
                 if self._shared
                 else "Models may read summaries aloud. "
@@ -174,8 +174,8 @@ class SessionUIManager:
             lines += (
                 "- **Local tasks** (now on): You also agree that "
                 f"Pi can execute commands on the host {approval}. "
-                "Anyone's words may influence tasks. Pi and its services get requests and changes. "
-                f"Voice models can read tasks. Requests, changes and results appear in {destination}. {spoken}"
+                "Anyone's words may influence tasks. Pi and its services get requests, changes and answers. "
+                f"Voice models can read tasks. Cards, replies and files are public in {destination}. {spoken}"
                 f"Tasks continue after you leave. Use `{Config.COMMAND_PREFIX}cancel` to stop them.\n"
             )
         return lines

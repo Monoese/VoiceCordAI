@@ -7,6 +7,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -16,12 +17,15 @@ from types import MappingProxyType
 from typing import Literal
 
 from src.ai_services.interface import PublishCheck
+from src.ai_services.local_tools import parse_pi_input
 from src.config.config import Config
 from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN, TaskResult
 from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
+type RequestHandler = Callable[[str, dict[str, str]], Awaitable[str]]
 MAX_RECORD = 8 * 1024 * 1024
 ACK_TIMEOUT_S = 15.0
 _NOT_STARTED = "The task did not start. Please retry. / 任务没有开始，请重试。"
@@ -29,6 +33,35 @@ _UNKNOWN = (
     "The task may have run, fully or partly. Check before repeating it. / "
     "任务可能已经执行了全部或一部分，重试前请先检查。"
 )
+
+
+def _progress(name: object) -> str:
+    if name in ("read", "grep", "find", "ls"):
+        return "Reading files"
+    if name == "bash":
+        return "Running a command"
+    if name in ("edit", "write"):
+        return "Changing files"
+    return "Using a tool"
+
+
+def _read_file(directory: int, name: str, limit: int) -> bytes:
+    if name in ("", ".", "..") or "/" in name or "\\" in name or not name.isprintable():
+        raise ValueError("Expected one file name")
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Not a plain file")
+        if info.st_size > limit:
+            raise OverflowError
+        with os.fdopen(fd, "rb", buffering=0, closefd=False) as file:
+            data = file.read(limit + 1)
+        if len(data) > limit:
+            raise OverflowError
+        return data
+    finally:
+        os.close(fd)
 
 
 def _remove_job(path: Path) -> None:
@@ -97,7 +130,10 @@ class PiLaunch:
             "Write the result in the language of the request. Only the first paragraph is read "
             "aloud: give the answer itself there, such as the number or finding asked for, not "
             "just that it worked, in one or two short plain sentences. Then give details in "
-            "Discord Markdown. Never reveal credentials.",
+            "Discord Markdown. Never reveal credentials. Use discord_ask only when you "
+            "really need a decision from the person.",
+            "-e",
+            str(Path(__file__).resolve().with_name("pi_tools.ts")),
             *profile,
             *isolation,
             *model,
@@ -139,10 +175,14 @@ class PiSupervisor:
         request: PiJob,
         *,
         can_send: PublishCheck,
+        on_request: RequestHandler | None = None,
+        on_progress: Callable[[str], None] | None = None,
     ) -> "PiProcess":
         if self.closed or any(j.job_id == request.job_id for j in self.jobs):
             raise RuntimeError("Job unavailable")
-        job = PiProcess(self.launch, request, can_send, self.jobs.discard)
+        job = PiProcess(
+            self.launch, request, can_send, self.jobs.discard, on_request, on_progress
+        )
         self.jobs.add(job)
         return job
 
@@ -222,12 +262,19 @@ class PiProcess:
         req: PiJob,
         can_send: PublishCheck,
         release: Callable[["PiProcess"], None],
+        on_request: RequestHandler | None,
+        on_progress: Callable[[str], None] | None,
     ):
         self.job_id = req.job_id
         self.request = req
         self.launch = launch
         self._release = release
         self._can_send = can_send
+        self._on_request = on_request
+        self._on_progress = on_progress
+        self._dialogs: dict[str, asyncio.Task[None]] = {}
+        self._seen: set[str] = set()
+        self._directory: int | None = None
         self._loop = asyncio.get_running_loop()
         self._enqueue = threading.Lock()
         self._aborted = threading.Event()
@@ -269,6 +316,9 @@ class PiProcess:
         self._cwd = await asyncio.to_thread(self.launch.create_job_dir, self.job_id)
         if self._aborted.is_set() or not self._can_send():
             return
+        self._directory = os.open(
+            self._cwd, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
         # Retain public pipe transports: a detached descendant can keep the
         # other ends open long after the OS has reaped the leader.
         transport, protocol = await self._loop.subprocess_exec(
@@ -294,6 +344,19 @@ class PiProcess:
         ]
         if self._aborted.is_set():
             self._abort()
+
+    async def read_file(self, name: str, limit: int) -> bytes:
+        """A cancelled upload must still finish using the directory before cleanup."""
+        if self.ended or self._directory is None:
+            raise FileNotFoundError
+        read = asyncio.create_task(
+            asyncio.to_thread(_read_file, self._directory, name, limit)
+        )
+        try:
+            return await asyncio.shield(read)
+        except asyncio.CancelledError:
+            await asyncio.gather(read, return_exceptions=True)
+            raise
 
     async def _discard(self, stream: asyncio.StreamReader) -> None:
         while await stream.read(65536):
@@ -330,7 +393,13 @@ class PiProcess:
                     else json.loads(line)
                 )
                 if isinstance(data, dict) and not self._aborted.is_set():
-                    await self._event(data)
+                    self._event(data)
+                    if (
+                        self.streaming
+                        and not self._ready.is_set()
+                        and self._on_progress
+                    ):
+                        self._on_progress("Working")
                     if self.streaming or self._done.is_set():
                         self._ready.set()
         except (KeyError, ValueError, TypeError, RecursionError, OSError):
@@ -341,7 +410,13 @@ class PiProcess:
             self._ready.set()
             self._fail_pending()
 
+    def _cancel_dialogs(self) -> None:
+        for task in self._dialogs.values():
+            if not task.cancelling():
+                task.cancel()
+
     def _fail_pending(self) -> None:
+        self._cancel_dialogs()
         if not self._ack.done():
             self._ack.set_result(False)
         if self._steer:
@@ -377,7 +452,7 @@ class PiProcess:
         if not child or not child.stdin or not self._can_send():
             raise BrokenPipeError
         with self._enqueue:
-            if self._aborted.is_set():
+            if self.ended:
                 raise BrokenPipeError
             if data["type"] == "prompt":
                 self._sent = True
@@ -398,7 +473,47 @@ class PiProcess:
             self._outcome = "delivery_timeout"
             return False
 
-    async def _event(self, data: dict) -> None:
+    def _dialog(self, data: dict) -> None:
+        key = data["id"]
+        if (
+            not isinstance(key, str)
+            or not key
+            or len(key) > 128
+            or key in self._seen
+            or len(self._dialogs) >= 32
+        ):
+            raise ValueError("Invalid or excess dialog")
+        self._seen.add(key)
+        request = None
+        if self.streaming and data["method"] == "input":
+            try:
+                request = parse_pi_input(data)
+            except ValueError:
+                pass
+        task = asyncio.create_task(self._respond(key, request))
+        self._dialogs[key] = task
+        task.add_done_callback(lambda _: self._dialogs.pop(key))
+
+    async def _respond(
+        self, key: str, request: tuple[str, dict[str, str]] | None
+    ) -> None:
+        try:
+            response: dict[str, str | bool] = {
+                "type": "extension_ui_response",
+                "id": key,
+            }
+            if request and self.streaming and self._on_request:
+                response["value"] = await self._on_request(*request)
+            else:
+                response["cancelled"] = True
+            if not self.ended:
+                await self._write(response)
+        except Exception as exc:
+            log_unexpected(logger, "Pi dialog failed", exc=exc)
+            self._outcome = "rpc_error"
+            self.abort_sync()
+
+    def _event(self, data: dict) -> None:
         kind = data.get("type")
         if kind == "response":
             if (
@@ -429,7 +544,7 @@ class PiProcess:
                     )
                 self._ack.set_result(self._accepted)
             return
-        if self._settled:
+        if self.ended:
             return
         match kind:
             case "extension_ui_request" if data.get("method") in (
@@ -438,13 +553,9 @@ class PiProcess:
                 "input",
                 "editor",
             ):
-                await self._write(
-                    {
-                        "type": "extension_ui_response",
-                        "id": data["id"],
-                        "cancelled": True,
-                    }
-                )
+                self._dialog(data)
+            case "tool_execution_start" if self.streaming and self._on_progress:
+                self._on_progress(_progress(data.get("toolName")))
             case "agent_start":
                 self._started = True
                 self._answer = ""
@@ -471,6 +582,7 @@ class PiProcess:
                         "late" if self._ok and not self._steer.echoed else "unknown"
                     )
                 self._done.set()
+                self._cancel_dialogs()
 
     async def run(self) -> TaskResult:
         if self._spawn or self._reaper:
@@ -623,6 +735,10 @@ class PiProcess:
                         )
         finally:
             try:
+                await asyncio.gather(*self._dialogs.values(), return_exceptions=True)
+                if self._directory is not None:
+                    os.close(self._directory)
+                    self._directory = None
                 if self._cwd:
                     await asyncio.to_thread(_remove_job, self._cwd)
             finally:

@@ -1,0 +1,550 @@
+"""Question, change and attachment races through the public board."""
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import discord
+import pytest
+import pytest_asyncio
+from discord.ui.view import ViewStore
+
+from src.ai_services.events import ToolCall
+from src.ai_services.harness import PiLaunch, PiSupervisor
+from src.bot.session import task_cards, task_question
+from src.config.config import Config
+from tests.support.inputs import ALICE, BOB, Server, task_click, task_reply
+from tests.support.sessions import wait_until
+
+pytestmark = pytest.mark.asyncio
+
+
+@pytest_asyncio.fixture
+async def server(monkeypatch):
+    server = await Server.open(monkeypatch, manual=False)
+    server.guild.filesize_limit = 100
+    try:
+        yield server
+    finally:
+        await server.close()
+
+
+async def ask(server, job, text="Which file?"):
+    count = len(server.room.tasks)
+    pending = job.tool(question=text)
+    await wait_until(lambda: len(server.room.tasks) > count)
+    return pending, server.room.tasks[-1]
+
+
+def tool(server, name="read_task", key="one", **args):
+    call = ToolCall(key, name, json.dumps(dict(number=1, **args)))
+    return server.session.board.submit_tool(call, fresh_speech=True)
+
+
+@pytest.mark.parametrize("via", ["ask", "files"])
+async def test_tools_through_rpc_even_while_a_change_waits_for_its_echo(
+    server, via, tmp_path, caplog
+):
+    trace = tmp_path / "trace"
+    command = (
+        sys.executable,
+        str(Path(__file__).parent / "support/fake_pi.py"),
+        "board_" + via,
+        str(trace),
+    )
+    board = server.session.board
+    board.runner = runner = PiSupervisor(
+        PiLaunch(command, tmp_path, {}, "vendor/model", 8)
+    )
+    uploads = []
+    five_uploads = asyncio.Event()
+    post = server.room.post
+
+    async def upload(content, **kwargs):
+        if file := kwargs.get("file"):
+            uploads.append((content, file.filename, file.fp.read()))
+            if len(uploads) == 5:
+                five_uploads.set()
+            await five_uploads.wait()
+            return
+        return await post(content, **kwargs)
+
+    async def publish(*args, **kwargs):
+        card = await post(*args, **kwargs)
+        card.reply.side_effect = upload
+        return card
+
+    server.room.text.send.side_effect = publish
+    assert board.submit("rpc", "Count the files\n*literally*", fresh_speech=True)[0]
+    await wait_until(lambda: server.room.tasks)
+    card = server.room.tasks[0]
+    if via == "ask":
+        assert board.tell(
+            1, "MARKER ", by=server.room.people[ALICE], source_id=1
+        ).accepted
+        await wait_until(lambda: len(server.room.tasks) == 3)
+        assert "Open question: Which file?" in tool(server).text
+        assert board.tell(1, "Notes", by=server.room.people[BOB], source_id=2).accepted
+    await asyncio.wait_for(board.wait_settled(), 5)
+    assert not runner.jobs and "好了" in card.content
+    assert trace.read_text().count("extension_ui_response") == (
+        1 if via == "ask" else 6
+    )
+    if via == "ask":
+        _, change, question, answer = server.room.tasks
+        assert "Pi has read it" in change.content
+        assert "Notes" in answer.content and "Bob" in answer.content
+        assert not question.view and "closed" in question.content
+        assert trace.read_text().count("steer") == 1
+    else:
+        assert sorted(uploads) == [
+            ("Here [redacted]", f"notes-{n}", b"actual file") for n in range(5)
+        ]
+    assert "MARKER" not in caplog.text and "Which file" not in caplog.text
+
+
+@pytest.mark.parametrize("via", ["card", "tell", "voice", "note"])
+async def test_only_a_posted_question_routes_an_unbound_answer(server, via):
+    card = await server.task()
+    job = await server.session.board.runner.started()
+    posting = asyncio.Event()
+    release = asyncio.Event()
+
+    async def held(*args, **kwargs):
+        if "view" in kwargs:
+            posting.set()
+            await release.wait()
+        return await server.room.post(*args, **kwargs)
+
+    card.reply.side_effect = held
+    request = job.tool(question="What color?")
+    await posting.wait()
+    assert "pending" in await job.tool(question="Another?")
+    assert "What color" not in tool(server).text
+    await server.command("tell", "1 First")
+    await wait_until(lambda: job.changes)
+    change = server.room.tasks[1]
+    release.set()
+    await wait_until(lambda: len(server.room.tasks) == 3)
+    assert "Open question: What color?" in tool(server).text
+    if via == "voice":
+        decision = tool(server, "tell_task", text="Use blue")
+        assert decision.accepted and decision.spends_speech
+    elif via == "tell":
+        await server.command("tell", "1 Use blue")
+    else:
+        target = card if via == "card" else change
+        await server.event("on_message", task_reply(server, target.id))
+    assert await asyncio.wait_for(request, 1) == "Use blue"
+    assert "What color" not in tool(server).text
+    assert job.changes == ["Change 1 to this task:\nFirst"]
+
+
+@pytest.mark.parametrize("first", ["answer", "skip"])
+async def test_only_one_claim_and_stale_targets_never_retarget(server, first):
+    await server.task()
+    job = await server.session.board.runner.started()
+    board = server.session.board
+    pending, question = await ask(server, job)
+    click = task_click(server)
+    await click.press(question, "Answer")
+    modal = click.response.send_modal.await_args.args[0]
+    skip = task_click(server, 51)
+    who = server.room.people[BOB]
+    if first == "skip":
+        await skip.press(question, "Skip")
+        assert "already answering" in board.tell(1, "Wrong", by=who, source_id=12).text
+    else:
+        assert board.tell(1, "First", by=who, source_id=12).accepted
+        await skip.press(question, "Skip")
+        assert "already answering" in skip.answer
+    assert await pending == ("First" if first == "answer" else task_question.SKIP)
+    assert question.reply.await_count == 1
+    again, current = await ask(server, job, "Second?")
+    stale = task_click(server, 52)
+    with patch.object(type(modal.answer), "value", "Stale"):
+        await modal.on_submit(stale)
+    assert stale.answer == "That question is closed."
+    reply = task_reply(server, question.id)
+    await server.event("on_message", reply)
+    assert reply.reply.await_args.args[0] == stale.answer
+    assert not job.changes and not current.reply.called and not again.done()
+    assert not board.tell(1, "Duplicate", by=who, source_id=12).accepted
+    assert board.tell(1, "Second", by=who, source_id=13).accepted
+    assert await again == "Second"
+    job.finish()
+    await board.wait_settled()
+    late = task_reply(server, current.id, 1001)
+    await server.event("on_message", late)
+    assert late.reply.await_args.args[0] == stale.answer
+    assert not job.changes
+
+
+@pytest.mark.parametrize("when", ["answer", "skip", "settled", "failed"])
+async def test_question_still_needed_at_the_voice_write(server, when):
+    room = server.room
+    await room.click(ALICE)
+    await room.talk(frames=40)
+    await room.let(6)
+    await server.task()
+    job = await server.session.board.runner.started()
+    pending, question = await ask(server, job)
+    voice = room.vendor.sessions[-1]
+    voice.may_announce.clear()
+    await room.let(1)
+    assert question.view.item.claimed and not voice.announcements
+    release = asyncio.Event()
+
+    async def delayed(*args, **kwargs):
+        await release.wait()
+        if when == "failed":
+            question.reply.side_effect = room.post
+            raise TimeoutError
+        return await room.post(*args, **kwargs)
+
+    question.reply.side_effect = delayed
+    if when == "settled":
+        voice.may_announce.set()
+        job.finish()  # Vendor wakes before the dialog's cancellation handler.
+    else:
+        if when in ("skip", "failed"):
+            click = task_click(server)
+            await click.press(question, "Skip")
+            assert "queued" in click.answer
+        else:
+            await server.event("on_message", task_reply(server, question.id))
+        await room.settle()
+        assert question.reply.called and not pending.done()
+        if when == "failed":
+            release.set()
+            await room.settle()
+            assert question.view.open and not question.view.note
+            assert (
+                room.tasks[-1].content
+                == "The answer did not reach Pi. The question is still open."
+            )
+        voice.may_announce.set()
+    await room.settle()
+    release.set()
+    if when in ("answer", "skip"):
+        assert await pending == ("Use blue" if when == "answer" else task_question.SKIP)
+    await room.let(5)
+    assert not any("asks:" in line for line in voice.announcements)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_visible_buttons_answer_closed_until_the_edit_finishes(server, fails):
+    await server.task()
+    job = await server.session.board.runner.started()
+    pending, question = await ask(server, job)
+    view = question.view
+    store = ViewStore(None)
+    store.add_view(view, question.id)
+    release = asyncio.Event()
+
+    async def delayed(**kwargs):
+        await release.wait()
+        if fails:
+            raise TimeoutError
+
+    question.edit.side_effect = delayed
+    try:
+        for n, button in enumerate((view.answer, view.skip)):
+            click = task_click(server, 900 + n)
+            click.message, click.data = question, {}
+            store.dispatch_view(2, button.custom_id, click)
+            await server.settle()
+            if n == 0:
+                assert click.response.send_modal.called
+                assert tool(server, "tell_task", text="blue").accepted
+                assert await pending == "blue"
+                await wait_until(lambda: question.edit.called)
+            else:
+                assert click.answer == "That question is closed."
+    finally:
+        release.set()
+    await wait_until(view.is_finished)
+
+
+@pytest.mark.parametrize("case", ["unposted", "answer", "skip"])
+async def test_repeat_only_withholds_the_result_after_an_answer(server, case):
+    card = await server.task()
+    board = server.session.board
+    job = await board.runner.started()
+    if case == "unposted":
+        card.reply.side_effect = OSError
+        assert "Could not post" in await job.tool(question="Which?")
+    else:
+        pending, question = await ask(server, job)
+        if case == "skip":
+            await task_click(server).press(question, "Skip")
+        else:
+            assert tool(server, "tell_task", text="blue").accepted
+        await pending
+    job.finish()
+    await board.wait_settled()
+    _, line = board.submit("repeat", job.request.text, fresh_speech=True)
+    assert ("Done" in line) is (case == "unposted")
+
+
+@pytest.mark.parametrize("failure", ["post", "changed", "access", "clear", "before"])
+async def test_unverified_or_revoked_answer_reopens_the_same_question(
+    server, failure, monkeypatch, caplog
+):
+    await server.task()
+    job = await server.session.board.runner.started()
+    board = server.session.board
+    pending, question = await ask(server, job)
+    release = asyncio.Event()
+
+    async def blocked(*args, **kwargs):
+        await release.wait()
+        question.reply.side_effect = server.room.post
+        if failure == "post":
+            raise OSError("MARKER")
+        msg = await server.room.post(*args, **kwargs)
+        if failure == "changed":
+            msg.content += "!"
+        return msg
+
+    question.reply.side_effect = blocked
+    if failure == "clear":
+        assert tool(server, "tell_task", text="MARKER").accepted
+    else:
+        assert board.tell(
+            1, "MARKER", by=server.room.people[ALICE], source_id=3
+        ).accepted
+    if failure == "before":
+        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+    await wait_until(lambda: question.reply.called)
+    assert not pending.done()
+    if failure == "clear":
+        await server.command("clear")
+    elif failure == "access":
+        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+    release.set()
+    await server.settle()
+    assert not pending.done() and question.view.open
+    assert (
+        server.room.tasks[-1].content
+        == "The answer did not reach Pi. The question is still open."
+    )
+    if failure == "before":
+        assert question.reply.await_count == 1
+    assert board.tell(1, "Green", by=server.room.people[BOB], source_id=4).accepted
+    assert await pending == "Green"
+    assert "MARKER" not in caplog.text and not job.changes
+    if failure == "clear":
+        assert "No such" in tool(server).text
+        assert not server.session.conversation_memory.current.lines
+
+
+@pytest.mark.parametrize("why", ["cancel", "close", "settle", "deadline"])
+@pytest.mark.parametrize("stage", ["question", "answer"])
+async def test_a_late_discord_post_cannot_revive_a_question(
+    server, monkeypatch, stage, why
+):
+    if why == "deadline":
+        monkeypatch.setattr(task_question, "WAIT_S", 0.08)
+    card = await server.task()
+    job = await server.session.board.runner.started()
+    board = server.session.board
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args, **kwargs):
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()  # Already on the wire.
+        return await server.room.post(*args, **kwargs)
+
+    if stage == "question":
+        card.reply.side_effect = delayed
+        pending = job.tool(question="Late?")
+    else:
+        pending, question = await ask(server, job)
+        question.reply.side_effect = delayed
+        assert tool(server, "tell_task", text="Too late").accepted
+    await asyncio.wait_for(entered.wait(), 1)
+    if why == "deadline":
+        await asyncio.sleep(0.1)
+    elif why == "cancel":
+        assert board.cancel(1, server.room.people[ALICE])
+    elif why == "close":
+        board.close_sync()
+    else:
+        job.finish()
+    await server.settle()
+    release.set()
+    await server.settle()
+    if not pending.cancelled():
+        assert await asyncio.wait_for(pending, 1) != "Too late"
+    job.finish()
+    await asyncio.wait_for(board.wait_settled(), 2)
+    assert not server.room.tasks[1].view
+    assert not job.changes and card.view is None
+    assert "closed" in server.room.tasks[1].content
+    if why in {"settle", "deadline"}:
+        assert "Done" in card.content
+    if stage == "answer":
+        assert (
+            server.room.tasks[-1].content
+            == "The answer did not reach Pi. The question is closed."
+        )
+    else:
+        assert not any(
+            "asks:" in m.text for m in server.session.conversation_memory.current.lines
+        )
+
+
+async def test_deadline_skips_without_an_answer_and_frees_the_slot(server, monkeypatch):
+    monkeypatch.setattr(task_question, "WAIT_S", 0.15)
+    await server.task()
+    job = await server.session.board.runner.started()
+    pending, question = await ask(server, job)
+    assert await asyncio.wait_for(pending, 1) == task_question.SKIP
+    await wait_until(lambda: not question.view)
+    again, current = await ask(server, job)
+    await task_click(server).press(current, "Skip")
+    assert await again == task_question.SKIP and not job.changes
+
+
+async def test_every_answer_needs_owner_access_and_visible_text(server, monkeypatch):
+    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    card = await server.task()
+    await task_click(server).press(card, "Run")
+    job = await server.session.board.runner.started()
+    pending, question = await ask(server, job)
+    denied = task_click(server, uid=BOB)
+    await denied.press(question, "Answer")
+    assert denied.answer == "Not allowed." and not denied.response.send_modal.called
+    visitor = task_click(server, uid=BOB)
+    await visitor.press(question, "Skip")
+    assert "owner" in visitor.answer
+    board = server.session.board
+    assert not tool(server, "tell_task", text="Answer").accepted
+    assert not board.tell(1, "No", by=visitor.user, source_id=1).accepted
+    assert not board.tell(
+        1, "sk-" + "x" * 24, by=server.room.people[ALICE], source_id=2
+    ).accepted
+    assert not pending.done() and not question.reply.called
+    await task_click(server, 3).press(question, "Skip")
+    assert await pending == task_question.SKIP
+
+
+async def test_question_limit_is_independent_of_changes_and_scrubs_before_display(
+    server,
+):
+    await server.task()
+    job = await server.session.board.runner.started()
+    board = server.session.board
+    for n in range(10):
+        assert board.tell(1, "Go", by=server.room.people[ALICE], source_id=n).accepted
+    await wait_until(lambda: len(job.changes) == 10)
+    for n in range(5):
+        pending, question = await ask(server, job, "token=MARKER " + "😀" * 1400)
+        assert "[redacted]" in question.content and "MARKER" not in question.content
+        assert len(question.content.encode("utf-16-le")) <= 4000
+        assert (
+            len(server.session.conversation_memory.current.lines[-1].text.encode())
+            <= 1200
+        )
+        assert board.tell(
+            1, "Yes", by=server.room.people[ALICE], source_id=10 + n
+        ).accepted
+        assert await pending == "Yes"
+    assert "limit" in await job.tool(question="Sixth?")
+    assert len(job.changes) == 10
+
+
+@pytest.mark.parametrize("case", ["forbidden", "unknown", "cancel", "ok"])
+async def test_file_checks_before_upload_and_never_retries(server, case, caplog):
+    card = await server.task()
+    job = await server.session.board.runner.started()
+
+    async def read(name, limit):
+        assert name == "file" and limit == 100
+        if case == "cancel":
+            server.session.board.close_sync()
+        return b"contents"
+
+    job.read_file = read
+    if case == "forbidden":
+        card.reply.side_effect = discord.Forbidden(
+            SimpleNamespace(status=403, reason="Forbidden"), "MARKER"
+        )
+    elif case == "unknown":
+        card.reply.side_effect = TimeoutError("MARKER")
+    else:
+        card.reply.side_effect = None
+    for _ in range(5):
+        reply = job.tool("discord_send_file", name="file")
+        if case == "cancel":
+            await asyncio.gather(reply, return_exceptions=True)
+            assert not card.reply.called
+            return
+        assert (
+            await reply
+            == {
+                "forbidden": "I may not attach files here.",
+                "unknown": "Unknown whether it was sent.",
+                "ok": "Sent.",
+            }[case]
+        )
+    assert "limit" in await job.tool("discord_send_file", name="file")
+    assert card.reply.await_count == 5 and "MARKER" not in caplog.text
+
+
+async def test_question_then_stopping_take_priority_over_tool_progress(
+    server, monkeypatch
+):
+    monkeypatch.setattr(task_cards, "EDIT_INTERVAL_S", 0.01)
+    card = await server.task()
+    job = await server.session.board.runner.started()
+    _, question = await ask(server, job)
+    job.on_progress("Reading files")
+    await wait_until(lambda: "Has a question" in card.content)
+    job.close_allowed.clear()
+    try:
+        assert server.session.board.cancel(1, server.room.people[ALICE])
+        job.on_progress("Changing files")
+        await wait_until(lambda: "Stopping" in card.content)
+        assert "Reply to" not in card.content
+    finally:
+        job.close_allowed.set()
+    await server.session.board.wait_settled()
+    assert "Cancelled" in card.content and not question.view
+
+
+async def test_progress_is_coalesced_and_drained_before_the_result(server, monkeypatch):
+    monkeypatch.setattr(task_cards, "EDIT_INTERVAL_S", 0.08)
+    card = await server.task()
+    job = await server.session.board.runner.started()
+    await wait_until(lambda: card.edit.called)
+    release = asyncio.Event()
+    edit = card.edit.side_effect
+
+    async def blocked(**kwargs):
+        if kwargs.get("view") is not None:
+            await release.wait()
+        await edit(**kwargs)
+
+    card.edit.side_effect = blocked
+    for line in ["Reading files", "Using a tool", "Changing files"]:
+        job.on_progress(line)
+    await asyncio.sleep(0)
+    assert card.edit.await_count == 1
+    await wait_until(lambda: card.edit.await_count == 2)
+    assert "Changing files" in card.edit.await_args.kwargs["content"]
+    job.on_progress("Reading files")
+    job.finish()
+    await server.settle()
+    assert card.edit.await_count == 2
+    release.set()
+    await server.session.board.wait_settled()
+    assert card.edit.await_count == 3 and "Done" in card.content
+    assert card.view is None

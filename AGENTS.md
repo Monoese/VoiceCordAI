@@ -74,7 +74,7 @@ new branch of a listener.
   Say or sound "joined" only once their voice reaches a connected call.
   Buttons act on the call that exists when pressed. Answers say how it is when
   sent. Everybody leaves for themselves, also without access. Never two connections.
-  Without people, only a visit to tell a result can connect. It sends silence,
+  Without people, only a visit to announce a result or question can connect. It sends silence,
   never retries or renews, and ends by itself unless somebody joins.
   A vendor drop keeps people, history and bounded unsent speech. Only `LiveCall` replaces the connection, at most three tries until
   30 s of stable service. `/clear` forgets history and speech, not the retry
@@ -126,7 +126,7 @@ new branch of a listener.
 - Tell the `openai-live` front model each backend tool it has (`effective_instructions`):
   it sees no tool list, and history can come from a call with other tools.
 - Require a user or role list. Pi runs unsandboxed with host privileges. Send
-  only the posted request and changes, after any required owner approval.
+  only the posted request, changes and answers, after any required owner approval.
   Allowlist the environment; never log task content, bot credentials or raw RPC.
 - `tell_task` needs the same speech and access as `run_task`. `read_task` needs
   access, not speech. Only posted, approved tasks of this conversation are
@@ -135,6 +135,13 @@ new branch of a listener.
   Recheck their access at the write. In owner mode changes must be typed by the owner.
 - Serialize up to ten changes per task. Verify each public note before steering
   Pi once. Only an exact user echo and a matching queued reply mean "read".
+- Pi's two tools use RPC input dialogs. Never await replies or handlers in the
+  reader. One open question per job: `/tell`, card replies and `tell_task` answer
+  it; modal, Skip and question replies never retarget. Same checks as changes.
+  Verify a public note before answering, independently of pending changes.
+  Use the result ticket for the question; retire its line when it closes.
+  Send only bounded regular files opened by name relative to the job descriptor,
+  without following links. Join all reads and dialogs before removing the directory.
 - Bind `conversation.task_result_sink()` at admission. The board labels the
   scrubbed first paragraph with the request. `Announcements` keeps up to eight
   lines for 120 s. Join or the wake word adds a listener; silence and lost links

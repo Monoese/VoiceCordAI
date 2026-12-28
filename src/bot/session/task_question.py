@@ -1,0 +1,195 @@
+"""A public question belongs to one Pi request, even after the next one opens."""
+
+import asyncio
+from collections.abc import Callable
+from typing import Any
+
+import discord
+
+from src.bot.session.announcements import Announcement, Ticket
+from src.bot.session.conversation_memory import Line
+from src.bot.session.notices import clip
+from src.bot.session.task_cards import TaskNote, scrub, visible
+from src.core.tasks import RESULT_LINE_BYTES
+from src.utils.logger import get_logger
+from src.utils.safe_log import log_unexpected
+
+logger = get_logger(__name__)
+WAIT_S = 600.0
+CLOSED = "That question is closed."
+SKIP = "The person did not answer. Decide yourself or finish without it."
+
+
+class AnswerModal(discord.ui.Modal, title="Answer publicly"):
+    answer = discord.ui.TextInput(
+        label="Answer for Pi and the task channel",
+        style=discord.TextStyle.paragraph,
+        max_length=1900,
+    )
+
+    def __init__(self, question: "Question"):
+        super().__init__(timeout=WAIT_S)
+        self.question = question
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await self.question.respond(interaction, self.answer.value)
+
+    async def on_error(
+        self, interaction: discord.Interaction, error: Exception
+    ) -> None:
+        log_unexpected(logger, "Task answer unavailable", exc=error)
+
+
+class Question(discord.ui.View):
+    def __init__(
+        self,
+        number: int,
+        text: str,
+        ticket: Ticket,
+        alive: Callable[[], bool],
+        may_answer: Callable[[discord.Member | discord.User], bool],
+        submit: Callable[[discord.Interaction, str | None], str],
+    ):
+        super().__init__(timeout=None)
+        self.number = number
+        self.text = clip(visible(scrub(text)).strip()[:1500], 1950)
+        self.ticket = ticket
+        self.alive = alive
+        self.may_answer = may_answer
+        self.submit = submit
+        self.deadline = asyncio.get_running_loop().time() + WAIT_S
+        self.message: discord.Message | None = None
+        self.item: Announcement | None = None
+        self.note: TaskNote | None = None
+        self.ready = asyncio.Event()
+        self.closed = False
+
+    @property
+    def open(self) -> bool:
+        return (
+            self.message is not None
+            and not self.closed
+            and self.alive()
+            and asyncio.get_running_loop().time() < self.deadline
+        )
+
+    def close(self) -> None:
+        self.closed = True
+        self.ready.set()
+        self._retire_line()
+
+    def _retire_line(self) -> None:
+        if self.item:
+            self.ticket.news.done(self.item, "question closed")
+            self.item = None
+
+    def claim(self, note: TaskNote) -> bool:
+        if self.note:
+            return False
+        note.stage = "posted"
+        self.note = note
+        self.ready.set()
+        return True
+
+    async def post(self, card: discord.Message) -> bool:
+        if not self.text or not self.alive():
+            return False
+        content = f"Task {self.number} asks:\n{self.text}"
+        try:
+            async with asyncio.timeout(5):
+                self.message = await card.reply(
+                    content,
+                    view=self,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                    suppress_embeds=True,
+                )
+            return self.open and self.message.content == content
+        except Exception as exc:
+            log_unexpected(logger, "Task question failed", exc=exc)
+            return False
+
+    async def wait_for_answer(self) -> str | None:
+        assert self.message
+        head = f'Task {self.number} asks: "'
+        room = RESULT_LINE_BYTES - len(head.encode()) - 1
+        text = " ".join(self.text.split())
+        if len(text.encode()) > room:
+            text = text.encode()[: room - 3].decode(errors="ignore") + "…"
+        line = head + text + '"'
+        self.ticket.conversation.note(line)
+        self.item = self.ticket.say(
+            Line("assistant", line), needed=lambda: self.open and self.note is None
+        )
+        while self.open:
+            await self.ready.wait()
+            if not self.open:
+                break
+            note = self.note
+            assert note
+            self.ready.clear()
+            if note.allowed():
+                try:
+                    await note.publish(self.message)
+                except Exception as exc:
+                    log_unexpected(logger, "Task answer post failed", exc=exc)
+                else:
+                    if self.open and note.allowed():
+                        self.note = None
+                        return note.text
+            self._retire_line()  # Reopen for answers, not for another announcement.
+            self.note = None
+            await self._not_sent()
+        return None
+
+    async def _not_sent(self) -> None:
+        assert self.message
+        state = "still open" if self.open else "closed"
+        try:
+            async with asyncio.timeout(3):
+                await self.message.reply(
+                    f"The answer did not reach Pi. The question is {state}.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+        except Exception as exc:
+            log_unexpected(logger, "Task answer notice failed", exc=exc)
+
+    async def dismiss(self) -> None:
+        try:
+            if self.note:  # Cancelled with an answer still pending.
+                await self._not_sent()
+            if self.message:
+                async with asyncio.timeout(3):
+                    await self.message.edit(
+                        content=f"Task {self.number} asked (closed):\n{self.text}",
+                        view=None,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+        except Exception as exc:
+            log_unexpected(logger, "Task question update failed", exc=exc)
+        finally:
+            self.stop()
+
+    async def respond(self, interaction: discord.Interaction, text: str | None) -> None:
+        reply = self.submit(interaction, text) if self.open else CLOSED
+        await interaction.response.send_message(reply, ephemeral=True)
+
+    @discord.ui.button(label="Answer", style=discord.ButtonStyle.primary)
+    async def answer(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self.open:
+            await interaction.response.send_message(CLOSED, ephemeral=True)
+        elif not self.may_answer(interaction.user):
+            await interaction.response.send_message("Not allowed.", ephemeral=True)
+        else:
+            await interaction.response.send_modal(AnswerModal(self))
+
+    @discord.ui.button(label="Skip")
+    async def skip(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.respond(interaction, None)
+
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item[Any],
+    ) -> None:
+        log_unexpected(logger, "Task question unavailable", exc=error)

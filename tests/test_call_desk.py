@@ -492,7 +492,7 @@ async def test_after_timeout_a_visit_sends_only_silence_and_ends_after_speech(
     visit.send()
     assert visit.sent and not visit.voices
     assert (
-        "🔊 Telling a result. No microphone is on" in room.card
+        "🔊 Task announcement. No microphone is on" in room.card
         and "<t:" not in room.card
     )
     output = room.session.audio_playback_manager
@@ -793,6 +793,41 @@ async def test_a_result_just_before_timeout_gets_time_to_speak(room, speaks):
     assert call.open
     await room.let(2)
     assert not call.open and not room.inside
+
+
+@pytest.mark.parametrize("answer", ["before", "during", "after"])
+async def test_a_question_and_result_share_the_ticket_not_the_attempt(
+    room, waiting, answer
+):
+    board, news = room.session.board, room.session.deps.news
+    pending = waiting.tool(question="Which file? token=private")
+    await room.settle()
+    item = news.peek()
+    line = room.session.conversation_memory.current.lines[-1]
+    assert item.line == line and line.text == 'Task 1 asks: "Which file? [redacted]"'
+    await room.let(1)
+    visit = room.vendor.sessions[-1]
+    assert room.call.status.announcing and "Task announcement" in room.card
+    if answer == "during":
+        visit.may_announce.clear()
+    if answer != "before":
+        await room.let(1)
+        assert item.claimed
+    assert board.tell(1, "Notes", by=room.people[ALICE], source_id=1).accepted
+    assert await pending == "Notes"
+    assert not news.valid(item)
+    visit.may_announce.set()
+    await room.settle()
+    await room.let(11)
+    assert visit.announcements == ([line.text] if answer == "after" else [])
+    assert not visit.voices and not visit.open
+    await _finish(room, waiting)
+    result = news.peek()
+    assert result.ticket is item.ticket
+    await room.let(1)
+    await room.let(1)
+    assert room.vendor.sessions[-1].announcements == [result.line.text]
+    assert "Result of task 1" in result.line.text
 
 
 async def test_two_results_share_one_visit_with_fresh_timers(room, local):

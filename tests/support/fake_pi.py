@@ -20,10 +20,16 @@ assert sys.argv[3:] == [
     "Write the result in the language of the request. Only the first paragraph is read "
     "aloud: give the answer itself there, such as the number or finding asked for, not "
     "just that it worked, in one or two short plain sentences. Then give details in "
-    "Discord Markdown. Never reveal credentials.",
+    "Discord Markdown. Never reveal credentials. Use discord_ask only when you "
+    "really need a decision from the person.",
+    "-e",
+    str(Path(__file__).resolve().parents[2] / "src/ai_services/harness/pi_tools.ts"),
     "--model",
     "vendor/model",
 ]
+
+
+assert Path(sys.argv[11]).is_file()
 
 
 def record(line):
@@ -42,6 +48,16 @@ def ack(cmd, disposition):
         id=cmd["id"],
         success=True,
         data={"disposition": disposition},
+    )
+
+
+def dialog(key="q", title="discord_ask", raw='{"question":"Which file?"}'):
+    emit(
+        "extension_ui_request",
+        id=key,
+        method="input",
+        title="voicecordai:" + title,
+        placeholder=raw,
     )
 
 
@@ -110,6 +126,58 @@ for line in sys.stdin.buffer:
         ack(cmd, "started")
         emit("tool_execution_start", toolName="MARKER")
         emit("tool_execution_end", result="MARKER")
+        if scenario == "dialogs":
+            dialog()
+            dialog("bad", raw='{"question":"a","question":"b"}')
+            dialog("unknown", "ask")
+            dialog("wrong", raw='{"question":true}')
+            refused = set()
+            emit("extension_ui_request", method="notify", message="x" * 17000)
+            emit(
+                "extension_ui_request",
+                id="editor",
+                method="editor",
+                prefill="x" * 17000,
+            )
+            dialog("large", raw=" " * 17000 + '{"question":"Which file?"}')
+        if scenario in {"overflow", "duplicate"}:
+            for n in range(33 if scenario == "overflow" else 2):
+                dialog(str(n) if scenario == "overflow" else "same")
+        if scenario == "files":
+            replies = {}
+            for n in range(6):
+                name = f"notes-{n}"
+                Path(name).write_bytes(b"actual file")
+                dialog(
+                    name,
+                    "discord_send_file",
+                    json.dumps({"name": name, "caption": "Here token=MARKER"}),
+                )
+        if scenario == "file":
+            Path("notes").write_bytes(b"actual file")
+            dialog(
+                "file",
+                "discord_send_file",
+                '{"name":"notes","caption":"Here token=MARKER"}',
+            )
+        if scenario in {"settle", "refusal", "write_failure"}:
+            if scenario in {"refusal", "write_failure"}:
+                dialog("other", "not_ours")
+            else:
+                dialog()
+        if scenario == "progress":
+            for name in [
+                "read",
+                "ls",
+                "find",
+                "grep",
+                "bash",
+                "edit",
+                "write",
+                "MARKER",
+            ]:
+                emit("tool_execution_start", toolName=name, args="MARKER")
+            finish()
         if scenario == "frames":
             emit(
                 "message_end",
@@ -141,6 +209,11 @@ for line in sys.stdin.buffer:
             finish()
     elif kind == "steer":
         assert cmd["message"] == "Change 1 to this task:\nMARKER "
+        if scenario == "ask":
+            ack(cmd, "queued")
+            dialog()
+            change = cmd["message"]
+            continue
         if scenario == "steer_timeout":
             continue
         if scenario == "steer_refused":
@@ -172,7 +245,29 @@ for line in sys.stdin.buffer:
             ack(cmd, "queued")
         finish()
     elif kind == "extension_ui_response":
-        assert cmd["cancelled"] and cmd["id"] == "ui"
+        if scenario == "dialogs":
+            if cmd["id"] in {"bad", "unknown", "wrong", "large", "editor"}:
+                assert cmd["cancelled"]
+                refused.add(cmd["id"])
+                if len(refused) == 5:
+                    record("refused")
+                continue
+            assert cmd["value"] == "MARKER" and cmd["id"] == "q"
+        elif scenario == "ask":
+            assert cmd["value"] == "Notes" and cmd["id"] == "q"
+            emit("message_end", message={"role": "user", "content": change})
+        elif scenario == "files":
+            replies[cmd["id"]] = cmd["value"]
+            if len(replies) < 6:
+                continue
+            assert replies.pop("notes-5") == "File limit reached."
+            assert set(replies.values()) == {"Sent."}
+        elif scenario == "refusal":
+            assert cmd["cancelled"] and cmd["id"] == "other"
+        elif scenario == "write_failure":
+            continue
+        else:
+            assert cmd["cancelled"] and cmd["id"] == "ui"
         finish()
     elif kind == "abort" and scenario != "stubborn":
         sys.exit(0)

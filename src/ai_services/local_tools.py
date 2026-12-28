@@ -58,7 +58,7 @@ TELL_TASK = {
     "name": "tell_task",
     "description": (
         "To add to or correct a running task use tell_task, not a new task. "
-        "Only on a new request to the assistant. The change will be public in Discord. "
+        "If the task has an open question, this answers it instead. Only on a new request to the assistant. The text will be public in Discord. "
         "Queued does not mean the agent has read it."
     ),
     "parameters": {
@@ -115,6 +115,22 @@ def _arguments(data: dict, **limits: int) -> dict[str, str]:
 def parse_display(raw: str) -> tuple[str, str]:
     data = _arguments(_object(raw, 32768), title=120, text=12000)
     return data["title"], data["text"]
+
+
+def parse_pi_input(dialog: dict) -> tuple[str, dict[str, str]]:
+    title = dialog.get("title")
+    raw = dialog.get("placeholder")
+    if not isinstance(raw, str):
+        raise ValueError("Missing arguments")
+    data = _object(raw, 16384)
+    if title == "voicecordai:discord_ask":
+        return "discord_ask", _arguments(data, question=1500)
+    if title == "voicecordai:discord_send_file":
+        if data.get("caption") == "":
+            del data["caption"]
+        limits = {"caption": 300} if "caption" in data else {}
+        return "discord_send_file", _arguments(data, name=255, **limits)
+    raise ValueError("Unknown tool")
 
 
 def parse_task(raw: str) -> str:

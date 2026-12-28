@@ -19,7 +19,7 @@ from tests.support.sessions import wait_until
 pytestmark = pytest.mark.asyncio
 
 
-def build(tmp_path, scenario, timeout=10):
+def build(tmp_path, scenario, timeout=10, **handlers):
     log = tmp_path / "trace"
     launch = PiLaunch(
         (
@@ -35,7 +35,7 @@ def build(tmp_path, scenario, timeout=10):
     )
     runner = PiSupervisor(launch)
     req = PiJob("testjob", "do it")
-    job = runner.reserve(req, can_send=lambda: True)
+    job = runner.reserve(req, can_send=lambda: True, **handlers)
     return runner, job, req, log
 
 
@@ -147,6 +147,231 @@ async def test_only_queued_and_exact_echo_mean_read(
     finally:
         await runner.aclose()
         await task
+
+
+async def test_a_blocked_handler_does_not_hold_the_reader(tmp_path, caplog):
+    release = asyncio.Event()
+    seen = []
+
+    async def request(tool, args):
+        seen.append((tool, args))
+        await release.wait()
+        return "MARKER"
+
+    runner, job, _, log = build(tmp_path, "dialogs", on_request=request)
+    pending = asyncio.create_task(job.run())
+    try:
+        await wait_until(lambda: log.exists() and "refused" in log.read_text())
+        assert seen == [("discord_ask", {"question": "Which file?"})]
+        release.set()
+        assert not (await asyncio.wait_for(pending, 2)).detail
+        assert log.read_text().count("extension_ui_response") == 6
+        assert "MARKER" not in caplog.text
+    finally:
+        await runner.aclose()
+        await pending
+
+
+@pytest.mark.parametrize("why", ["settle", "abort", "close"])
+async def test_dialog_finishes_before_directory_removal(tmp_path, why):
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def request(tool, args):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            assert (tmp_path / "jobs/testjob").is_dir()
+            stopped.set()
+
+    runner, job, _, log = build(tmp_path, "settle", on_request=request)
+    pending = asyncio.create_task(job.run())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        if why == "settle":
+            assert await job.tell("Change 1 to this task:\nMARKER ") == "read"
+        elif why == "abort":
+            job.abort_sync()
+        else:
+            await job.aclose()
+        await asyncio.wait_for(pending, 2)
+        await job.aclose()
+        assert stopped.is_set() and not (tmp_path / "jobs/testjob").exists()
+        assert "extension_ui_response" not in log.read_text()
+    finally:
+        await runner.aclose()
+
+
+@pytest.mark.parametrize(
+    "scenario", ["overflow", "duplicate", "write_failure", "refusal"]
+)
+async def test_dialog_failure_or_slow_refusal(tmp_path, monkeypatch, scenario, caplog):
+    async def request(*_):
+        await asyncio.Event().wait()
+
+    async def drain(writer):
+        if scenario == "write_failure":
+            raise OSError("MARKER")
+        await asyncio.Event().wait()
+
+    runner, job, _, log = build(tmp_path, scenario, on_request=request)
+    original = asyncio.StreamWriter.drain
+    writes = 0
+
+    async def delayed(writer):
+        nonlocal writes
+        writes += 1
+        if writes == 1:
+            return await original(writer)
+        await drain(writer)
+
+    monkeypatch.setattr(asyncio.StreamWriter, "drain", delayed)
+    try:
+        result = await asyncio.wait_for(job.run(), 3)
+        if scenario == "refusal":
+            # The peer settles while the refusal still waits on drain().
+            assert not result.detail and writes == 2
+        else:
+            assert result.detail == OUTCOME_UNKNOWN
+        await job.aclose()
+        assert log.read_text().count("extension_ui_response") <= 1
+        assert not runner.jobs and "MARKER" not in caplog.text
+    finally:
+        await runner.aclose()
+
+
+async def test_progress_never_names_unknown_tools_or_their_arguments(tmp_path):
+    seen = []
+    runner, job, *_ = build(tmp_path, "progress", on_progress=seen.append)
+    try:
+        assert not (await job.run()).detail
+        assert seen == [
+            "Working",
+            "Using a tool",
+            *(["Reading files"] * 4),
+            "Running a command",
+            "Changing files",
+            "Changing files",
+            "Using a tool",
+        ]
+    finally:
+        await runner.aclose()
+
+
+async def test_file_is_one_bounded_regular_file_in_the_original_directory(
+    tmp_path, monkeypatch
+):
+    runner, job, *_ = build(
+        tmp_path, "settle", on_request=lambda *_: asyncio.Event().wait()
+    )
+    pending = asyncio.create_task(job.run())
+    folder = tmp_path / "jobs/testjob"
+    try:
+        assert await asyncio.wait_for(job.wait_streaming(), 3)
+        outside = tmp_path / "jobs/outside"
+        outside.write_bytes(b"private")
+        (folder / "link").symlink_to(outside)
+        other = tmp_path / "hard-target"
+        other.write_bytes(b"private")
+        (folder / "hard").hardlink_to(other)
+        (folder / "dir").mkdir()
+        os.mkfifo(folder / "fifo")
+        open_file = os.open
+
+        def checked_open(path, flags, *args, **kwargs):
+            if path == "fifo":
+                assert flags & os.O_NONBLOCK  # Never let a regression hang the suite.
+            return open_file(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", checked_open)
+        for name in (
+            "..",
+            "dir",
+            "link",
+            "hard",
+            "fifo",
+            "../outside",
+            str(outside),
+            "./link",
+            "a\\b",
+            "a\nb",
+            "absent",
+            "x\x00",
+        ):
+            with pytest.raises((ValueError, OSError)):
+                await asyncio.wait_for(job.read_file(name, 50), 1)
+
+        data = folder / "report"
+        data.write_bytes(b"123")
+        assert await job.read_file("report", 3) == b"123"
+        with pytest.raises(OverflowError):
+            await job.read_file("report", 2)
+
+        stat = os.fstat
+        opened = []
+
+        def grow(fd):
+            info = stat(fd)
+            if info.st_ino == data.stat().st_ino:
+                opened.append(fd)
+                data.write_bytes(b"1234")
+            return info
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fstat", grow)
+            with pytest.raises(OverflowError):
+                await job.read_file("report", 3)
+        with pytest.raises(OSError):
+            stat(opened[0])
+        original = folder.rename(tmp_path / "original")
+        folder.mkdir()
+        (folder / "report").write_bytes(b"wrong")
+        assert await job.read_file("report", 10) == (original / "report").read_bytes()
+    finally:
+        await runner.aclose()
+        await pending
+
+
+async def test_cancel_joins_the_thread_before_closing_the_job_directory(
+    tmp_path, monkeypatch
+):
+    entered, release = threading.Event(), threading.Event()
+    directory = []
+    original = os.open
+
+    def slow(path, flags, *args, **kwargs):
+        if path == "notes":
+            directory.append(kwargs["dir_fd"])
+            entered.set()
+            assert release.wait(4)
+        return original(path, flags, *args, **kwargs)
+
+    async def read(tool, args):
+        await job.read_file(args["name"], 50)
+        return "Sent."
+
+    monkeypatch.setattr(os, "open", slow)
+    runner, job, _, log = build(tmp_path, "file", on_request=read)
+    pending = asyncio.create_task(job.run())
+    try:
+        await wait_until(entered.is_set)
+        closing = asyncio.create_task(runner.aclose())
+        await asyncio.sleep(0.85)  # Past even the last process-group signal.
+        assert not closing.done()
+        assert os.path.samestat(
+            os.fstat(directory[0]), (tmp_path / "jobs/testjob").stat()
+        )
+        release.set()
+        await closing
+        with pytest.raises(OSError):
+            os.fstat(directory[0])
+        assert "extension_ui_response" not in log.read_text()
+        assert not runner.jobs and not (tmp_path / "jobs/testjob").exists()
+    finally:
+        release.set()
+        await runner.aclose()
+        await pending
 
 
 async def test_close_wakes_a_change_waiting_for_start(tmp_path):

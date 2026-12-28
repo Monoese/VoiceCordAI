@@ -196,7 +196,7 @@ async def test_changes_are_posted_and_delivered_once_in_admission_order(room):
     room.submit()
     job = await room.runner.started()
     card = await room.card()
-    assert "Reply to change this task." in card.content
+    assert "Reply to answer an open question or change this task." in card.content
     gate = asyncio.Event()
 
     async def read():
@@ -396,7 +396,8 @@ async def test_working_card_keeps_a_maximum_request_with_a_large_number(room, nu
     text = "😀" * 950
     card = BoardCard(number, text, None, lambda *_: "")
     await card.publish(room.channel)
-    await card.working()
+    card.progress("Working")
+    await wait_until(lambda: room.cards[0].edit.called)
     assert text in room.cards[0].content and "Working" in room.cards[0].content
     card.stop()
 

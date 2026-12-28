@@ -79,7 +79,7 @@ def status_lines(card: CallCard, *, waiting: bool) -> str:
     if not waiting:
         text = "Initializing..."
     elif status and status.announcing:
-        text = "🔊 Telling a result. No microphone is on"
+        text = "🔊 Task announcement. No microphone is on"
     elif state is LiveWindowState.ACTIVE:
         text = "🟢 Connected"
         if card.since is not None:

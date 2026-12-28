@@ -26,6 +26,7 @@ from src.bot.session.task_cards import (
     task_channel,
 )
 from src.bot.session.task_job import Job
+from src.bot.session.task_question import CLOSED, SKIP, Question
 from src.bot.session.task_text import normalize, refusal
 from src.config.config import Config
 from src.utils.logger import get_logger
@@ -67,6 +68,9 @@ class TaskBoard:
         self._jobs: dict[int, Job] = {}
         self._next = 1
         self._calls: set[str | int] = set()
+        self._questions: dict[
+            int, int
+        ] = {}  # Remember closed targets, never their text.
         self._recent: dict[str, _Ended] = {}
         self._work: set[asyncio.Task[None]] = set()
         self._closed = False
@@ -141,19 +145,36 @@ class TaskBoard:
         )
         return answer if len(answer) <= 6000 else answer[:5993] + "… (cut)"
 
-    def reply_to(self, message_id: int) -> int | None:
+    def reply_to(
+        self, message_id: int, message: discord.Message
+    ) -> TaskDecision | None:
+        if number := self._questions.get(message_id):
+            return self.tell(
+                number,
+                message.content,
+                by=message.author,
+                source_id=message.id,
+                question_id=message_id,
+            )
         for job in self._jobs.values():
             if job.card and (
                 job.card.id == message_id
                 or any(n.message_id == message_id for n in job.changes)
             ):
-                return job.number
+                return self.tell(
+                    job.number, message.content, by=message.author, source_id=message.id
+                )
         return None
 
     def _allowed(self, by: discord.Member | discord.User) -> bool:
         guild = self._deps.guild
         return current_access_policy().is_restricted and may_interact(
             guild, by.id, guild.get_member(by.id) or by
+        )
+
+    def _owner_allows(self, by: discord.Member | discord.User | None) -> bool:
+        return Config.TASK_APPROVAL != "owner" or (
+            by is not None and by.id == self._owner_id
         )
 
     def tell(
@@ -164,11 +185,20 @@ class TaskBoard:
         by: discord.Member | discord.User | None,
         source_id: str | int,
         conversation: Conversation | None = None,
+        question_id: int | None = None,
+        skip: bool = False,
     ) -> TaskDecision:
+        job = self._jobs.get(number)
+        question = job.question if job else None
+        if question and not question.open:
+            question = None
+        if question_id is not None and (
+            not question or not question.message or question.message.id != question_id
+        ):
+            return TaskDecision(CLOSED)
         if source_id in self._calls:
             return TaskDecision("Already requested.")
         self._calls.add(source_id)
-        job = self._jobs.get(number)
         if (
             self._closed
             or not job
@@ -188,7 +218,7 @@ class TaskBoard:
             author = "by voice"
 
             def allowed() -> bool:
-                return not conversation.forgotten
+                return not conversation.forgotten and self._owner_allows(None)
         else:
             if not may_interact(self._deps.guild, by.id, by):
                 return TaskDecision("Not allowed.")
@@ -196,27 +226,34 @@ class TaskBoard:
             author = f"from **{name}**"
 
             def allowed() -> bool:
-                return self._allowed(by)
+                return self._owner_allows(by) and self._allowed(by)
 
         if not job.approved:
             return TaskDecision("Wait for the decision, or reject it and ask again.")
-        if Config.TASK_APPROVAL == "owner" and (by is None or by.id != self._owner_id):
-            return TaskDecision("Only the bot owner can change a task here.")
+        if not self._owner_allows(by):
+            return TaskDecision("Only the bot owner can answer or change a task here.")
         if reason := refusal(text):
             return TaskDecision(reason[1])
-        if len(job.changes) >= 10:
-            return TaskDecision("A task can take at most 10 changes.")
-        index = len(job.changes) + 1
-        note = TaskNote(
-            index, text, f"Task {number} · Change {index} {author}", allowed
-        )
+        if question:
+            index = job.questions
+            action = "Skip" if skip else "Answer"
+        else:
+            if len(job.changes) >= 10:
+                return TaskDecision("A task can take at most 10 changes.")
+            index = len(job.changes) + 1
+            action = f"Change {index}"
+        note = TaskNote(index, text, f"Task {number} · {action} {author}", allowed)
         if not note.fits():
             return TaskDecision("Too long for the task note. Please shorten it.")
-        job.changes.append(note)
-        job.changed.set()
-        return TaskDecision(
-            f"Queued for task {number}.", accepted=True, spends_speech=by is None
-        )
+        if question:
+            if not question.claim(note):
+                return TaskDecision("Someone is already answering that question.")
+            reply = f"{action} queued for task {number}."
+        else:
+            job.changes.append(note)
+            job.changed.set()
+            reply = f"Queued for task {number}."
+        return TaskDecision(reply, accepted=True, spends_speech=by is None)
 
     def submit(
         self,
@@ -295,11 +332,12 @@ class TaskBoard:
             PiJob(secrets.token_hex(6), text),
             key,
             self._deps.news.expect(self._deps.memory.current),
+            card,
         )
         self._jobs[number] = job
         if not waiting:
             self._approve(job)
-        task = asyncio.create_task(self._run(job, channel, self.runner, card, by))
+        task = asyncio.create_task(self._run(job, channel, self.runner, by))
         self._work.add(task)
         task.add_done_callback(self._work.discard)
         status = "Accepted" if job.approved else "Waiting for owner approval"
@@ -338,14 +376,67 @@ class TaskBoard:
         job.result = "Rejected."
         return job.result
 
+    async def _request(self, job: Job, tool: str, args: dict[str, str]) -> str:
+        if not job.alive or not job.card:
+            return "Task ended."
+        if tool == "discord_send_file":
+            return await job.send_file(
+                args["name"], self._deps.guild.filesize_limit, args.get("caption", "")
+            )
+        if job.question:
+            return "A question is already pending."
+        if job.questions >= 5:
+            return "Question limit reached."
+
+        def submit(interaction: discord.Interaction, text: str | None) -> str:
+            assert question.message
+            return self.tell(
+                job.number,
+                SKIP if text is None else text,
+                by=interaction.user,
+                source_id=interaction.id,
+                question_id=question.message.id,
+                skip=text is None,
+            ).text
+
+        job.questions += 1
+        question = job.question = Question(
+            job.number,
+            args["question"],
+            job.ticket,
+            lambda: job.alive,
+            lambda by: self._owner_allows(by) and self._allowed(by),
+            submit,
+        )
+        timer = asyncio.get_running_loop().call_at(question.deadline, question.close)
+        try:
+            posted = await question.post(job.card)
+            if question.message:
+                self._questions[question.message.id] = job.number
+            if not posted:
+                return "Could not post the question."
+            job.view.progress("Has a question")
+            answer = await question.wait_for_answer()
+            if answer is None:
+                return SKIP
+            job.answered = True
+            return answer
+        finally:
+            timer.cancel()
+            question.close()
+            job.question = None
+            job.progress("Working")
+            job.dismissals.append(asyncio.create_task(question.dismiss()))
+
     async def _run(
         self,
         job: Job,
         channel: discord.abc.Messageable,
         runner: PiSupervisor,
-        card: BoardCard,
         by: discord.Member | discord.User | None,
     ) -> None:
+        card = job.view
+
         def allowed() -> bool:
             return by is None or self._allowed(by)
 
@@ -362,7 +453,11 @@ class TaskBoard:
                         job.result = "Approval expired."
             if not job.result:
                 if allowed():
-                    await job.execute(runner, card, allowed)
+                    await job.execute(
+                        runner,
+                        allowed,
+                        lambda tool, args: self._request(job, tool, args),
+                    )
                 else:
                     job.result = "Not started: access denied."
         except Exception as exc:
@@ -374,13 +469,14 @@ class TaskBoard:
                     else "Task did not start."
                 )
         finally:
-            card.stop()
             if job.handle:
                 try:
                     await job.handle.aclose()
                 except Exception as exc:
                     log_unexpected(logger, "Local task cleanup failed", exc=exc)
             try:
+                card.end_progress()
+                await asyncio.gather(*job.dismissals)
                 await job.finish_changes()
             finally:
                 del self._jobs[job.number]
