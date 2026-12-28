@@ -113,7 +113,6 @@ class Live1Window:
             voice="Kore",
             instructions="Be concise.",
             enable_google_search=True,
-            log_provider_content=False,
             close_timeout_s=1.0,
         )
         self.output = Mock(spec=OutputPort)

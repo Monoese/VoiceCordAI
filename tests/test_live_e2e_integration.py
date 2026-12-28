@@ -309,7 +309,6 @@ async def test_cross_vendor_live_switch_keeps_consent_and_the_conversation(
             backend_reasoning_effort="low",
             enable_web_search=False,
             instructions="",
-            log_provider_content=False,
             websocket_base_url=openai_server.base_url,
             websocket_connection_options={"proxy": None, "close_timeout": 1},
         )
@@ -319,7 +318,6 @@ async def test_cross_vendor_live_switch_keeps_consent_and_the_conversation(
             voice="Kore",
             enable_google_search=True,
             instructions="",
-            log_provider_content=False,
             base_url=gemini_server.base_url,
         )
         session = GuildSession(

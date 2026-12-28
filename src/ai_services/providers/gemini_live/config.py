@@ -56,7 +56,6 @@ class GeminiLiveSettings:
     start_timeout_s: float = 5.0
     close_timeout_s: float = 3.0
     instructions: str = ""
-    log_provider_content: bool = False
     api_version: str = API_VERSION
     base_url: str | None = None
     tools: tuple[Mapping[str, Any], ...] = ()
@@ -75,7 +74,6 @@ class GeminiLiveSettings:
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
             instructions=with_group_rules(Config.SYSTEM_INSTRUCTION, GEMINI_QUIET),
-            log_provider_content=Config.LOG_PROVIDER_CONTENT,
         )
 
     @classmethod
@@ -90,7 +88,6 @@ class GeminiLiveSettings:
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
             instructions=with_voice_rules(Config.SYSTEM_INSTRUCTION),
-            log_provider_content=Config.LOG_PROVIDER_CONTENT,
             capabilities=GEMINI_LIVE_1_CAPABILITIES,
             model_env="GEMINI_REALTIME_MODEL_NAME",
             provider_label="gemini",

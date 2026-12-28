@@ -50,8 +50,6 @@ class _SafeFormatter(logging.Formatter):
     """
 
     def format(self, record: logging.LogRecord) -> str:
-        if Config.LOG_PROVIDER_CONTENT:
-            return super().format(record)
         if record.name == "asyncio" and isinstance(record.args, tuple):
             record = copy.copy(record)
             record.args = tuple(_plain(a) for a in record.args or ())

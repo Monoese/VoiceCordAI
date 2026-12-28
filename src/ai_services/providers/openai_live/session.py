@@ -100,10 +100,6 @@ class OpenAILiveWindowSession:
         self._started_at: float | None = None
         self._first_audio_sent = False
         self._first_audio_recv = False
-        # Local task content is never logged, not even when the operator opted in.
-        self._log_content = (
-            config.log_provider_content and config.delegation_mode != "local"
-        )
 
     async def start(
         self,
@@ -361,8 +357,6 @@ class OpenAILiveWindowSession:
             category,
             param,
         )
-        if self._log_content:
-            logger.debug("OpenAI Live server error message: %s", message)
         return safe_detail
 
     async def _read(self) -> None:

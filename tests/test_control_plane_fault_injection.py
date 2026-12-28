@@ -11,7 +11,6 @@ from src.ai_services.interface import LiveProvider
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState
-from src.config.config import Config
 
 MARKER = "private-control-plane-detail"
 pytestmark = pytest.mark.asyncio
@@ -19,7 +18,6 @@ pytestmark = pytest.mark.asyncio
 
 @pytest.fixture
 def voice(monkeypatch):
-    monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
     monkeypatch.setattr(
         "src.bot.session.voice_connection_manager.install_dave_receive_adapter",
         lambda: None,
@@ -73,10 +71,7 @@ async def test_connect_failure_is_redacted(voice, caplog):
     assert "(RuntimeError at " in caplog.text and MARKER not in caplog.text
 
 
-async def test_shutdown_detaches_the_provider_even_if_closing_it_fails(
-    monkeypatch, caplog
-):
-    monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
+async def test_shutdown_detaches_the_provider_even_if_closing_it_fails(caplog):
     coord = AIServiceCoordinator(BotState(), {}, 1)
     provider = MagicMock(spec=LiveProvider)
     provider.aclose = AsyncMock(side_effect=ValueError(MARKER))

@@ -34,11 +34,6 @@ from src.core.tasks import TaskResult
 MARKER = "sk-" + uuid4().hex
 
 
-@pytest.fixture(autouse=True)
-def _no_provider_content(monkeypatch):
-    monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
-
-
 def _assert_type_only(
     caplog: pytest.LogCaptureFixture, type_name: str = "RuntimeError"
 ) -> None:
@@ -84,17 +79,6 @@ def test_log_unexpected_logs_type_and_ref_without_text_or_traceback(caplog):
     assert record.exc_info is None
     assert record.filename == "test_privacy_logging.py"  # stacklevel=2 keeps the caller
     _assert_type_only(caplog)
-
-
-def test_log_unexpected_attaches_traceback_only_when_opted_in(caplog, monkeypatch):
-    monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", True)
-    logger = logging.getLogger("vcai.test.safe_log")
-    exc = RuntimeError(MARKER)
-    with caplog.at_level(logging.DEBUG, logger=logger.name):
-        log_unexpected(logger, "Thing failed", exc=exc, level=logging.ERROR)
-    [record] = caplog.records
-    assert record.levelno == logging.ERROR
-    assert record.exc_info is not None and record.exc_info[1] is exc
 
 
 @pytest.mark.asyncio
@@ -211,12 +195,8 @@ def test_log_unexpected_names_the_place_but_not_the_text(caplog):
     _assert_type_only(caplog)
 
 
-@pytest.mark.parametrize("opted_in", [False, True])
-def test_library_tracebacks_are_reduced_in_both_outputs(
-    opted_in, monkeypatch, tmp_path, capsys
-):
+def test_library_tracebacks_are_reduced_in_both_outputs(monkeypatch, tmp_path, capsys):
     """discord.py logs exceptions raised by our event handlers with their text."""
-    monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", opted_in)
     monkeypatch.setattr(Config, "BASE_DIR", tmp_path)
     monkeypatch.setattr(Config, "LOG_FILE", "bot.log")
     root = logging.getLogger()
@@ -229,7 +209,7 @@ def test_library_tracebacks_are_reduced_in_both_outputs(
             logging.getLogger("discord.client").exception("Ignoring exception")
         for text in (capsys.readouterr().err, (tmp_path / "bot.log").read_text()):
             assert "RuntimeError" in text and "_raise_marker" in text
-            assert (MARKER in text) is opted_in
+            assert MARKER not in text
     finally:
         for handler in set(root.handlers) - set(before):
             root.removeHandler(handler)
@@ -273,11 +253,7 @@ async def test_debug_mode_does_not_log_callback_arguments(caplog):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("opted_in", [False, True])
-async def test_slow_callback_warnings_hide_their_arguments(
-    monkeypatch, capsys, opted_in
-):
-    monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", opted_in)
+async def test_slow_callback_warnings_hide_their_arguments(monkeypatch, capsys):
     monkeypatch.setattr(Config, "LOG_FILE", "")
     root, loop = logging.getLogger(), asyncio.get_running_loop()
     before, level = list(root.handlers), root.level
@@ -296,7 +272,7 @@ async def test_slow_callback_warnings_hide_their_arguments(
         root.setLevel(level)
     text = capsys.readouterr().err
     assert "_ignore" in text and "seconds" in text
-    assert ("private" in text) is opted_in
+    assert "private" not in text
 
 
 def _ignore(_value):
@@ -335,7 +311,6 @@ def test_a_problem_only_a_person_can_fix_has_its_own_exit_status(
 
 
 def test_asyncio_errors_are_logged_by_type(monkeypatch, capsys):
-    monkeypatch.setattr(Config, "LOG_PROVIDER_CONTENT", False)
     monkeypatch.setattr(Config, "LOG_FILE", "")
     root = logging.getLogger()
     before, level = list(root.handlers), root.level

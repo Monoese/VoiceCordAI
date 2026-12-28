@@ -81,7 +81,6 @@ class GeminiLiveWindowSession:
         self._close_timeout = config.close_timeout_s
         self._model = config.model
         self._api_version = config.api_version
-        self._log_content = config.log_provider_content
         self._interactions = client.aio.interactions
         self._transport = AsyncExitStack()
         self._conn: InteractionWebSocketConnection | None = None
@@ -137,8 +136,6 @@ class GeminiLiveWindowSession:
             raise
         except Exception as exc:
             # The runtime logs opening exceptions. SDK errors may echo input.
-            if self._log_content:
-                raise
             failure = AIConnectionError(
                 f"Gemini Live create failed ({type(exc).__name__})"
             )
@@ -568,10 +565,6 @@ class GeminiLiveWindowSession:
                     self.socket_epoch,
                     safe_detail,
                 )
-                if self._log_content:
-                    logger.debug(
-                        "Gemini Live server error message: %s", _field(error, "message")
-                    )
                 self._events(WindowHealthEvent(*self._epochs, "error", safe_detail))
             case _:
                 logger.debug(
