@@ -21,6 +21,7 @@ OPENAI_LIVE_CAPABILITIES = ProviderCapabilities(
     output_format=(24000, 1),
     turn_boundaries=False,
     interruption_signal="none",
+    announces_results=True,
 )
 
 # The OpenAI Live SDK models pcm_24khz as AudioPCM with an explicit rate.
@@ -88,10 +89,22 @@ DELEGATION_POLICY = (
     "Delegate to the backend when somebody asks for one of these or the answer needs it.\n"
     "Do not delegate small talk or what you can answer well yourself.\n"
     "This list is what you can do in this call. Earlier messages may come from a call "
-    "with other tools: never conclude from them that you have or lack a tool."
+    "with other tools: never conclude from them that you have or lack a tool.\n"
+    "A correction changes the work already asked for. While you wait for a result, do not guess it."
+)
+BACKCHANNEL_POLICY = (
+    "Backchannel policy:\n"
+    'Stay silent while people speak, also to each other. No "mm-hmm" or "right" in between.'
+)
+INTERRUPTION_POLICY = (
+    "Interruption policy:\n"
+    "Never interrupt somebody or finish their sentence. A pause is not the end of a "
+    "question. When somebody starts to speak over you, stop."
 )
 LOCAL_MODE_INSTRUCTIONS = (
-    "Acknowledge the reply to a local task briefly and keep chatting. Never invent a result. "
+    "Acknowledge the reply to a local task briefly and keep chatting."
+)
+RESULT_RULES = (
     "Task results in history are background only. When new task result commentary "
     "arrives, announce it once in one or two sentences in the user's language, "
     "including the answer, without delegating again. "
@@ -115,7 +128,13 @@ def effective_instructions(settings: OpenAILiveSettings) -> str:
         tools.append(SEARCH_LINE)
     if local:
         tools.append(LOCAL_LINE)
-    parts = [settings.instructions, DELEGATION_POLICY.format(tools="\n".join(tools))]
+    parts = [
+        settings.instructions,
+        BACKCHANNEL_POLICY,
+        INTERRUPTION_POLICY,
+        DELEGATION_POLICY.format(tools="\n".join(tools)),
+        RESULT_RULES,
+    ]
     if local:
         parts.append(LOCAL_MODE_INSTRUCTIONS)
     return "\n\n".join(filter(None, parts))

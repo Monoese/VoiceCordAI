@@ -21,6 +21,7 @@ from src.config.config import Config
 from src.bot.session.live_call import CallFailed
 from src.bot.session.live_policy import LiveWindowState as S
 from tests.support.fake_runner import FakeRunner
+from tests.support.live_harness import FakeClock
 from tests.support.sessions import make_session, wait_until
 from tests.support.shared_call import ALICE, BOB, CallHarness
 from tests.support.stack import Gemini, GeminiLive, OpenAILive, stack
@@ -120,7 +121,7 @@ async def test_openai_that_asks_for_a_tool_at_once_gets_an_answer():
 
 async def test_text_and_a_job_in_one_batch_start_together(monkeypatch):
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
-    deps = (await make_session()).deps
+    deps = (await make_session(clock=FakeClock())).deps
     sending, release = asyncio.Event(), asyncio.Event()
 
     async def post(content, **kwargs):
@@ -134,7 +135,10 @@ async def test_text_and_a_job_in_one_batch_start_together(monkeypatch):
     board = TaskBoard(deps, runner, owner_id=ALICE)
     try:
         async with wire(
-            OpenAILive, submit_tool=board.submit_tool, text_channel=TextChannel(deps)
+            OpenAILive,
+            submit_tool=board.submit_tool,
+            text_channel=TextChannel(deps),
+            deps=deps,
         ) as (h, server):
             await h.join(ALICE)
             await h.join(BOB, "word")
@@ -283,7 +287,7 @@ async def test_no_retry_for_uncertain_send_or_forbidden_plain_text(
 
 async def local_tasks(monkeypatch):
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
-    deps = (await make_session()).deps
+    deps = (await make_session(clock=FakeClock())).deps
 
     async def post(content, **kwargs):
         return SimpleNamespace(content=content, edit=AsyncMock())
@@ -291,17 +295,17 @@ async def local_tasks(monkeypatch):
     deps.ui.standby_message = SimpleNamespace(channel=SimpleNamespace(send=post))
     runner = FakeRunner()
     board = TaskBoard(deps, runner, owner_id=ALICE)
-    return board, runner, deps.memory
+    return board, runner, deps
 
 
 @pytest.mark.parametrize("delegation", ["d", None])
 async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
     monkeypatch, delegation, caplog
 ):
-    caplog.set_level("INFO", logger="src.bot.session.live_call")
-    board, runner, memory = await local_tasks(monkeypatch)
+    caplog.set_level("INFO")
+    board, runner, deps = await local_tasks(monkeypatch)
     try:
-        async with wire(OpenAILive, submit_tool=board.submit_tool, memory=memory) as (
+        async with wire(OpenAILive, submit_tool=board.submit_tool, deps=deps) as (
             h,
             server,
         ):
@@ -366,10 +370,45 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
         await board.aclose()
 
 
+async def test_a_visit_sends_only_silence_and_one_commentary_then_closes():
+    async with wire(OpenAILive) as (h, server):
+        assert await h.join(ALICE, "word") == "joined"
+        ticket = h.news.expect(h.memory.current)
+        await h.let(31)
+        await h.call.wait_idle()
+        assert not h.people
+        server.frames.clear()
+        ticket.result("All done.")
+        h.news.close(ticket)
+        await h.let(1)
+        await wait_until(lambda: h.call.state is S.ACTIVE)
+        h.speak(ALICE, BOB, frames=12)
+        await wait_until(lambda: sounds(server))
+        await h.let(1)
+        await wait_until(
+            lambda: any(f["type"] == "session.commentary.append" for f in server.frames)
+        )
+        await h.let(11)
+        await h.call.wait_idle()
+        assert not any(sounds(server)) and len(server.connections) == 2
+        instructions = server.frames[0]["session"]["instructions"]
+        assert (
+            "Backchannel policy:" in instructions
+            and "Interruption policy:" in instructions
+        )
+        assert "commentary" in instructions and "do not guess it" in instructions
+        assert [
+            f["type"]
+            for f in server.frames
+            if f["type"] != "session.input_audio.append"
+        ] == ["session.start", "session.commentary.append", "session.close"]
+        assert h.call.state is S.STANDBY
+
+
 async def test_a_known_continuation_can_confirm_an_idless_second_task(monkeypatch):
-    board, runner, memory = await local_tasks(monkeypatch)
+    board, runner, deps = await local_tasks(monkeypatch)
     try:
-        async with wire(OpenAILive, submit_tool=board.submit_tool, memory=memory) as (
+        async with wire(OpenAILive, submit_tool=board.submit_tool, deps=deps) as (
             h,
             server,
         ):

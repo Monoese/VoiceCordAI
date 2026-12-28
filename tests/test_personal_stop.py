@@ -108,7 +108,7 @@ async def test_whoever_only_added_the_ear_may_hang_up_without_access(
             bot, room.session.guild, room.people[ALICE], "hangup"
         )
         answer = reply.await_args.args[0]
-    assert "no call" in answer
+    assert "not in the call" in answer
     room.people[ALICE].roles = [SimpleNamespace(id=42)]
     await recognized()
     assert not room.inside

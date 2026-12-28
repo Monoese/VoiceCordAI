@@ -1152,7 +1152,6 @@ class LiveWindowRuntime:
                 _, reply = self._board.submit_tool(
                     call,
                     fresh_speech=speech,
-                    on_result=ctx.conversation.task_result_sink(),
                 )
                 return reply
             return NOT_AVAILABLE

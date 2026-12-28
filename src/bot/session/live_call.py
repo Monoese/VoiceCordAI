@@ -1,7 +1,7 @@
 """One shared call per voice channel: people in it, and one connection to the AI.
 
-Taking part and the connection are separate. The connection opens with the first
-person and closes with the last. Nobody owns the call.
+Nobody owns the call. Without people a connection can only tell a result;
+it then sends silence and ends by itself.
 
 A person takes part exactly as long as the consent registry holds a "call" permit
 for them. Whatever ends the permit ends the participation, in the same step.
@@ -51,12 +51,12 @@ from src.audio.contracts import (
     OutputPort,
     OwnerVadChanged,
 )
+from src.bot.session.announcements import Announcement, Announcements
 from src.bot.session.call_roster import CallRoster, Person, Way
-from src.bot.session.conversation_memory import Conversation, ConversationMemory, Line
+from src.bot.session.conversation_memory import Conversation, ConversationMemory
 from src.bot.session.live_policy import LiveWindowSettings, LiveWindowState
 from src.bot.session.open_errors import classify_open_error
 from src.bot.session.show_text import PendingPosts, TextChannel, outputs
-from src.bot.session.task_board import ResultCallback
 from src.core.consent import ConsentGrant, ConsentRegistry
 from src.exceptions import AIConnectionError, ConfigurationError
 from src.utils.logger import get_logger
@@ -72,6 +72,8 @@ RETRY_DELAYS_S = (1.0, 2.0, 4.0)
 STABLE_S = 30.0
 WAIT_FOR_QUIET_S = 15.0
 ANSWER_GAP_S = 3.0
+VISIT_S = 60.0
+SPEAK_WITHIN_S = 10.0
 RENEW_BY_S = 2.0  # Stop waiting for quiet this far ahead of a known expiry.
 
 # A known refusal ends the call. Unknown codes get the same three tries as a drop.
@@ -174,6 +176,7 @@ class CallStatus:
     people: tuple[Participant, ...]
     window_epoch: int
     reconnecting: bool = False
+    announcing: bool = False
 
 
 class SubmitTool(Protocol):
@@ -182,20 +185,16 @@ class SubmitTool(Protocol):
         call: ToolCall,
         *,
         fresh_speech: bool,
-        on_result: ResultCallback,
     ) -> tuple[bool, str]: ...
 
 
-class _Announcement(NamedTuple):
-    line: Line
-    ready_at: float
-
-    def report(self, now: float, *, sent: bool = False) -> None:
-        logger.info(
-            "Shared call: task result %s waited_s=%.1f.",
-            "sent" if sent else "not sent",
-            now - self.ready_at,
-        )
+@dataclass(slots=True, eq=False)
+class _Visit:
+    item: Announcement
+    since: float
+    conn: _Connection | None
+    sent: bool = False
+    quiet_since: float | None = None
 
 
 class _Delegation(NamedTuple):
@@ -232,7 +231,8 @@ class _Connection:
     # model reading out a result is permission for another task.
     speech_ms: int = 0
     used_ms: int = 0
-    next_announcement: float = 0.0
+    answer_due: float = 0.0  # Deadline for speech to start.
+    writing: Announcement | None = None
 
     def recent_error(self, now: float) -> str | None:
         if self.error and now - self.error[1] <= BLAME_WITHIN_S:
@@ -279,7 +279,9 @@ class LiveCall:
         is_member_present: Callable[[int], bool],
         link_ok: Callable[[], bool],
         settings: LiveWindowSettings | None = None,
-        clock: Callable[[], float] = time.monotonic,
+        news: Announcements,
+        may_visit: Callable[[], bool],
+        may_hear: Callable[[int], bool],
         tick_interval_s: float | None = 0.5,
         on_status_change: Callable[[CallStatus], None] | None = None,
         on_notice: Callable[[CallNotice], None] | None = None,
@@ -295,7 +297,10 @@ class LiveCall:
         self._memory = memory
         self._is_member_present = is_member_present
         self._link_ok = link_ok
-        self._clock = clock
+        self._clock = news.clock
+        self._news = news
+        self._may_visit = may_visit
+        self._may_hear = may_hear
         self._loop = asyncio.get_running_loop()
         self._loop_thread = threading.get_ident()
         self._tick_interval_s = tick_interval_s
@@ -305,8 +310,8 @@ class LiveCall:
         self._on_capture_lost = on_capture_lost  # Gets the reader's epoch.
         self._submit_tool = submit_tool
         self._text_channel = text_channel
-        self._results: deque[_Announcement] = deque()
-        self._announcing = False
+        self._visit: _Visit | None = None
+        news.on_ear_off = self._check_visit
         self._last_status: CallStatus | None = None
         self._roster = CallRoster(
             word_idle_s=self.settings.idle_timeout_s,
@@ -364,6 +369,7 @@ class LiveCall:
                 or self._tries > 0
                 or any(p.connected for p in self._roster)
             ),
+            announcing=self._visit is not None,
         )
 
     def hears(self, user_id: int) -> bool:
@@ -401,8 +407,8 @@ class LiveCall:
 
     def detach_capture(self) -> None:
         """Nobody can be heard any more, so nobody is in the call."""
-        capture, self._capture = self._capture, None
         self._everybody_leaves("voice_lost")
+        capture, self._capture = self._capture, None
         if capture is not None and capture.task is not None:
             self._track(capture.task)
             if capture.task is not asyncio.current_task():
@@ -484,10 +490,6 @@ class LiveCall:
             self._output.on_owner_vad(OwnerVadChanged(identity, bool(speaking), now))
 
     def _forget_speech(self) -> None:
-        # Last departure and /clear end voice delivery, not the jobs.
-        while self._results:
-            self._results.popleft().report(self._clock())
-        self._results = deque()
         self._kept.clear()
         self._lost_speech = False
         self._anybody_speaks = False
@@ -532,6 +534,12 @@ class LiveCall:
                 self._identities[user_id] = identity
             way: Way = "word" if word else "button"
             self._roster.join(user_id, name, way, self._clock())
+            self._news.joined(user_id, word.ear_token if word else None)
+            # Adopt only after the lane and permit are both ours. An unsent
+            # item stays queued; an in-flight write still owns its claim.
+            visit, self._visit = self._visit, None
+            if visit and visit.sent:
+                self._news.done(visit.item, "sent")
         capture.mixer.set_running(True)
         outcome: asyncio.Future[Outcome] = self._loop.create_future()
         person = self._roster.get(user_id)
@@ -587,6 +595,7 @@ class LiveCall:
 
     def stop_user(self, user_id: int, reason: CloseReason = "user_hangup") -> bool:
         """This person is out at once. False if they were not in the call."""
+        self._check_visit()
         if user_id not in self._roster:
             return False
         self._leaving[user_id] = reason
@@ -594,6 +603,7 @@ class LiveCall:
         return True
 
     def _everybody_leaves(self, reason: CloseReason) -> None:
+        self._end_visit(reason)
         for person in self._roster:
             self.stop_user(person.user_id, reason)
 
@@ -638,6 +648,9 @@ class LiveCall:
 
         Clearing forgets history without changing the retry count or delay.
         """
+        if self._visit:
+            self._end_visit(reason)
+            return
         now, conn = self._clock(), self._conn
         if (
             conn
@@ -664,12 +677,29 @@ class LiveCall:
         self._ensure_connection()
         self._emit_status()
 
+    @property
+    def _wanted(self) -> bool:
+        return bool(self._roster) or self._visit is not None
+
+    def _can_connect(self, conn: _Connection) -> bool:
+        if conn.closing or self._stopping or self._conn is not conn:
+            return False
+        if visit := self._visit:
+            return (
+                visit.conn is conn
+                and self._may_visit()
+                and self._audience(visit.item)
+                and self._news.valid(visit.item)
+                and self._clock() - visit.since < VISIT_S
+            )
+        return self._check_listeners()
+
     def _ensure_connection(self) -> None:
-        """Open one if somebody is in the call. The last one closes completely first."""
+        """The last one closes completely first."""
         if (
             self._changing_provider
             or self._stopping
-            or not self._roster
+            or not self._wanted
             or self._conn is not None
         ):
             return
@@ -678,10 +708,12 @@ class LiveCall:
         conversation = self._memory.current
         self._epoch += 1
         self._conn = conn = _Connection(self._epoch, conversation, conversation.begin())
+        if self._visit:
+            self._visit.conn = conn
         self._spawn(self._open(conn), "call-open")
 
     async def _open_session(self, conn: _Connection) -> None:
-        if conn.closing:
+        if not self._can_connect(conn):
             self._gone(conn)
             return
         session = await self.provider.open_window(
@@ -691,7 +723,11 @@ class LiveCall:
             events=lambda event: self._on_event(conn, event),
             owner=self._call,
             cancel_signal=conn.signal,
-            on_ready_check=lambda: not conn.closing and not self._stopping,
+            on_ready_check=lambda: (
+                self._can_connect(conn)
+                if self._visit
+                else not conn.closing and not self._stopping
+            ),
         )
         if not isinstance(session, SharedCallSession):
             await session.close("error")  # It is paid for: do not leak it.
@@ -708,7 +744,8 @@ class LiveCall:
             self._connected(conn)
 
     def _connected(self, conn: _Connection) -> None:
-        if not self._check_listeners():
+        if not self._can_connect(conn):
+            self._end_visit("voice_lost")
             return
         with self._consent.publication_lock:
             kept = len(self._kept)
@@ -727,7 +764,7 @@ class LiveCall:
         # This is still the last attempt's cleanup, not part of the next timeout.
         if isinstance(self.provider, PendingCreates):
             await self.provider.wait_for_pending_creates(conn.signal)
-        if conn.closing or not self._check_listeners():
+        if not self._can_connect(conn):
             self._gone(conn)
             return
         if self._retry_at is not None:
@@ -747,7 +784,7 @@ class LiveCall:
             log_unexpected(logger, "Shared call %s failed", conn.epoch, exc=exc)
             self._fail(CallFailed("error", True))
             return
-        asked = conn.closing
+        asked = conn.closing or self._visit is not None
         self._gone(conn)
         if not asked:
             category = conn.failure or classify_open_error(exc)
@@ -780,7 +817,7 @@ class LiveCall:
 
     def _overdue(self, conn: _Connection, category: str) -> None:
         conn.overdue = True
-        if self._conn is conn and self._roster:
+        if self._conn is conn and (self._roster or self._visit):
             self._fail(CallFailed(category, False))
 
     def _close(self, reason: CloseReason, *, quarantine: bool = False) -> None:
@@ -852,6 +889,8 @@ class LiveCall:
         """Nothing is left of this connection, so another one may open."""
         if self._conn is not conn:
             return
+        if self._visit and self._visit.conn is conn:
+            self._end_visit("error")
         asked = conn.closing
         self._conn = None
         if asked:
@@ -860,6 +899,9 @@ class LiveCall:
 
     def _fail(self, failure: CallFailed) -> None:
         """We cannot go on. Everybody is out, and they are told why."""
+        if self._visit:
+            self._end_visit("error")
+            return
         tries = self._tries
         self._everybody_leaves("error")
         self._notify(failure._replace(tries=tries))
@@ -881,8 +923,10 @@ class LiveCall:
                 conn.expires_at = event.expires_at_mono
             case WindowClosingEvent() if session is None:
                 conn.ended = event.reason
+                self._end_visit(event.reason)
             case WindowClosedEvent() if session is None:
                 conn.ended = event.result.local_reason
+                self._end_visit(event.result.local_reason)
             case WindowClosingEvent():
                 if not conn.closing:
                     self._ended_by_vendor(conn, event.reason)
@@ -894,7 +938,7 @@ class LiveCall:
                 detail = safe_code(event.detail, "error") if event.detail else ""
                 if event.kind == "open_failed":
                     conn.failure = detail
-                elif event.kind == "error":
+                elif event.kind == "error" and not self._visit:
                     now, code = self._clock(), detail or "error"
                     # A socket error after a refusal must not make us retry it.
                     previous = conn.recent_error(now) or ""
@@ -918,7 +962,7 @@ class LiveCall:
                     self._clock(), event.response_id, conn.speech_ms if fresh else 0
                 )
             case DelegationFinishedEvent():
-                if event.status == "failed":
+                if event.status == "failed" and self._roster:
                     self._notify(ToolFailed())
                 for key, wait in tuple(conn.waits.items()):
                     if key == event.delegation_id or (
@@ -963,7 +1007,6 @@ class LiveCall:
             started, reply = self._submit_tool(
                 call,
                 fresh_speech=bool(speech),
-                on_result=self._result_sink(conn.conversation),
             )
             if started:
                 accepted += 1
@@ -994,44 +1037,101 @@ class LiveCall:
 
         self._spawn(respond(), "call-tools")
 
-    def _result_sink(self, conversation: Conversation) -> ResultCallback:
-        queue = self._results
+    # ======================================================== announcements
+    def _audience(self, item: Announcement) -> bool:
+        return any(self._may_hear(uid) for uid in item.ticket.audience)
 
-        def enqueue(line: Line) -> None:
-            result = _Announcement(line, self._clock())
-            if queue is self._results:
-                queue.append(result)
-            else:
-                result.report(self._clock())
+    def _check_visit(self) -> None:
+        if self._visit and not self._audience(self._visit.item):
+            self._end_visit("consent_revoked")
 
-        return conversation.task_result_sink(enqueue)
+    def _reserve(self, conn: _Connection | None) -> _Visit | None:
+        if not self._may_visit():
+            return None
+        while item := self._news.peek():
+            if not item.tried and self._audience(item):
+                item.tried = True
+                return _Visit(item, self._clock(), conn)
+            self._news.done(item, "nobody there")
+        return None
+
+    def _end_visit(self, reason: CloseReason) -> None:
+        visit, self._visit = self._visit, None
+        if visit is None:
+            return
+        self._news.done(visit.item, "sent" if visit.sent else reason)
+        if self._capture is not None:
+            self._capture.mixer.set_running(False)
+        self._close(reason, quarantine=reason == "cleared")
+        self._emit_status()
+
+    def _visit_tick(self, visit: _Visit, now: float, speaking: bool) -> None:
+        conn = visit.conn
+        if conn is None or not self._audience(visit.item):
+            self._end_visit("member_left")
+            return
+        if now - visit.since >= VISIT_S:
+            self._end_visit("incomplete" if visit.sent else "no_answer")
+            return
+        if not visit.sent:
+            if not self._news.valid(visit.item):
+                self._end_visit("expired")
+            return
+        if speaking:
+            visit.quiet_since = None
+            return
+        if conn.answer_due:
+            if now < conn.answer_due:
+                return
+        else:
+            if visit.quiet_since is None:
+                visit.quiet_since = now
+            if now - visit.quiet_since < ANSWER_GAP_S:
+                return
+        # Reuse the stream only after a clean idle boundary.
+        self._news.done(visit.item, "sent")
+        if following := self._reserve(conn):
+            self._visit = following
+        else:
+            self._end_visit("answered")
 
     def _announce(self, conn: _Connection) -> None:
-        session, queue = conn.session, self._results
-        if not isinstance(session, AnnouncingSession):
-            queue.popleft().report(self._clock())
+        session, visit = conn.session, self._visit
+        item = visit.item if visit else self._news.peek()
+        if item is None or item.claimed:
             return
-        result = queue[0]
+        if not isinstance(session, AnnouncingSession):
+            self._news.done(item, "unsupported")
+            self._end_visit("error")
+            return
 
         def quiet() -> bool:
-            return not self._anybody_speaks and self._roster.quiet_s >= ANSWER_GAP_S
+            return not self._roster or (
+                not self._anybody_speaks and self._roster.quiet_s >= ANSWER_GAP_S
+            )
 
         def ready() -> bool:
             now = self._clock()
-            return (
-                self._conn is conn
-                and not conn.closing
-                and queue is self._results
-                and not conn.conversation.forgotten
-                and now >= conn.next_announcement
-                and (quiet() or now - result.ready_at >= WAIT_FOR_QUIET_S)
-                and not conn.waits
-                and self._output.snapshot().speech_state == "idle"
-                and self._check_listeners()
+            if (
+                self._conn is not conn
+                or conn.state is not LiveWindowState.ACTIVE
+                or not self._news.valid(item)
+                or item.ticket.conversation is not conn.conversation
+                or not self._may_visit()
+                or now < conn.answer_due
+                or not (quiet() or now - item.ready_at >= WAIT_FOR_QUIET_S)
+                or conn.waits
+                or self._output.snapshot().speech_state != "idle"
+            ):
+                return False
+            if self._visit:
+                return self._visit is visit and self._can_connect(conn)
+            return self._check_listeners() and any(
+                self._may_hear(p.user_id) for p in self._roster
             )
 
         def before_write() -> bool:
-            if not ready():
+            if conn.writing is not item or not ready():
                 return False
             # Don't let commentary borrow earlier conversation, but a late
             # announcement during a new question must not consume its speech.
@@ -1040,25 +1140,29 @@ class LiveCall:
             return True
 
         async def send() -> None:
-            # Only a definite non-send can be retried. A dropped socket
-            # during the write is not evidence that nobody heard it.
+            # Only a definite non-send in a normal call can be retried.
             sent = None
             try:
                 async with asyncio.timeout(3):
                     sent = await session.announce(
-                        result.line.text, can_publish=before_write
+                        item.line.text, can_publish=before_write
                     )
             finally:
-                if sent is False and queue is self._results:
-                    queue.appendleft(result)
+                conn.writing = None
+                if sent is not False:
+                    conn.answer_due = self._clock() + SPEAK_WITHIN_S
+                if visit is not None and self._visit is visit:
+                    if sent:
+                        visit.sent = True
+                    else:
+                        self._end_visit("error")
+                elif sent is False:
+                    self._news.give_back(item)
                 else:
-                    result.report(self._clock(), sent=sent is True)
-                    conn.next_announcement = self._clock() + ANSWER_GAP_S
-                self._announcing = False
+                    self._news.done(item, "sent" if sent else "unknown")
 
-        if ready():
-            queue.popleft()
-            self._announcing = True
+        if ready() and self._news.take(item):
+            conn.writing = item
             self._spawn(send(), "call-announce")
 
     def _record(self, conn: _Connection, event: TranscriptDeltaEvent) -> None:
@@ -1104,6 +1208,7 @@ class LiveCall:
 
         The connection knows the conversation, so a new one takes its place.
         """
+        self._news.forget()
         known = self._memory.forget()
         in_call = bool(self._roster)
         if self._capture is not None:
@@ -1128,6 +1233,7 @@ class LiveCall:
         self._end_and_forget("disconnect")
 
     def _end_and_forget(self, reason: CloseReason) -> None:
+        self._news.forget()
         self._memory.forget()
         self._everybody_leaves(reason)
         self._close(reason, quarantine=True)
@@ -1145,7 +1251,21 @@ class LiveCall:
 
     def tick(self) -> None:
         now, conn = self._clock(), self._conn
+        if not self.provider.capabilities.announces_results:
+            while item := self._news.peek():
+                self._news.done(item, "unsupported")
         if conn is None:
+            if (
+                not self._roster
+                and not self._visit
+                and self._capture
+                and not self._changing_provider
+                and not self._stopping
+                and self.provider.capabilities.announces_results
+            ):
+                self._visit = self._reserve(None)
+                if self._visit:
+                    self._capture.mixer.set_running(True)
             self._ensure_connection()
         else:
             # Discord may have been between voice servers when the vendor answered.
@@ -1162,12 +1282,17 @@ class LiveCall:
                     del conn.waits[key]
                     if isinstance(conn.session, TaskWindowSession):
                         conn.session.finish_delegation(key)
-            self._note_trouble(conn, now)
+            if self._roster:
+                self._note_trouble(conn, now)
+        speaking = self._output.snapshot().speech_state != "idle"
+        if conn and speaking:
+            conn.answer_due = 0.0
         paused = (
             self.state is not LiveWindowState.ACTIVE
             or conn is None
             or bool(conn.waits)
-            or self._output.snapshot().speech_state != "idle"
+            or speaking
+            or now < conn.answer_due
         )
         for person in self._roster.tick(now, paused=paused):
             self.stop_user(person.user_id, "idle")
@@ -1181,9 +1306,15 @@ class LiveCall:
             if left <= RENEW_BY_S or (quiet and left <= self.settings.expiry_margin_s):
                 self._replace("expired", CallFailed("expired", True))
                 return
-        if conn and not paused and self._results and not self._announcing:
+        if self._visit:
+            self._visit_tick(self._visit, now, speaking)
+        if conn and not paused and conn.writing is None and not conn.closing:
             self._announce(conn)
-        if not self._quiet_told and self._roster.quiet_s >= QUIET_HINT_S:
+        if (
+            self._roster
+            and not self._quiet_told
+            and self._roster.quiet_s >= QUIET_HINT_S
+        ):
             self._quiet_told = True
             self._notify(CallQuiet(QUIET_HINT_S))
         self._emit_status()
@@ -1269,5 +1400,6 @@ class LiveCall:
         # `aclose`. Nothing it says may get into the conversation of the next call.
         self._conn = None
         self._closed = True
+        self._news.on_ear_off = None
         self._consent.unsubscribe(self._on_permit_ended_sync)
         self._publish()

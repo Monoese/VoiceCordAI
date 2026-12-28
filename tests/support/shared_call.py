@@ -23,6 +23,7 @@ from src.ai_services.providers.openai_live.config import OPENAI_LIVE_CAPABILITIE
 from src.audio.call_mixer import CallMixer
 from src.audio.contracts import CallChunk
 from src.audio.ingress import VoiceIngress
+from src.bot.session.announcements import Announcements
 from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.live_call import LiveCall, WakeWord
 from src.bot.session.live_policy import LiveWindowSettings
@@ -246,12 +247,13 @@ class CallHarness:
         provider=None,
         submit_tool=None,
         text_channel=None,
-        memory=None,
+        deps=None,
         **settings,
     ) -> None:
-        self.consent = ConsentRegistry()
-        self.memory = memory if memory is not None else ConversationMemory()
-        self.clock = FakeClock()
+        self.consent = deps.consent if deps else ConsentRegistry()
+        self.memory = deps.memory if deps else ConversationMemory()
+        self.clock = deps.news.clock if deps else FakeClock()
+        self.news = deps.news if deps else Announcements(self.consent, self.clock)
         self.output = FakeOutput()
         self.vendor = Vendor(self.consent)
         self.present = {ALICE, BOB, CAROL}
@@ -269,7 +271,9 @@ class CallHarness:
             is_member_present=self.present.__contains__,
             link_ok=lambda: self.link_ok,
             settings=replace(SETTINGS, **settings),
-            clock=self.clock,
+            news=self.news,
+            may_visit=lambda: self.link_ok,
+            may_hear=self.present.__contains__,
             tick_interval_s=None,
             on_notice=self.notices.append,
             submit_tool=submit_tool,

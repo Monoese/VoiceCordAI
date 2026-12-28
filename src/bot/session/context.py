@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from discord.ext import commands
 
     from src.bot.session.ai_service_coordinator import AIServiceCoordinator
+    from src.bot.session.announcements import Announcements
     from src.bot.session.conversation_memory import ConversationMemory
     from src.bot.session.notices import SessionNotices
     from src.bot.session.session_ui_manager import SessionUIManager
@@ -30,6 +31,7 @@ class SessionFlags:
     control_lost: bool = False
     # Temporary: reactions cannot reach us, so nothing may be captured.
     control_link_down: bool = False
+    gateway_unverified: bool = False  # No automatic announcements, even during grace.
     switching_provider: bool = False
     voice_epoch: int = 0
     reader_epoch: int = 0
@@ -68,6 +70,7 @@ class SessionDeps:
     coordinator: AIServiceCoordinator
     consent: ConsentRegistry
     memory: ConversationMemory
+    news: Announcements
     notices: SessionNotices
     tasks: TaskRegistry
     on_reader_stopped: Callable[[], None]

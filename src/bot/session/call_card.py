@@ -68,6 +68,8 @@ def status_lines(card: CallCard, *, waiting: bool) -> str:
     if people:
         names = join_names(map(_name, people), PEOPLE_BUDGET)
         lines += f"- **In the call**: {names}\n"
+    elif status and status.announcing:
+        lines += "- **In the call**: nobody\n"
     else:
         lines += "- **In the call**: nobody, so no audio is sent\n"
         if card.last:
@@ -75,6 +77,8 @@ def status_lines(card: CallCard, *, waiting: bool) -> str:
     state = status.state if status else LiveWindowState.STANDBY
     if not waiting:
         text = "Initializing..."
+    elif status and status.announcing:
+        text = "🔊 Telling a result. No microphone is on"
     elif state is LiveWindowState.ACTIVE:
         text = "🟢 Connected"
         if card.since is not None:

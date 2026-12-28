@@ -186,7 +186,10 @@ class ProviderSwitcher:
                     else:
                         rt = self._live.runtime
                         in_call = (
-                            rt is not None and rt.state is not LiveWindowState.STANDBY
+                            bool(self._deps.consent.snapshot.calls)
+                            if self._live.desk
+                            else rt is not None
+                            and rt.state is not LiveWindowState.STANDBY
                         )
                         self._flags.switching_provider = True
                         dispose = await coord.promote_candidate_provider(

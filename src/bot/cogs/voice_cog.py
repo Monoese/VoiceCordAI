@@ -822,14 +822,7 @@ class VoiceCog(commands.Cog):
         return leaves or self._may_control(ctx)
 
     def _can_hang_up(self, ctx: commands.Context) -> bool:
-        session = self.session_for(ctx)
-        if session is None:
-            return False
-        desk = session.live.desk
-        if desk is not None:
-            uid = ctx.author.id
-            return uid in desk.call or uid in session.consent_registry.snapshot.grants
-        return session.live.turns is not None  # Also stops a pending wake word.
+        return self.session_for(ctx) is not None
 
     @staticmethod
     def _may_control(ctx: commands.Context) -> bool:
@@ -1059,8 +1052,9 @@ class VoiceCog(commands.Cog):
             "Switching between shared models keeps everyone in. Otherwise start a new call.\n"
             "One agreement covers all configured models and local tasks for this session. "
             "Earlier words stay after you leave. Ask for details in text; everyone in the status channel can read them.\n"
-            f"To hear a result, use Join on a model that reads results aloud. With '{wake_word_name()}', "
-            f"{Config.LIVE_WINDOW_IDLE_SECONDS:g} s of silence takes you out of the call. "
+            f"To hear a result, use Join or '{wake_word_name()}' on a model that reads results aloud. "
+            "After a silence timeout, I can return to tell the channel without sending your voice. "
+            f"Leave or `{p}hangup` opts you out. "
             "Pi can run commands on the host. "
             f"Tasks continue after hangup. Use `{p}cancel [number]` or Cancel on a card. Disconnect stops them all."
         )
@@ -1068,7 +1062,7 @@ class VoiceCog(commands.Cog):
     @commands.hybrid_command(name="hangup", ignore_extra=False)
     @commands.guild_only()
     async def hangup_command(self, ctx: commands.Context) -> None:
-        """Leave the shared call or end only your own turn. The bot stays in voice."""
+        """Leave the call or end your turn and opt out of spoken task results."""
         session = self.session_for(ctx)
         if session is None:
             await ctx.send(

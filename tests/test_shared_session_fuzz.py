@@ -2,7 +2,7 @@
 
 Three people click, talk, leave and come back while links drop and models change.
 After every step: a voice reaches the vendor only with a permit, whoever is shown as
-in is heard, and nobody pays for a connection without people.
+in is heard, and only a short visit can keep a connection without people.
 """
 
 import asyncio
@@ -14,6 +14,7 @@ import pytest
 
 from src.bot.session.live_policy import LiveWindowState
 from src.config.config import Config
+from tests.support.fake_runner import FakeRunner
 from tests.support.shared_call import ALICE, BOB, CAROL
 from tests.support.shared_room import NAMES, Room
 
@@ -31,6 +32,22 @@ class History:
         self.room, self.rng = room, rng
         self.lit: set[int] = set()  # Whose 👂 the card shows.
         self.clicks: list = []
+        self.runner = FakeRunner()
+
+    async def task(self, uid):
+        if self.room.inside and self.room.vendor.capabilities.announces_results:
+            board = self.room.session.board
+            board.runner = self.runner
+            key = f"Job {len(self.runner.jobs)}"
+            board.submit(key, key, fresh_speech=True)
+            await self.room.settle()
+
+    async def finish(self, uid):
+        if running := [job for job in self.runner.jobs if job.streaming]:
+            self.rng.choice(running).finish()
+            await self.room.settle()
+            self.room.call.tick()
+            await self.room.settle()
 
     async def join(self, uid):
         self.clicks.append(await self.room.click(uid))
@@ -173,6 +190,17 @@ class History:
         for vendor in room.vendors:
             assert not vendor.violations
         assert sum(len(v.connected) for v in room.vendors) <= 1
+        if room.call.status.announcing:
+            assert not room.inside
+            for session in room.vendor.connected:
+                assert not session.voices
+        said = [
+            line
+            for vendor in room.vendors
+            for session in vendor.sessions
+            for line in session.announcements
+        ]
+        assert len(said) == len(set(said))
         mixer = room.session.live.mixer
         for uid in room.inside:
             assert mixer is not None and mixer.hears(uid, snap.calls[uid].token)
@@ -189,8 +217,9 @@ class History:
         await self.room.settle()
         self.check()
         state = self.room.call.state
-        assert (state is LiveWindowState.ACTIVE) is bool(self.room.inside)
-        assert len(self.room.vendor.connected) == bool(self.room.inside)
+        wanted = bool(self.room.inside) or self.room.call.status.announcing
+        assert (state is LiveWindowState.ACTIVE) is wanted
+        assert len(self.room.vendor.connected) == wanted
         for click in self.clicks:
             assert click.task.done() and click.answer
         self.clicks.clear()
@@ -208,6 +237,7 @@ OPERATIONS = [
 
 async def run(seed: int, monkeypatch) -> None:
     rng = random.Random(seed)
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset(PEOPLE))
     room = await Room.open(monkeypatch, rng.choice(["openai-live", "gemini-live"]))
     history, done = History(room, rng), []
 
@@ -218,7 +248,16 @@ async def run(seed: int, monkeypatch) -> None:
     try:
         for step in range(60):
             name = rng.choice(
-                [*OPERATIONS, "join", "join", "talk", "talk", "break_off"]
+                [
+                    *OPERATIONS,
+                    "join",
+                    "join",
+                    "talk",
+                    "talk",
+                    "break_off",
+                    "task",
+                    "finish",
+                ]
             )
             done.append(name)
             await getattr(history, name)(rng.choice(PEOPLE))
@@ -226,6 +265,11 @@ async def run(seed: int, monkeypatch) -> None:
             if step % 15 == 14:
                 await history.settled()
         await history.settled()
+        room.clock.advance(121)
+        room.call.tick()
+        await history.settled()
+        assert not room.call.status.announcing
+        assert bool(room.vendor.connected) == bool(room.inside)
         await room.close()
     except BaseException as exc:
         exc.add_note(f"seed={seed} after {done}")

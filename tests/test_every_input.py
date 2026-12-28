@@ -3,6 +3,7 @@
 import pytest
 import pytest_asyncio
 
+from src.bot.session.conversation_memory import Line
 from src.bot.session.live_policy import LiveWindowState
 from tests.support.inputs import (
     BOTH,
@@ -74,6 +75,21 @@ async def test_a_call_that_was_going_on(shared, what):
     if not shared.over:
         await shared.room.click(CAROL)
         assert shared.inside == each.call | {CAROL}
+
+
+@every_input
+async def test_who_still_hears_a_pending_result(shared, what):
+    each = INPUTS[what]
+    for uid in BOTH:
+        await shared.room.ear(uid)
+        await shared.room.say_alexa(uid)
+    news = shared.session.deps.news
+    ticket = news.expect(shared.session.conversation_memory.current)
+    item = ticket.say(Line("assistant", "Pending result"))
+    assert news.peek() is item and set(ticket.audience) == BOTH
+    await each.drive(shared)
+    await shared.settle()
+    assert (set(ticket.audience) if news.valid(item) else set()) == each.audience
 
 
 # ----------------------------------------------------- one person at a time

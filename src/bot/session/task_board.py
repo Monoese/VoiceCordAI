@@ -3,7 +3,6 @@
 import asyncio
 import re
 import secrets
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import NamedTuple
@@ -14,6 +13,7 @@ import discord
 from src.ai_services.harness.pi_rpc import PiJob, PiProcess, PiSupervisor
 from src.ai_services.events import ToolCall
 from src.ai_services.local_tools import NOT_AVAILABLE, parse_task
+from src.bot.session.announcements import Ticket
 from src.bot.session.context import SessionDeps, current_access_policy, may_interact
 from src.bot.session.conversation_memory import Conversation
 from src.bot.session.task_cards import APPROVAL_MINUTES, BoardCard, scrub, task_channel
@@ -33,7 +33,6 @@ _KEY = re.compile(
     |[\w-]{22,}\.[\w-]{6}\.[\w-]{25,}
     )"""
 )
-type ResultCallback = Callable[[str], None]
 _FENCE = re.compile(r"\s*(?:```|~~~)[\w+#.-]*\s*")
 _HEADING = re.compile(r"\s*(?:#{1,6}\s+(.+?)[\s#]*|(\*\*[^*]+\*\*))\s*")
 
@@ -104,8 +103,7 @@ class _Job:
     number: int
     request: PiJob
     key: str = field(repr=False)
-    conversation: Conversation = field(repr=False)
-    notify: ResultCallback | None
+    ticket: Ticket = field(repr=False)
     approved: bool = False
     decision: asyncio.Event = field(default_factory=asyncio.Event)
     working: bool = False
@@ -218,7 +216,6 @@ class TaskBoard:
         call: ToolCall,
         *,
         fresh_speech: bool,
-        on_result: ResultCallback | None = None,
     ) -> tuple[bool, str]:
         if call.name != "run_task":
             return False, NOT_AVAILABLE
@@ -226,9 +223,7 @@ class TaskBoard:
             text = parse_task(call.arguments_json)
         except ValueError:
             return _refuse("arguments", "Use just text, at most 1,900 characters.")
-        return self.submit(
-            call.call_id, text, fresh_speech=fresh_speech, on_result=on_result
-        )
+        return self.submit(call.call_id, text, fresh_speech=fresh_speech)
 
     def submit(
         self,
@@ -236,7 +231,6 @@ class TaskBoard:
         text: str,
         *,
         fresh_speech: bool,
-        on_result: ResultCallback | None = None,
     ) -> tuple[bool, str]:
         """Return (accepted, reply). Snapshot fresh_speech once per utterance.
 
@@ -286,8 +280,7 @@ class TaskBoard:
             number,
             PiJob(secrets.token_hex(6), text),
             key,
-            self._deps.memory.current,
-            on_result,
+            self._deps.news.expect(self._deps.memory.current),
         )
         self._jobs[number] = job
         if not waiting:
@@ -302,7 +295,7 @@ class TaskBoard:
         job.approved = True
         self._idle.clear()
         # Not "started": the card must be posted first, and can still fail.
-        job.conversation.note(f'Task {job.number} accepted: "{job.first_line}"')
+        job.ticket.conversation.note(f'Task {job.number} accepted: "{job.first_line}"')
 
     def cancel(self, number: int, member: discord.Member | discord.User) -> bool:
         job = self._jobs.get(number)
@@ -373,18 +366,20 @@ class TaskBoard:
                 except Exception as exc:
                     log_unexpected(logger, "Local task cleanup failed", exc=exc)
             del self._jobs[job.number]
+            line = job.result_line()
             if job.prompted:
                 self._recent[job.key] = _Ended(
-                    monotonic() + 60, job.conversation, job.result_line()
+                    monotonic() + 60, job.ticket.conversation, line
                 )
             if job.approved and not self.running_count:
                 self.idle_since = monotonic()
                 self._idle.set()
-        if job.notify:
-            try:
-                job.notify(job.result_line())
-            except Exception as exc:
-                log_unexpected(logger, "Task result delivery failed", exc=exc)
+        try:
+            job.ticket.result(line)
+        except Exception as exc:
+            log_unexpected(logger, "Task result delivery failed", exc=exc)
+        finally:
+            self._deps.news.close(job.ticket)
         if not await card.finish(job.first_line, job.result):
             text = (
                 "Could not update the task card."

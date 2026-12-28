@@ -220,6 +220,7 @@ class Input:
     asks: bool = False  # Alice has the turn then.
     words: frozenset[int] = BOTH  # Whose "Alexa", said before it, still counts.
     call: frozenset[int] = BOTH  # Who is still in the shared call.
+    audience: frozenset[int] = BOTH  # Who still hears a result after joining by word.
     turn: frozenset[int] = BOTH  # Whose turn goes on, if it was theirs.
     takes_mics_off: bool = False  # So the next 🎙️ is a new one.
     ends_session: bool = False
@@ -394,7 +395,7 @@ def new_connection(name: str):
 KEEPS_THE_CALL = {"words": NOBODY, "turn": NOBODY}  # The connection is replaced.
 STOPS_ALICE = {"words": ONLY_BOB, "call": ONLY_BOB, "turn": ONLY_BOB}
 STOPS_ALL = {"words": NOBODY, "call": NOBODY, "turn": NOBODY}
-ENDS = {**STOPS_ALL, "ends_session": True}
+ENDS = {**STOPS_ALL, "ends_session": True, "audience": NOBODY}
 
 INPUTS: dict[str, Input] = {
     # Commands
@@ -402,8 +403,8 @@ INPUTS: dict[str, Input] = {
     "/disconnect": Input(command("disconnect"), **ENDS),
     "/set": Input(set_model, **KEEPS_THE_CALL),
     "/brain": Input(set_brain, **KEEPS_THE_CALL),
-    "/clear": Input(command("clear"), **KEEPS_THE_CALL),
-    "/hangup": Input(command("hangup"), **STOPS_ALICE),
+    "/clear": Input(command("clear"), audience=NOBODY, **KEEPS_THE_CALL),
+    "/hangup": Input(command("hangup"), audience=ONLY_BOB, **STOPS_ALICE),
     "/cancel": Input(cancel_task),
     "/settings": Input(command("settings")),
     "/help": Input(command("help")),
@@ -411,24 +412,25 @@ INPUTS: dict[str, Input] = {
     "on_raw_reaction_add 👂": Input(ear_added),
     "on_raw_reaction_add 🎙️": Input(reaction("on_raw_reaction_add", MIC), asks=True),
     "on_raw_reaction_remove 👂": Input(
-        reaction("on_raw_reaction_remove", EAR), words=ONLY_BOB
+        reaction("on_raw_reaction_remove", EAR), words=ONLY_BOB, audience=ONLY_BOB
     ),
     "on_raw_reaction_remove 🎙️": Input(remove_the_mic),  # Asks, and gets the answer.
     "on_raw_reaction_clear": Input(
         reaction("on_raw_reaction_clear"),
         words=NOBODY,
+        audience=NOBODY,
         turn=NOBODY,
         takes_mics_off=True,
     ),
     "on_raw_reaction_clear_emoji 👂": Input(
-        reaction("on_raw_reaction_clear_emoji", EAR), words=NOBODY
+        reaction("on_raw_reaction_clear_emoji", EAR), words=NOBODY, audience=NOBODY
     ),
     "on_raw_reaction_clear_emoji 🎙️": Input(
         reaction("on_raw_reaction_clear_emoji", MIC), turn=NOBODY, takes_mics_off=True
     ),
     # Buttons and menus
     "CallButtons.join_button": Input(press_join, joins=True),
-    "CallButtons.leave_button": Input(press_leave, **STOPS_ALICE),
+    "CallButtons.leave_button": Input(press_leave, audience=ONLY_BOB, **STOPS_ALICE),
     "BoardCard.run": Input(press_on_task("Run", approval=True)),
     "BoardCard.reject": Input(press_on_task("Reject", approval=True)),
     "BoardCard.cancel": Input(press_on_task("Cancel", approval=False)),

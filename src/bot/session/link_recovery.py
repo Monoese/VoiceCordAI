@@ -103,6 +103,7 @@ class LinkRecovery:
         if self._ended:
             return
         self._generation += 1
+        self._flags.gateway_unverified = True
         # Every failed retry reports another loss. The first one sets the deadline.
         if self._grace is None and not self._flags.control_link_down:
             self._grace = asyncio.get_running_loop().call_later(
@@ -140,6 +141,7 @@ class LinkRecovery:
     async def _gateway_verified(self, generation: int) -> None:
         if generation != self._generation:
             return  # Lost again meanwhile. That loss needs its own re-read.
+        self._flags.gateway_unverified = False
         if self._grace is not None:
             self._grace.cancel()
             self._grace = None

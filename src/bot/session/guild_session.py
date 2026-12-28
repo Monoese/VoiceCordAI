@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Mapping
 
 import discord
@@ -12,6 +13,7 @@ from src.audio.contracts import OutputPort
 from src.audio.output import OutputController
 from src.bot.session import context
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
+from src.bot.session.announcements import Announcements
 from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.fence import SessionFence
 from src.bot.session.interaction_handler import InteractionHandler
@@ -41,6 +43,7 @@ class GuildSession:
         provider_specs: Mapping[str, ProviderSpec],
         *,
         task_owner_id: int | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.guild = guild
         self.bot = bot
@@ -92,6 +95,7 @@ class GuildSession:
             coordinator=self.ai_coordinator,
             consent=self.consent_registry,
             memory=self.conversation_memory,
+            news=Announcements(self.consent_registry, clock),
             notices=self.notices,
             tasks=self.task_registry,
             on_reader_stopped=self._on_reader_stopped,

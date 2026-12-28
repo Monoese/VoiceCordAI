@@ -82,10 +82,12 @@ class Room:
         monkeypatch.setattr(
             call_desk,
             "LiveCall",
-            lambda **kw: LiveCall(clock=room.clock, tick_interval_s=None, **kw),
+            lambda **kw: LiveCall(tick_interval_s=None, **kw),
         )
         room.vendors = []
-        room.session = session = await make_session(MagicMock(), task_owner_id=owner)
+        room.session = session = await make_session(
+            MagicMock(), task_owner_id=owner, clock=room.clock
+        )
         coord = session.ai_coordinator
         for model in MODELS:
             make = partial(room.vendor_of, model)

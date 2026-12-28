@@ -12,12 +12,15 @@ import pytest_asyncio
 
 from src.ai_services.events import (
     AttemptCancelSignal,
+    DelegationFinishedEvent,
+    WindowStartedEvent,
     ToolBatchRequestedEvent,
     ToolCall,
     TranscriptDeltaEvent,
     WindowHealthEvent,
 )
 from src.ai_services.registry import PROVIDERS
+from src.audio.contracts import CallChunk
 from src.bot.session import link_recovery, live_controller, provider_switcher
 from src.bot.session.call_card import CallCard
 from src.bot.session.live_call import CallStatus, Participant
@@ -178,9 +181,688 @@ async def test_replacement_knows_the_task_started_without_saying_it(room, local)
     job.finish()
 
 
-async def test_returning_after_a_task_ended_gets_history_not_an_announcement(
-    room, local
+async def _time_out(room):
+    await room.talk(frames=40)
+    await room.let(Config.LIVE_BUTTON_IDLE_SECONDS + 2)
+    await room.session.wait_quiescent()
+    assert not room.inside and not room.vendor.connected
+    room.session.notices.send_notice.reset_mock()
+    room.cues.clear()
+
+
+async def _finish(room, job):
+    job.finish()
+    await room.session.board.wait_settled()
+
+
+@pytest_asyncio.fixture
+async def waiting(room, local):
+    _, job = local
+    await _time_out(room)
+    return job
+
+
+async def _visit(room, job):
+    await _finish(room, job)
+    await room.let(1)
+    assert room.call.status.announcing and not room.inside
+    return room.vendor.sessions[-1]
+
+
+async def test_after_timeout_a_visit_sends_only_silence_and_ends_after_speech(
+    room, waiting
 ):
+    visit = await _visit(room, waiting)
+    # Even a chunk from a mixer tick before the timeout is just silence now.
+    (old,) = room.vendor.whose
+    room.session.live.mixer.chunks.push(CallChunk(((old, b"voice"),), 5))
+    await room.talk(ALICE, BOB)
+    visit.send()
+    assert visit.sent and not visit.voices
+    assert (
+        "🔊 Telling a result. No microphone is on" in room.card
+        and "<t:" not in room.card
+    )
+    output = room.session.audio_playback_manager
+    output.state, output.audible = "playing", False  # Continuous silence.
+    await room.let(1)
+    assert visit.announcements == [
+        room.session.conversation_memory.current.lines[-1].text
+    ]
+    output.audible = True
+    await room.let(11)
+    assert visit.open
+    output.audible = False
+    room.call.tick()
+    await room.let(2.9)
+    assert visit.open
+    await room.let(0.2)
+    assert not visit.open and not room.call.status.announcing
+    await room.let(60)
+    assert len(room.vendor.sessions) == 2 and len(visit.announcements) == 1
+    assert not room.cues and not room.told and "Not connected" in room.card
+
+
+@pytest.mark.parametrize("stop", ["Leave", "hangup", "clear"])
+@pytest.mark.parametrize("when", ["working", "queued", "opening", "sending", "playing"])
+async def test_stop_fences_even_a_pending_visit(room, waiting, stop, when):
+    job = waiting
+    vendor = room.vendor
+    if when == "opening":
+        vendor.may_open.clear()
+    if when != "working":
+        await _finish(room, job)
+    if when in ("opening", "sending", "playing"):
+        await room.let(1)
+        assert room.call.status.announcing
+    if when == "opening":
+        assert vendor.opening
+    if when in ("sending", "playing"):
+        visit = vendor.sessions[-1]
+        if when == "sending":
+            visit.may_announce.clear()
+        await room.let(1)
+        if when == "playing":
+            assert visit.announcements
+            room.session.audio_playback_manager.state = "playing"
+    flushed = room.session.audio_playback_manager.flushes
+    if stop == "Leave":
+        reply = (await room.click(ALICE, stop)).answer
+    elif stop == "hangup":
+        reply = await room.command(ALICE, room.session.live.hangup_live_window)
+    else:
+        reply = await room.command(ALICE, room.session.live.clear_history)
+    if stop != "clear":
+        assert "won't read results aloud for you" in reply
+    assert not room.call.status.announcing
+    if when in ("sending", "playing"):
+        assert not visit.open and room.session.audio_playback_manager.flushes > flushed
+        visit.may_announce.set()
+    vendor.may_open.set()
+    await _finish(room, job)
+    await room.session.wait_quiescent()
+    await room.let(60)
+    assert not vendor.connected and len(vendor.sessions) == 1 + (
+        when in ("sending", "playing")
+    )
+    assert sum(len(s.announcements) for s in vendor.sessions) == (when == "playing")
+    assert bool(room.session.conversation_memory.current.lines) == (stop != "clear")
+    assert "Done" in room.tasks[0].content
+
+
+async def test_leave_gates_the_visit_before_answering_discord(room, waiting):
+    visit = await _visit(room, waiting)
+    await room.let(1)
+    click = room.new_click(ALICE)
+    answered = []
+
+    async def answer(*args, **kwargs):
+        answered.append((visit.open, room.call.status.announcing))
+
+    click.response.send_message.side_effect = answer
+    await click.press(room.cards[-1], "Leave")
+    assert answered == [(False, False)]
+
+
+@pytest.mark.parametrize("back", [False, True])
+async def test_a_voice_departure_is_not_an_opt_out(room, local, back):
+    _, job = local
+    await room.leave_voice(ALICE)
+    if back:
+        await room.leave_voice(ALICE, back=True)
+    await _finish(room, job)
+    await room.let(1)
+    await room.let(1)
+    assert bool(room.vendor.sessions[-1].announcements) is back
+    if not back:
+        await room.leave_voice(ALICE, back=True)
+        await room.let(1)
+        assert len(room.vendor.sessions) == 1
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+async def test_only_the_last_eligible_listener_ends_a_visit(
+    room, local, when, monkeypatch
+):
+    _, job = local
+    await room.click(BOB)
+    await _time_out(room)
+    if when == "before":
+        await room.click(ALICE, "Leave")
+    visit = await _visit(room, job)
+    if when == "during":
+        await room.click(ALICE, "Leave")
+    await room.let(1)
+    assert visit.open and visit.announcements
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE})
+    room.call.tick()
+    assert not visit.open
+
+
+@pytest.mark.parametrize("how", ["access", "hangup", "switching"])
+async def test_timed_out_without_access_can_still_opt_out(
+    room, waiting, monkeypatch, how
+):
+    await room.ear(ALICE, False)
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+    if how != "access":
+        room.session.flags.switching_provider = how == "switching"
+        bot = await command_bot(session=room.session)
+        answer = await text_command(
+            bot, room.session.guild, room.people[ALICE], "hangup"
+        )
+        assert "won't read results aloud for you" in answer.await_args.args[0]
+        room.session.flags.switching_provider = False
+        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE, BOB})
+    await _finish(room, waiting)
+    await room.let(2)
+    assert len(room.vendor.sessions) == 1
+
+
+@pytest.mark.parametrize("how", ["word", "button"])
+async def test_ear_withdrawal_during_playback_after_timeout(room, local, how):
+    _, job = local
+    await room.ear(BOB)
+    await room.say_alexa(BOB)
+    if how == "button":
+        await room.click(BOB)
+    await room.click(ALICE, "Leave")
+    await _time_out(room)
+    visit = await _visit(room, job)
+    await room.let(1)
+    assert visit.announcements
+    output = room.session.audio_playback_manager
+    output.state = "playing"
+    before = output.flushes
+    await room.ear(BOB, False)
+    await room.ear(BOB)
+    assert visit.open is (how == "button")
+    assert (output.flushes > before) is (how != "button")
+    if how == "button":
+        await room.leave_voice(BOB)
+        assert not visit.open
+
+
+@pytest.mark.parametrize("when", ["opening", "sending", "playing"])
+async def test_join_adopts_the_visit_but_never_repeats_its_result(room, waiting, when):
+    if when == "opening":
+        room.vendor.may_open.clear()
+    await _finish(room, waiting)
+    await room.let(1)
+    await room.talk(ALICE, BOB)
+    if when != "opening":
+        visit = room.vendor.sessions[-1]
+        assert visit.queue and not visit.voices
+        if when == "sending":
+            visit.may_announce.clear()
+        await room.let(1)
+        if when == "playing":
+            assert visit.announcements
+            room.session.audio_playback_manager.state = "playing"
+    click = await room.click(BOB)
+    assert not room.call.status.announcing and room.inside == {BOB}
+    await room.talk(ALICE, BOB)
+    room.vendor.may_open.set()
+    await click.task
+    assert "I hear you" in click.answer
+    visit = room.vendor.sessions[-1]
+    visit.may_announce.set()
+    await room.settle()
+    room.session.audio_playback_manager.state = "idle"
+    await room.talk(frames=40)
+    await room.let(5)
+    await room.let(31)
+    assert len(room.vendor.sessions) == 2 and visit.open and visit.voices == {BOB}
+    assert len(visit.announcements) == 1
+
+
+async def test_an_uncertain_write_after_adoption_is_final(room, waiting):
+    visit = await _visit(room, waiting)
+    started, finish = asyncio.Event(), asyncio.Event()
+    attempts = []
+
+    async def send(text, *, can_publish):
+        assert can_publish()
+        attempts.append(text)
+        started.set()
+        await finish.wait()
+        raise OSError
+
+    visit.announce = send
+    await room.let(1)
+    assert started.is_set()
+    await room.click(BOB)
+    finish.set()
+    await room.settle()
+    await room.let(10)
+    assert len(attempts) == 1 and visit.open
+
+
+async def test_a_failed_join_does_not_adopt_a_visit(room, waiting, monkeypatch):
+    visit = await _visit(room, waiting)
+
+    def no_lane(*args, **kwargs):
+        raise RuntimeError
+
+    monkeypatch.setattr(room.session.live.mixer, "add", no_lane)
+    await room.click(BOB)
+    assert not room.inside and room.call.status.announcing
+    await room.let(1)
+    assert visit.announcements
+    await room.let(9)
+    assert visit.open
+    await room.let(1)
+    assert not visit.open
+
+
+@pytest.mark.parametrize("how", ["open", "drop", "expiry", "error", "stalled", "tool"])
+async def test_a_visit_never_retries_renews_or_posts_notices(room, waiting, how):
+    vendor = room.vendor
+    if how == "open":
+        vendor.error = OSError("private")
+        await _finish(room, waiting)
+        await room.let(1)
+        vendor.error = None
+    else:
+        visit = await _visit(room, waiting)
+        if how == "tool":
+            visit.request("tool", "Start again")
+            visit.events(
+                DelegationFinishedEvent(visit.window_epoch, 1, "tool", "tool", "failed")
+            )
+            await room.settle()
+            assert (
+                "not available" in visit.replies[-1] and not room.session.board.jobs()
+            )
+        elif how == "error":
+            visit.events(
+                WindowHealthEvent(visit.window_epoch, 1, "error", "server_error")
+            )
+            await room.let(2)
+            visit.hang_up("error")
+        elif how == "expiry":
+            visit.events(
+                WindowStartedEvent(visit.window_epoch, 1, "s", room.clock() + 1, "m")
+            )
+        elif how == "stalled":
+            visit.accepts = False
+            await room.talk()
+        else:
+            visit.hang_up("disconnect")
+    await room.let(60)
+    await room.let(60)
+    assert not room.told and not room.cues and room.call.status.window_epoch == 2
+    assert not vendor.connected and not room.call.status.announcing
+
+
+@pytest.mark.parametrize("speaks", [False, True])
+async def test_a_result_just_before_timeout_gets_time_to_speak(room, speaks):
+    await room.ear(ALICE)
+    await room.say_alexa(ALICE)
+    news = room.session.deps.news
+    ticket = news.expect(room.session.conversation_memory.current)
+    await room.talk(frames=40)
+    room.call.tick()
+    await room.let(29)
+    ticket.result("Count = 42")
+    news.close(ticket)
+    await room.let(0.5)
+    (call,) = room.vendor.sessions
+    assert call.announcements == ["Count = 42"]
+    await room.let(1)
+    assert call.open and room.inside == {ALICE}
+    if speaks:
+        output = room.session.audio_playback_manager
+        output.state = "playing"
+        await room.let(1)
+        output.state = "idle"
+    else:
+        await room.let(8)
+    assert call.open
+    await room.let(2)
+    assert not call.open and not room.inside
+
+
+async def test_two_results_share_one_visit_with_fresh_timers(room, local):
+    _, first = local
+    board = room.session.board
+    assert board.submit("second", "Summarize", fresh_speech=True)[0]
+    await room.settle()
+    second = await board.runner.started()
+    await _time_out(room)
+    first.finish()
+    await room.settle()
+    visit = await _visit(room, second)
+    await room.let(1)
+    assert len(visit.announcements) == 1
+    flushed = room.session.audio_playback_manager.flushes
+    room.session.audio_playback_manager.state = "playing"
+    await room.let(53)
+    room.session.audio_playback_manager.state = "idle"
+    await room.let(4)
+    assert len(visit.announcements) == 2
+    assert (
+        room.session.audio_playback_manager.flushes == flushed
+    )  # Still the same output stream.
+    await room.let(9)
+    assert visit.open
+    await room.let(1)
+    assert not visit.open and len(room.vendor.sessions) == 2
+
+
+async def test_a_speaking_visit_at_its_deadline_cannot_consume_the_next_result(room):
+    news = room.session.deps.news
+    conversation = room.session.conversation_memory.current
+    await room.click(BOB)
+    second = news.expect(conversation)
+    await _time_out(room)
+    await room.click(ALICE)
+    first = news.expect(conversation)
+    await _time_out(room)
+    assert set(first.audience) == {ALICE} and set(second.audience) == {ALICE, BOB}
+    first.result("one")
+    news.close(first)
+    second.result("two")
+    news.close(second)
+    await room.let(1)
+    await room.let(1)
+    visit = room.vendor.sessions[-1]
+    assert visit.announcements == ["one"]
+    output = room.session.audio_playback_manager
+    flushed = output.flushes
+    output.state = "playing"
+    await room.let(58)
+    assert visit.open and output.flushes == flushed
+
+    room.vendor.may_close.clear()
+    try:
+        await room.let(1)
+        assert not visit.open and output.flushes > flushed
+        await room.click(ALICE, "Leave")
+        output.state = "idle"
+        await room.let(1)
+        assert room.vendor.connected == {visit} and visit.announcements == ["one"]
+        pending = news.peek()
+        assert pending is not None and pending.ticket is second and not pending.tried
+        assert set(second.audience) == {BOB}
+    finally:
+        room.vendor.may_close.set()
+    await room.settle()
+    await room.let(1)
+    await room.let(1)
+    assert room.vendor.sessions[-1].announcements == ["two"]
+
+
+async def test_an_expired_write_cannot_take_or_requeue_the_next_result(room, local):
+    _, first = local
+    board = room.session.board
+    assert board.submit("second", "Summarize", fresh_speech=True)[0]
+    await room.settle()
+    second = await board.runner.started()
+    await _time_out(room)
+    first.finish()
+    await room.settle()
+    room.clock.advance(116)
+    visit = await _visit(room, second)
+    visit.may_announce.clear()
+    await room.let(1)
+    room.clock.advance(3)
+    room.call.tick()
+    assert not visit.open
+    await room.settle()
+    await room.let(1)
+    await room.let(1)
+    current = room.vendor.sessions[-1]
+    visit.may_announce.set()
+    await room.settle()
+    await room.let(20)
+    assert not visit.announcements and not current.open
+    assert current.announcements == ['Result of task 2 ("Summarize"): Done']
+    assert len(room.vendor.sessions) == 3
+
+
+async def test_a_gateway_loss_during_a_visit_write_spends_the_attempt(room, waiting):
+    visit = await _visit(room, waiting)
+    visit.may_announce.clear()
+    await room.let(1)
+    room.session.links.gateway_lost()
+    visit.may_announce.set()
+    await room.settle()
+    assert not visit.announcements and not visit.open
+    message = room.session.ui_manager.standby_message
+    Card(room.session, ear=[ALICE])
+    room.session.ui_manager.standby_message = message
+    await room.session.reconcile_after_gateway_reset()
+    await room.let(60)
+    assert len(room.vendor.sessions) == 2 and not room.told
+
+
+async def test_join_while_a_visit_closes_waits_for_its_slot(room, waiting):
+    visit = await _visit(room, waiting)
+    room.vendor.may_close.clear()
+    await room.click(ALICE, "Leave")
+    click = await room.click(BOB)
+    await room.let(45)
+    assert not visit.open and room.vendor.connected == {visit} and not click.task.done()
+    room.vendor.may_close.set()
+    await click.task
+    assert room.inside == {BOB} and len(room.vendor.sessions) == 3
+
+
+@pytest.mark.parametrize("when", ["reserved", "connecting", "active"])
+async def test_a_lost_link_does_not_strand_a_visit_or_its_mixer(
+    room, waiting, when, monkeypatch
+):
+    session = room.session
+    await _finish(room, waiting)
+    vendor = room.vendor
+    if when == "connecting":
+        vendor.may_open.clear()
+    room.call.tick()
+    assert room.call.status.announcing
+    if when != "reserved":
+        await room.settle()
+    voice = session.voice_connection.is_connected
+    voice.return_value = False
+    if when == "active":
+        await session.handle_voice_connection_update(7, None)
+    vendor.may_open.set()
+    await room.settle()
+    assert not room.call.status.announcing and not vendor.connected
+    if when == "reserved":
+        assert len(vendor.sessions) == 1
+    voice.return_value = True
+    if when == "active":
+        await session.handle_voice_connection_update(None, 7)
+    await room.let(60)
+    assert room.call.status.window_epoch == 2 and not room.told
+    pushed = []
+    monkeypatch.setattr(session.live.mixer.chunks, "push", pushed.append)
+    await room.talk(ALICE)
+    assert not pushed
+
+
+@pytest.mark.parametrize("when", ["sending", "speaking", "opening"])
+async def test_a_visit_has_a_hard_deadline_even_if_blocked(room, waiting, when):
+    if when == "opening":
+        room.vendor.may_open.clear()
+    visit = await _visit(room, waiting)
+    if when == "sending":
+        visit.may_announce.clear()
+    await room.let(1)
+    if when == "speaking":
+        room.session.audio_playback_manager.state = "playing"
+    await room.let(58)
+    assert room.call.status.announcing
+    await room.let(1)
+    assert not room.call.status.announcing
+    visit.may_announce.set()
+    room.vendor.may_open.set()
+    await room.session.wait_quiescent()
+    await room.let(30)
+    assert not room.vendor.connected and room.call.status.window_epoch == 2
+    assert bool(visit.announcements) is (when == "speaking")
+
+
+@pytest.mark.parametrize("delay", [15, 121])
+async def test_only_a_verified_gateway_can_start_a_visit(room, waiting, delay):
+    session = room.session
+    message = session.ui_manager.standby_message
+    card = Card(session, ear=[ALICE])
+    session.ui_manager.standby_message = message
+    session.links.gateway_lost()
+    card.release.clear()
+    read = asyncio.create_task(session.reconcile_after_gateway_reset())
+    await card.reading.wait()
+    session.links.gateway_lost()
+    await _finish(room, waiting)
+    await room.let(1)
+    assert not room.vendor.connected
+    card.release.set()
+    await read
+    await room.let(delay)
+    assert not room.vendor.connected
+    await session.reconcile_after_gateway_reset()
+    await room.let(1)
+    await room.let(1)
+    assert bool(room.vendor.sessions[-1].announcements) is (delay < 120)
+
+
+@pytest.mark.parametrize("issue", ["gateway", "mute", "unknown", "access"])
+async def test_automatic_write_rechecks_discord_even_in_a_normal_call(
+    room, local, issue, monkeypatch
+):
+    call, job = local
+    call.may_announce.clear()
+    await room.talk(frames=40)
+    await _finish(room, job)
+    await room.let(5)
+    session = room.session
+    me = session.guild.me
+    if issue == "gateway":
+        session.links.gateway_lost()
+    elif issue == "access":
+        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+    else:
+        me.voice = None if issue == "unknown" else SimpleNamespace(mute=True)
+    call.may_announce.set()
+    await room.settle()
+    assert not call.announcements
+    if issue == "gateway":
+        message = session.ui_manager.standby_message
+        Card(session, ear=[ALICE])
+        session.ui_manager.standby_message = message
+        await session.reconcile_after_gateway_reset()
+    me.voice = SimpleNamespace(mute=False)
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE, BOB})
+    await room.let(1)
+    assert len(call.announcements) == 1
+
+
+def _manual_model(session):
+    manual = FakeProvider(session.consent_registry)
+    manual.capabilities = MANUAL_CAPS
+    session.ai_coordinator.provider_specs["openai"] = spec(
+        "openai", factory=lambda **_: manual
+    )
+    return manual
+
+
+@pytest.mark.parametrize("stop", ["Leave", "hangup"])
+async def test_a_turn_model_confirms_opting_out_of_a_shared_result(room, stop):
+    session = room.session
+    await room.click(ALICE)
+    ticket = session.deps.news.expect(session.conversation_memory.current)
+    old_card = SimpleNamespace(view=session.ui_manager.make_buttons())
+    _manual_model(session)
+    await session.set_provider(room.ctx, "openai")
+    assert ALICE in ticket.audience and session.live.turns is not None
+    if stop == "Leave":
+        answer = (await room.click(ALICE, stop, old_card)).answer
+    else:
+        answer = await room.command(ALICE, session.live.hangup_live_window)
+    assert ALICE not in ticket.audience and "won't read results aloud for you" in answer
+    assert "no turn" in await room.command(ALICE, session.live.hangup_live_window)
+
+
+@pytest.mark.parametrize("target", ["gemini-live", "openai", "cloud"])
+async def test_a_committed_switch_stops_a_visit(room, waiting, target):
+    visit = await _visit(room, waiting)
+    old = room.vendor
+    session = room.session
+    _manual_model(session)
+    if target == "cloud":
+        await session.switcher.set_brain(room.ctx, target)
+    else:
+        await session.set_provider(room.ctx, target)
+    await room.let(5)
+    assert not visit.open and not visit.announcements and not old.connected
+    assert not room.vendor.connected and not room.cues
+
+
+async def test_a_shared_model_without_announcements_drops_ready_results(room, waiting):
+    session = room.session
+    await session.set_provider(room.ctx, "gemini-live")
+    await _finish(room, waiting)
+    await room.let(1)
+    assert not room.vendor.sessions and session.deps.news.peek() is None
+    await session.set_provider(room.ctx, "openai-live")
+    await room.let(1)
+    assert not room.vendor.sessions
+
+
+async def test_a_job_finishing_during_disposal_cannot_reopen_the_old_model(
+    room, waiting
+):
+    old = room.vendor
+    session = room.session
+    _manual_model(session)
+    disposing, release = asyncio.Event(), asyncio.Event()
+
+    async def dispose():
+        disposing.set()
+        await release.wait()
+
+    old.aclose = dispose
+    switch = asyncio.create_task(session.set_provider(room.ctx, "openai"))
+    try:
+        await asyncio.wait_for(disposing.wait(), 1)
+        await _finish(room, waiting)
+        await room.let(2)
+        assert not old.connected and len(old.sessions) == 1
+    finally:
+        release.set()
+        await switch
+    assert "Done" in session.conversation_memory.current.lines[-1].text
+
+
+@pytest.mark.parametrize("join_before_result", [True, False])
+async def test_a_manual_task_can_gain_an_audience_before_it_ends(
+    room, local, join_before_result
+):
+    _, job = local
+    session = room.session
+    await room.click(ALICE, "Leave")
+    await _finish(room, job)
+    _manual_model(session)
+    await session.set_provider(room.ctx, "openai")
+    assert session.board.submit("second", "Summarize", fresh_speech=True)[0]
+    second = await session.board.runner.started()
+    if not join_before_result:
+        await _finish(room, second)
+    await session.set_provider(room.ctx, "openai-live")
+    await room.click(BOB)
+    if join_before_result:
+        await _finish(room, second)
+    await room.let(5)
+    line = session.conversation_memory.current.lines[-1]
+    assert "Summarize" in line.text
+    assert room.vendor.sessions[-1].announcements == (
+        [line.text] if join_before_result else []
+    )
+
+
+async def test_leave_opts_out_even_if_you_rejoin_after_the_task_ends(room, local):
     first, job = local
     await room.click(ALICE, "Leave")
     assert not job.abort and not room.inside
@@ -201,11 +883,7 @@ async def test_after_switching_to_turns_the_next_question_can_ask_if_it_is_done(
 ):
     first, job = local
     session = room.session
-    manual = FakeProvider(session.consent_registry)
-    manual.capabilities = MANUAL_CAPS
-    session.ai_coordinator.provider_specs["openai"] = spec(
-        "openai", factory=lambda **_: manual
-    )
+    manual = _manual_model(session)
     await room.click(ALICE, "Leave")
     await session.wait_quiescent()
     notice = await room.command(ALICE, lambda ctx: session.set_provider(ctx, "openai"))
@@ -381,7 +1059,7 @@ async def test_an_old_wake_word_calls_nobody(room):
 
 async def test_hangup_takes_out_only_whoever_sends_it(room):
     hangup = room.session.live.hangup_live_window
-    assert "no call" in await room.command(ALICE, hangup)
+    assert "not in the call" in await room.command(ALICE, hangup)
     await room.click(ALICE)
     await room.click(BOB)
     assert "not in the call" in await room.command(CAROL, hangup)
@@ -962,6 +1640,8 @@ async def test_brain_cloud_reconnects_without_ending_the_task_or_the_call(room, 
     job.finish()
     await room.session.board.wait_settled()
     assert "Done" in room.session.conversation_memory.current.lines[-1].text
+    await room.let(16)
+    assert len(room.vendor.sessions[-1].announcements) == 1
 
 
 async def test_a_deleted_card_ends_everything_at_once(room):
@@ -1301,8 +1981,7 @@ async def test_whoever_is_in_the_call_may_hang_up_without_access(
 
     assert "You left" in await hangup()
     assert room.inside == {BOB}
-    denied = await hangup()
-    assert ("not allowed" in denied) if menu else not denied
+    assert "not in the call" in await hangup()
     assert room.inside == {BOB}
 
 

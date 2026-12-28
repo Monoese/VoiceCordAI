@@ -144,6 +144,15 @@ class ConsentRegistry:
             if len(kept) < len(snap.permits):
                 self._snapshot = replace(snap, permits=MappingProxyType(kept))
 
+    def callers(self) -> dict[int, int | None]:
+        """Each call permit's ear grant, or None for a button."""
+        with self.publication_lock:
+            snap = self._snapshot
+            return {
+                uid: snap.grants[uid].token if uid in self._ear_bound else None
+                for uid in snap.calls
+            }
+
     def join_call(
         self, user_id: int, *, ear_token: int | None = None, called: bool = False
     ) -> ConsentGrant | None:

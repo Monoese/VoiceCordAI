@@ -52,7 +52,6 @@ class Room:
         )
         self.cards = []
         self.runner = FakeRunner()
-        self.results = []
         self.board = TaskBoard(deps, self.runner, owner_id=OWNER.id)
 
     async def post(self, content, *, view, allowed_mentions, suppress_embeds):
@@ -79,12 +78,19 @@ class Room:
         self.cards.append(msg)
         return msg
 
+    @property
+    def results(self):
+        return [
+            line.text
+            for line in self.deps.memory.current.lines
+            if line.text.startswith("Result of task ")
+        ]
+
     def submit(self, text="Count the files", call_id="a", fresh=True):
         return self.board.submit(
             call_id,
             text,
             fresh_speech=fresh,
-            on_result=self.results.append,
         )[1]
 
     async def card(self, index=0):
@@ -270,7 +276,8 @@ async def test_one_decision_before_discord_answers(room, approval, first, second
     await room.board.wait_settled()
     assert len(room.runner.jobs) == int(first == "Run")
     assert [line.text for line in room.deps.memory.current.lines] == (
-        ['Task 1 accepted: "Count the files"'] if first == "Run" else []
+        (['Task 1 accepted: "Count the files"'] if first == "Run" else [])
+        + room.results
     )
     assert initial.is_finished() and msg.view is None
     assert ("Rejected" if first == "Reject" else "Done") in msg.content
@@ -472,6 +479,7 @@ async def test_history_never_says_that_a_task_without_a_card_started(room, caplo
     assert [line.text for line in talk.lines] == [
         "Please count the files",
         'Task 1 accepted: "Count the files"',
+        *room.results,
     ]
     assert room.results == ['Result of task 1 ("Count the files"): Task did not start.']
     assert "Forbidden 403/50013" in caplog.text and "private" not in caplog.text
@@ -739,11 +747,14 @@ async def test_board_passes_one_short_scrubbed_line_for_each_request(room):
     ]
 
 
-async def test_result_reaches_card_after_callback_and_cleanup_errors(room, caplog):
+async def test_result_reaches_card_after_callback_and_cleanup_errors(
+    room, caplog, monkeypatch
+):
     def notify(line):
         raise RuntimeError("private callback")
 
-    room.board.submit("a", "Compare", fresh_speech=True, on_result=notify)
+    monkeypatch.setattr(room.deps.news, "offer", notify)
+    room.board.submit("a", "Compare", fresh_speech=True)
     job = await room.runner.started()
     close = job.aclose
 

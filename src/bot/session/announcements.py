@@ -1,0 +1,146 @@
+"""Who is waiting for each task, across calls and model changes."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from src.bot.session.conversation_memory import Conversation, Line
+from src.core.consent import ConsentGrant, ConsentRegistry
+from src.utils.logger import get_logger
+
+logger = get_logger(__name__)
+KEEP_S = 120.0
+LIMIT = 8
+
+
+class Ticket:
+    def __init__(
+        self,
+        news: Announcements,
+        conversation: Conversation,
+        audience: dict[int, int | None],
+    ):
+        self.news = news
+        self.conversation = conversation
+        self.audience = audience
+        self.result = conversation.task_result_sink(self.say)
+
+    def say(self, line: Line) -> Announcement:
+        item = Announcement(line, self, self.news.clock())
+        self.news.offer(item)
+        return item
+
+
+@dataclass(eq=False, slots=True)
+class Announcement:
+    line: Line
+    ticket: Ticket
+    ready_at: float
+    tried: bool = False
+    claimed: bool = False
+
+
+class Announcements:
+    def __init__(self, consent: ConsentRegistry, clock: Callable[[], float]) -> None:
+        self.clock = clock
+        self._consent = consent
+        self._thread = threading.get_ident()
+        self._jobs: set[Ticket] = set()
+        self._items: list[Announcement] = []
+        self.on_ear_off: Callable[[], None] | None = None
+        consent.subscribe(self.ear_off)
+
+    def expect(self, conversation: Conversation) -> Ticket:
+        with self._consent.publication_lock:
+            ticket = Ticket(self, conversation, self._consent.callers())
+            self._jobs.add(ticket)
+            return ticket
+
+    def close(self, ticket: Ticket) -> None:
+        # The result still carries its ticket until delivery ends.
+        self._jobs.discard(ticket)
+
+    def _tickets(self) -> set[Ticket]:
+        return self._jobs.union(item.ticket for item in self._items)
+
+    def joined(self, user_id: int, ear_token: int | None) -> None:
+        for ticket in self._tickets():
+            if user_id not in ticket.audience or ticket.audience[user_id] is not None:
+                ticket.audience[user_id] = ear_token
+
+    def opt_out(self, user_id: int, *, ear: int | None = None) -> bool:
+        changed = False
+        for ticket in self._tickets():
+            if user_id not in ticket.audience or (
+                ear is not None and ticket.audience[user_id] != ear
+            ):
+                continue
+            if threading.get_ident() != self._thread:
+                raise RuntimeError("An audience must change on the event loop")
+            del ticket.audience[user_id]
+            changed = True
+        if not changed:
+            return False
+        for item in tuple(self._items):
+            if not item.ticket.audience:
+                self.done(item, "opted out")
+        return True
+
+    def ear_off(self, grant: ConsentGrant) -> None:
+        if grant.source == "wake_word" and self.opt_out(grant.user_id, ear=grant.token):
+            if self.on_ear_off:
+                self.on_ear_off()
+
+    def offer(self, item: Announcement) -> None:
+        if item.ticket not in self._jobs or item.ticket.conversation.forgotten:
+            return
+        if not item.ticket.audience:
+            self._report(item, "nobody there")
+            return
+        self._items.append(item)
+        if len(self._items) > LIMIT:
+            # The audience of a claimed line must survive through playback.
+            self.done(next(line for line in self._items if not line.claimed), "full")
+
+    def valid(self, item: Announcement) -> bool:
+        return (
+            item in self._items
+            and not item.ticket.conversation.forgotten
+            and self.clock() - item.ready_at < KEEP_S
+        )
+
+    def peek(self) -> Announcement | None:
+        for item in tuple(self._items):
+            if not self.valid(item):
+                self.done(item, "expired")
+            elif not item.claimed:
+                return item
+        return None
+
+    def take(self, item: Announcement) -> bool:
+        if item.claimed or not self.valid(item):
+            return False
+        item.claimed = True
+        return True
+
+    def give_back(self, item: Announcement) -> None:
+        item.claimed = False
+
+    def done(self, item: Announcement, outcome: str) -> None:
+        if item in self._items:
+            self._items.remove(item)
+            self._report(item, outcome)
+
+    def _report(self, item: Announcement, outcome: str) -> None:
+        logger.info(
+            "Shared call: task result %s waited_s=%.1f.",
+            outcome,
+            self.clock() - item.ready_at,
+        )
+
+    def forget(self) -> None:
+        self._jobs.clear()
+        for item in tuple(self._items):
+            self.done(item, "forgotten")

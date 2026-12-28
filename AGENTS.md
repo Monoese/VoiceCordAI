@@ -25,7 +25,8 @@ Switch with `/set <provider>`. The same commands and access checks serve Discord
   (`live_window.py`, `live_policy.py`) for one person, `CallDesk` + `LiveCall`
   (`call_desk.py`, `live_call.py`, `call_roster.py`) for a shared call. `runtime.py`
   is what both offer. Also `ProviderSwitcher`, `SessionNotices`,
-  `TaskBoard` / `BoardCard`, `LinkRecovery`, `SessionFence` (fail closed).
+  `TaskBoard` / `BoardCard`, `Announcements` (pending lines and audiences),
+  `LinkRecovery`, `SessionFence` (fail closed).
 
 ## Five rules for every input
 
@@ -71,11 +72,11 @@ new branch of a listener.
 - Shared call: a person is in it exactly as long as the ledger holds their "call"
   permit, which "Alexa" binds to 👂 and Join does not.
   Say or sound "joined" only once their voice reaches a connected call.
-  Buttons act on
-  the call that exists when they are pressed, and an answer says how it is when it is
-  sent. Everybody leaves for themselves, also without access; a connection without people closes, and there is
-  never a second one. A vendor drop keeps people, history and bounded unsent
-  speech. Only `LiveCall` replaces the connection, at most three tries until
+  Buttons act on the call that exists when pressed. Answers say how it is when
+  sent. Everybody leaves for themselves, also without access. Never two connections.
+  Without people, only a visit to tell a result can connect. It sends silence,
+  never retries or renews, and ends by itself unless somebody joins.
+  A vendor drop keeps people, history and bounded unsent speech. Only `LiveCall` replaces the connection, at most three tries until
   30 s of stable service. `/clear` forgets history and speech, not the retry
   count. Renew near a known expiry after 3 s of quiet, or just before it if not.
   A provider restart without a deadline is immediate. A Discord outage still
@@ -121,12 +122,14 @@ new branch of a listener.
   only the request on the card, after posting and any required owner approval.
   Allowlist the environment; never log task content, bot credentials or raw RPC.
 - Bind `conversation.task_result_sink()` at admission. The board labels the
-  scrubbed first paragraph with the request. Only
-  the original shared call may also send that line via `AnnouncingSession`, once.
-  Wait for quiet for 15 s, then let the model pick a gap even if people keep talking.
-  Never send over a pending or playing answer. A replacement socket can take
-  over delivery, but `/clear` and the last departure end it. For a minute, refusing
-  a repeat also gives that line, only to the same conversation.
+  scrubbed first paragraph with the request. `Announcements` keeps up to eight
+  lines for 120 s. Join or the wake word adds a listener; silence and lost links
+  do not remove them. Leave, `/hangup` or losing the exact ear a listener depends
+  on opts them out. Clear, moving and disconnect forget all tickets.
+  Only `openai-live` can announce, once, after gateway verification. Wait for
+  quiet for 15 s, then let the model pick a gap. Never send over a pending or
+  playing answer. For a minute, refusing a repeat also gives that line, only
+  to the same conversation.
 - Anyone with access can cancel. A task outlives a call, withdrawal, a lost link
   and a provider or mode change. Never retry work Pi may have received.
 - Fence the board at session end and join `board.aclose()` in owned cleanup.

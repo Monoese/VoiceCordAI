@@ -1,6 +1,7 @@
 """Shared builders for offline ``GuildSession`` tests."""
 
 import asyncio
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,13 +10,19 @@ from src.bot.state import BotStateEnum
 from tests.support.live_harness import MANUAL_CAPS, FakeOutput, FakeProvider
 
 
-async def make_session(provider=None, *, task_owner_id=None) -> GuildSession:
+async def make_session(
+    provider=None, *, task_owner_id=None, clock=time.monotonic
+) -> GuildSession:
     """A connected session in STANDBY whose capture has not been started.
 
     Its fake model answers one person at a time, unless the caller brings another.
     """
-    guild = SimpleNamespace(id=1, voice_client=None)
-    session = GuildSession(guild, MagicMock(), {}, task_owner_id=task_owner_id)
+    guild = SimpleNamespace(
+        id=1, voice_client=None, me=SimpleNamespace(voice=SimpleNamespace(mute=False))
+    )
+    session = GuildSession(
+        guild, MagicMock(), {}, task_owner_id=task_owner_id, clock=clock
+    )
     session.origin_channel_id = 7
     session.voice_connection.is_connected = MagicMock(return_value=True)
     session.voice_connection.current_channel = MagicMock(

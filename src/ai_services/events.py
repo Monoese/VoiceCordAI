@@ -43,6 +43,7 @@ class ProviderCapabilities(NamedTuple):
     # Push-to-talk ends the utterance and the reply follows; see ManualTurnSession.
     # Without them the model holds one call that everybody shares.
     manual_turns: bool = False
+    announces_results: bool = False
 
 
 @dataclass(frozen=True, slots=True)

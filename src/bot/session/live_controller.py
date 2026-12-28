@@ -20,7 +20,13 @@ from src.audio.call_mixer import CallMixer
 from src.audio.ingress import VoiceIngress
 from src.audio.owner_pump import OwnerStreamPump
 from src.audio.wakeword import WakeWordPool
-from src.bot.session.call_desk import CallButtons, CallDesk, cannot_join, deliver
+from src.bot.session.call_desk import (
+    CallButtons,
+    CallDesk,
+    cannot_join,
+    deliver,
+    not_in_call,
+)
 from src.bot.session.call_errors import call_error, open_error
 from src.bot.session.context import (
     SessionDeps,
@@ -43,7 +49,7 @@ from src.bot.session.notices import (
 )
 from src.bot.session.runtime import CallRuntime
 from src.bot.session.show_text import TextChannel
-from src.bot.session.task_board import ResultCallback, TaskBoard
+from src.bot.session.task_board import TaskBoard
 from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -419,18 +425,14 @@ class LiveModeController:
             return False
         return True
 
-    def _shared_tool(
-        self, call: ToolCall, *, fresh_speech: bool, on_result: ResultCallback
-    ) -> tuple[bool, str]:
+    def _shared_tool(self, call: ToolCall, *, fresh_speech: bool) -> tuple[bool, str]:
         # A mixed voice cannot tell us which participant made the request.
         if not all(
             may_interact(self._deps.guild, uid)
             for uid in self._deps.consent.snapshot.calls
         ):
             return False, NOT_AVAILABLE
-        return self._board.submit_tool(
-            call, fresh_speech=fresh_speech, on_result=on_result
-        )
+        return self._board.submit_tool(call, fresh_speech=fresh_speech)
 
     def _start_turns(self, provider: LiveProvider) -> None:
         self.turns = LiveWindowRuntime(
@@ -468,8 +470,8 @@ class LiveModeController:
                 await desk.leave_clicked(interaction)  # From an old card as well.
                 return
             if what == "leave":
-                self.stop_user_sync(interaction.user.id)
-                text = "You are not in the call, so nothing you say is sent."
+                _, opted_out = self.stop_user_sync(interaction.user.id)
+                text = not_in_call(opted_out)
             elif buttons.is_finished():
                 text = "This card is out of date. Press **Join** on the newest one."
             elif desk is not None:
@@ -497,25 +499,31 @@ class LiveModeController:
             await rt.shutdown()
             self._deps.ui.call_card = None  # Its last word is not about the next one.
 
-    def stop_user_sync(self, user_id: int, reason: CloseReason = "user_hangup") -> bool:
-        """The one stop for one person. False if they had no call and no turn.
+    def stop_user_sync(
+        self, user_id: int, reason: CloseReason = "user_hangup"
+    ) -> tuple[bool, bool]:
+        """Return whether they ended a call or turn, and whether they opted out.
 
         It covers everything they said or pressed before, also a wake word that is
         still being recognized. Call it on the loop, before any await.
         """
+        opted_out = reason == "user_hangup" and self._deps.news.opt_out(user_id)
         if self.ingress is not None:
             self.ingress.forget_wake(user_id)
-        return self.runtime is not None and self.runtime.stop_user(user_id, reason)
+        ended = self.runtime is not None and self.runtime.stop_user(user_id, reason)
+        return ended, opted_out
 
     async def hangup_live_window(self, ctx: commands.Context) -> None:
         """End one's own part. The bot stays in the channel and in STANDBY."""
-        ended = self.stop_user_sync(ctx.author.id)
+        ended, opted_out = self.stop_user_sync(ctx.author.id)
         if self.desk is not None:
-            await self.desk.answer_hangup(ctx, ended)
+            await self.desk.answer_hangup(ctx, ended, opted_out)
             return
         rt = self.turns
         if rt is None or not ended:
-            if rt is not None and rt.status.owner_user_id is not None:
+            if opted_out:
+                await ctx.send(not_in_call(opted_out))
+            elif rt is not None and rt.status.owner_user_id is not None:
                 await ctx.send("It's someone else's turn. You can only end your own.")
             else:
                 await ctx.send("You have no turn to end.")
@@ -536,6 +544,8 @@ class LiveModeController:
         """
         runtime, memory = self.runtime, self._deps.memory
         self.forget_wake()
+        if self.desk is None:
+            self._deps.news.forget()
         known, ended = (memory.forget(), False) if runtime is None else runtime.forget()
         if not (known or ended):
             await ctx.send("There is no earlier conversation to forget.")

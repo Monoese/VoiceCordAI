@@ -19,6 +19,7 @@ from src.bot.session.context import (
     SessionFlags,
     connection_issue,
     in_voice_channel,
+    may_interact,
     refusal,
 )
 from src.bot.session.show_text import TextChannel
@@ -108,6 +109,12 @@ def cannot_join(
     return connection_issue(flags, deps.voice) or ("deaf" if flags.deafened else None)
 
 
+def not_in_call(opted_out: bool) -> str:
+    if opted_out:
+        return "You are not in the call, and I won't read results aloud for you."
+    return "You are not in the call."
+
+
 class CallDesk:
     """Buttons, wake word and texts for one `LiveCall`."""
 
@@ -117,7 +124,7 @@ class CallDesk:
         flags: SessionFlags,
         provider: LiveProvider,
         on_capture_lost: Callable[[int], None],
-        stop_user: Callable[[int], bool],
+        stop_user: Callable[[int], tuple[bool, bool]],
         *,
         submit_tool: SubmitTool | None,
         text_channel: TextChannel,
@@ -139,6 +146,11 @@ class CallDesk:
             output=deps.voice.audio_playback_manager,
             consent=deps.consent,
             memory=deps.memory,
+            news=deps.news,
+            may_visit=self._may_visit,
+            may_hear=lambda uid: (
+                in_voice_channel(deps.voice, uid) and may_interact(deps.guild, uid)
+            ),
             is_member_present=lambda uid: in_voice_channel(deps.voice, uid),
             link_ok=self._link_ok,
             on_status_change=self._on_status,
@@ -181,12 +193,12 @@ class CallDesk:
     async def leave_clicked(self, interaction: discord.Interaction) -> None:
         """Always possible, also for somebody who may not join any more."""
         user_id = interaction.user.id
-        left = self._stop_user(user_id)
-        await self._answer(interaction, self._left_text(user_id, left))
+        left, opted_out = self._stop_user(user_id)
+        await self._answer(interaction, self._left_text(user_id, left, opted_out))
 
-    def _left_text(self, user_id: int, left: bool) -> str:
+    def _left_text(self, user_id: int, left: bool, opted_out: bool) -> str:
         if not left:
-            return "You are not in the call, so nothing you say is sent."
+            return not_in_call(opted_out)
         text = "You left. Nothing you say is sent any more."
         if user_id in self._deps.consent.snapshot.grants:
             text += f" I still listen for '{wake_word_name()}'."
@@ -211,6 +223,17 @@ class CallDesk:
             not self._flags.closed
             and not self._flags.control_lost
             and connection_issue(self._flags, self._deps.voice) is None
+        )
+
+    def _may_visit(self) -> bool:
+        me = self._deps.guild.me
+        voice = me.voice if me is not None else None
+        return (
+            self._link_ok()
+            and not self._flags.switching_provider
+            and not self._flags.gateway_unverified
+            and voice is not None
+            and not voice.mute
         )
 
     def _join_text(
@@ -287,17 +310,11 @@ class CallDesk:
         if self.call.hangup("handoff"):
             self._interrupted()
 
-    async def answer_hangup(self, ctx: commands.Context, left: bool) -> None:
+    async def answer_hangup(
+        self, ctx: commands.Context, left: bool, opted_out: bool
+    ) -> None:
         """`/hangup` took out only whoever sent it."""
-        if left:
-            await ctx.send(self._left_text(ctx.author.id, left))
-        elif self.call.status.people:
-            await ctx.send(
-                "You are not in the call. "
-                f"`{Config.COMMAND_PREFIX}disconnect` ends it for everybody."
-            )
-        else:
-            await ctx.send("There is no call to end.")
+        await ctx.send(self._left_text(ctx.author.id, left, opted_out))
 
     # ---------------------------------------------------------------- news
     def _interrupted(self) -> None:
@@ -314,6 +331,8 @@ class CallDesk:
             self._cue("live_end")
 
     def _on_status(self, status: CallStatus) -> None:
+        if status.announcing:
+            self._since = None
         if status.reconnecting:
             self._interrupted()
         connected = any(p.connected for p in status.people)

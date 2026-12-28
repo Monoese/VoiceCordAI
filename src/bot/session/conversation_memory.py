@@ -128,7 +128,7 @@ class Conversation:
 
     # ----------------------------------------------------------------- write
     def task_result_sink(
-        self, on_line: Callable[[Line], None] | None = None
+        self, on_line: Callable[[Line], object] | None = None
     ) -> Callable[[str], None]:
         """Bind the result to this conversation; a clear ends delivery."""
 
