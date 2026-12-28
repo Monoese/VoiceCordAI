@@ -11,6 +11,7 @@ from src.audio.ingress import ScanQueue
 from src.bot.session import call_desk, live_controller
 from src.bot.session.live_call import LiveCall
 from src.config.config import Config
+from tests.support.discord_payload import check_payload
 from tests.support.fake_runner import FakeRunner
 from tests.support.ingress import tick, write
 from tests.support.live_harness import FakeClock
@@ -133,10 +134,12 @@ class Room:
         return vendor
 
     async def post(self, content, *, view=None, **kwargs):
+        check_payload(content, **kwargs)
         card = MagicMock(id=100 + len(self.cards), content=content, view=view)
         card.channel = self.text
 
         async def edit(*, content, **_):
+            check_payload(content, **{k: v for k, v in _.items() if k != "view"})
             card.content = content
             if "view" in _:
                 card.view = _["view"]

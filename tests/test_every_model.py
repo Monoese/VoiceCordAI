@@ -73,7 +73,7 @@ async def test_speak_after_showing_the_details(model, trigger, monkeypatch):
         bot.text.send.assert_awaited_once()
         sent = bot.text.send.await_args
         assert sent.args == ("**Steps**\n1. **Jump**\n2. Run @everyone",)
-        assert sent.kwargs["suppress_embeds"] and not sent.kwargs["files"]
+        assert sent.kwargs["suppress_embeds"] and "file" not in sent.kwargs
         assert (
             sent.kwargs["allowed_mentions"].to_dict()
             == discord.AllowedMentions.none().to_dict()

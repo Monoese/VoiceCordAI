@@ -15,8 +15,14 @@ from src.ai_services.harness import PiLaunch, PiSupervisor
 from src.bot.session import task_board
 from src.bot.session.task_board import TaskBoard
 from src.config.config import Config
-from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN, TaskResult
+from src.core.tasks import (
+    NOT_STARTED,
+    OUTCOME_UNKNOWN,
+    RESULT_LINE_BYTES,
+    TaskResult,
+)
 from src.exceptions import ConfigurationError
+from tests.support.discord_payload import check_payload
 from tests.support.fake_runner import FakeRunner
 from tests.support.sessions import Click, make_session, wait_until
 
@@ -50,6 +56,7 @@ class Room:
         self.board = TaskBoard(deps, self.runner, owner_id=OWNER.id)
 
     async def post(self, content, *, view, allowed_mentions, suppress_embeds):
+        check_payload(content, view=view, allowed_mentions=allowed_mentions)
         assert not allowed_mentions.everyone
         assert "Later models may see the summary." in content
         assert len(content.encode("utf-16-le")) <= 4000
@@ -64,6 +71,7 @@ class Room:
         )
 
         async def edit(*, content, view, **kwargs):
+            check_payload(content, view=view, **kwargs)
             msg.content, msg.view = content, view
             return msg
 
@@ -262,7 +270,7 @@ async def test_one_decision_before_discord_answers(room, approval, first, second
     await room.board.wait_settled()
     assert len(room.runner.jobs) == int(first == "Run")
     assert [line.text for line in room.deps.memory.current.lines] == (
-        ['Task 1 started: "Count the files"'] if first == "Run" else []
+        ['Task 1 accepted: "Count the files"'] if first == "Run" else []
     )
     assert initial.is_finished() and msg.view is None
     assert ("Rejected" if first == "Reject" else "Done") in msg.content
@@ -281,7 +289,7 @@ async def test_acceptance_is_scrubbed_and_cannot_follow_a_clear(room, approval):
     msg = await room.card()
     await Click(OWNER).press(msg, "Run")
     (line,) = room.deps.memory.current.lines
-    assert line.text == 'Task 1 started: "Notes [redacted]"'
+    assert line.text == 'Task 1 accepted: "Notes [redacted]"'
     assert "approval" in room.submit("Also write this", "b")
     msg = await room.card(1)
     room.deps.memory.forget()
@@ -397,7 +405,7 @@ async def test_asking_again_gives_the_result_until_the_conversation_is_cleared(r
     job.result = TaskResult(job.job_id, "The sum is 5050.\n\nDetails")
     job.finish()
     await room.board.wait_settled()
-    again = room.submit("add 1 TO 100", "b")
+    again = room.submit("Add 1 to 100 ", "b")
     unasked = room.submit("Check the sum", "c", fresh=False)
     assert "just ended" in again and "speech" in unasked
     for reply in (again, unasked):
@@ -406,6 +414,76 @@ async def test_asking_again_gives_the_result_until_the_conversation_is_cleared(r
     assert "5050" not in room.submit("Add 1 to 100", "d")
     assert "5050" not in room.submit("Check the sum", "e", fresh=False)
     assert len(room.runner.jobs) == 1
+
+
+@pytest.mark.parametrize("pair", [("ord('A')", "ord('a')"), ("f('a  b')", "f('a b')")])
+@pytest.mark.parametrize("running", [True, False])
+async def test_a_similar_request_is_another_task(room, pair, running):
+    room.submit(pair[0])
+    job = await room.runner.started()
+    if not running:
+        job.finish()
+        await room.board.wait_settled()
+    assert room.submit(pair[1], "b") == "Task 2: Accepted."
+
+
+@pytest.mark.parametrize(
+    "result, line",
+    [
+        ("## Result\n\n144", "Result: 144"),
+        ("**Result**\n\n144\n\nMore", "**Result**: 144"),
+        ("Here is the answer:\n\n- 144\n\nMore", "Here is the answer: - 144"),
+        ("结果如下：\n\n```python\n5050\n```\n\n说明", "结果如下： 5050"),
+        ("5050.\n## Details\nMore", "5050."),
+        ("**5050**", "**5050**"),
+    ],
+)
+async def test_the_line_has_the_answer_not_only_what_introduces_it(room, result, line):
+    room.submit("Add")
+    job = await room.runner.started()
+    job.result = TaskResult(job.job_id, result)
+    job.finish()
+    await room.board.wait_settled()
+    assert room.results == [f'Result of task 1 ("Add"): {line}']
+
+
+async def test_the_whole_line_reaches_the_voice_model(room):
+    """OpenAI's limit must not cut it a second time. The answer has the first claim."""
+    room.submit("请" * 200)
+    job = await room.runner.started()
+    job.result = TaskResult(job.job_id, "好" * 340 + "完")
+    job.finish()
+    await room.board.wait_settled()
+    (line,) = room.results
+    assert line.endswith("好完") and line.startswith('Result of task 1 ("请请')
+    assert len(line.encode()) <= RESULT_LINE_BYTES
+
+
+async def test_history_never_says_that_a_task_without_a_card_started(room, caplog):
+    caplog.set_level("INFO")
+    response = SimpleNamespace(status=403, reason="Forbidden")
+    error = {"code": 50013, "message": "private"}
+    room.channel.send.side_effect = discord.Forbidden(response, error)
+    talk = room.deps.memory.current
+    talk.record("user", "Please count the files")
+    room.submit()
+    await room.board.wait_settled()
+    assert not room.runner.jobs
+    assert [line.text for line in talk.lines] == [
+        "Please count the files",
+        'Task 1 accepted: "Count the files"',
+    ]
+    assert room.results == ['Result of task 1 ("Count the files"): Task did not start.']
+    assert "Forbidden 403/50013" in caplog.text and "private" not in caplog.text
+
+
+async def test_a_refusal_is_logged_by_its_reason_only(room, caplog):
+    caplog.set_level("INFO")
+    room.submit("private ```code```")
+    room.submit("private", "b", fresh=False)
+    assert "refused: code_fence." in caplog.text
+    assert "refused: no_new_speech." in caplog.text
+    assert "private" not in caplog.text
 
 
 async def test_result_survives_a_failed_card_edit(room):
@@ -496,14 +574,14 @@ async def test_repeats_across_calls_and_fresh_input(room, approval, monkeypatch)
     monkeypatch.setattr(task_board, "monotonic", lambda: now)
     room.submit()
     assert "Already" in room.submit("Other", "a")
-    assert "waiting for approval" in room.submit("  COUNT the   files", "b")
+    assert "waiting for approval" in room.submit("  Count the files\n", "b")
     assert "speech" in room.submit("Other", "c", fresh=False)
     assert "approval" in room.submit("Other", "d")
     msg = await room.card()
     await Click(OWNER).press(msg, "Run")
     first = await room.runner.started()
     now += 70
-    assert "still running" in room.submit("count\nTHE files", "e")
+    assert "still running" in room.submit("Count the files", "e")
     first.finish()
     await room.board.wait_idle()
     now += 59
@@ -657,7 +735,7 @@ async def test_board_passes_one_short_scrubbed_line_for_each_request(room):
     await room.board.wait_settled()
     assert room.results == [
         'Result of task 1 ("Check [redacted]"): Ready. Two changes. [redacted]',
-        'Result of task 2 ("' + "x" * 79 + '…"): ' + "好" * 399 + "…",
+        'Result of task 2 ("' + "x" * 29 + '…"): ' + "好" * 380 + "…",
     ]
 
 

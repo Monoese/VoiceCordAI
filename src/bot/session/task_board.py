@@ -18,7 +18,7 @@ from src.bot.session.context import SessionDeps, current_access_policy, may_inte
 from src.bot.session.conversation_memory import Conversation
 from src.bot.session.task_cards import APPROVAL_MINUTES, BoardCard, scrub, task_channel
 from src.config.config import Config
-from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN
+from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN, RESULT_LINE_BYTES
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -34,23 +34,69 @@ _KEY = re.compile(
     )"""
 )
 type ResultCallback = Callable[[str], None]
+_FENCE = re.compile(r"\s*(?:```|~~~)[\w+#.-]*\s*")
+_HEADING = re.compile(r"\s*(?:#{1,6}\s+(.+?)[\s#]*|(\*\*[^*]+\*\*))\s*")
 
 
-def _refusal(text: str) -> str | None:
+def _cut(text: str, chars: int, size: int) -> str:
+    """At most `chars` characters and `size` bytes, and visibly cut."""
+    if len(text) <= chars and len(text.encode()) <= size:
+        return text
+    kept = text[: chars - 1].encode()[: size - 3].decode(errors="ignore")
+    return kept.rstrip() + "…"
+
+
+def _answer(result: str) -> str:
+    """The first paragraph that says something, on one line.
+
+    Pi may put a heading, "Here is the answer:" or a code fence before it.
+    """
+    said: list[str] = []
+    more = True  # What we have so far only introduces the answer.
+    for line in result.splitlines():
+        if _FENCE.fullmatch(line):
+            continue
+        if not line.strip():
+            if more:
+                continue
+            break
+        if heading := _HEADING.fullmatch(line):
+            if not more:
+                break
+            title = (heading[1] or heading[2]).strip()
+            said.append(title if title.endswith((":", "：")) else title + ":")
+            continue
+        said.extend(line.split())
+        more = line.rstrip(" *_").endswith((":", "："))
+    text = " ".join(said)
+    # A heading with nothing below it is the answer itself.
+    return text.removesuffix(":") if more else text
+
+
+def _refusal(text: str) -> tuple[str, str] | None:
+    """A fixed code for the log, and what the model is told."""
     if not text.strip():
-        return "Refused: empty task."
+        return "empty", "Refused: empty task."
     if len(text.encode("utf-16-le", errors="surrogatepass")) > 3800:
-        return "Keep the task under 1,900 characters."
+        return "too_long", "Keep the task under 1,900 characters."
     if "```" in text:
-        return "No code fences in tasks."
+        return "code_fence", "No code fences in tasks."
     if any(c not in "\n\u200c\u200d" and category(c).startswith("C") for c in text):
-        return "Remove hidden characters from the task."
+        return "hidden_characters", "Remove hidden characters from the task."
     if re.match(r"\s*/[^/\s]+(?:\s|$)", text):
-        return "Describe the task without a Pi command."
+        return "pi_command", "Describe the task without a Pi command."
     keys = (Config.DISCORD_TOKEN, Config.OPENAI_API_KEY, Config.GEMINI_API_KEY)
     if _KEY.search(text) or any(k and k in text for k in keys):
-        return "This looks like it contains a password or key. Ask without it."
+        return (
+            "credentials",
+            "This looks like it contains a password or key. Ask without it.",
+        )
     return None
+
+
+def _refuse(code: str, answer: str) -> tuple[bool, str]:
+    logger.info("Local task refused: %s.", code)
+    return False, answer
 
 
 @dataclass(slots=True)
@@ -59,7 +105,6 @@ class _Job:
     request: PiJob
     key: str = field(repr=False)
     conversation: Conversation = field(repr=False)
-    remember: ResultCallback
     notify: ResultCallback | None
     approved: bool = False
     decision: asyncio.Event = field(default_factory=asyncio.Event)
@@ -75,15 +120,14 @@ class _Job:
 
     def result_line(self) -> str:
         """One plain line for history or voice. The card has the full result."""
-        paragraph = []
-        for line in self.result.strip().splitlines():
-            if not line.strip():
+        answer = _cut(_answer(self.result), 400, RESULT_LINE_BYTES)
+        head = f"Result of task {self.number}"
+        # The answer comes first when there is no room for all of the request.
+        for chars in (80, 30):
+            line = f'{head} ("{_cut(self.first_line, chars, 4 * chars)}"): '
+            if len((line + answer).encode()) <= RESULT_LINE_BYTES:
                 break
-            paragraph.extend(line.split())
-        summary = " ".join(paragraph)
-        if len(summary) > 400:
-            summary = summary[:399].rstrip() + "…"
-        return f'Result of task {self.number} ("{self.first_line}"): {summary}'
+        return line + _cut(answer, 400, RESULT_LINE_BYTES - len(line.encode()))
 
     @property
     def state(self) -> str:
@@ -181,7 +225,7 @@ class TaskBoard:
         try:
             text = parse_task(call.arguments_json)
         except ValueError:
-            return False, "Use just text, at most 1,900 characters."
+            return _refuse("arguments", "Use just text, at most 1,900 characters.")
         return self.submit(
             call.call_id, text, fresh_speech=fresh_speech, on_result=on_result
         )
@@ -205,42 +249,44 @@ class TaskBoard:
             or not current_access_policy().is_restricted
             or (waiting and not self._owner_id)
         ):
-            return False, _UNAVAILABLE
+            return _refuse("unavailable", _UNAVAILABLE)
         replay = call_id in self._calls
         self._calls.add(call_id)
         text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
         if reason := _refusal(text):
-            return False, reason
-        key = " ".join(text.split()).casefold()
+            return _refuse(*reason)
+        # Another case or another space can be another task: ord('a'), ord('A').
+        key = text.strip()
         for job in self._jobs.values():
             if job.key == key:
                 state = "still running" if job.approved else "waiting for approval"
-                return False, f"Task {job.number} is {state}."
+                return _refuse("already_running", f"Task {job.number} is {state}.")
         now = monotonic()
         self._recent = {k: v for k, v in self._recent.items() if v.until > now}
         if key in self._recent:
             ended = "That task just ended; ask again in a minute to repeat it."
-            return False, ended + self._results(key)
+            return _refuse("just_ended", ended + self._results(key))
         if replay:
-            return False, "Already requested."
+            return _refuse("same_call", "Already requested.")
         if not fresh_speech:
             wait = "Wait for new speech before requesting another task."
-            return False, wait + self._results(*self._recent)
+            return _refuse("no_new_speech", wait + self._results(*self._recent))
         # Reserve even before posting. Approval can never overbook a slot.
         limit = Config.PI_MAX_JOBS_PER_GUILD
         if len(self._jobs) >= limit:
-            return False, f"Task limit reached ({limit}). Cancel one or wait."
+            return _refuse(
+                "limit", f"Task limit reached ({limit}). Cancel one or wait."
+            )
         channel = task_channel(self._deps)
         if not channel:
-            return False, _UNAVAILABLE
+            return _refuse("no_card_channel", _UNAVAILABLE)
         number = self._next
         self._next += 1
         job = _Job(
             number,
             PiJob(secrets.token_hex(6), text),
             key,
-            conversation := self._deps.memory.current,
-            conversation.task_result_sink(),
+            self._deps.memory.current,
             on_result,
         )
         self._jobs[number] = job
@@ -255,7 +301,8 @@ class TaskBoard:
     def _approve(self, job: _Job) -> None:
         job.approved = True
         self._idle.clear()
-        job.remember(f'Task {job.number} started: "{job.first_line}"')
+        # Not "started": the card must be posted first, and can still fail.
+        job.conversation.note(f'Task {job.number} accepted: "{job.first_line}"')
 
     def cancel(self, number: int, member: discord.Member | discord.User) -> bool:
         job = self._jobs.get(number)

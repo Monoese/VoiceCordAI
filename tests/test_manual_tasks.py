@@ -142,9 +142,9 @@ async def test_three_tasks_share_one_question_and_the_answer_does_not_wait(peer)
             for line in h.session.deps.memory.current.lines
             if line.role == "assistant"
         ] == [
-            'Task 1 started: "one"',
-            'Task 2 started: "two"',
-            'Task 3 started: "three"',
+            'Task 1 accepted: "one"',
+            'Task 2 accepted: "two"',
+            'Task 3 accepted: "three"',
         ]
         await server.speak_result()
         await wait_until(lambda: closed(h))
@@ -162,7 +162,7 @@ async def test_three_tasks_share_one_question_and_the_answer_does_not_wait(peer)
 @pytest.mark.asyncio
 @both
 async def test_each_refusal_gets_its_own_answer(peer):
-    async with asked(peer, "/skill:move", "one", "ONE") as (h, server):
+    async with asked(peer, "/skill:move", "one", "one") as (h, server):
         await wait_until(lambda: len(server.outputs) == 3)
         assert "Pi command" in server.outputs[0] and "Accepted" in server.outputs[1]
         assert "still running" in server.outputs[2]
@@ -317,7 +317,7 @@ async def test_a_late_result_goes_to_the_card_and_only_the_original_conversation
         else:
             assert replay == [
                 "notes",
-                'Task 1 started: "count changes"',
+                'Task 1 accepted: "count changes"',
                 'Result of task 1 ("count changes"): Two changes. [redacted]',
             ]
     finally:

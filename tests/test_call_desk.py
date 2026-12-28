@@ -93,7 +93,7 @@ async def test_tasks_in_a_shared_call_speak_the_same_line_as_history(room, local
     await room.session.board.wait_settled()
     await room.let(5)
     started, line = room.session.conversation_memory.current.lines
-    assert started.text == 'Task 1 started: "Take notes"'
+    assert started.text == 'Task 1 accepted: "Take notes"'
     assert "Saved /notes. [redacted]" in line.text and "More details" not in line.text
     assert call.announcements == [line.text]
     assert (
@@ -172,7 +172,7 @@ async def test_replacement_knows_the_task_started_without_saying_it(room, local)
     await room.let(1)
     second = room.vendor.sessions[-1]
     (started,) = second.history
-    assert started.text == 'Task 1 started: "Take notes"'
+    assert started.text == 'Task 1 accepted: "Take notes"'
     await room.let(5)
     assert not first.announcements and not second.announcements
     job.finish()
@@ -191,7 +191,7 @@ async def test_returning_after_a_task_ended_gets_history_not_an_announcement(
     await room.click(ALICE)
     second = room.vendor.sessions[-1]
     started, result = second.history
-    assert "started" in started.text and "Done" in result.text
+    assert "accepted" in started.text and "Done" in result.text
     await room.let(20)
     assert not second.announcements
 
@@ -216,7 +216,7 @@ async def test_after_switching_to_turns_the_next_question_can_ask_if_it_is_done(
     assert session.conversation_memory.current.begin()
     window = await open_call(session, manual, uid=ALICE)
     started, line = manual.calls[0]["history"]
-    assert started.text == 'Task 1 started: "Take notes"'
+    assert started.text == 'Task 1 accepted: "Take notes"'
     assert "Done" in line.text
     await ask(session, window, uid=ALICE)
     manual.sink()(
@@ -879,7 +879,7 @@ async def test_a_delegation_outlives_a_switch_but_the_old_connection_cannot_star
     await room.session.board.wait_settled()
     await room.let(20)
     started, line = room.session.conversation_memory.current.lines
-    assert started.text == 'Task 1 started: "Take notes"'
+    assert started.text == 'Task 1 accepted: "Take notes"'
     assert "Done" in line.text and not first.announcements
     assert room.vendor.sessions[-1].announcements == [line.text]
 

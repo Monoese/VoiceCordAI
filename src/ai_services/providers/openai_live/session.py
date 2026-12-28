@@ -38,6 +38,7 @@ from src.audio.contracts import (
     OutputProfile,
     PlaybackStreamHandle,
 )
+from src.core.tasks import RESULT_LINE_BYTES
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
 
@@ -286,10 +287,10 @@ class OpenAILiveWindowSession:
         self._steps.expire(delegation_id)
 
     async def announce(self, text: str, *, can_publish: PublishCheck) -> bool:
-        """Invite speech independently of a tool call. Budget ~400 of 500 tokens."""
+        """Invite speech independently of a tool call."""
         encoded = text.encode()
-        if len(encoded) > 1200:
-            text = encoded[:1197].decode(errors="ignore") + "…"
+        if len(encoded) > RESULT_LINE_BYTES:
+            text = encoded[: RESULT_LINE_BYTES - 3].decode(errors="ignore") + "…"
         async with self._submit:
             if (
                 not text.strip()

@@ -143,6 +143,13 @@ class Conversation:
 
         return finish
 
+    def note(self, line: str) -> None:
+        """What was just done about the question that people may still be asking."""
+        with self._lock:
+            if self._open is not None and self._open.role == "user":
+                self._seal()
+            self.task_result_sink()(line)
+
     def record(
         self,
         role: TranscriptRole,

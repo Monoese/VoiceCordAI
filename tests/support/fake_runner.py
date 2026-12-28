@@ -9,6 +9,7 @@ from src.config.config import Config
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_window import LiveWindowRuntime
 from src.core.tasks import TaskResult
+from tests.support.discord_payload import check_payload
 from tests.support.call_only_provider import CallOnlyProvider
 from tests.support.live_harness import (
     FakeOutput,
@@ -110,13 +111,14 @@ class TaskHarness:
         self.sent.set()
 
         async def send(content, **kwargs):
+            check_payload(content, **kwargs)
             self.sending.set()
             await self.sent.wait()
             msg = SimpleNamespace(
                 id=100 + len(self.cards),
                 content=content,
                 kwargs=kwargs,
-                edit=AsyncMock(),
+                edit=AsyncMock(side_effect=lambda **kwargs: check_payload(**kwargs)),
                 delete=AsyncMock(),
             )
             self.cards.append(msg)

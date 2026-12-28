@@ -7,6 +7,8 @@ import traceback
 from collections.abc import Callable
 from pathlib import Path
 
+import discord
+
 from src.config.config import Config
 
 
@@ -20,7 +22,10 @@ def safe_code(value: object, default: str) -> str:
 
 
 def describe_error(exc: BaseException) -> str:
-    """The exception type and where it was raised: file, line and function only."""
+    """The exception type and where it was raised: file, line and function only.
+
+    Discord's own numbers say why it refused, for example 403 and 50013.
+    """
     ours = str(Config.BASE_DIR / "src")
     raised = own = ""
     for frame, line in traceback.walk_tb(exc.__traceback__):
@@ -30,6 +35,8 @@ def describe_error(exc: BaseException) -> str:
             own = raised
     places = dict.fromkeys(place for place in (own, raised) if place)
     name = type(exc).__name__
+    if isinstance(exc, discord.HTTPException):
+        name += f" {exc.status}/{exc.code}"
     return f"{name} at {' > '.join(places)}" if places else name
 
 

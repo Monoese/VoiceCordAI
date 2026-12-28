@@ -6,6 +6,7 @@ import asyncio
 import time
 from collections import deque
 from collections.abc import Callable
+from typing import Any
 
 import discord
 
@@ -25,9 +26,11 @@ FAILED = "Could not be shown."
 async def _send(
     channel: discord.abc.Messageable, content: str, file: discord.File | None = None
 ) -> None:
+    # Even an empty list of files is one for Discord. See `BoardCard.finish`.
+    upload: dict[str, Any] = {"file": file} if file else {}
     await channel.send(
         content,
-        files=[file] if file else [],
+        **upload,
         allowed_mentions=discord.AllowedMentions.none(),
         suppress_embeds=True,
     )

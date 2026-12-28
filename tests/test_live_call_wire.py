@@ -180,7 +180,7 @@ async def test_displays_do_not_need_speech_but_share_a_limit_across_calls(monkey
         preview = sent.args[0]
         assert len(preview.encode("utf-16-le")) <= 4000
         assert preview.startswith("**News [redacted]**\n1. **First**\n[redacted]")
-        (file,) = sent.kwargs["files"]
+        file = sent.kwargs["file"]
         assert file.fp.getvalue().decode() == body.replace(
             "password:hunter2", "[redacted]"
         ).replace("Bearer secretvalue", "[redacted]")
@@ -242,7 +242,7 @@ async def test_forbidden_attachment_shows_only_the_beginning(monkeypatch):
             "Only the beginning could be shown in the text channel."
         ]
         first, retry = bot.text.send.await_args_list
-        assert first.kwargs["files"] and not retry.kwargs.get("files")
+        assert first.kwargs["file"] and "file" not in retry.kwargs
         assert (
             retry.args[0]
             == first.args[0].removesuffix("… (full text attached)") + "… (cut)"
@@ -310,7 +310,7 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
             await h.talk(ALICE)
             await wait_until(lambda: any(sounds(server)))
             await server.parallel_tools(
-                "run_task", [{"text": "Write my notes"}, {"text": "write my NOTES"}]
+                "run_task", [{"text": "Write my notes"}, {"text": "Write my notes "}]
             )
             job = await runner.started()
             await wait_until(
@@ -349,7 +349,7 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
                 )
             )
             started, result = h.memory.current.lines
-            assert started.text == 'Task 1 started: "Write my notes"'
+            assert started.text == 'Task 1 accepted: "Write my notes"'
             assert [
                 f["content"]
                 for f in server.frames
