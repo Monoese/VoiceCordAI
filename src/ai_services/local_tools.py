@@ -58,7 +58,7 @@ TELL_TASK = {
     "name": "tell_task",
     "description": (
         "To add to or correct a running task use tell_task, not a new task. "
-        "Only on a new spoken request. The change will be public in Discord. "
+        "Only on a new request to the assistant. The change will be public in Discord. "
         "Queued does not mean the agent has read it."
     ),
     "parameters": {

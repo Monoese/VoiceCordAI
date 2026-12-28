@@ -70,6 +70,7 @@ class Session:
         self.outputs: list[tuple] = []
         self.finished: list[str] = []
         self.replies: list[str] = []
+        self.messages: list[str] = []
         self.announcements: list[str] = []
         self.may_announce = asyncio.Event()
         self.may_announce.set()
@@ -136,6 +137,14 @@ class Session:
                 self.window_epoch, self.socket_epoch, key, key, "completed"
             )
         )
+
+    async def typed(self, text, *, can_publish, on_accepted):
+        if not can_publish():
+            return False
+        assert self.open
+        self.messages.append(text)
+        on_accepted()
+        return True
 
     async def announce(self, text, *, can_publish):
         await self.may_announce.wait()

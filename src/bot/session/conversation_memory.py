@@ -158,6 +158,13 @@ class Conversation:
 
         return finish
 
+    def typed(self, text: str) -> None:
+        """Keep the message separate from speech on both sides."""
+        with self._lock:
+            if not self._forgotten:
+                self._seal()
+                self._lines = bound_lines([*self._lines, Line("user", text)])
+
     def note(self, line: str) -> None:
         """What was just done about the question that people may still be asking."""
         with self._lock:

@@ -366,6 +366,20 @@ async def show_text(server: Server) -> None:
     assert server.room.text.send.await_count == posts + 1
 
 
+async def task(server: Server) -> None:
+    coord = server.session.ai_coordinator
+    coord.preferences = SessionPreferences(coord.preferences.provider_name, "local")
+    await server.command("task", "Count files")
+    job = await server.session.board.runner.started()
+    assert job.request.text == "Count files"
+
+
+async def say(server: Server) -> None:
+    await server.command("say", "Hello")
+    if not server.manual:
+        assert server.room.vendor.sessions[-1].messages == ["Hello"]
+
+
 async def tell(server: Server) -> None:
     await server.task()
     await server.command("tell", "1 Use blue")
@@ -461,6 +475,8 @@ INPUTS: dict[str, Input] = {
     "/clear": Input(command("clear"), audience=NOBODY, **KEEPS_THE_CALL),
     "/hangup": Input(command("hangup"), audience=ONLY_BOB, **STOPS_ALICE),
     "/cancel": Input(cancel_task),
+    "/task": Input(task),
+    "/say": Input(say, needs_connection=True),
     "/tell": Input(tell),
     "on_message": Input(reply),
     "/settings": Input(command("settings")),

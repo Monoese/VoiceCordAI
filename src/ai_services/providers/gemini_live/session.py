@@ -98,6 +98,7 @@ class GeminiLiveWindowSession:
         self._steps: dict[int, str] = {}
         self._calls: dict[str, str] = {}  # Names of the calls without a result yet.
         self._call_timers: dict[str, asyncio.TimerHandle] = {}
+        self._submit = asyncio.Lock()
         self._sends: set[asyncio.Task[bool]] = set()
         self._server_reason: str | None = None
         self._eof = False
@@ -283,6 +284,20 @@ class GeminiLiveWindowSession:
             self._on_stream_end()  # Either the reader or the writer can notice first.
             return False
         return True
+
+    async def typed(
+        self, text: str, *, can_publish: PublishCheck, on_accepted: Callable[[], None]
+    ) -> bool | None:
+        async with self._submit:
+            if self._conn is None or not self._uplink.is_open or not can_publish():
+                return False
+            try:
+                await self._conn.send(text)
+            except Exception:
+                return None
+            # Gemini has no acknowledgement for this input; use the successful send.
+            on_accepted()
+            return True
 
     async def submit_tool_outputs(
         self,

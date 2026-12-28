@@ -1,12 +1,14 @@
 import asyncio
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
 
+from src.ai_services.harness import PiLaunch, PiSupervisor
 from src.ai_services.registry import PROVIDERS
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.state import BotStateEnum
@@ -339,6 +341,170 @@ async def test_replies_only_to_this_sessions_card_or_notes_once(monkeypatch):
         await server.close()
 
 
+@pytest.mark.parametrize("menu", [True, False])
+async def test_task_outside_voice_names_the_author_only_on_the_card(
+    menu, monkeypatch, caplog
+):
+    caplog.set_level("INFO")
+    server = await Server.open(monkeypatch, manual=False)
+    try:
+        room, session = server.room, server.session
+        session.ai_coordinator.preferences = SessionPreferences("openai-live", "local")
+        await room.click(BOB)
+        await room.leave_voice(ALICE)
+        room.people.pop(ALICE)
+        user = MagicMock(
+            spec=discord.Member,
+            id=ALICE,
+            display_name="Private*Name",
+            roles=[SimpleNamespace(id=7)],
+        )
+        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+        monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {7})
+        monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+        text = "PrivateRequest\nUse all files"
+        if menu:
+            command = Menu(user)
+            await command.invoke(server.bot, server.guild, "task", request=text)
+            answer = command.answer
+        else:
+            reply = await text_command(server.bot, server.guild, user, "task", text)
+            answer = reply.await_args.args[0]
+        assert answer == "Task 1: Waiting for owner approval."
+        await room.settle()
+        (card,) = room.tasks
+        header = r"Task 1 · **Private\*Name** · "
+        assert card.content.startswith(header) and text in card.content
+        assert not session.board.runner.jobs
+        await Click(user).press(card, "Run")
+        job = await session.board.runner.started()
+        await room.settle()
+        assert job.request.text == text and card.content.startswith(header + "Working")
+        (line,) = session.conversation_memory.current.lines
+        assert line.text == 'Task 1 accepted: "PrivateRequest"'
+        job.finish()
+        await session.board.wait_settled()
+        assert card.content.startswith(header) and "Done" in card.content
+        assert set(session.deps.news.peek().ticket.audience) == {BOB}
+        again = await text_command(server.bot, server.guild, user, "task", text)
+        assert (
+            "just ended" in again.await_args.args[0]
+            and "Done" not in again.await_args.args[0]
+        )
+        assert len(session.board.runner.jobs) == 1
+        assert "Private" not in caplog.text
+    finally:
+        await server.close()
+
+
+@pytest.mark.parametrize("issue", ["switch", "cloud", "budget", "access", "changed"])
+async def test_typed_tasks_are_gated_before_pi(monkeypatch, issue):
+    server = await Server.open(monkeypatch, manual=False)
+    try:
+        session, room = server.session, server.room
+        if issue != "cloud":
+            session.ai_coordinator.preferences = SessionPreferences(
+                "openai-live", "local"
+            )
+        session.flags.switching_provider = issue == "switch"
+        user = room.people[ALICE]
+        if issue == "budget":
+            user.display_name = "🐙" * 32
+        if issue == "changed":
+
+            async def changed(*args, **kwargs):
+                card = await room.post(*args, **kwargs)
+                card.content = "Changed"
+                return card
+
+            room.text.send.side_effect = changed
+        if issue == "access":
+            monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+        menu = Menu(user)
+        await menu.invoke(server.bot, server.guild, "task", request="X" * 1900)
+        await room.settle()
+        if issue == "access":
+            assert "Waiting" in menu.answer
+            monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+            await Click(user).press(room.tasks[0], "Run")
+            await room.settle()
+            assert "access denied" in room.tasks[0].content
+        elif issue == "changed":
+            assert "Accepted" in menu.answer
+        else:
+            assert not room.tasks and not session.conversation_memory.current.lines
+            assert {"cloud": "/brain local", "switch": "switch", "budget": "shorten"}[
+                issue
+            ] in menu.answer
+        assert not session.board.runner.jobs and not session.board.jobs()
+    finally:
+        await server.close()
+
+
+async def test_task_rechecks_access_at_the_prompt_write(monkeypatch, tmp_path):
+    server = await Server.open(monkeypatch, manual=False)
+    try:
+        session = server.session
+        session.ai_coordinator.preferences = SessionPreferences("openai-live", "local")
+        trace = tmp_path / "trace"
+        peer = Path(__file__).with_name("support") / "fake_pi.py"
+        command = (sys.executable, str(peer), "board_normal", str(trace))
+        session.board.runner = PiSupervisor(
+            PiLaunch(command, tmp_path, {}, "vendor/model", 5)
+        )
+        loop = asyncio.get_running_loop()
+        spawn = loop.subprocess_exec
+
+        async def revoke_after_spawn(*args, **kwargs):
+            child = await spawn(*args, **kwargs)
+            monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+            return child
+
+        monkeypatch.setattr(loop, "subprocess_exec", revoke_after_spawn)
+        await server.command("task", "Count the files\n*literally*")
+        await session.board.wait_settled()
+        writes = trace.read_text().splitlines()
+        assert "abort" in writes and "prompt" not in writes
+    finally:
+        await server.close()
+
+
+async def test_task_replayed_after_a_rejection_is_not_posted_again(monkeypatch):
+    server = await Server.open(monkeypatch, manual=False)
+    try:
+        session = server.session
+        session.ai_coordinator.preferences = SessionPreferences("openai-live", "local")
+        monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+        user = server.room.people[ALICE]
+        ctx = SimpleNamespace(
+            guild=server.guild,
+            author=user,
+            send=AsyncMock(),
+            interaction=None,
+            message=SimpleNamespace(id=123),
+        )
+        task = server.cog.task_command.callback
+        await task(server.cog, ctx, request="One")
+        await server.room.settle()
+        await Click(user).press(server.room.tasks[0], "Reject")
+        await session.board.wait_settled()
+        await task(server.cog, ctx, request="One")
+        assert ctx.send.await_args.args[0] == "Already requested."
+        assert len(server.room.tasks) == 1 and not session.board.jobs()
+    finally:
+        await server.close()
+
+
+async def test_say_does_not_start_a_manual_turn(monkeypatch):
+    server = await Server.open(monkeypatch, manual=True)
+    try:
+        menu = Menu(server.room.people[ALICE])
+        await menu.invoke(server.bot, server.guild, "say", text="Hello")
+        assert "can't read typed messages" in menu.answer and not server.speaker
+    finally:
+        await server.close()
+
+
 async def test_tell_menu_and_text_share_the_same_task(monkeypatch):
     server = await Server.open(monkeypatch, manual=False)
     try:
@@ -410,12 +576,17 @@ async def test_a_forgotten_connection_cannot_use_the_new_conversations_task(
         await server.close()
 
 
-async def test_help_before_connect():
+@pytest.mark.parametrize("prefix", ["/", "🐙" * 32])
+async def test_help_before_connect(monkeypatch, prefix):
+    monkeypatch.setattr(Config, "COMMAND_PREFIX", prefix)
     cog = VoiceCog(MagicMock(), PROVIDERS)
     ctx = SimpleNamespace(send=AsyncMock())
     await cog.help_command.callback(cog, ctx)
     text = ctx.send.await_args.args[0]
     assert all(name in text for name in PROVIDERS)
+    assert prefix in text
+    assert "/say <text>" in text and "/task <request>" in text
+    assert len(text.encode("utf-16-le")) <= 4000
     assert "/cancel [number]" in text and "/tell <number> <text>" in text
     models = {
         line.split("`")[1]: line for line in text.splitlines() if line.startswith("•")

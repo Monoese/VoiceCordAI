@@ -82,6 +82,11 @@ new branch of a listener.
   A provider restart without a deadline is immediate. A Discord outage still
   ends the call. `LiveCall` runs on the event loop only and its callbacks are
   synchronous. `BotState` only says whether the session is connected.
+- `/say` needs access, presence and an active shared call with people; it
+  opens nothing. At the write recheck the exact connection, conversation
+  and sender's stop token, even without a mic. Set `answer_due` then.
+  Only a successful, still current send enters history as a sealed user line,
+  restarts that person's timer and counts as fresh speech. Never retry.
 - On turn-based models, protect a held 🎙️ or wake speech (including the first
   two seconds and two-second pauses), not the answer. Either trigger can replace
   the answer. Capture the new speaker immediately; only opening waits for the
@@ -112,6 +117,8 @@ new branch of a listener.
 
 - `ProviderSpec.local_tasks` determines whether `DELEGATION_MODE=local` can
   enable Pi.
+- `/task` goes straight to the board in local mode, even outside voice.
+  Name the author on the card, not in the request. Recheck access at the write.
 - One `TaskBoard` per session. A call answers each tool request immediately,
   with one fresh-speech check per delegation. In a shared call, count speech
   since the last accepted request, even without a pause. No connection waits
@@ -135,8 +142,8 @@ new branch of a listener.
   on opts them out. Clear, moving and disconnect forget all tickets.
   Only `openai-live` can announce, once, after gateway verification. Wait for
   quiet for 15 s, then let the model pick a gap. Never send over a pending or
-  playing answer. For a minute, refusing a repeat also gives that line, only
-  to the same conversation, unless the task changed.
+  playing answer. For a minute, refusing a repeat from the model
+  also gives that line, only to the same conversation, unless the task changed.
 - Anyone with access can cancel. A task outlives a call, withdrawal, a lost link
   and a provider or mode change. Never retry work Pi may have received.
 - Fence the board at session end and join `board.aclose()` in owned cleanup.

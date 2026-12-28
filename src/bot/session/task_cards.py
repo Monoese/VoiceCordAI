@@ -13,6 +13,7 @@ import discord
 
 from src.ai_services.harness.pi_rpc import Delivery
 from src.bot.session.context import SessionDeps
+from src.bot.session.notices import discord_length
 from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -116,7 +117,7 @@ class TaskNote:
         return f"{self.header}\n```\n{self.text}\n```\n{status}"
 
     def fits(self) -> bool:
-        return len(self.content(_STATUS["unknown"]).encode("utf-16-le")) <= 4000
+        return discord_length(self.content(_STATUS["unknown"])) <= 2000
 
     async def publish(self, card: discord.Message) -> discord.Message:
         content = self.content(self.status)
@@ -167,9 +168,11 @@ class BoardCard(discord.ui.View):
         text: str,
         owner_id: int | None,
         act: Callable[[str, discord.Member | discord.User], str],
+        author: str | None = None,
     ):
         super().__init__(timeout=None)
         self.number = number
+        self.title = f"Task {number}" + (f" · **{author}**" if author else "")
         self.request = f"\n{_RESULT_NOTICE}\n```\n{text}\n```"
         self.owner_id = owner_id
         self.act = act
@@ -178,13 +181,17 @@ class BoardCard(discord.ui.View):
             self.remove_item(self.run)
             self.remove_item(self.reject)
 
-    async def publish(self, channel: discord.abc.Messageable) -> None:
-        mentions = discord.AllowedMentions.none()
+    def opening(self) -> str:
         status = "Accepted"
         if self.owner_id:
             status = f"<@{self.owner_id}> Approve? {APPROVAL_MINUTES} min"
+        return f"{self.title} · {status}{self.request}"
+
+    async def publish(self, channel: discord.abc.Messageable) -> None:
+        mentions = discord.AllowedMentions.none()
+        if self.owner_id:
             mentions.users = [discord.Object(id=self.owner_id)]
-        content = f"Task {self.number} · {status}{self.request}"
+        content = self.opening()
         async with asyncio.timeout(15):
             self.message = await channel.send(
                 content,
@@ -198,9 +205,9 @@ class BoardCard(discord.ui.View):
     async def working(self) -> None:
         assert self.message
         self.run.disabled = self.reject.disabled = True
-        content = f"Task {self.number} · Working{self.request}"
+        content = f"{self.title} · Working{self.request}"
         hint = "\nReply to change this task."
-        if len((content + hint).encode("utf-16-le")) <= 4000:
+        if discord_length(content + hint) <= 2000:
             content += hint
         try:
             async with asyncio.timeout(3):
@@ -215,7 +222,7 @@ class BoardCard(discord.ui.View):
     async def finish(self, first_line: str, result: str) -> bool:
         if not self.message:
             return False
-        header = f"Task {self.number} · {_RESULT_NOTICE}\n```\n{first_line}\n```\n"
+        header = f"{self.title} · {_RESULT_NOTICE}\n```\n{first_line}\n```\n"
         preview, file = message_parts(
             header,
             _visible(result),

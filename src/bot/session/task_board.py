@@ -18,7 +18,7 @@ from src.ai_services.local_tools import (
 )
 from src.bot.session.context import SessionDeps, current_access_policy, may_interact
 from src.bot.session.conversation_memory import Conversation
-from src.bot.session.notices import escape_inline
+from src.bot.session.notices import discord_length, escape_inline
 from src.bot.session.task_cards import (
     APPROVAL_MINUTES,
     BoardCard,
@@ -26,7 +26,7 @@ from src.bot.session.task_cards import (
     task_channel,
 )
 from src.bot.session.task_job import Job
-from src.bot.session.task_text import refusal
+from src.bot.session.task_text import normalize, refusal
 from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -150,6 +150,12 @@ class TaskBoard:
                 return job.number
         return None
 
+    def _allowed(self, by: discord.Member | discord.User) -> bool:
+        guild = self._deps.guild
+        return current_access_policy().is_restricted and may_interact(
+            guild, by.id, guild.get_member(by.id) or by
+        )
+
     def tell(
         self,
         number: int,
@@ -174,7 +180,6 @@ class TaskBoard:
             )
         ):
             return TaskDecision("No such running task here.")
-        guild = self._deps.guild
         if not current_access_policy().is_restricted:
             return TaskDecision("Not allowed.")
         if by is None:
@@ -185,16 +190,13 @@ class TaskBoard:
             def allowed() -> bool:
                 return not conversation.forgotten
         else:
-            uid = by.id
-            if not may_interact(guild, uid, by):
+            if not may_interact(self._deps.guild, by.id, by):
                 return TaskDecision("Not allowed.")
             name = escape_inline(by.display_name)
             author = f"from **{name}**"
 
             def allowed() -> bool:
-                return current_access_policy().is_restricted and may_interact(
-                    guild, uid, guild.get_member(uid) or by
-                )
+                return self._allowed(by)
 
         if not job.approved:
             return TaskDecision("Wait for the decision, or reject it and ask again.")
@@ -218,10 +220,11 @@ class TaskBoard:
 
     def submit(
         self,
-        call_id: str,
+        call_id: str | int,
         text: str,
         *,
         fresh_speech: bool,
+        by: discord.Member | discord.User | None = None,
     ) -> tuple[bool, str]:
         """Return (accepted, reply). Snapshot fresh_speech once per utterance.
 
@@ -235,9 +238,11 @@ class TaskBoard:
             or (waiting and not self._owner_id)
         ):
             return _refuse("unavailable", _UNAVAILABLE)
+        if by and not may_interact(self._deps.guild, by.id, by):
+            return _refuse("access", "Not allowed.")
         replay = call_id in self._calls
         self._calls.add(call_id)
-        text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+        text = normalize(text)
         if reason := refusal(text):
             return _refuse(*reason)
         # Another case or another space can be another task: ord('a'), ord('A').
@@ -246,7 +251,7 @@ class TaskBoard:
             if job.key == key:
                 same = job.ticket.conversation is self._deps.memory.current
                 if job.result:
-                    line = job.repeat_line() if same else ""
+                    line = job.repeat_line() if same and by is None else ""
                     return _refuse("just_ended", f"{_JUST_ENDED} {line}".rstrip())
                 if not same:
                     return _refuse("already_running", "That is already running.")
@@ -255,7 +260,10 @@ class TaskBoard:
         now = monotonic()
         self._recent = {k: v for k, v in self._recent.items() if v.until > now}
         if key in self._recent:
-            return _refuse("just_ended", _JUST_ENDED + self._results(key))
+            # A text command may be in another channel. Don't copy a result there.
+            return _refuse(
+                "just_ended", _JUST_ENDED if by else _JUST_ENDED + self._results(key)
+            )
         if replay:
             return _refuse("same_call", "Already requested.")
         if not fresh_speech:
@@ -271,6 +279,16 @@ class TaskBoard:
         if not channel:
             return _refuse("no_card_channel", _UNAVAILABLE)
         number = self._next
+        card = BoardCard(
+            number,
+            text,
+            self._owner_id if waiting else None,
+            lambda action, member: self._act(job, action, member),
+            escape_inline(by.display_name) if by else None,
+        )
+        if discord_length(card.opening()) > 2000:
+            card.stop()
+            return _refuse("too_long", "Too long for the task card. Please shorten it.")
         self._next += 1
         job = Job(
             number,
@@ -281,7 +299,7 @@ class TaskBoard:
         self._jobs[number] = job
         if not waiting:
             self._approve(job)
-        task = asyncio.create_task(self._run(job, channel, self.runner))
+        task = asyncio.create_task(self._run(job, channel, self.runner, card, by))
         self._work.add(task)
         task.add_done_callback(self._work.discard)
         status = "Accepted" if job.approved else "Waiting for owner approval"
@@ -325,13 +343,12 @@ class TaskBoard:
         job: Job,
         channel: discord.abc.Messageable,
         runner: PiSupervisor,
+        card: BoardCard,
+        by: discord.Member | discord.User | None,
     ) -> None:
-        card = BoardCard(
-            job.number,
-            job.request.text,
-            self._owner_id if not job.approved else None,
-            lambda action, member: self._act(job, action, member),
-        )
+        def allowed() -> bool:
+            return by is None or self._allowed(by)
+
         try:
             if not job.result:
                 await card.publish(channel)
@@ -344,7 +361,10 @@ class TaskBoard:
                     if not job.decision.is_set():
                         job.result = "Approval expired."
             if not job.result:
-                await job.execute(runner, card)
+                if allowed():
+                    await job.execute(runner, card, allowed)
+                else:
+                    job.result = "Not started: access denied."
         except Exception as exc:
             log_unexpected(logger, "Local task failed", exc=exc)
             if not job.result:

@@ -88,6 +88,278 @@ async def local(room, monkeypatch):
     return call, job
 
 
+async def test_say_does_not_join_and_keeps_the_question_separate(room, caplog):
+    caplog.set_level("INFO")
+    bot = await command_bot(session=room.session)
+    await room.click(BOB)
+    (call,) = room.vendor.sessions
+    call.say("user", "Before")
+    menu = Menu(room.people[ALICE])
+    await menu.invoke(
+        bot, room.session.guild, "say", text="PrivateMarker\r\nOne\tTwo\rThree"
+    )
+    assert menu.answer == "Sent. The answer comes by voice."
+    assert menu.response.defer.await_args.kwargs["ephemeral"]
+    call.say("user", "After")
+    lines = room.session.conversation_memory.current.lines
+    assert [(m.role, m.text) for m in lines] == [
+        ("user", "Before"),
+        ("user", "PrivateMarker\nOne Two\nThree"),
+        ("user", "After"),
+    ]
+    await room.talk(ALICE, BOB)
+    assert room.inside == call.voices == {BOB}
+    assert call.messages == ["PrivateMarker\nOne Two\nThree"]
+    assert "PrivateMarker" not in caplog.text + room.card
+    call.hang_up("disconnect")
+    await room.let(1)
+    assert room.vendor.sessions[-1].history == lines
+
+
+async def test_say_requires_people_and_a_connected_call(room, waiting):
+    bot = await command_bot(session=room.session)
+    user = room.people[ALICE]
+
+    async def say():
+        reply = await text_command(bot, room.session.guild, user, "say", "Hello")
+        return reply.await_args.args[0]
+
+    assert "Press Join" in await say()
+    assert not room.vendor.connected
+    visit = await _visit(room, waiting)
+    assert "Press Join" in await say()
+    assert not visit.messages and not room.inside
+    await room.click(BOB)
+    await room.leave_voice(ALICE)
+    assert "voice channel" in await say()
+    await room.leave_voice(ALICE, back=True)
+    room.vendor.may_open.clear()
+    visit.hang_up("disconnect")
+    await room.let(1)
+    assert "Wait" in await say() and not visit.messages
+    room.vendor.may_open.set()
+    await room.settle()
+    assert not room.vendor.sessions[-1].messages
+
+
+async def test_say_refuses_controls_credentials_and_overlong_utf8(room, monkeypatch):
+    bot = await command_bot(session=room.session)
+    await room.click(ALICE)
+    monkeypatch.setattr(Config, "GEMINI_API_KEY", "configured-key")
+    for text in (
+        "a\x00b",
+        "x\u202ey",
+        "sk-" + "x" * 20,
+        "a configured-key",
+        "🐙" * 250 + "!",
+    ):
+        menu = Menu(room.people[ALICE])
+        await menu.invoke(bot, room.session.guild, "say", text=text)
+        assert "Sent" not in menu.answer and text not in menu.answer
+        if text.endswith("!"):
+            assert (
+                menu.answer
+                == "That is too long. Please split it into shorter messages."
+            )
+    assert not room.session.conversation_memory.current.lines
+    reply = await text_command(
+        bot, room.session.guild, room.people[ALICE], "say", "🐙" * 250
+    )
+    assert "Sent." in reply.await_args.args[0]
+    assert room.vendor.sessions[-1].messages == ["🐙" * 250]
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [
+        "leave",
+        "ear",
+        "listener_leave",
+        "defer",
+        "hangup",
+        "move",
+        "lost_access",
+        "gateway",
+        "presence",
+        "switch",
+        "clear",
+        "reconnect",
+        "conversation",
+        "other",
+    ],
+)
+async def test_say_rechecks_the_sender_and_call_at_the_write(room, monkeypatch, stop):
+    session = room.session
+    bot = await command_bot(session=session)
+    await room.click(BOB)
+    if stop == "leave":
+        await room.click(ALICE)
+    if stop == "ear":
+        await room.ear(ALICE)
+        await room.say_alexa(ALICE)
+    (call,) = room.vendor.sessions
+    original = call.typed
+    release = asyncio.Event()
+
+    async def delayed(text, **kwargs):
+        await release.wait()
+        return await original(text, **kwargs)
+
+    call.typed = delayed
+    menu = Menu(room.people[ALICE])
+    if stop == "defer":
+
+        async def acknowledge(**_):
+            await release.wait()
+
+        menu.response.defer.side_effect = acknowledge
+    pending = asyncio.create_task(
+        menu.invoke(bot, session.guild, "say", text="Pending")
+    )
+    await room.settle()
+    assert menu.response.defer.called and not pending.done()
+    match stop:
+        case "leave" | "listener_leave":
+            await room.click(ALICE, "Leave")
+            await room.click(ALICE)
+        case "ear":
+            await room.ear(ALICE, False)
+            await room.ear(ALICE)
+            await room.say_alexa(ALICE)
+        case "defer" | "hangup":
+            await room.command(ALICE, session.live.hangup_live_window)
+        case "move":
+            await room.leave_voice(ALICE)
+            await room.leave_voice(ALICE, back=True)
+        case "lost_access":
+            monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+        case "gateway":
+            session.links.gateway_lost()
+        case "presence":
+            room.channel.voice_states.pop(ALICE)
+        case "switch":
+            session.flags.switching_provider = True
+        case "clear":
+            await room.command(BOB, session.live.clear_history)
+        case "reconnect":
+            call.hang_up()
+            await room.let(1)
+        case "conversation":
+            session.conversation_memory.forget()
+        case "other":
+            await room.click(CAROL, "Leave")
+    release.set()
+    await pending
+    if stop == "other":
+        assert call.messages == ["Pending"] and "Sent." in menu.answer
+    else:
+        assert "Not sent" in menu.answer
+        assert not any(s.messages for s in room.vendor.sessions)
+        assert not session.conversation_memory.current.lines
+
+
+@pytest.mark.parametrize("outcome", ["stopped", "unknown", "success"])
+async def test_only_a_delivered_current_message_can_pay_for_a_task(
+    room, local, outcome
+):
+    call, job = local
+    await room.talk(frames=40)
+    await room.let(5)
+    await _finish(room, job)
+    release = asyncio.Event()
+
+    async def writing(text, *, can_publish, on_accepted):
+        assert can_publish()
+        call.messages.append(text)
+        await release.wait()
+        if outcome == "unknown":
+            return None
+        on_accepted()
+        return True
+
+    call.typed = writing
+    pending = asyncio.create_task(room.call.say(BOB, "Read it"))
+    await room.settle()
+    await room.let(1)
+    assert call.messages == ["Read it"] and not call.announcements
+    call.request("early", "Too soon")
+    call.answered("early")
+    await room.settle()
+    assert "new speech" in call.replies[-1]
+    if outcome == "stopped":
+        await room.click(BOB, "Leave")
+        await room.click(BOB)
+    release.set()
+    answer = await pending
+    if outcome == "success":
+        assert answer == "Sent. The answer comes by voice."
+    elif outcome == "unknown":
+        assert answer == "I don't know whether it was sent."
+    else:
+        assert answer == "Sent. You may not hear an answer now."
+    delivered = outcome == "success"
+    assert (
+        any(m.text == "Read it" for m in room.session.conversation_memory.current.lines)
+        is delivered
+    )
+    await room.let(8)
+    assert not call.announcements
+    call.request("next", "First")
+    call.answered("next")
+    await room.settle()
+    assert ("Accepted" in call.replies[-1]) is delivered
+    call.request("again", "Second")
+    call.answered("again")
+    await room.settle()
+    assert "new speech" in call.replies[-1]
+    await room.let(1)
+    assert call.announcements and call.messages == ["Read it"]
+
+
+@pytest.mark.parametrize("new_speech", [True, False])
+async def test_older_playback_cannot_spend_a_typed_requests_credit(
+    room, local, new_speech
+):
+    call, job = local
+    await room.talk(frames=40)
+    await room.let(6)
+    output = room.session.audio_playback_manager
+    output.state = "playing"
+    await room.let(1)
+    await _finish(room, job)
+    assert "Sent." in await room.call.say(BOB, "Read the notes")
+    await room.let(15)
+    output.state = "idle"
+    await room.let(1 if new_speech else 9)
+    assert not call.announcements
+    call.request("after", "Read the notes")
+    call.answered("after")
+    await room.settle()
+    assert "Accepted" in call.replies[-1]
+    if new_speech:
+        output.state = "playing"
+        await room.let(1)
+        output.state = "idle"
+    await room.let(2)
+    assert len(call.announcements) == 1
+
+
+async def test_say_only_restarts_the_typists_own_silence_time(room):
+    for uid in (ALICE, BOB):
+        await room.ear(uid)
+        await room.say_alexa(uid)
+    await room.talk(frames=40)
+    await room.let(28)
+    assert "Sent." in await room.call.say(ALICE, "Hello")
+    await room.let(5)
+    assert room.inside == {ALICE, BOB}
+    room.session.audio_playback_manager.state = "playing"
+    await room.let(1)
+    room.session.audio_playback_manager.state = "idle"
+    await room.let(4)
+    assert room.inside == {ALICE}
+
+
 async def test_tasks_in_a_shared_call_speak_the_same_line_as_history(room, local):
     call, job = local
     await room.talk(frames=40)

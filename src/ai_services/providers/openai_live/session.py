@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import math
 import re
 import secrets
@@ -54,6 +55,13 @@ def _identifier(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _client_id(event: Any) -> str:
+    value = getattr(getattr(event, "error", None), "client_event_id", None) or getattr(
+        event, "client_event_id", None
+    )
+    return value if isinstance(value, str) else ""
+
+
 def _number(value: Any) -> TypeGuard[int | float]:
     return type(value) in (int, float) and 0 <= value < math.inf
 
@@ -83,7 +91,9 @@ class OpenAILiveWindowSession:
         self._model = config.model
         self._steps = ResponseSteps(self._epochs, events)
         self._submit = asyncio.Lock()
-        # Recognize this session's commentary errors without keeping pending replies.
+        self._typed: dict[str, Callable[[bool | None], None]] = {}
+        # Recognize late errors without retaining completed requests.
+        self._typed_prefix = f"typed_{secrets.token_hex(8)}_"
         self._commentary_prefix = f"commentary_{secrets.token_hex(8)}_"
         self._commentary_count = 0
         self._conn: AsyncLiveConnection | None = None
@@ -213,6 +223,7 @@ class OpenAILiveWindowSession:
             handle, self._output_handle = self._output_handle, None
 
         self._uplink.close_sync(quarantine=quarantine, under_lock=detach)
+        self._uplink.call_on_loop(self._end_typed)
         if handle is not None:
             self._uplink.call_on_loop(self._output.flush, handle)
 
@@ -286,6 +297,43 @@ class OpenAILiveWindowSession:
     def finish_delegation(self, delegation_id: str) -> None:
         self._steps.expire(delegation_id)
 
+    def _end_typed(self) -> None:
+        for finish in self._typed.values():
+            finish(None)
+        self._typed.clear()
+
+    async def typed(
+        self, text: str, *, can_publish: PublishCheck, on_accepted: Callable[[], None]
+    ) -> bool | None:
+        content = (
+            "Somebody in the call typed this message (JSON string): "
+            f"{json.dumps(text, ensure_ascii=False)}. Reply aloud now."
+        )
+        event_id = f"{self._typed_prefix}{secrets.token_hex(8)}"
+        reply: asyncio.Future[bool | None] = asyncio.get_running_loop().create_future()
+
+        def finish(sent: bool | None) -> None:
+            if not reply.done():
+                reply.set_result(sent)
+                if sent:
+                    # The reader may already have the next delegation buffered.
+                    on_accepted()
+
+        try:
+            async with self._submit:
+                if self._conn is None or not self._uplink.is_open or not can_publish():
+                    return False
+                self._typed[event_id] = finish
+                try:
+                    await self._conn.session.thinking.append(
+                        content=content, delegation_id=None, event_id=event_id
+                    )
+                except Exception:
+                    finish(None)
+            return await reply
+        finally:
+            self._typed.pop(event_id, None)
+
     async def announce(self, text: str, *, can_publish: PublishCheck) -> bool:
         """Invite speech independently of a tool call."""
         encoded = text.encode()
@@ -340,10 +388,7 @@ class OpenAILiveWindowSession:
             for value in fields
         )
         safe_detail = code or category or "error"
-        client_id = getattr(error, "client_event_id", None) or getattr(
-            event, "client_event_id", None
-        )
-        if _identifier(client_id) and client_id.startswith(self._commentary_prefix):
+        if _client_id(event).startswith(self._commentary_prefix):
             logger.warning(
                 "OpenAI Live window=%s.%s commentary refused code=%s.",
                 *self._epochs,
@@ -467,7 +512,14 @@ class OpenAILiveWindowSession:
             case "response.event":
                 if self._response(event):
                     return
-            case "error":
+            case "session.thinking.appended" | "error":
+                client_id = _client_id(event)
+                if client_id.startswith(self._typed_prefix):
+                    if finish := self._typed.pop(client_id, None):
+                        finish(kind == "session.thinking.appended")
+                    return
+                if kind == "session.thinking.appended":
+                    return
                 if code := self._error_code(event):
                     self._events(WindowHealthEvent(*self._epochs, "error", code))
                     return
@@ -476,7 +528,7 @@ class OpenAILiveWindowSession:
                     "OpenAI Live window=%s.%s commentary accepted.", *self._epochs
                 )
                 return
-            case "session.instructions.appended" | "session.thinking.appended":
+            case "session.instructions.appended":
                 return
         self._unknown(kind)
 

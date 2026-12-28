@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import json
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -12,6 +13,8 @@ import discord
 import numpy as np
 import pytest
 from google.genai.interactions import APIWebSocketError, InteractionWebSocketConnection
+
+from openai.resources.live.live import AsyncLiveSessionThinkingResource
 
 from src.ai_services.registry import PROVIDERS
 from src.bot.session.task_board import TaskBoard
@@ -368,6 +371,193 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
             assert "Write my notes" not in caplog.text and "Done" not in caplog.text
     finally:
         await board.aclose()
+
+
+async def accept_message(server, frame):
+    await server.send(
+        {
+            "type": "session.thinking.appended",
+            "event_id": "ack",
+            "client_event_id": frame["event_id"],
+            "start_ms": 0,
+            "end_ms": 0,
+        }
+    )
+
+
+@BOTH
+async def test_typing_sends_one_message_without_a_name_or_a_microphone(model, caplog):
+    caplog.set_level("INFO")
+    async with wire(model) as (h, server):
+        assert await h.join(BOB) == "joined"
+        text = 'Read "我的 notes" \\ please'
+        pending = asyncio.create_task(h.call.say(ALICE, text))
+        await wait_until(
+            lambda: (
+                len(server.frames) >= 2
+                if model is OpenAILive
+                else server.of_type("input")
+            )
+        )
+        if model is OpenAILive:
+            assert not pending.done() and not h.memory.current.lines
+            frame = server.frames[1]
+            assert frame["event_id"]
+            await accept_message(server, frame)
+            assert server.frames[1:] == [
+                {
+                    "type": "session.thinking.append",
+                    "event_id": frame["event_id"],
+                    "delegation_id": None,
+                    "content": "Somebody in the call typed this message (JSON string): "
+                    + json.dumps(text, ensure_ascii=False)
+                    + ". Reply aloud now.",
+                }
+            ]
+        else:
+            assert server.of_type("input") == [
+                {
+                    "event_type": "input",
+                    "content": [{"type": "text", "text": text}],
+                }
+            ]
+        assert await pending == "Sent. The answer comes by voice."
+        assert h.people == {BOB} and len(server.connections) == 1
+        assert "notes" not in caplog.text
+
+
+async def test_a_leave_while_waiting_for_the_submit_lock_voids_the_write(monkeypatch):
+    async with wire(OpenAILive) as (h, server):
+        await h.join(ALICE)
+        await h.join(BOB)
+        append = AsyncLiveSessionThinkingResource.append
+        release = asyncio.Event()
+        writes = []
+
+        async def blocked(resource, **kwargs):
+            writes.append(kwargs)
+            await release.wait()
+            await append(resource, **kwargs)
+
+        monkeypatch.setattr(AsyncLiveSessionThinkingResource, "append", blocked)
+        first = asyncio.create_task(h.call.say(BOB, "First"))
+        await wait_until(lambda: writes)
+        second = asyncio.create_task(h.call.say(ALICE, "Too late"))
+        await h.settle()
+        h.call.stop_user(ALICE)
+        await h.join(ALICE)
+        release.set()
+        await server.wait_frames(2)
+        assert "Not sent" in await asyncio.wait_for(second, 1)
+        await accept_message(server, server.frames[1])
+        assert "Sent." in await first
+        assert len(writes) == 1 and "First" in server.frames[1]["content"]
+        assert [line.text for line in h.memory.current.lines] == ["First"]
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "refused", "timeout", "closed"])
+async def test_only_an_accepted_message_can_start_a_task(monkeypatch, caplog, outcome):
+    caplog.set_level("INFO")
+    board, runner, deps = await local_tasks(monkeypatch)
+    try:
+        async with wire(OpenAILive, submit_tool=board.submit_tool, deps=deps) as (
+            h,
+            server,
+        ):
+            await h.join(ALICE)
+            pending = asyncio.create_task(h.call.say(ALICE, "a1" * 500))
+            await server.wait_frames(2)
+            frame = server.frames[1]
+            if outcome == "closed":
+                server.allow_closed.clear()
+                h.call.hangup()
+                assert "don't know" in await asyncio.wait_for(pending, 1)
+                assert not h.memory.current.lines
+                return
+            if outcome == "timeout":
+                assert "don't know" in await asyncio.wait_for(pending, 5)
+            if outcome == "refused":
+                await server.send(
+                    {
+                        "type": "error",
+                        "event_id": "err",
+                        "error": {
+                            "client_event_id": frame["event_id"],
+                            "code": "invalid_value",
+                            "message": "PrivateMarker",
+                            "type": "invalid_request_error",
+                        },
+                    }
+                )
+            # The next delegation can already be buffered. A late or duplicate
+            # acknowledgement must not give credit for a timeout or refusal.
+            await accept_message(server, frame)
+            await server.parallel_tools("run_task", [{"text": "Count files"}])
+            await server.wait_frames(4)
+            reply = await pending
+            assert h.call.state is S.ACTIVE and not h.notices
+            assert "PrivateMarker" not in caplog.text
+            assert (
+                sum(f["type"] == "session.thinking.append" for f in server.frames) == 1
+            )
+            if outcome == "accepted":
+                assert reply.startswith("Sent.")
+                assert (await runner.started()).request.text == "Count files"
+                assert h.memory.current.lines[0].text == "a1" * 500
+            else:
+                if outcome == "refused":
+                    assert reply.startswith("Not sent")
+                assert not runner.jobs and not h.memory.current.lines
+                assert "new speech" in OpenAILive(server).outputs[0]
+    finally:
+        await board.aclose()
+
+
+@pytest.mark.parametrize("newer", [True, False])
+async def test_refusal_releases_only_its_own_answer_deadline(newer):
+    async with wire(OpenAILive) as (h, server):
+        await h.join(ALICE)
+        await h.let(6)
+        first = asyncio.create_task(h.call.say(ALICE, "First"))
+        await server.wait_frames(2)
+        if newer:
+            second = asyncio.create_task(h.call.say(BOB, "Second"))
+            await server.wait_frames(3)
+            await accept_message(server, server.frames[2])
+            assert "Sent." in await second and not first.done()
+        await server.send(
+            {
+                "type": "error",
+                "client_event_id": server.frames[1]["event_id"],
+                "error": {"message": "No", "code": "invalid_value"},
+            }
+        )
+        assert "Not sent" in await first
+        ticket = h.news.expect(h.memory.current)
+        ticket.result("Previous result")
+        h.news.close(ticket)
+        await h.let(1)
+        await h.call.wait_idle()
+        assert (h.news.peek() is not None) is newer
+
+
+@BOTH
+async def test_uncertain_typed_write_is_not_retried_or_logged(
+    model, monkeypatch, caplog
+):
+    caplog.set_level("INFO")
+    async with wire(model) as (h, server):
+        await h.join(ALICE)
+        attempt = AsyncMock(side_effect=OSError("PrivateMarker"))
+        if model is OpenAILive:
+            monkeypatch.setattr(AsyncLiveSessionThinkingResource, "append", attempt)
+        else:
+            monkeypatch.setattr(InteractionWebSocketConnection, "send", attempt)
+        reply = await h.call.say(ALICE, "PrivateMarker")
+        assert reply == "I don't know whether it was sent."
+        await h.let(20)
+        attempt.assert_awaited_once()
+        assert not h.memory.current.lines and "PrivateMarker" not in caplog.text
 
 
 async def test_a_visit_sends_only_silence_and_one_commentary_then_closes():

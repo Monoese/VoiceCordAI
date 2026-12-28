@@ -45,7 +45,7 @@ def _task_hint(spec: ProviderSpec) -> str:
     return (
         "local tasks: results on cards"
         if spec.manual_turns
-        else "local tasks: results aloud and on cards"
+        else "local tasks: cards, may read results aloud"
     )
 
 
@@ -975,6 +975,45 @@ class VoiceCog(commands.Cog):
         session = self._sessions.get(ctx.guild.id) if ctx.guild else None
         return session if session and session.is_closed is not True else None
 
+    @commands.hybrid_command(name="task")
+    @commands.guild_only()
+    @app_commands.describe(request="Public request to send to Pi")
+    async def task_command(self, ctx: commands.Context, *, request: str) -> None:
+        """Give Pi a task. The voice AI sees a summary."""
+        session = self.session_for(ctx)
+        if not session or not (spec := session.ai_coordinator.active_spec):
+            reply = f"Use `{Config.COMMAND_PREFIX}connect` first."
+        elif session.flags.switching_provider:
+            reply = "Wait for the switch to finish."
+        elif not spec.local_tasks:
+            reply = "This model does not support local tasks."
+        elif session.ai_coordinator.preferences.delegation_mode == "cloud":
+            reply = f"Local tasks are off. Turn them on with {Config.COMMAND_PREFIX}brain local."
+        else:
+            source = ctx.interaction or ctx.message
+            _, reply = session.board.submit(
+                source.id, request, fresh_speech=True, by=ctx.author
+            )
+        await ctx.send(reply)
+
+    @commands.hybrid_command(name="say")
+    @commands.guild_only()
+    @app_commands.describe(text="Message for the shared voice conversation")
+    async def say_command(self, ctx: commands.Context, *, text: str) -> None:
+        """Type to the voice AI. Everyone in the voice channel hears the answer."""
+        session = self.session_for(ctx)
+        if not session:
+            await ctx.send(f"Use `{Config.COMMAND_PREFIX}connect` first.")
+        elif session.flags.switching_provider:
+            await ctx.send("Wait for the switch to finish.")
+        elif (
+            not (desk := session.live.desk)
+            or not desk.call.provider.capabilities.typed_input
+        ):
+            await ctx.send("This model can't read typed messages. Use /task or speak.")
+        else:
+            await desk.say(ctx, text)
+
     @commands.hybrid_command(name="tell")
     @commands.guild_only()
     @app_commands.describe(
@@ -1082,7 +1121,9 @@ class VoiceCog(commands.Cog):
     @commands.guild_only()
     async def help_command(self, ctx: commands.Context) -> None:
         """Show voice commands and models."""
-        p, ptt = Config.COMMAND_PREFIX, Config.REACTION_TRIGGER_PTT
+        ptt = Config.REACTION_TRIGGER_PTT
+        prefix = Config.COMMAND_PREFIX
+        chat = "" if prefix == "/" else f"In chat, replace `/` with `{prefix}`.\n"
         providers = "\n".join(
             f"• `{s.name}` · {s.vendor_label} · "
             + (
@@ -1094,9 +1135,11 @@ class VoiceCog(commands.Cog):
             for s in self.provider_specs.values()
         )
         await ctx.send(
-            f"**Voice / 语音**  `{p}connect` join · `{p}disconnect` leave · `{p}hangup` leave the call or end only your turn · `{p}clear` forget the shared conversation\n"
-            f"`{p}set <provider> [cloud|local]` · `{p}brain [cloud|local]` · `{p}settings` · `{p}help`\n"
-            f"{providers}\n"
+            "**Voice / 语音**  `/connect` join · `/disconnect` leave · `/hangup` leave the call or end only your turn · `/clear` forget the shared conversation\n"
+            "`/set <provider> [cloud|local]` · `/brain [cloud|local]` · `/settings` · `/help`\n"
+            f"{chat}{providers}\n"
+            "`/say <text>` ask in a shared call without turning on your mic · "
+            "`/task <request>` give Pi a public task in local mode\n"
             f"After {PTT_SILENCE_S}s of silence I release {ptt} for you and ask only if you spoke. "
             "If still lit, remove it and add it again to speak. Anyone can interrupt an answer.\n"
             "Switching between shared models keeps everyone in. Otherwise start a new call.\n"
@@ -1104,11 +1147,11 @@ class VoiceCog(commands.Cog):
             "Earlier words stay after you leave. Ask for details in text; everyone in the status channel can read them.\n"
             f"To hear a result, use Join or '{wake_word_name()}' on a model that reads results aloud. "
             "After a silence timeout, I can return to tell the channel without sending your voice. "
-            f"Leave or `{p}hangup` opts you out. "
+            "Leave or `/hangup` opts you out. "
             "Pi can run commands on the host. "
-            f"To change a running task, reply to its card or use `{p}tell <number> <text>`. "
+            "To change a running task, reply to its card or use `/tell <number> <text>`. "
             "Changes are public. In owner mode only the owner can make them. "
-            f"Tasks continue after hangup. Use `{p}cancel [number]` or Cancel on a card. Disconnect stops them all."
+            "Tasks continue after hangup. Use `/cancel [number]` or Cancel on a card. Disconnect stops them all."
         )
 
     @commands.hybrid_command(name="hangup", ignore_extra=False)

@@ -22,6 +22,7 @@ OPENAI_LIVE_CAPABILITIES = ProviderCapabilities(
     turn_boundaries=False,
     interruption_signal="none",
     announces_results=True,
+    typed_input=True,
 )
 
 # The OpenAI Live SDK models pcm_24khz as AudioPCM with an explicit rate.
@@ -119,7 +120,7 @@ TASK_INSTRUCTIONS = (
     "Use run_task for requests to use local files or programs or do lengthy work. "
     "Write a self-contained request in text, including all necessary details: "
     "the agent cannot hear the conversation. Call once per task, only on a new "
-    "spoken request. To add to or correct a running task use tell_task, not a new task. "
+    "request. To add to or correct a running task use tell_task, not a new task. "
     "Use read_task before you answer about details of a task. "
     "Briefly relay the tool's reply and any result in it. Do not wait for the result."
 )
@@ -148,7 +149,8 @@ def build_delegation_param(settings: OpenAILiveSettings) -> dict[str, Any]:
     tools = [dict(SHOW_TEXT), *(dict(tool) for tool in settings.tools)]
     responses: dict[str, Any] = {
         "model": settings.backend_model,
-        "instructions": VOICE,
+        "instructions": VOICE
+        + "\nA typed message to the assistant is a request like a spoken one.",
         "tools": tools,
         "parallel_tool_calls": True,
         "reasoning": {"effort": settings.backend_reasoning_effort},

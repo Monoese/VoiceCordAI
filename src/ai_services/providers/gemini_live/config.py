@@ -25,6 +25,7 @@ GEMINI_LIVE_CAPABILITIES = ProviderCapabilities(
     output_format=(24000, 1),
     turn_boundaries=False,
     interruption_signal="model",
+    typed_input=True,
 )
 GEMINI_LIVE_1_CAPABILITIES = ProviderCapabilities(
     input_format=(16000, 1),

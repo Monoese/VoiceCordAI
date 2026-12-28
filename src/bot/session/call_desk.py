@@ -23,6 +23,7 @@ from src.bot.session.context import (
     refusal,
 )
 from src.bot.session.show_text import TextChannel
+from src.bot.session.task_text import normalize, typed_refusal
 from src.bot.session.live_call import (
     CallFailed,
     CallNotice,
@@ -306,6 +307,20 @@ class CallDesk:
             return False
 
     # ------------------------------------------------------------- commands
+    async def say(self, ctx: commands.Context, text: str) -> None:
+        async def acknowledge() -> None:
+            await ctx.defer(ephemeral=True)
+
+        uid = ctx.author.id
+        text = normalize(text)
+        if not in_voice_channel(self._deps.voice, uid):
+            reply = "Join my voice channel first."
+        elif reason := typed_refusal(text):
+            reply = reason
+        else:
+            reply = await self.call.say(uid, text, acknowledge=acknowledge)
+        await ctx.send(reply)
+
     def end_for_switch(self) -> None:
         if self.call.hangup("handoff"):
             self._interrupted()

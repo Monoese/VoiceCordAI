@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import discord
@@ -208,8 +209,16 @@ class Job:
             self.working = True
             await card.working()
 
-    async def execute(self, runner: PiSupervisor, card: BoardCard) -> None:
-        self.handle = runner.reserve(self.request, can_send=lambda: not self.result)
+    async def execute(
+        self, runner: PiSupervisor, card: BoardCard, allowed: Callable[[], bool]
+    ) -> None:
+        def can_send() -> bool:
+            # Once started, changes require their own author's access.
+            return not self.result and (
+                bool(self.handle and self.handle.streaming) or allowed()
+            )
+
+        self.handle = runner.reserve(self.request, can_send=can_send)
         # An unexpected runner failure need not mean the prompt was lost.
         self.prompted = True
         async with asyncio.TaskGroup() as tasks:

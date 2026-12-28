@@ -15,8 +15,9 @@ import logging
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
+from math import ceil, inf
 from typing import Any, Literal, NamedTuple, Protocol
 
 from src.ai_services.events import (
@@ -42,6 +43,7 @@ from src.ai_services.interface import (
     PendingCreates,
     SharedCallSession,
     TaskWindowSession,
+    TypedInputSession,
 )
 from src.ai_services.local_tools import NOT_AVAILABLE
 from src.audio.call_mixer import CallMixer
@@ -210,6 +212,11 @@ class _Waiter(NamedTuple):
 
 
 @dataclass(slots=True, eq=False)
+class _Answer:
+    deadline: float  # Infinity while the previous answer is still playing.
+
+
+@dataclass(slots=True, eq=False)
 class _Connection:
     epoch: int
     conversation: Conversation
@@ -228,11 +235,13 @@ class _Connection:
     overdue: bool = False  # It should be gone by now, and is not.
     waits: dict[str, _Delegation] = field(default_factory=dict)
     posts: PendingPosts = field(default_factory=PendingPosts)
-    # Only speech sent on this connection counts. Neither history nor the
+    # Ending a stay invalidates pending messages, even from a listener without a mic.
+    typists: dict[int, object] = field(default_factory=dict)
+    # Only requests sent on this connection count. Neither history nor the
     # model reading out a result is permission for another task.
     speech_ms: int = 0
     used_ms: int = 0
-    answer_due: float = 0.0  # Deadline for speech to start.
+    answer_due: _Answer | None = None
     writing: Announcement | None = None
 
     def recent_error(self, now: float) -> str | None:
@@ -299,6 +308,7 @@ class LiveCall:
         self._is_member_present = is_member_present
         self._link_ok = link_ok
         self._clock = news.clock
+        self._threshold_ms = max(1, ceil(self.settings.min_speech_s * 1000))
         self._news = news
         self._may_visit = may_visit
         self._may_hear = may_hear
@@ -598,6 +608,8 @@ class LiveCall:
         """This person is out at once. False if they were not in the call."""
         self._check_visit()
         if user_id not in self._roster:
+            if self._conn:
+                self._conn.typists.pop(user_id, None)
             return False
         self._leaving[user_id] = reason
         self._consent.leave_call_sync(user_id)
@@ -622,6 +634,8 @@ class LiveCall:
         identity = self._identities.get(user_id)
         if identity is None or identity.grant_token != token:
             return
+        if self._conn:
+            self._conn.typists.pop(user_id, None)
         del self._identities[user_id]
         person = self._roster.leave(user_id)
         reason = self._leaving.pop(user_id, "consent_revoked")
@@ -957,8 +971,7 @@ class LiveCall:
             case _ if conn.closing:
                 pass
             case DelegationStartedEvent():
-                enough = max(1, self.settings.min_speech_s * 1000)
-                fresh = conn.speech_ms - conn.used_ms >= enough
+                fresh = conn.speech_ms - conn.used_ms >= self._threshold_ms
                 conn.waits[event.delegation_id] = _Delegation(
                     self._clock(), event.response_id, conn.speech_ms if fresh else 0
                 )
@@ -1042,6 +1055,75 @@ class LiveCall:
 
         self._spawn(respond(), "call-tools")
 
+    async def say(
+        self,
+        user_id: int,
+        text: str,
+        *,
+        acknowledge: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
+        """One message to this connection. Nobody joins by typing."""
+        conn = self._conn
+        if not self._roster:
+            return "Nobody is in the call. Press Join first; you can stay muted."
+        if (
+            conn is None
+            or conn.state is not LiveWindowState.ACTIVE
+            or not isinstance(session := conn.session, TypedInputSession)
+            or not self._may_visit()
+        ):
+            return "Wait for a connected call with working voice and try again."
+        token = conn.typists.setdefault(user_id, object())
+        due: _Answer | None = None
+
+        def current() -> bool:
+            return (
+                self._conn is conn
+                and not conn.closing
+                and conn.conversation is self._memory.current
+                and self._may_visit()
+                and self._may_hear(user_id)
+                and self._check_listeners()
+                and conn.typists.get(user_id) is token
+            )
+
+        def before_write() -> bool:
+            nonlocal due
+            if not current():
+                return False
+            playing = self._output.snapshot().speech_state != "idle"
+            conn.answer_due = due = _Answer(
+                inf if playing else self._clock() + SPEAK_WITHIN_S
+            )
+            return True
+
+        def accepted() -> None:
+            if not current():
+                return
+            conn.conversation.typed(text)
+            if person := self._roster.get(user_id):
+                person.quiet_s, person.counted_at = 0.0, self._clock()
+            conn.speech_ms += self._threshold_ms
+
+        if acknowledge:
+            await acknowledge()
+        try:
+            async with asyncio.timeout(3):
+                sent = await session.typed(
+                    text, can_publish=before_write, on_accepted=accepted
+                )
+        except TimeoutError:
+            sent = None if due else False
+        if sent is None:
+            return "I don't know whether it was sent."
+        if not sent:
+            if conn.answer_due is due:
+                conn.answer_due = None
+            return "Not sent. Check the call and try again."
+        if not current():
+            return "Sent. You may not hear an answer now."
+        return "Sent. The answer comes by voice."
+
     # ======================================================== announcements
     def _audience(self, item: Announcement) -> bool:
         return any(self._may_hear(uid) for uid in item.ticket.audience)
@@ -1086,7 +1168,7 @@ class LiveCall:
             visit.quiet_since = None
             return
         if conn.answer_due:
-            if now < conn.answer_due:
+            if now < conn.answer_due.deadline:
                 return
         else:
             if visit.quiet_since is None:
@@ -1123,7 +1205,7 @@ class LiveCall:
                 or not self._news.valid(item)
                 or item.ticket.conversation is not conn.conversation
                 or not self._may_visit()
-                or now < conn.answer_due
+                or (conn.answer_due is not None and now < conn.answer_due.deadline)
                 or not (quiet() or now - item.ready_at >= WAIT_FOR_QUIET_S)
                 or conn.waits
                 or self._output.snapshot().speech_state != "idle"
@@ -1155,7 +1237,7 @@ class LiveCall:
             finally:
                 conn.writing = None
                 if sent is not False:
-                    conn.answer_due = self._clock() + SPEAK_WITHIN_S
+                    conn.answer_due = _Answer(self._clock() + SPEAK_WITHIN_S)
                 if visit is not None and self._visit is visit:
                     if sent:
                         visit.sent = True
@@ -1290,14 +1372,18 @@ class LiveCall:
             if self._roster:
                 self._note_trouble(conn, now)
         speaking = self._output.snapshot().speech_state != "idle"
-        if conn and speaking:
-            conn.answer_due = 0.0
+        if conn and (due := conn.answer_due):
+            if due.deadline == inf:
+                if not speaking:
+                    due.deadline = now + SPEAK_WITHIN_S
+            elif speaking:
+                conn.answer_due = None
         paused = (
             self.state is not LiveWindowState.ACTIVE
             or conn is None
             or bool(conn.waits)
             or speaking
-            or now < conn.answer_due
+            or (conn.answer_due is not None and now < conn.answer_due.deadline)
         )
         for person in self._roster.tick(now, paused=paused):
             self.stop_user(person.user_id, "idle")

@@ -58,7 +58,8 @@ DELEGATION = {
     "responses": {
         "model": "gpt-6-luna",
         "tools": [SHOW_TEXT, {"type": "web_search"}],
-        "instructions": VOICE,
+        "instructions": VOICE
+        + "\nA typed message to the assistant is a request like a spoken one.",
         "parallel_tool_calls": True,
         "reasoning": {"effort": "low"},
     },
@@ -129,6 +130,7 @@ async def test_local_wire_and_privacy(window, search, caplog):
     assert backend["parallel_tool_calls"]
     for name in ("run_task", "tell_task", "read_task"):
         assert name in backend["instructions"] and name in params["instructions"]
+    assert "typed message to the assistant" in backend["instructions"]
     assert "self-contained" in backend["instructions"]
     assert "several people" in backend["instructions"]
     assert "asked the assistant" in backend["instructions"]

@@ -52,6 +52,7 @@ def how_to_lines() -> str:
         f"- **Join**: Press **{JOIN}** and talk with the AI and each other. Press "
         f"**{LEAVE}** to stop. After {duration(Config.LIVE_BUTTON_IDLE_SECONDS)} without "
         "a word from you, you are out.\n"
+        f"- **Type**: `{Config.COMMAND_PREFIX}say <text>` asks in an active call without turning on your mic.\n"
         f"- **Hands-free**: Add {ear} once, then say {word} to join. "
         f"**{LEAVE}**, `{Config.COMMAND_PREFIX}hangup` or "
         f"{duration(Config.LIVE_WINDOW_IDLE_SECONDS)} of silence takes you out. "

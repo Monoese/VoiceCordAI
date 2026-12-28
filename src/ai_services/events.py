@@ -44,6 +44,7 @@ class ProviderCapabilities(NamedTuple):
     # Without them the model holds one call that everybody shares.
     manual_turns: bool = False
     announces_results: bool = False
+    typed_input: bool = False
 
 
 @dataclass(frozen=True, slots=True)
