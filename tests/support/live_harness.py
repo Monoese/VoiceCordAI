@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -58,8 +59,14 @@ S = LiveWindowState
 
 
 class FakeClock:
-    def __init__(self, start: float = 1000.0) -> None:
-        self.now = start
+    """Starts at the real time, which packets and a vendor's expiry are compared with.
+
+    `time.monotonic()` is small on a computer that has just started, as in CI.
+    """
+
+    def __init__(self, start: float | None = None) -> None:
+        # Whole seconds, so that adding to it stays exact.
+        self.now = float(int(time.monotonic())) if start is None else start
 
     def __call__(self) -> float:
         return self.now
