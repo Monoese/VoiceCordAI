@@ -14,7 +14,6 @@ from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session import link_recovery
 from src.bot.session.live_policy import LiveWindowState
 from src.bot.state import BotStateEnum
-from src.config.config import Config
 from tests.support import probe
 from tests.support.ingress import BlockingModel, write
 from tests.support.live_harness import MANUAL_CAPS
@@ -69,7 +68,7 @@ async def test_long_gateway_outage_ends_the_call_until_reactions_are_read(short_
     await wait_until(lambda: call.gated)
     await session.wait_quiescent()
     assert session.bot_state.current_state is BotStateEnum.CONNECTION_ERROR
-    assert "can't see reactions" in session.ui_manager.get_message_content()
+    assert "checking Discord reactions" in session.ui_manager.get_message_content()
     await session.handle_pushtotalk_reaction(1, False)
     await session.handle_pushtotalk_reaction(1, True)
     assert not provider.pending
@@ -405,8 +404,8 @@ async def test_dead_reader_ends_the_call_and_refuses_new_ones():
 
     assert len(provider.calls) == 1
     lost, refused = session.notices.send_notice.await_args_list
-    assert "does not recover by itself" in lost.args[0]
-    assert "stopped receiving audio" in refused.args[0]
+    assert "Restart with" in lost.args[0]
+    assert "can’t receive audio" in refused.args[0]
     await session.cleanup()
 
 
@@ -433,7 +432,7 @@ async def test_new_gateway_session_ends_sessions_of_replaced_guilds_only():
     await cog.on_ready()
     assert call.gated
     await wait_until(lambda: not sessions and session.is_cleaned_up)
-    assert "was reset" in session.send_notice.await_args.args[0]
+    assert "reset the connection" in session.send_notice.await_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -466,7 +465,7 @@ async def test_kick_ends_the_session_soon_but_a_retry_keeps_its_deadline(
         assert sessions and not probe.cog_disconnect_timers(cog)
         await session.cleanup()
     else:
-        assert "disconnected from" in session.send_notice.await_args.args[0]
+        assert "I was disconnected" in session.send_notice.await_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -494,24 +493,24 @@ async def test_second_voice_loss_gets_its_own_deadline(short_grace, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_empty_channel_exit_survives_a_stuck_notice(monkeypatch):
+async def test_gateway_reset_exit_survives_a_stuck_notice(monkeypatch):
     monkeypatch.setattr(voice_cog, "NOTICE_TIMEOUT_S", 0.02)
-    monkeypatch.setattr(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0)
     session = await make_session()
+    started = asyncio.Event()
 
-    async def stuck(_text):
+    async def stuck(text):
+        assert "reset the connection" in text
+        started.set()
         await asyncio.Event().wait()
 
     session.send_notice = stuck
-    session.guild.me = SimpleNamespace(id=99)
-    session.guild.voice_client = SimpleNamespace(
-        channel=SimpleNamespace(voice_states={99: None})
-    )
     session.voice_connection.disconnect = AsyncMock()
     cog = cog_for(session)
-    sessions = probe.cog_sessions(cog)
-    await asyncio.wait_for(probe.start_empty_channel_timer(cog, session.guild), 1)
-    assert not sessions and session.is_cleaned_up
+    cog.bot.get_guild.return_value = SimpleNamespace(id=1)
+    await cog.on_ready()
+    await asyncio.wait_for(started.wait(), 1)
+    await wait_until(lambda: session.is_cleaned_up, limit_s=1)
+    assert not probe.cog_sessions(cog)
 
 
 @pytest.mark.asyncio

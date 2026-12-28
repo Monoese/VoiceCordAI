@@ -12,7 +12,7 @@ import discord
 
 from src.ai_services.registry import ProviderSpec
 from src.bot.session.call_card import (
-    JOIN,
+    duration,
     CallCard,
     how_to_lines,
     join_names,
@@ -24,7 +24,9 @@ from src.bot.session.live_window import LiveWindowStatus
 from src.bot.session.notices import (
     clip,
     discord_length,
-    code_span_safe,
+    DEAFENED,
+    RECEIPT_S,
+    reader_notice,
     escape_inline,
     member_display_name,
     wake_word_name,
@@ -67,6 +69,8 @@ class SessionUIManager:
         self.guild_id = guild.id
         self.bot_state = bot_state
         self.standby_message: discord.Message | None = None
+        self.has_work: Callable[[], bool] = lambda: False
+        self.pending_updates: Callable[[], bool] = lambda: False
         self.turn_status: Callable[[], LiveWindowStatus | None] = lambda: None
         self.call_card: CallCard | None = None  # Of a call that everybody shares.
         self.connection_issue: ConnectionIssue | None = None
@@ -102,7 +106,7 @@ class SessionUIManager:
     def _get_consented_user_list(self, budget: int) -> str:
         users = sorted(self.bot_state.get_consented_user_ids())
         if not users:
-            return "no one yet"
+            return "nobody"
         names = []
         for user_id in users:
             member = self.guild.get_member(user_id)
@@ -128,221 +132,141 @@ class SessionUIManager:
         return "ended"
 
     def _privacy_lines(self) -> str:
-        """What happens to audio and requests. Every version of the card shows it."""
         spec = self._spec_lookup()
-        vendor = spec.vendor_label if spec is not None else "the AI provider"
+        vendor = spec.vendor_label if spec else "the AI provider"
+        companies = " and ".join(
+            dict.fromkeys(m.vendor_label for m in self._providers())
+        )
         during = (
-            f"Only the microphones of people in the call go to {vendor}, mixed into one "
-            "stream, and the whole channel hears the answers"
+            f"Only mics in the call go to {vendor}, mixed together."
             if self._shared
-            else f"Your audio goes to {vendor} only during a call"
+            else f"On your turn, {vendor} gets your voice as you speak."
         )
-        models = tuple(self._providers()) or ((spec,) if spec else ())
-        companies = " and ".join(dict.fromkeys(m.vendor_label for m in models))
+        prefix = Config.COMMAND_PREFIX
         lines = (
-            f"- **Privacy**: I detect “{wake_word_name()}” locally. {during}.\n"
-            "- **Text**: I can post details here for everyone to read. Clearing my memory leaves those posts.\n"
-            f"- **Memory**: {Config.REACTION_GRANT_CONSENT}, {Config.REACTION_TRIGGER_PTT} or **{JOIN}** means you agree for this session "
-            f"to share one conversation with {companies or vendor}, including after a switch. "
-            "If you withdraw or leave, I stop listening. What you said before stays "
-            f"until `{Config.COMMAND_PREFIX}clear` or I leave.\n"
+            f"{during} Everyone in voice hears replies. Wake detection is local.\n"
+            f"With {Config.REACTION_GRANT_CONSENT}, {Config.REACTION_TRIGGER_PTT} or **Join**, "
+            f"you agree to share one conversation with everyone here, {companies or vendor} for this session, even after a switch. "
+            f"Leaving stops your mic. Earlier words and task summaries stay until `{prefix}clear` or session end. Public posts stay.\n"
         )
-        if any(m.local_tasks for m in models) and (
-            Config.ALLOWED_USER_IDS or Config.ALLOWED_ROLE_IDS
-        ):
-            if not self._local_tasks_on():
-                return lines + (
-                    "- **Local tasks** (off): if somebody turns them on, Pi runs commands "
-                    "on the host, and you agree to that too.\n"
-                )
-            destination = (
-                f"channel {Config.TASK_CARD_CHANNEL}"
-                if Config.TASK_CARD_CHANNEL
-                else "this channel"
-            )
+        local = bool(spec and spec.local_tasks and self._local_tasks_on())
+        running = self.has_work()
+        if local or running:
+            scope = "Pi on" if local else "New Pi tasks off"
             approval = (
-                "after the bot owner's approval"
+                "with owner approval"
                 if Config.TASK_APPROVAL == "owner"
                 else "without approval"
             )
-            spoken = (
-                "I may return to read questions or results aloud after silence. Leave or "
-                f"`{Config.COMMAND_PREFIX}hangup` opts you out. "
-                if self._shared
-                else "Models may read summaries aloud. "
+            destination = (
+                f"in <#{Config.TASK_CARD_CHANNEL}>"
+                if Config.TASK_CARD_CHANNEL
+                else "here"
             )
             lines += (
-                "- **Local tasks** (now on): You also agree that "
-                f"Pi can execute commands on the host {approval}. "
-                "Anyone's words may influence tasks. Pi and its services get requests, changes and answers. "
-                f"Voice models can read tasks. Cards, replies and files are public in {destination}. {spoken}"
-                f"Tasks continue after you leave. Use `{Config.COMMAND_PREFIX}cancel` to stop them.\n"
-            )
-        return lines
-
-    def _get_call_content(self) -> str:
-        """The card of a call that everybody shares."""
-        waiting = self.bot_state.current_state is not BotStateEnum.IDLE
-        return (
-            "**🎙️ Voice Chat Session**\n"
-            "---\n"
-            f"{how_to_lines()}"
-            f"{self._privacy_lines()}"
-            "---\n"
-            f"{status_lines(self.call_card or CallCard(), waiting=waiting)}"
-            f"- **Opted in {Config.REACTION_GRANT_CONSENT}**: "
-        )
-
-    def _get_status_content(self) -> str:
-        """The card of a model that answers one person at a time."""
-        wake_word = wake_word_name()
-        ls = self.turn_status()
-        name = trigger = ""
-        if ls is not None and ls.owner_user_id is not None:
-            name = code_span_safe(ls.owner_user_name or str(ls.owner_user_id), limit=32)
-            by_word = ls.consent_source == "wake_word"
-            trigger = wake_word if by_word else Config.REACTION_TRIGGER_PTT
-        # Two separate connections: a Live provider is attached only during a call.
-        voice_info = "🟢 In channel"
-        idle = ls is None or ls.state is LiveWindowState.STANDBY
-
-        if self.bot_state.current_state is BotStateEnum.IDLE:
-            voice_info = ai_info = "Initializing..."
-        elif self.switching():
-            ai_info = "🟡 Switching to another model. Wait before you speak"
-        elif ls is None or idle:
-            voice_info = (
-                f"🟢 In channel, waiting for '{wake_word}' "
-                f"or {Config.REACTION_TRIGGER_PTT}"
-            )
-            ai_info = "⚪ Not connected, no audio is sent"
-        elif ls.state is LiveWindowState.OPENING:
-            ai_info = (
-                f"🟡 Connecting: the question of {name} is saved and sent next"
-                if ls.answering
-                else f"🟡 Connecting: you can speak now, it's buffered ({trigger}) for {name}"
-            )[:100]
-        elif ls.state is LiveWindowState.ACTIVE:
-            if ls.consent_source == "wake_word":
-                end_hint = f"{Config.COMMAND_PREFIX}hangup to end"
-            elif ls.answering:
-                end_hint = f"{trigger} again asks something new"
-            else:
-                end_hint = f"remove {trigger} to get the answer"
-            extra = (
-                f" ({int(ls.usage_seconds)}s)" if ls.usage_seconds is not None else ""
-            )
-            phase = "⏳ Answering" if ls.answering else f"🟢 In a call ({trigger}) with"
-            ai_info = f"{phase} {name}{extra} · {end_hint}"[:100]
-        elif name:  # The last connection closes, and somebody is next.
-            ai_info = (
-                f"🟡 Connecting: question saved for {name}"
-                if ls.answering
-                else f"🟡 Listening to {name} while connecting"
+                f"**{scope}** · You also agree Pi can run host commands {approval}. "
+                "Anyone’s words can influence tasks. Pi and its services get requests, changes and answers. "
+                f"AI can read tasks. Cards, replies and files are public {destination}."
             )
         else:
-            ai_info = "🟠 Ending the call..."
-
-        idle_mic_line = ""
-        last_call_line = ""
-        if ls is not None and idle:
-            if mics := self.idle_mics():
-                names = [
-                    escape_inline(member_display_name(self.guild, uid))
-                    for uid in mics[:3]
-                ]
-                if len(mics) > 3:
-                    names.append(f"{len(mics) - 3} more")
-                idle_mic_line = (
-                    f"- **Tip**: {Config.REACTION_TRIGGER_PTT} is still on for {', '.join(names)}, "
-                    "but does nothing now. Remove it and add it again to speak.\n"
+            lines += "**Pi off** · You also agree Pi can run host commands if enabled."
+        if local or running or self.pending_updates():
+            if spec and spec.local_tasks and self._shared:
+                lines += "\nI may return after silence to read questions or results aloud without sending your mic. **Leave** opts you out. Tasks continue;"
+            else:
+                lines += (
+                    "\nCheck task cards for updates. Tasks continue after you leave;"
                 )
-            if ls.last_close_reason in {
+            lines += f" `{prefix}cancel` stops one."
+        return lines
+
+    def _turn_heading(self, model: str, word: str) -> str:
+        turn = self.turn_status()
+        mic = Config.REACTION_TRIGGER_PTT
+        if not turn or turn.state is LiveWindowState.STANDBY:
+            text = f"⚪ **{model} · Ready** — one speaker at a time"
+            if mics := self.idle_mics():
+                names = (
+                    escape_inline(member_display_name(self.guild, uid)) for uid in mics
+                )
+                text += f"\n{mic} is still lit for {join_names(names, 180)}, but isn’t recording. Remove and add it again to speak."
+            if turn and turn.last_close_reason in {
                 "error",
                 "open_cancelled",
                 "expired",
                 "voice_lost",
                 "content",
             }:
-                phrase = self._close_phrase(ls.last_close_reason, ls.last_close_opened)
-                last_call_line = f"- **Last call**: {phrase}.\n"
+                text += f"\n**Last call:** {self._close_phrase(turn.last_close_reason, turn.last_close_opened)}."
+            return text
+        if turn.owner_user_id is None:
+            return f"**{model} · ending the call…**"
+        name = escape_inline((turn.owner_user_name or str(turn.owner_user_id))[:32])
+        if turn.state is not LiveWindowState.ACTIVE:
+            status = (
+                f"{name}’s question is waiting."
+                if turn.answering
+                else f"capturing {name} now."
+            )
+            return f"🟡 **{model} · connecting** · {status}"
+        if turn.answering:
+            return f"⏳ **{model} · answering {name}** · add {mic} for a new question."
+        if turn.consent_source == "wake_word":
+            return f"🟢 **{model} · {name} via {word}** · `{Config.COMMAND_PREFIX}hangup` to stop."
+        return f"🟢 **{model} · {name}** · remove {mic} for the answer."
 
-        ptt, consent = Config.REACTION_TRIGGER_PTT, Config.REACTION_GRANT_CONSENT
-        hangup = f"`{Config.COMMAND_PREFIX}hangup`"
-        silence = f"{int(Config.LIVE_WINDOW_IDLE_SECONDS)}s of silence"
-        ptt_line = (
-            f"- **Ask**: Add {ptt} and speak. Your words are sent as you talk; "
-            "remove it to get the answer. Anyone can interrupt the answer.\n"
-        )
-        wake_line = (
-            f"- **Hands-free**: Add {consent} once, then say '{wake_word}' to start a call. "
-            f"{hangup} or {silence} ends it. "
-            f"Remove {consent} and I stop listening for you.\n"
-        )
-
-        return (
-            f"**🎙️ Voice Chat Session**\n"
-            f"---\n"
-            f"{ptt_line}"
-            f"{wake_line}"
-            f"{self._privacy_lines()}"
-            f"{idle_mic_line}"
-            f"{last_call_line}"
-            f"---\n"
-            f"- **Voice**: `{voice_info}`\n"
-            f"- **AI**: `{ai_info}`\n"
-            f"- **Opted in {consent}**: "
-        )
+    def _paused(self, model: str) -> str:
+        if self.bot_state.current_state is BotStateEnum.CONNECTION_ERROR:
+            if self.connection_issue == "reader":
+                return "⚠️ " + reader_notice()
+            if self.connection_issue == "control":
+                return "🟡 **Listening paused** · checking Discord reactions."
+            return "🟡 **Voice lost** · trying to rejoin Discord."
+        if self.deafened:
+            return DEAFENED
+        if self.switching():
+            return f"🟡 **Switching to {model}** · wait before speaking."
+        if self.bot_state.current_state is BotStateEnum.IDLE:
+            return f"🟡 **Starting {model}…**"
+        return ""
 
     def get_message_content(self) -> str:
-        """Generate the standby message content based on the current state."""
-        if self.bot_state.current_state == BotStateEnum.CONNECTION_ERROR:
-            current = self.bot_state.active_ai_provider_name
-            prefix = Config.COMMAND_PREFIX
-            reconnect_voice = f"`{prefix}disconnect` then `{prefix}connect`"
-            if self.connection_issue == "reader":
-                details = "I stopped receiving audio. This does not recover by itself."
-                advice = f"**To fix it**: Use {reconnect_voice}"
-            else:
-                details = (
-                    "Lost the control connection to Discord, so I can't see reactions. "
-                    "Nothing is recorded until it is back. Reconnecting automatically..."
-                    if self.connection_issue == "control"
-                    else "Lost the voice connection. Reconnecting automatically. "
-                    "If that fails, the session ends."
+        """Reserve space for the agreement before listing wake grants."""
+        spec = self._spec_lookup()
+        model = spec.label if spec else self.bot_state.active_ai_provider_name
+        ear, mic = Config.REACTION_GRANT_CONSENT, Config.REACTION_TRIGGER_PTT
+        word = escape_inline(wake_word_name()[:32])
+        prefix = Config.COMMAND_PREFIX
+        top = self._paused(model)
+        if not top:
+            wait = "the tone" if Config.LIVE_READY_CUE else "🟢"
+            wake = f"Add {ear}, say “{word}”, wait for {wait}."
+            silence = duration(Config.LIVE_WINDOW_IDLE_SECONDS)
+            if self._shared:
+                top = status_lines(self.call_card or CallCard(), model)
+                top += (
+                    f"\n{how_to_lines()}\n{wake} You’re out after {silence} of silence."
                 )
-                advice = f"**If it doesn't recover**: Use {reconnect_voice}"
-            return (
-                f"**⚠️ Voice Chat Session: connection problem**\n\n"
-                f"---\n"
-                f"- **State**: `{self.bot_state.current_state.value}`\n"
-                f"- **Details**: {details}\n"
-                f"- {advice}.\n"
-                f"{self._privacy_lines()}"
-                f"---\n"
-                f"### 🤖 AI Provider: `{current.upper()}`"
-            )
-
-        status_content = (
-            self._get_call_content() if self._shared else self._get_status_content()
+            else:
+                top = self._turn_heading(model, word)
+                top += f"\nAdd {mic}, speak, then remove it for the answer.\n{wake} `{prefix}hangup` or {silence} of silence ends it."
+        elif not self._shared:
+            top += f"\n`{prefix}hangup` ends your turn."
+        top += f"\nRemove {ear} to stop “{word}” and calls started that way. "
+        top += (
+            "If you pressed **Join**, use **Leave**."
+            if self._shared
+            else f"{mic} is separate."
         )
-
-        names = ", ".join(spec.name for spec in self._providers())
-        examples = f" (e.g., {names})" if names else ""
-        shared_content = (
-            f"---\n"
-            f"### 🤖 AI Provider: `{self.bot_state.active_ai_provider_name.upper()}`\n"
-            f"Use `{Config.COMMAND_PREFIX}set <name>`{examples} to switch."
+        top += f"\n{ear} Enabled for: "
+        bottom = (
+            f"\n\n{self._privacy_lines()}\n-# `{prefix}help` · 中文：`{prefix}help zh`"
         )
-
-        if self.deafened:
-            shared_content = (
-                "- **⚠️ I'm server-deafened**: I can't hear anyone until somebody "
-                f"undeafens me.\n{shared_content}"
-            )
-        budget = CARD_LIMIT - discord_length(status_content + shared_content) - 1
-        users = self._get_consented_user_list(budget)
-        return clip(f"{status_content}{users}\n{shared_content}", CARD_LIMIT)
+        budget = CARD_LIMIT - discord_length(top + bottom)
+        if budget < 20:
+            top = clip(top, CARD_LIMIT - discord_length(bottom) - 24) + "…\n"
+            budget = 20
+        return top + self._get_consented_user_list(budget) + bottom
 
     def show_connection(self, issue: ConnectionIssue | None) -> None:
         """The state may stay CONNECTION_ERROR while its cause changes."""
@@ -480,12 +404,15 @@ class SessionUIManager:
                 exc=exc,
             )
 
-    async def send_notice(self, text: str) -> None:
+    async def send_notice(self, text: str, *, keep: bool = False) -> None:
         """Posts a one-off message in the channel that holds the status message."""
         if not self.standby_message:
             return
         try:
-            await self.standby_message.channel.send(text)
+            if keep:
+                await self.standby_message.channel.send(text)
+            else:
+                await self.standby_message.channel.send(text, delete_after=RECEIPT_S)
         except Exception as e:  # A notice is best effort; timeouts are not Discord's.
             log_unexpected(
                 logger, "Failed to send notice in guild %s", self.guild_id, exc=e

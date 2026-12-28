@@ -72,8 +72,9 @@ async def test_speak_after_showing_the_details(model, trigger, monkeypatch):
         assert bot.model.outputs == ["Shown in the text channel."]
         bot.text.send.assert_awaited_once()
         sent = bot.text.send.await_args
-        assert sent.args == ("**Steps**\n1. **Jump**\n2. Run @everyone",)
+        assert sent.args == ("**Voice AI · Steps**\n1. **Jump**\n2. Run @everyone",)
         assert sent.kwargs["suppress_embeds"] and "file" not in sent.kwargs
+        assert not sent.kwargs.get("delete_after")
         assert (
             sent.kwargs["allowed_mentions"].to_dict()
             == discord.AllowedMentions.none().to_dict()
@@ -153,7 +154,7 @@ async def test_an_answer_is_heard_and_the_call_ends_by_itself(
         await wait_until(lambda: bot.model.ended == 1)
         if bot.shared and trigger == "press":
             (notice,) = bot.notices  # Join promises to say so.
-            assert "took you out of the call" in notice
+            assert "left the call after" in notice
             return
         assert not bot.notices
         if not bot.shared:
@@ -171,9 +172,9 @@ async def test_hanging_up_ends_the_call_and_keeps_the_history(
         await bot.session.live.hangup_live_window(bot.ctx)
         assert await bot.silent()
         await wait_until(lambda: bot.standby)
-        assert ("You left" if bot.shared else "ended") in bot.ctx.send.await_args.args[
-            0
-        ]
+        assert (
+            "mic is out" if bot.shared else "ended"
+        ) in bot.ctx.send.await_args.args[0]
         await wait_until(lambda: bot.model.ended == 1)
         await bot.release()
         await bot.open()
@@ -236,7 +237,7 @@ async def test_clearing_stops_the_answer_and_the_next_connection_starts_afresh(
         await bot.ask("a secret", "a long answer", seconds=4)
         await bot.session.live.clear_history(bot.ctx)
         said = bot.ctx.send.await_args.args[0]
-        assert ("stays in the call" if bot.shared else "ended the call") in said
+        assert ("Reconnecting everyone" if bot.shared else "turn ended") in said
         assert "stored" not in said
         assert await bot.silent()
         if bot.shared:
@@ -246,7 +247,7 @@ async def test_clearing_stops_the_answer_and_the_next_connection_starts_afresh(
             return
         await wait_until(lambda: bot.standby)
         await bot.session.live.clear_history(bot.ctx)
-        assert "no earlier conversation" in bot.ctx.send.await_args.args[0]
+        assert "Nothing to forget" in bot.ctx.send.await_args.args[0]
         await bot.release()
         await bot.open()  # Without a new 👂: the consent is untouched.
         assert not bot.model.told
@@ -318,7 +319,7 @@ async def test_a_lost_gateway_stops_listening_until_the_reactions_are_read(
         heard, calls = bot.model.heard, bot.model.calls
         await bot.release()
         if bot.shared:
-            assert "reconnecting to Discord" in (await bot.click("Join")).answer
+            assert "Discord reconnects" in (await bot.click("Join")).answer
         else:
             await bot.session.handle_pushtotalk_reaction(USER, True, bot.member)
         await bot.frames(*VOICE)
@@ -340,7 +341,7 @@ async def test_selecting_the_current_model_leaves_a_healthy_call_alone(
     async with stack(model, trigger, monkeypatch) as bot:
         await bot.open()
         await bot.session.set_provider(bot.ctx, model.name)
-        assert "already set" in bot.ctx.send.await_args.args[0]
+        assert "Already using" in bot.ctx.send.await_args.args[0]
         await bot.ask()
 
 
@@ -376,5 +377,5 @@ async def test_silence_asks_nothing(model, trigger, monkeypatch):
         await bot.release()
         await wait_until(lambda: bot.standby)
         (notice,) = bot.notices
-        assert "didn't hear anything" in notice
+        assert "didn’t hear speech" in notice
         await wait_until(lambda: bot.model.ended == 1)

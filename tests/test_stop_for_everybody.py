@@ -50,7 +50,7 @@ async def test_a_lost_voice_link_does_not_wait_for_the_action_lock(room):
     await recognized()
     assert not room.inside
     (post,) = room.told  # Whoever was in the call still learns that it ended.
-    assert "The call has ended" in post
+    assert "Call ended" in post
 
 
 async def test_a_dead_reader_covers_earlier_words(room):

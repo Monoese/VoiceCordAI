@@ -7,31 +7,30 @@ import pytest
 
 from src.bot.session.live_policy import BusyNotice, LiveWindowState
 from src.bot.session.live_window import LiveHealthNotice, LiveWindowStatus
-from src.bot.session.notices import code_span_safe, escape_inline, member_display_name
+from src.bot.session.notices import escape_inline, member_display_name
 from tests.support import probe
 from tests.support.sessions import make_session
 
 
-def test_name_fallbacks_and_truncation():
+def test_name_fallbacks():
     guild = SimpleNamespace(get_member=lambda uid: None)
     assert member_display_name(guild, None) == "another user"
     assert member_display_name(guild, 7) == "User 7"
-    assert code_span_safe("a`b\nc", 4) == "aʼb "
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "raw, span, inline",
+    "raw, inline",
     [
         (
             "a`b\n@everyone **x**",
-            "aʼb @\u200beveryone **x**",
             "a\\`b @\u200beveryone \\*\\*x\\*\\*",
         ),
-        ("<@123>", "<@\u200b123>", "<@\u200b123>"),
+        ("<@123>", "<@\u200b123>"),
+        ("https://x.io/```", r"https://x.io/\`\`\`"),
     ],
 )
-async def test_raw_names_are_escaped_in_cards_and_live_notices(raw, span, inline):
+async def test_raw_names_are_escaped_in_cards_and_live_notices(raw, inline):
     assert escape_inline(raw) == inline
     session = await make_session()
     member = SimpleNamespace(display_name=raw, id=1)
@@ -41,8 +40,8 @@ async def test_raw_names_are_escaped_in_cards_and_live_notices(raw, span, inline
             status = LiveWindowStatus(phase, 1, raw, "ptt", None, None)
             session.ui_manager.turn_status = lambda status=status: status
             card = session.ui_manager.get_message_content()
-            assert span in card
-            assert ("you can speak now" in card) is (phase is LiveWindowState.OPENING)
+            assert inline in card
+            assert ("capturing" in card) is (phase is LiveWindowState.OPENING)
 
         runtime = MagicMock()
         runtime.wait_idle = AsyncMock()

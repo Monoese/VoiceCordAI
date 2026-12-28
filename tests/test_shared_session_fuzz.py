@@ -98,7 +98,7 @@ class History:
         await session.handle_voice_connection_update(7, None)
         assert not self.room.inside
         await self.room.talk(uid, frames=4)
-        assert "voice connection" in (await self.room.click(uid)).answer
+        assert "Discord reconnects" in (await self.room.click(uid)).answer
         await session.handle_voice_connection_update(None, 7)
 
     async def reread(self, uid):
@@ -113,7 +113,7 @@ class History:
         await room.session.reconcile_after_gateway_reset()
         ui.fetch_status_message = read
         for text in room.told[told:]:
-            assert not (room.inside and "call has ended" in text)
+            assert not (room.inside and "Call ended" in text)
 
     async def reader_dies(self, uid):
         """And `/set` with the same model starts it again, on the same card."""

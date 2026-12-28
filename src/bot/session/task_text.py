@@ -15,6 +15,11 @@ _KEY = re.compile(
 )
 
 
+TOO_LONG = "Too long for the card. Shorten the text."
+_EMPTY = "Enter some text."
+_HIDDEN = "Remove hidden characters."
+
+
 def normalize(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
 
@@ -22,25 +27,25 @@ def normalize(text: str) -> str:
 def refusal(text: str) -> tuple[str, str] | None:
     """A fixed code for the log, and what the model is told."""
     if not text.strip():
-        return "empty", "Refused: empty task."
+        return "empty", _EMPTY
     if len(text.encode("utf-16-le", errors="surrogatepass")) > 3800:
-        return "too_long", "Keep the task under 1,900 characters."
+        return "too_long", "Use at most 1,900 characters; emoji may count twice."
     if "```" in text:
-        return "code_fence", "No code fences in tasks."
+        return "code_fence", "Remove triple backticks."
     if any(c not in "\n\u200c\u200d" and category(c).startswith("C") for c in text):
-        return "hidden_characters", "Remove hidden characters from the task."
+        return "hidden_characters", _HIDDEN
     if re.match(r"\s*/[^/\s]+(?:\s|$)", text):
-        return "pi_command", "Describe the task without a Pi command."
+        return "pi_command", "Describe the request without a slash command."
     return _credentials(text)
 
 
 def typed_refusal(text: str) -> str | None:
     if not text.strip():
-        return "Type a message first."
+        return _EMPTY
     if any(c not in "\n\u200c\u200d" and category(c).startswith("C") for c in text):
-        return "Remove control characters from the message."
+        return _HIDDEN
     if len(text.encode()) > 1000:
-        return "That is too long. Please split it into shorter messages."
+        return "Please split that message. The limit is 1,000 bytes (about 330 Chinese characters)."
     if reason := _credentials(text):
         return reason[1]
     return None

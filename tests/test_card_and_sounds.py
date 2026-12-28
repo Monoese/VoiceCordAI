@@ -40,7 +40,7 @@ class Stage:
     @property
     def ai(self) -> str:
         card = self.session.ui_manager.get_message_content()
-        return next(line for line in card.splitlines() if line.startswith("- **AI**"))
+        return card.splitlines()[0]
 
     async def reach(self, state: LiveWindowState) -> None:
         await wait_until(lambda: self.state is state)
@@ -77,16 +77,16 @@ async def server(monkeypatch):
 async def test_the_card_names_whoever_has_the_turn_while_an_action_is_slow(stage):
     session = stage.session
     call = await open_call(session, stage.provider, ALICE)
-    assert "In a call" in stage.ai and "Alice" in stage.ai
+    assert "🟢" in stage.ai and "Alice" in stage.ai
     await ask(session, call, ALICE)
     async with probe.action_lock(session):
-        assert "Answering" in stage.ai
+        assert "answering" in stage.ai
         session.live.handle_pushtotalk_reaction(BOB, True)
         assert "Bob" in stage.ai and "Alice" not in stage.ai
         await wait_until(lambda: stage.provider.pending)
         await stage.turn()
         assert stage.state is S.OPENING
-        assert "Connecting" in stage.ai and "Bob" in stage.ai
+        assert "connecting" in stage.ai and "Bob" in stage.ai
         assert "Alice" not in stage.ai
 
 
@@ -109,7 +109,7 @@ async def test_ready_sounds_only_while_the_turn_is_ready(stage):
     provider.may_close.set()
     await stage.reach(S.STANDBY)
     await session.wait_quiescent()
-    assert "Not connected" in stage.ai
+    assert "Ready" in stage.ai
 
 
 async def test_each_turn_starts_and_ends_with_one_sound(stage):
@@ -144,12 +144,12 @@ async def test_a_lost_connection_ends_a_turn_without_a_sound(stage):
         assert stage.sounds == []
     await lost
     assert session.bot_state.current_state is BotStateEnum.CONNECTION_ERROR
-    assert "connection problem" in session.ui_manager.get_message_content()
+    assert "Voice lost" in session.ui_manager.get_message_content()
     session.voice_connection.is_connected.return_value = True
     await session.handle_voice_connection_update(None, 7)
     await session.wait_quiescent()
     assert session.bot_state.current_state is BotStateEnum.STANDBY
-    assert "Not connected" in stage.ai
+    assert "Ready" in stage.ai
     session.live.mics_off([ALICE])
     assert "dropped" in session.ui_manager.get_message_content()
     assert stage.sounds == []
@@ -162,10 +162,10 @@ async def test_a_turn_that_lost_its_model_is_off_the_card_at_once(stage):
     ending = asyncio.create_task(session.live.teardown_live_mode())
     await stage.turn()
     assert not ending.done()
-    assert "Alice" not in stage.ai and "Not connected" in stage.ai
+    assert "Alice" not in stage.ai and "Ready" in stage.ai
     provider.may_close.set()
     await ending
-    assert "Not connected" in stage.ai
+    assert "Ready" in stage.ai
 
 
 @pytest.mark.parametrize("lost", ["gateway", "reader"])
@@ -191,10 +191,10 @@ async def test_a_mic_somebody_left_on_does_not_hide_how_the_last_call_ended(stag
     provider.fail_all()
     await stage.reach(S.STANDBY)
     card = session.ui_manager.get_message_content()
-    assert "still on for Bob" in card and "**Last call**" in card
+    assert "still lit for Bob" in card and "**Last call:**" in card
     del session.voice_connection.current_channel.return_value.voice_states[BOB]
     card = session.ui_manager.get_message_content()
-    assert "still on" not in card and "**Last call**" in card
+    assert "still lit" not in card and "**Last call:**" in card
 
 
 async def test_a_link_that_is_back_at_once_brings_no_late_sound(stage):
@@ -235,7 +235,7 @@ async def test_the_card_says_when_a_switch_keeps_people_from_speaking(server):
         switch = asyncio.create_task(session.set_provider(ctx, "openai"))
         await asyncio.wait_for(adding.wait(), 2)
         card = ui.get_message_content()
-        assert "Switching to another model" in card and "waiting for" not in card
+        assert "Switching to" in card and "Ready" not in card
         if ends:
             session.fence_cleanup()
         added.set()
@@ -243,7 +243,7 @@ async def test_the_card_says_when_a_switch_keeps_people_from_speaking(server):
         assert ctx.send.await_count == (0 if ends else 1)
         if not ends:
             await server.settle()
-            assert "waiting for" in server.room.card
+            assert "Ready" in server.room.card
             await session.set_provider(server.room.ctx, "openai-live")
 
 

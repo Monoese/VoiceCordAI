@@ -39,27 +39,122 @@ async def test_register_once_before_ready_and_keep_text_on_failure(fails, caplog
     )
 
 
-async def test_stale_menu_entry_gets_a_private_reply_without_logging_input(caplog):
-    interaction = MagicMock()
+@pytest.mark.parametrize(
+    "name,private",
+    [("obsolete", True), ("set", False), ("clear", False), ("disconnect", False)],
+)
+async def test_stale_menu_error_visibility_without_logging_input(caplog, name, private):
+    interaction = MagicMock(data={"name": name})
     interaction.response.is_done.return_value = False
     interaction.response.send_message = AsyncMock()
     await main.bot.tree.on_error(
         interaction, discord.app_commands.AppCommandError("private")
     )
     interaction.response.send_message.assert_awaited_once()
-    assert interaction.response.send_message.await_args.kwargs["ephemeral"]
+    assert interaction.response.send_message.await_args.kwargs["ephemeral"] is private
+    assert interaction.response.send_message.await_args.kwargs["delete_after"] == 60
     assert "private" not in caplog.text
 
 
-async def test_expired_menu_reply_never_falls_back_to_a_channel_post():
+@pytest.mark.parametrize("command", ["help", "set"])
+async def test_expired_menu_reply_never_falls_back_to_a_channel_post(command):
     bot = await command_bot()
     interaction = MagicMock(
-        spec=discord.Interaction, client=bot, command=bot.get_command("help")
+        spec=discord.Interaction, client=bot, command=bot.get_command(command)
     )
     interaction.is_expired.return_value = True
     ctx = await bot.get_context(interaction)
     with pytest.raises(discord.ClientException):
         await ctx.send("private")
+    interaction.followup.send.assert_not_called()
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_expiry_during_a_private_answer_cannot_post_in_the_channel(
+    monkeypatch, deferred
+):
+    bot = await command_bot()
+    interaction = MagicMock(
+        spec=discord.Interaction, client=bot, command=bot.get_command("help")
+    )
+    interaction.is_expired.side_effect = [False, True]
+    interaction.response.is_done.return_value = deferred
+    send = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), "expired"))
+    if deferred:
+        interaction.followup.send = send
+    else:
+        interaction.response.send_message = send
+    channel = AsyncMock()
+    monkeypatch.setattr(discord.abc.Messageable, "send", channel)
+    ctx = await bot.get_context(interaction)
+    with pytest.raises(discord.NotFound):
+        await ctx.send("private")
+    assert send.await_args.kwargs["ephemeral"]
+    channel.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "locale,override,zh",
+    [
+        ("zh-TW", None, True),
+        ("zh-CN", "en", False),
+        ("en-US", "zh", True),
+        ("fr", None, False),
+    ],
+)
+async def test_help_language_and_actual_companies(locale, override, zh):
+    bot = await command_bot(
+        specs(
+            spec("gemini", api_key=lambda: "usable"),
+            spec("openai", api_key=lambda: None),
+        )
+    )
+    guild, user = MagicMock(), MagicMock()
+    menu = Menu(user)
+    await menu.invoke(
+        bot,
+        guild,
+        "help",
+        locale=locale,
+        **({"language": override} if override else {}),
+    )
+    assert ("同意范围" in menu.answer) is zh
+    if zh:
+        assert (
+            menu.answer.index("**语音**")
+            < menu.answer.index("**Pi**")
+            < menu.answer.index("**影响所有人**")
+        )
+        consent = menu.answer.split("\n\n")[-1]
+        assert consent.startswith("**同意范围**") and len(consent.splitlines()) == 4
+        assert "Google Gemini" in consent and "OpenAI" not in consent
+    assert not menu.response.send_message.await_args.kwargs.get("delete_after")
+    for language in ("", "zh"):
+        sent = await text_command(bot, guild, user, "help", language)
+        assert ("同意范围" in sent.await_args.args[0]) is bool(language)
+        assert not sent.await_args.kwargs.get("delete_after")
+
+
+@pytest.mark.parametrize(
+    "name", ["set", "clear", "disconnect", "connect", "cancel", "settings"]
+)
+async def test_errors_are_visible_like_success_from_the_first_answer(name):
+    bot = await command_bot()
+    guild, user = MagicMock(), MagicMock()
+    menu = Menu(user)
+    await menu.invoke(bot, guild, name)
+    assert menu.answer
+    if name == "connect":
+        menu.response.defer.assert_awaited_once_with(ephemeral=True)
+        menu.followup.send.return_value.delete.assert_awaited_once_with(delay=60)
+    else:
+        menu.response.defer.assert_not_called()
+        assert menu.response.send_message.await_args.kwargs["delete_after"] == 60
+
+    sent = await text_command(bot, guild, user, name)
+    assert sent.await_count == 1 and sent.await_args.kwargs["delete_after"] == 60
+    if name == "set":
+        assert "set local" in menu.answer and "Pi profile" not in menu.answer
 
 
 async def test_menu_descriptions_modes_and_only_usable_models():
@@ -69,21 +164,19 @@ async def test_menu_descriptions_modes_and_only_usable_models():
         )
     )
     menu = {cmd.name: cmd for cmd in bot.tree.get_commands()}
-    assert menu.keys() == {cmd.name for cmd in bot.commands}
+    assert menu.keys() == {cmd.name for cmd in bot.commands if not cmd.hidden}
+    assert bot.get_command("brain").hidden and "brain" not in menu
     for cmd in menu.values():
         assert cmd.guild_only and cmd.description not in ("", "…")
         assert all(p.description not in ("", "…") for p in cmd.parameters)
-    for name in ("set", "brain"):
-        modes = menu[name].get_parameter("mode")
-        assert (
-            not modes.required
-            and tuple(c.value for c in modes.choices) == DELEGATION_MODES
-        )
+    assert not menu["set"].get_parameter("model").required
+    modes = menu["set"].get_parameter("tasks")
+    assert (
+        not modes.required and tuple(c.value for c in modes.choices) == DELEGATION_MODES
+    )
     for typed, expected in [("", ["gemini"]), ("Gem", ["gemini"]), ("other", [])]:
         request = Menu(MagicMock())
-        await request.invoke(
-            bot, MagicMock(), "set", provider_name=typed, focused="provider_name"
-        )
+        await request.invoke(bot, MagicMock(), "set", model=typed, focused="model")
         assert [
             c.value for c in request.response.autocomplete.await_args.args[0]
         ] == expected
@@ -120,15 +213,15 @@ async def test_slow_connect_finishes_privately_and_posts_a_channel_card_only_on_
         busy = Menu(member)
         await asyncio.wait_for(busy.invoke(bot, guild, "connect", channel=text), 1)
         busy.response.defer.assert_not_awaited()
-        assert "voice change is in progress" in busy.answer
+        assert "Still connecting" in busy.answer
         go.set()
         await task
         if works:
-            assert "joined" in request.answer
+            assert "Open voice controls" in request.answer
             text.send.assert_awaited_once()
             assert session.ui_manager.standby_message.channel is text
         else:
-            assert "Failed to connect" in request.answer
+            assert "couldn’t join" in request.answer
             text.send.assert_not_awaited()
     finally:
         go.set()
@@ -187,7 +280,7 @@ async def test_hangup_is_personal_even_after_losing_access(monkeypatch, menu):
         return reply.await_args.args[0]
 
     try:
-        assert "someone else" in await hangup(2)
+        assert "no turn" in await hangup(2)
         assert not call.gated
         monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {2})
         assert "ended" in await hangup(1)
@@ -221,7 +314,7 @@ async def test_a_stop_takes_effect_before_discord_can_answer(name):
             await task
         assert seen == [True]
         if name != "clear":
-            request.response.defer.assert_awaited_once()
+            request.response.defer.assert_awaited_once_with(ephemeral=name == "hangup")
         go.set()
         provider.may_close.set()
         await task
@@ -250,7 +343,7 @@ async def test_failed_acknowledgement_cannot_strand_a_fenced_session(caplog):
         await bot.remove_cog("VoiceCog")
 
 
-@pytest.mark.parametrize("name", ["set", "brain"])
+@pytest.mark.parametrize("name", ["model", "tasks"])
 @pytest.mark.parametrize("raises", [True, False])
 async def test_switch_finishes_if_it_raises_or_the_session_ends(name, raises, caplog):
     session, _ = await live_session()
@@ -267,13 +360,13 @@ async def test_switch_finishes_if_it_raises_or_the_session_ends(name, raises, ca
         session.fence_cleanup()  # The switcher returns without a reply in this case.
 
     session.set_provider = session.switcher.set_brain = ended
-    options = {"provider_name": "gemini"} if name == "set" else {}
+    options = {"model": "gemini"} if name == "model" else {}
     try:
-        await request.invoke(bot, session.guild, name, mode="cloud", **options)
+        await request.invoke(bot, session.guild, "set", tasks="cloud", **options)
         request.response.defer.assert_awaited_once_with(ephemeral=False)
         assert observed == [(True, (*options.values(), "cloud"))]
         request.followup.send.assert_awaited_once()
-        expected = "couldn't finish" if raises else "session"
+        expected = "couldn’t finish" if raises else "session"
         text = request.followup.send.await_args.kwargs["content"]
         assert expected in text.lower()
         assert "private" not in text + caplog.text

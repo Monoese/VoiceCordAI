@@ -26,9 +26,11 @@ async def test_set_provider_unknown_name_lists_every_valid_provider():
 
         ctx.send.assert_awaited_once()
         reply = ctx.send.await_args.args[0]
-        assert "nope" in reply
-        for name in factories:
-            assert name in reply
+        assert "nope" not in reply
+        for name, spec_entry in factories.items():
+            assert (
+                name in reply.split(": ")[1].rstrip(".").split(", ")
+            ) is spec_entry.is_usable()
     finally:
         await session.cleanup()
 

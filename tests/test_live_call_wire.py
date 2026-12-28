@@ -162,7 +162,7 @@ async def test_text_and_a_job_in_one_batch_start_together(monkeypatch):
                 lambda: any(f["type"] == "response.create" for f in server.frames)
             )
             first, second = OpenAILive(server).outputs
-            assert first == "Shown in the text channel." and "Accepted" in second
+            assert first == "Shown in the text channel." and "posting card" in second
             assert sum(f["type"] == "response.create" for f in server.frames) == 1
             job.finish()
     finally:
@@ -186,7 +186,9 @@ async def test_displays_do_not_need_speech_but_share_a_limit_across_calls(monkey
         sent = bot.text.send.await_args
         preview = sent.args[0]
         assert len(preview.encode("utf-16-le")) <= 4000
-        assert preview.startswith("**News [redacted]**\n1. **First**\n[redacted]")
+        assert preview.startswith(
+            "**Voice AI · News [redacted]**\n1. **First**\n[redacted]"
+        )
         file = sent.kwargs["file"]
         assert file.fp.getvalue().decode() == body.replace(
             "password:hunter2", "[redacted]"
@@ -250,10 +252,10 @@ async def test_forbidden_attachment_shows_only_the_beginning(monkeypatch):
         ]
         first, retry = bot.text.send.await_args_list
         assert first.kwargs["file"] and "file" not in retry.kwargs
-        assert (
-            retry.args[0]
-            == first.args[0].removesuffix("… (full text attached)") + "… (cut)"
-        )
+        assert "Full text attached." in first.args[0]
+        assert "Text cut off" in retry.args[0]
+        assert len(first.args[0]) < len(retry.args[0]) <= 2000
+
         assert "[redacted]" in retry.args[0] and "secret" not in retry.args[0]
         assert (
             retry.kwargs["allowed_mentions"].to_dict()
@@ -330,7 +332,7 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
             ]
             assert (
                 len(replies) == 2
-                and "Accepted" in replies[0]
+                and "posting card" in replies[0]
                 and "still running" in replies[1]
             )
             assert runner.jobs == [job]
@@ -421,7 +423,7 @@ async def test_typing_sends_one_message_without_a_name_or_a_microphone(model, ca
                     "content": [{"type": "text", "text": text}],
                 }
             ]
-        assert await pending == "Sent. The answer comes by voice."
+        assert await pending == "Sent to the call. Listen for the answer."
         assert h.people == {BOB} and len(server.connections) == 1
         assert "notes" not in caplog.text
 
@@ -450,7 +452,7 @@ async def test_a_leave_while_waiting_for_the_submit_lock_voids_the_write(monkeyp
         await server.wait_frames(2)
         assert "Not sent" in await asyncio.wait_for(second, 1)
         await accept_message(server, server.frames[1])
-        assert "Sent." in await first
+        assert "Sent to the call" in await first
         assert len(writes) == 1 and "First" in server.frames[1]["content"]
         assert [line.text for line in h.memory.current.lines] == ["First"]
 
@@ -471,11 +473,11 @@ async def test_only_an_accepted_message_can_start_a_task(monkeypatch, caplog, ou
             if outcome == "closed":
                 server.allow_closed.clear()
                 h.call.hangup()
-                assert "don't know" in await asyncio.wait_for(pending, 1)
+                assert "can’t confirm" in await asyncio.wait_for(pending, 1)
                 assert not h.memory.current.lines
                 return
             if outcome == "timeout":
-                assert "don't know" in await asyncio.wait_for(pending, 5)
+                assert "can’t confirm" in await asyncio.wait_for(pending, 5)
             if outcome == "refused":
                 await server.send(
                     {
@@ -501,7 +503,7 @@ async def test_only_an_accepted_message_can_start_a_task(monkeypatch, caplog, ou
                 sum(f["type"] == "session.thinking.append" for f in server.frames) == 1
             )
             if outcome == "accepted":
-                assert reply.startswith("Sent.")
+                assert reply.startswith("Sent to the call")
                 assert (await runner.started()).request.text == "Count files"
                 assert h.memory.current.lines[0].text == "a1" * 500
             else:
@@ -524,7 +526,7 @@ async def test_refusal_releases_only_its_own_answer_deadline(newer):
             second = asyncio.create_task(h.call.say(BOB, "Second"))
             await server.wait_frames(3)
             await accept_message(server, server.frames[2])
-            assert "Sent." in await second and not first.done()
+            assert "Sent to the call" in await second and not first.done()
         await server.send(
             {
                 "type": "error",
@@ -554,7 +556,7 @@ async def test_uncertain_typed_write_is_not_retried_or_logged(
         else:
             monkeypatch.setattr(InteractionWebSocketConnection, "send", attempt)
         reply = await h.call.say(ALICE, "PrivateMarker")
-        assert reply == "I don't know whether it was sent."
+        assert reply == "I can’t confirm delivery. I won’t resend it."
         await h.let(20)
         attempt.assert_awaited_once()
         assert not h.memory.current.lines and "PrivateMarker" not in caplog.text
@@ -683,10 +685,8 @@ async def test_openai_only_warns_about_lost_tools_and_failed_steps(
         assert "private" not in caplog.text
         if code:
             (post,) = bot.notices
-            assert post == (
-                "The last request may not have worked. "
-                "If it was a task, check its card before you ask again."
-            )
+            assert "Check the task card" in post and "before repeating" in post
+
             assert caplog.text.count("code=" + code) == 1
         else:
             assert not bot.notices
@@ -855,8 +855,8 @@ async def test_gemini_that_wants_a_new_connection_takes_nobody_in_on_the_old_one
 @pytest.mark.parametrize(
     ("trigger", "line"),
     [
-        ("wake", "**Last call**: was ended by the provider"),
-        ("press", "🎙️ is still on for Alice, but does nothing now."),
+        ("wake", "**Last call:** was ended by the provider"),
+        ("press", "🎙️ is still lit for Alice, but isn’t recording."),
     ],
 )
 async def test_gemini_restart_on_the_turn_card(monkeypatch, trigger, line):

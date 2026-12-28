@@ -108,6 +108,7 @@ class Job:
     decision: asyncio.Event = field(default_factory=asyncio.Event)
     handle: PiProcess | None = None
     result: str = field(default="", repr=False)
+    terminal: str = "Ended"
     prompted: bool = False
     card: discord.Message | None = None
     changes: list[TaskNote] = field(default_factory=list)
@@ -146,7 +147,7 @@ class Job:
             ):
                 async with asyncio.timeout(30):
                     await self.card.reply(
-                        visible(scrub(caption))[:300] or None,
+                        f"**Pi · Task {self.number} · File**\n{visible(scrub(caption))[:300]}".rstrip(),
                         file=file,
                         allowed_mentions=discord.AllowedMentions.none(),
                         suppress_embeds=True,
@@ -158,6 +159,12 @@ class Job:
             log_unexpected(logger, "Task file post failed", exc=exc)
             return "Unknown whether it was sent."
 
+    def _summary(self) -> str:
+        # History and spoken updates don't have the Discord heading.
+        if self.terminal in {"Cancelled", "Rejected"}:
+            return f"{self.terminal}. {self.result}"
+        return self.result
+
     def record(self) -> TaskRecord:
         return TaskRecord(
             self.number,
@@ -167,7 +174,7 @@ class Job:
                 (scrub(note.text) if note.message_id else "", note.status)
                 for note in self.changes
             ),
-            self.result,
+            self._summary(),
             self.ticket.conversation,
             self.question.text if self.question and self.question.open else "",
         )
@@ -248,7 +255,7 @@ class Job:
 
     def result_line(self) -> str:
         """One plain line for history or voice. The card has the full result."""
-        answer = _cut(_answer(self.result), 400, RESULT_LINE_BYTES)
+        answer = _cut(_answer(self._summary()), 400, RESULT_LINE_BYTES)
         head = f"Result of task {self.number}"
         # The answer comes first when there is no room for all of the request.
         for chars in (80, 30):
@@ -270,6 +277,7 @@ class Job:
     def cancel(self, message: str) -> None:
         if self.result:
             return
+        self.terminal = "Cancelled"
         self.result = message
         self.decision.set()
         if self.question:
@@ -307,6 +315,10 @@ class Job:
                 self.question.close()
             self.prompted = result.detail != NOT_STARTED
             if not self.result:
+                if not self.prompted:
+                    self.terminal = "Not started"
+                elif not result.detail:
+                    self.terminal = "Result"
                 self.result = scrub(result.card_md) or "No result."
             elif result.detail == OUTCOME_UNKNOWN:
                 self.result += " Check what ran before repeating it."

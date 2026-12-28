@@ -33,9 +33,7 @@ def test_capabilities_and_modes(monkeypatch):
         assert switched.delegation_mode == mode
         assert resolve_preferences(OPENAI, switched, None) == prefs
         if mode == "cloud":
-            with pytest.raises(
-                ConfigurationError, match="does not support local tasks"
-            ):
+            with pytest.raises(ConfigurationError, match="doesn’t support Pi"):
                 resolve_preferences(model, prefs, "local")
 
 

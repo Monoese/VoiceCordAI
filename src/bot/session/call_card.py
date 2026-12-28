@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from src.bot.session.live_call import CallStatus, Participant
+from src.bot.session.live_call import CallStatus
 from src.bot.session.live_policy import LiveWindowState
-from src.bot.session.notices import discord_length, escape_inline, wake_word_name
+from src.bot.session.notices import discord_length, escape_inline
 from src.config.config import Config
 
 JOIN, LEAVE = "Join", "Leave"
@@ -40,57 +40,32 @@ def join_names(names: Iterable[str], budget: int) -> str:
     return ", ".join(shown)
 
 
-def _name(person: Participant) -> str:
-    name = escape_inline(person.name[:NAME_LIMIT])
-    return name if person.connected else f"{name} (connecting)"
-
-
 def how_to_lines() -> str:
-    ear = Config.REACTION_GRANT_CONSENT
-    word = f"'{wake_word_name()}'"
-    return (
-        f"- **Join**: Press **{JOIN}** and talk with the AI and each other. Press "
-        f"**{LEAVE}** to stop. After {duration(Config.LIVE_BUTTON_IDLE_SECONDS)} without "
-        "a word from you, you are out.\n"
-        f"- **Type**: `{Config.COMMAND_PREFIX}say <text>` asks in an active call without turning on your mic.\n"
-        f"- **Hands-free**: Add {ear} once, then say {word} to join. "
-        f"**{LEAVE}**, `{Config.COMMAND_PREFIX}hangup` or "
-        f"{duration(Config.LIVE_WINDOW_IDLE_SECONDS)} of silence takes you out. "
-        f"Remove {ear} and I stop listening for {word}. That also ends a call you "
-        f"joined by {word}, but not after **{JOIN}**: then press **{LEAVE}**.\n"
-    )
+    return f"**{JOIN}** to talk · **{LEAVE}** to stop · `{Config.COMMAND_PREFIX}say` to type in a call"
 
 
-def status_lines(card: CallCard, *, waiting: bool) -> str:
-    """Who is in, and whether it costs money. `waiting`: the bot is in the channel."""
+def status_lines(card: CallCard, model: str) -> str:
     status = card.status
-    people = status.people if status else ()
-    lines = ""
-    if people:
-        names = join_names(map(_name, people), PEOPLE_BUDGET)
-        lines += f"- **In the call**: {names}\n"
-    elif status and status.announcing:
-        lines += "- **In the call**: nobody\n"
+    if status and status.announcing:
+        return f"🔊 **{model} · Pi update** · no mics sent. This connection can cost money."
+    if not status or not status.people:
+        if status and status.state is LiveWindowState.CLOSING:
+            return f"**{model} · ending the call…**"
+        last = f"\n**Last call:** {card.last}" if card.last else ""
+        return f"⚪ **{model} · Ready** — no mics sent{last}"
+    if status.reconnecting:
+        heading = f"🟡 **Reconnecting to {model}** · only a few seconds of speech fit. Wait for 🟢."
+        label = "Still in"
+    elif any(person.connected for person in status.people):
+        since = f" <t:{card.since}:R>" if card.since is not None else ""
+        heading = f"🟢 **{model}** · connected{since} · silence costs too"
+        label = "Mics in the call"
     else:
-        lines += "- **In the call**: nobody, so no audio is sent\n"
-        if card.last:
-            lines += f"- **Last call**: {card.last}\n"
-    state = status.state if status else LiveWindowState.STANDBY
-    if not waiting:
-        text = "Initializing..."
-    elif status and status.announcing:
-        text = "🔊 Task announcement. No microphone is on"
-    elif state is LiveWindowState.ACTIVE:
-        text = "🟢 Connected"
-        if card.since is not None:
-            text += f" <t:{card.since}:R>"
-        text += ". Connected time costs money, silence too"
-    elif status and status.reconnecting:
-        text = "🟡 Connection ended. Reconnecting. Wait for 🟢 before you say much"
-    elif people:
-        text = "🟡 Connecting. You can speak now, but wait for 🟢 before you say much"
-    elif state is LiveWindowState.STANDBY:
-        text = "⚪ Not connected, so it costs nothing"
-    else:
-        text = "🟠 Ending the connection..."
-    return f"{lines}- **AI**: {text}\n"
+        heading = f"🟡 **Connecting to {model}** · wait for 🟢 before saying much."
+        label = "Waiting"
+    names = (
+        escape_inline(p.name[:NAME_LIMIT])
+        + (" (connecting)" if not p.connected and label == "Mics in the call" else "")
+        for p in status.people
+    )
+    return f"{heading}\n**{label}:** {join_names(names, PEOPLE_BUDGET)}"

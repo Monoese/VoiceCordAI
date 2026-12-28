@@ -29,7 +29,7 @@ from tests.support.sessions import (
     wait_until,
 )
 
-IN_PROGRESS = "A provider switch is already in progress"
+IN_PROGRESS = "A switch is in progress"
 
 
 class FakeLive(LiveProvider):
@@ -118,7 +118,7 @@ async def test_second_set_during_phase2_is_rejected_and_first_completes():
     assert mgr1.closed
     session.live.start_live_mode.assert_awaited_once_with(a)
     assert refreshes == 1
-    assert "switched to 'OPENAI-LIVE'" in _replies(ctx1)[-1]
+    assert "OpenAI" in _replies(ctx1)[-1]
     assert not a.closed
     await session.cleanup()
 
@@ -149,7 +149,7 @@ async def test_second_set_during_candidate_staging_is_rejected():
     release.set()
     await asyncio.wait_for(first, 1.0)
     assert session.ai_coordinator.active_ai_service_manager is candidate
-    assert "switched" in _replies(ctx1)[0]
+    assert "Pi off" in _replies(ctx1)[0]
     session.ui_manager.refresh_controls.assert_awaited_once()
     assert session.switcher.switch_ticket is None
     await session.cleanup()
@@ -197,7 +197,7 @@ async def test_ticket_released_on_every_exit(case):
     follow_up = _ctx()
     await asyncio.wait_for(session.set_provider(follow_up, "gemini-ok"), 1.0)
     assert session.ai_coordinator.active_ai_service_manager is good
-    assert "switched" in _replies(follow_up)[0]
+    assert "Pi off" in _replies(follow_up)[0]
     session.ui_manager.refresh_controls.assert_awaited_once()
     assert session.switcher.switch_ticket is None
     await session.cleanup()
@@ -217,7 +217,7 @@ async def test_a_turn_started_while_staging_ends_without_starting_another():
     release.set()
     await switch
 
-    assert "ended" in _replies(ctx)[-1] and "Alexa" in _replies(ctx)[-1]
+    assert "ended" in _replies(ctx)[-1] and "🎙" in _replies(ctx)[-1]
     assert session.ai_coordinator.active_ai_service_manager is not provider
     assert call.gated and not session.consent_registry.snapshot.permits
     assert session.live.runtime.state is LiveWindowState.STANDBY
@@ -290,7 +290,7 @@ async def test_cancel_during_old_provider_dispose_does_not_wedge_later_switches(
 
     follow_up = _ctx()
     await asyncio.wait_for(session.set_provider(follow_up, "gemini-ok"), 1.0)
-    assert _replies(follow_up) == ["AI provider switched to 'GEMINI-OK'."]
+    assert "Pi off" in _replies(follow_up)[0]
     assert grant_token(session, 1) == token
     assert session.ui_manager.refresh_controls.await_count == 2
     assert session.ai_coordinator.active_ai_service_manager is good
@@ -310,7 +310,7 @@ async def test_cross_vendor_switch_keeps_card_and_grant():
     session.guild.get_member = lambda _: None
     assert await session.ui_manager.create(channel)
     old = session.ui_manager.standby_message
-    assert "audio goes to OpenAI" in old.content
+    assert "OpenAI gets your voice" in old.content
     pool = session.live.wake_pool
     await session.handle_consent_reaction(1, True)
     first_token = grant_token(session, 1)
@@ -320,11 +320,11 @@ async def test_cross_vendor_switch_keeps_card_and_grant():
     ctx = _ctx()
 
     await session.set_provider(ctx, "gemini")
-    assert "switched" in _replies(ctx)[0]
+    assert "Pi off" in _replies(ctx)[0]
     assert [line.text for line in memory.current.begin()] == ["private"]
     old.delete.assert_not_awaited()
     assert session.ui_manager.standby_message is old
-    assert "audio goes to Google Gemini" in session.ui_manager.get_message_content()
+    assert "Google Gemini gets your voice" in session.ui_manager.get_message_content()
     assert grant_token(session, 1) == first_token
     assert session.live.wake_pool.has_user(1)
     await session.cleanup()
@@ -451,7 +451,7 @@ async def test_live_worker_load_failure_notifies_and_allows_retry(monkeypatch):
         await wait_until(lambda: session.notices.send_notice.await_count == 1)
         assert not pool.has_user(1)
         text = session.notices.send_notice.await_args.args[0]
-        assert "can't listen for the wake word" in text
+        assert "can’t detect" in text
         session.live.ensure_detector(1)
         await wait_until(lambda: model.call_count == 2)
         assert pool.has_user(1)
@@ -561,7 +561,7 @@ async def test_disconnect_during_phase2_does_not_restart_capture():
     assert session.live.runtime is None and session.live.ingress is None
     assert session.flags.switching_provider is False
     assert session.switcher.switch_ticket is None
-    assert not any("switched" in r.lower() for r in _replies(ctx))
+    assert not any("· pi " in r.lower() for r in _replies(ctx))
 
 
 @pytest.mark.asyncio
@@ -649,7 +649,7 @@ async def test_a_card_overtaken_by_a_switch_stays_current(monkeypatch, held):
 
     (card,) = cards
     card.delete.assert_not_awaited()
-    assert "OPENAI-LIVE" in session.ui_manager.get_message_content()
+    assert "OpenAI Live" in session.ui_manager.get_message_content()
     assert session.ui_manager.get_message_id() == card.id
     assert not session.flags.control_lost
     await session.cleanup()
@@ -663,7 +663,7 @@ async def test_a_card_that_could_not_be_finished_accepts_no_clicks(monkeypatch):
     ctx = _ctx()
     ctx.channel.send = AsyncMock(return_value=card)
 
-    async def told(*_):
+    async def told(*_, **__):
         await session.handle_consent_reaction(1, True)
         granted.append(session.bot_state.get_consented_user_ids())
 
@@ -707,7 +707,7 @@ async def test_a_mic_taken_off_during_the_handoff_can_be_pressed_again(how):
     session.live.start_live_mode = start_live_mode
     ctx = _ctx()
     await session.set_provider(ctx, "openai-live")
-    assert _replies(ctx) == ["AI provider switched to 'OPENAI-LIVE'."]
+    assert "OpenAI" in _replies(ctx)[0] and "Pi off" in _replies(ctx)[0]
     assert not session.consent_registry.snapshot.permits
     assert not session.live.lit_mics
     await session.cleanup()

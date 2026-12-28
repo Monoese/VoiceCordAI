@@ -593,7 +593,7 @@ async def test_an_incomplete_question_never_reaches_the_wire_commit(
         await bot.release()
         await wait_until(lambda: bot.standby)
         await wait_until(lambda: bot.notices)
-        assert len(bot.notices) == 1 and "Please ask again" in bot.notices[0]
+        assert len(bot.notices) == 1 and "Please repeat" in bot.notices[0]
         if model is Gemini:
             assert not bot.model.server.of_type("input.audio.activity_end")
         else:
@@ -914,7 +914,7 @@ async def test_a_lit_mic_cannot_ask_again_until_removed(monkeypatch, during_answ
             await wait_until(lambda: rt.state is S.STANDBY)
             await session.wait_quiescent()
             assert (
-                "didn't hear anything" in session.notices.send_notice.await_args.args[0]
+                "didn’t hear speech" in session.notices.send_notice.await_args.args[0]
             )
         await mic(1, True)  # A repeated add, without a removal.
         assert rt.window_epoch == 1 and len(pumps[-1].activations) == 1
@@ -1070,16 +1070,16 @@ async def test_the_card_says_what_removing_the_reaction_does():
     session, provider = await manual_session()
     session.ai_coordinator.provider_specs["openai"] = spec("openai", manual_turns=True)
     card = session.ui_manager.get_message_content
-    assert "remove it to get the answer" in card() and "keep it on" not in card()
+    assert "remove it for the answer" in card() and "keep it on" not in card()
 
     await session.handle_pushtotalk_reaction(1, True)
     runtime = session.live.runtime
     await wait_until(lambda: provider.pending)
     provider.resolve_all()
     await wait_until(lambda: runtime.state is S.ACTIVE)
-    assert f"remove {MIC} to get the answer" in card()
+    assert f"remove {MIC} for the answer" in card()
     await session.handle_pushtotalk_reaction(1, False)
-    assert "⏳ Answering" in card()
+    assert "answering" in card()
     await session.cleanup()
 
 
@@ -1089,5 +1089,5 @@ async def test_a_clock_that_stops_by_itself_counts_as_a_stopped_reader():
     session.live.pump.close()
     await wait_until(lambda: not session.flags.reader_ok)
     await session.wait_quiescent()
-    assert "stopped receiving" in session.ui_manager.get_message_content()
+    assert "can’t receive" in session.ui_manager.get_message_content()
     await session.cleanup()

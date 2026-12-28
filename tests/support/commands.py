@@ -49,7 +49,19 @@ class Menu(Click):
             self.response.defer.called or self.response.send_message.called
         )
 
-    async def invoke(self, bot, guild, name, *, channel=None, focused=None, **options):
+    async def invoke(
+        self,
+        bot,
+        guild,
+        name,
+        *,
+        channel=None,
+        focused=None,
+        locale=discord.Locale.american_english,
+        denied=False,
+        **options,
+    ):
+        self.private = denied or name not in {"set", "clear", "disconnect"}
         args = [dict(name=k, type=3, value=v) for k, v in options.items()]
         kind = discord.InteractionType.application_command
         if focused:
@@ -65,6 +77,7 @@ class Menu(Click):
             channel=channel or MagicMock(guild=guild),
             channel_id=7,
             message=None,
+            locale=locale,
             type=kind,
             command_failed=False,
             command=bot.tree.get_command(name),
@@ -72,6 +85,7 @@ class Menu(Click):
             response=self.response,
             followup=self.followup,
         )
+        self.interaction = interaction
         interaction.is_expired.return_value = False
         interaction.namespace = app_commands.Namespace(interaction, {}, args)
         await probe.invoke_menu(bot, interaction)

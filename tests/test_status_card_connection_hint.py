@@ -14,16 +14,16 @@ async def test_connection_error_hint_matches_cause():
         assert session.bot_state.current_state is BotStateEnum.CONNECTION_ERROR
         assert session.ui_manager.connection_issue == "voice"
         card = session.ui_manager.get_message_content()
-        assert "voice connection" in card and "Reconnecting automatically" in card
-        assert "disconnect" in card and "connect" in card
+        assert "Voice lost" in card and "trying to rejoin" in card
+        assert "Add 🎙" not in card and "Remove 👂" in card
         assert "set " not in card
-        assert "OPENAI" in card
+        assert "share one conversation" in card
 
         session.flags.control_link_down = True
         async with session.deps.lock:
             await session.deps.reconcile_under_lock()
         assert session.ui_manager.connection_issue == "control"
-        assert "can't see reactions" in session.ui_manager.get_message_content()
+        assert "checking Discord reactions" in session.ui_manager.get_message_content()
 
         # Discord's control link is back; voice is still down.
         session.flags.control_link_down = False

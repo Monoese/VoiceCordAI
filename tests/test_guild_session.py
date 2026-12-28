@@ -255,4 +255,4 @@ async def test_status_message_delete_fails_closed_and_ignores_own_cleanup(ui_ses
 def test_status_message_never_shows_an_empty_state():
     state = BotState()
     ui = SessionUIManager(SimpleNamespace(id=1, get_member=lambda _id: None), state)
-    assert "`Initializing...`" in ui.get_message_content()
+    assert "Starting" in ui.get_message_content()

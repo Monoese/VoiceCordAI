@@ -134,7 +134,7 @@ def closed(h):
 async def test_three_tasks_share_one_question_and_the_answer_does_not_wait(peer):
     async with asked(peer, "one", "two", "three") as (h, server):
         await wait_until(lambda: len(server.outputs) == 3)
-        assert all("Accepted" in text for text in server.outputs)
+        assert all("posting card" in text for text in server.outputs)
         await wait_until(lambda: len(h.runner.jobs) == 3)
         assert [j.request.text for j in h.runner.jobs] == ["one", "two", "three"]
         assert [
@@ -156,7 +156,7 @@ async def test_three_tasks_share_one_question_and_the_answer_does_not_wait(peer)
             job.finish()
         await h.board.wait_settled()
         assert len(server.outputs) == 3
-        assert all("Done" in c.edit.await_args.kwargs["content"] for c in h.cards)
+        assert sum("Done" in c.content for c in h.cards) == len(h.runner.jobs)
 
 
 @pytest.mark.asyncio
@@ -164,7 +164,9 @@ async def test_three_tasks_share_one_question_and_the_answer_does_not_wait(peer)
 async def test_each_refusal_gets_its_own_answer(peer):
     async with asked(peer, "/skill:move", "one", "one") as (h, server):
         await wait_until(lambda: len(server.outputs) == 3)
-        assert "Pi command" in server.outputs[0] and "Accepted" in server.outputs[1]
+        assert (
+            "slash command" in server.outputs[0] and "posting card" in server.outputs[1]
+        )
         assert "still running" in server.outputs[2]
         (await h.runner.started()).finish()
         await server.speak_result()
@@ -207,7 +209,7 @@ async def test_a_new_speaker_leaves_the_task_running(peer, trigger):
         assert not job.abort
         job.finish()
         await h.board.wait_settled()
-        assert "Done" in h.cards[0].edit.await_args.kwargs["content"]
+        assert "Done" in h.cards[0].reply.await_args.args[0]
         assert all("Done" not in reply for reply in server.outputs)
 
 
@@ -261,7 +263,7 @@ async def test_an_accepted_task_outlives_the_call(event, monkeypatch):
         assert not job.abort and h.board.running_count == 1
         job.finish()
         await h.board.wait_settled()
-        assert "Done" in h.cards[0].edit.await_args.kwargs["content"]
+        assert "Done" in h.cards[0].reply.await_args.args[0]
     finally:
         await h.close()
 
@@ -305,7 +307,7 @@ async def test_a_late_result_goes_to_the_card_and_only_the_original_conversation
         job.result = TaskResult(job.job_id, "Two changes. private-value\n\nFull list.")
         job.finish()
         await h.board.wait_settled()
-        card = h.cards[0].edit.await_args.kwargs["content"]
+        card = h.cards[0].reply.await_args.args[0]
         assert "Full list." in card and "private-value" not in card
         assert len(window.responses) == len(h.provider.calls) == 1
         assert "Two changes" not in repr(window.responses)
@@ -390,9 +392,10 @@ async def _seed(seed):
                     h.rt.tick()
                 case 9:
                     if jobs := h.board.jobs():
-                        number, text, _ = rng.choice(jobs)
-                        if h.board.cancel(number, h.member):
-                            cancelled.add(text)
+                        chosen = rng.choice(jobs)
+                        if h.board.cancel(chosen.number, h.member) and chosen.card:
+                            card = next(c for c in h.cards if c.jump_url == chosen.card)
+                            cancelled.add(card.content.split("\n```\n")[1])
                 case 10 if rng.random() < 0.4:
                     await withdraw(uid)
                 case 11:

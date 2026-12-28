@@ -52,6 +52,10 @@ class ProviderSpec:
     manual_turns: bool = False
     local_tasks: bool = False
 
+    @property
+    def label(self) -> str:
+        return self.vendor_label if self.manual_turns else f"{self.vendor_label} Live"
+
     def create(self, preferences: SessionPreferences | None = None) -> LiveProvider:
         """Build a new manager with settings read from `Config` now."""
         if preferences and preferences.provider_name != self.name:
@@ -158,7 +162,7 @@ PROVIDERS: Mapping[str, ProviderSpec] = MappingProxyType(
 )
 
 
-NO_LOCAL_TASKS = "This model does not support local tasks."
+NO_LOCAL_TASKS = "This model doesn’t support Pi."
 
 
 def usable_provider_names(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> list[str]:

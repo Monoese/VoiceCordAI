@@ -87,7 +87,7 @@ async def test_one_question_can_start_two_jobs_even_if_gemini_speaks_between_the
             await wait_until(lambda: call.h.session.conversation_memory.current.lines)
         await call.request("b", "count files")
         await wait_until(lambda: len(call.outputs) == 3)
-        assert all("Accepted" in out for out in call.outputs[1:])
+        assert all("posting card" in out for out in call.outputs[1:])
         await wait_until(lambda: len(call.h.runner.jobs) == 2)
         call.h.clock.advance(31)
         call.h.rt.tick()

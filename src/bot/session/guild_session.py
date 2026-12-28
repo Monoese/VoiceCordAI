@@ -19,7 +19,7 @@ from src.bot.session.fence import SessionFence
 from src.bot.session.interaction_handler import InteractionHandler
 from src.bot.session.link_recovery import LinkRecovery
 from src.bot.session.live_controller import LiveModeController
-from src.bot.session.notices import SessionNotices
+from src.bot.session.notices import SessionNotices, reader_notice, receipt
 from src.bot.session.provider_switcher import ProviderSwitcher
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.session.task_board import TaskBoard
@@ -104,6 +104,9 @@ class GuildSession:
             on_ui_control_lost=self._on_ui_control_lost,
         )
         self.board = TaskBoard(self.deps, None, owner_id=task_owner_id)
+        self.ui_manager.has_work = lambda: bool(self.board.jobs())
+        self.ui_manager.pending_updates = lambda: self.deps.news.pending
+        self.deps.news.on_empty = self.ui_manager.schedule_update
         self.live = LiveModeController(self.deps, self.flags, self.board)
         self.fence = SessionFence(
             self.deps,
@@ -221,7 +224,7 @@ class GuildSession:
         logger.info("Session for guild %s cleaned up.", self.guild.id)
 
     async def send_notice(self, text: str) -> None:
-        await self.notices.send_notice(text)
+        await self.notices.send_notice(text, keep=True)
 
     async def _reconcile_locked(self) -> None:
         """Show on the card which Discord link is down, or that both are back."""
@@ -319,10 +322,7 @@ class GuildSession:
             await self._reconcile_locked()
         if not self.voice_connection.is_connected():
             return  # The voice link itself went down; its own path reports that.
-        await self.send_notice(
-            "I stopped receiving voice audio, and this does not recover by itself. "
-            f"Use `{Config.COMMAND_PREFIX}disconnect` and `{Config.COMMAND_PREFIX}connect`."
-        )
+        await self.notices.send_notice(reader_notice())
 
     def _revoke_sync(
         self, user_id: int | None = None, *, wake_only: bool = False
@@ -434,7 +434,9 @@ class GuildSession:
         """Recheck the channel after the provider check. The caller cleans up partial resources."""
         channel = getattr(getattr(ctx.author, "voice", None), "channel", None)
         if channel is None:
-            await ctx.send("You are not connected to a voice channel.")
+            await receipt(
+                ctx, f"Join a voice channel, then use `{Config.COMMAND_PREFIX}connect`."
+            )
             return False
         if not await self.notices.check_permissions(ctx, channel):
             return False
@@ -444,12 +446,12 @@ class GuildSession:
         if self.flags.closed:
             return False
         if getattr(getattr(ctx.author, "voice", None), "channel", None) != channel:
-            await ctx.send("You left the voice channel before I could join.")
+            await receipt(ctx, "You left voice before I could join.")
             return False
         # Bind before joining so the join's voice update sees the origin.
         self.origin_channel_id = channel.id
         if not await self.voice_connection.connect_to_channel(channel):
-            await ctx.send("Failed to connect to the voice channel.")
+            await receipt(ctx, "I couldn’t join voice.")
             return False
         if self.flags.closed or not await self.switcher.initialize_capture(ctx):
             return False
@@ -459,8 +461,7 @@ class GuildSession:
             _, posting = self.notices.posting_permission(ctx.channel)
             await self.notices.safe_ctx_send(
                 ctx,
-                "I couldn't set up the control message here. "
-                f"I need {posting}, Add Reactions and Read Message History in this channel.",
+                f"I couldn’t post the controls. Check {posting}, Add Reactions and Read Message History here.",
             )
             return False
         if self.flags.closed:

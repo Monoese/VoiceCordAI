@@ -34,7 +34,18 @@ type IgnoredReason = Literal[
     "shared",
 ]
 
-CODE_SPAN_TICK = "\u02bc"
+RECEIPT_S = 60
+DEAFENED = "I’m server-deafened. Ask a moderator to undeafen me."
+RECONNECTING = "Reconnecting everyone. Wait for 🟢."
+
+
+def reader_notice() -> str:
+    prefix = Config.COMMAND_PREFIX
+    return f"I can’t receive audio. Restart with `{prefix}disconnect` then `{prefix}connect`. This stops tasks."
+
+
+async def receipt(ctx: commands.Context, text: str) -> None:
+    await ctx.send(text, delete_after=RECEIPT_S, suppress_embeds=True)
 
 
 def member_display_name(
@@ -58,7 +69,7 @@ def _single_line(text: str) -> str:
 
 
 def escape_inline(text: str) -> str:
-    return discord.utils.escape_markdown(_single_line(text))
+    return discord.utils.escape_markdown(_single_line(text), ignore_links=False)
 
 
 def discord_length(text: str) -> int:
@@ -96,10 +107,6 @@ def retry(trigger: Trigger) -> str:
     return f"remove {label} and add it again"
 
 
-def code_span_safe(text: str, limit: int | None = None) -> str:
-    return _single_line(text).replace("`", CODE_SPAN_TICK)[:limit]
-
-
 class SessionNotices:
     """Render and schedule permission, detector and session notices."""
 
@@ -116,18 +123,20 @@ class SessionNotices:
         self.task_registry = tasks
         self.notice_at: dict[tuple, float] = {}
 
-    async def send_notice(self, text: str) -> None:
+    async def send_notice(self, text: str, *, keep: bool = False) -> None:
         """Posts a message next to the session's status message."""
-        await self.ui_manager.send_notice(text)
+        await self.ui_manager.send_notice(text, keep=keep)
 
     def member_name(self, user_id: int | None) -> str:
         return escape_inline(member_display_name(self.guild, user_id))
 
-    def spawn_notice(self, text: str) -> None:
+    def spawn_notice(self, text: str, *, keep: bool = False) -> None:
         """Schedule a channel notice without awaiting Discord I/O under locks."""
         if self.flags.closed or self.flags.control_lost:
             return
-        self.task_registry.spawn(self.send_notice(text))
+        self.task_registry.spawn(
+            self.send_notice(text, keep=True) if keep else self.send_notice(text)
+        )
 
     def throttled_notice(self, key: tuple, text: str, interval_s: float) -> bool:
         now = asyncio.get_running_loop().time()
@@ -149,14 +158,13 @@ class SessionNotices:
         if voice.mute is True:
             self.throttled_notice(
                 ("server_mute",),
-                "I'm server-muted, so nobody can hear my replies. "
-                "Unmute me, or end the session to avoid paying for unheard answers.",
+                "I’m server-muted. You can’t hear me. The call can still cost money.",
                 30.0,
             )
         if voice.deaf is True:
             self.throttled_notice(
                 ("server_deaf",),
-                "I'm server-deafened, so I can't hear anyone. Undeafen me to continue.",
+                DEAFENED,
                 30.0,
             )
 
@@ -180,26 +188,24 @@ class SessionNotices:
 
     @staticmethod
     def why(trigger: Trigger, reason: IgnoredReason) -> str:
-        if reason == "access":
-            return "you are not on the list of people who can talk to me here."
-        prefix, again = Config.COMMAND_PREFIX, retry(trigger)
-        why = {
-            "switching": f"I'm switching to another model. When that is done, {again}.",
-            "control": f"I'm reconnecting to Discord. When the card is back to normal, {again}.",
-            "voice": f"I lost the voice connection. When the card is back to normal, {again}.",
-            "reader": f"I stopped receiving audio. Use `{prefix}disconnect` and `{prefix}connect`.",
-            "absent": f"You are not in my voice channel. Join it, then {again}.",
-            "missed": f"I was reconnecting to Discord. Please {again}.",
-            "ending": f"The last call is still ending. In a moment, {again}.",
-            "deaf": f"I'm server-deafened, so I can't hear anyone. Undeafen me, then {again}.",
-            "ended": f"This session is over. Use `{prefix}connect` to start a new one.",
-            "shared": "With this model, press **Join** on the card instead.",
+        again = retry(trigger)
+        return {
+            "access": "That control is restricted here.",
+            "switching": f"After the switch, {again}.",
+            "control": f"When Discord reconnects, {again}.",
+            "voice": f"When Discord reconnects, {again}.",
+            "reader": reader_notice(),
+            "absent": f"Join my voice channel, then {again}.",
+            "missed": f"Discord reconnected. Please {again}.",
+            "ending": f"The last call is closing. In a moment, {again}.",
+            "deaf": DEAFENED,
+            "ended": f"Session ended. Use `{Config.COMMAND_PREFIX}connect`.",
+            "shared": "Use **Join** on this model.",
         }[reason]
-        return f"{_label(trigger)} did nothing. {why}"
 
     async def safe_ctx_send(self, ctx: commands.Context, text: str) -> None:
         try:
-            await ctx.send(text)
+            await receipt(ctx, text)
         except Exception:
             logger.warning("Failed to send reply in guild %s", self.guild.id)
 
@@ -208,8 +214,7 @@ class SessionNotices:
         other = _label("join" if shared else "ptt")
         self.throttled_notice(
             ("no_detector", user_id),
-            f"{self.member_name(user_id)}: I can't listen for the wake word for you "
-            f"right now. {other} still works.",
+            f"{self.member_name(user_id)}: I can’t detect “{wake_word_name()}” for you right now. Use {other}.",
             600.0,
         )
 
@@ -277,15 +282,16 @@ class SessionNotices:
     ) -> None:
         """`call`: what became of a call that everybody shares, if the model holds one."""
         ptt = Config.REACTION_TRIGGER_PTT
-        parts = ["Connection to Discord was briefly interrupted."]
+        parts = []
+        if call is None:
+            parts.append(f"If {ptt} is lit, remove and add it again.")
+        elif call == "ended":
+            parts.append("Call ended. Press **Join** to return.")
+        elif call == "on":
+            parts.append("Check who’s still in on the card.")
         if revoked:
             parts.append(
-                f"Re-add {Config.REACTION_GRANT_CONSENT} if you want wake-word listening."
+                f"Add {Config.REACTION_GRANT_CONSENT} again to restore wake listening."
             )
-        if call is None:
-            parts.append(f"If {ptt} is still highlighted, remove and re-add it.")
-        elif call == "ended":
-            parts.append("The call has ended. Press **Join** to start again.")
-        elif call == "on":
-            parts.append("The call goes on: the card says who is still in it.")
-        await self.send_notice(" ".join(parts))
+        if parts:
+            await self.send_notice("Discord reconnected. " + " ".join(parts))

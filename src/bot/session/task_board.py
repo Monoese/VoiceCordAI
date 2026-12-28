@@ -16,6 +16,7 @@ from src.ai_services.local_tools import (
     parse_task,
     parse_tell,
 )
+from src.bot.session.ai_service_coordinator import PI_UNAVAILABLE
 from src.bot.session.context import SessionDeps, current_access_policy, may_interact
 from src.bot.session.conversation_memory import Conversation
 from src.bot.session.notices import discord_length, escape_inline
@@ -23,18 +24,18 @@ from src.bot.session.task_cards import (
     APPROVAL_MINUTES,
     BoardCard,
     TaskNote,
+    stopping,
     task_channel,
 )
 from src.bot.session.task_job import Job
 from src.bot.session.task_question import CLOSED, SKIP, Question
-from src.bot.session.task_text import normalize, refusal
+from src.bot.session.task_text import TOO_LONG, normalize, refusal
 from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 APPROVAL_SECONDS = APPROVAL_MINUTES * 60
-_UNAVAILABLE = "Local tasks are unavailable."
 _JUST_ENDED = "That task just ended; ask again in a minute to repeat it."
 
 
@@ -48,6 +49,13 @@ class TaskDecision:
 def _refuse(code: str, answer: str) -> tuple[bool, str]:
     logger.info("Local task refused: %s.", code)
     return False, answer
+
+
+class TaskLink(NamedTuple):
+    number: int
+    state: str
+    card: str | None
+    question: str | None
 
 
 class _Ended(NamedTuple):
@@ -82,9 +90,19 @@ class TaskBoard:
     def owner_known(self) -> bool:
         return self._owner_id is not None
 
-    def jobs(self) -> tuple[tuple[int, str, str], ...]:
-        """Number, short request and current state for the cancel menu."""
-        return tuple((j.number, j.first_line, j.state) for j in self._jobs.values())
+    def jobs(self) -> tuple[TaskLink, ...]:
+        """Only numbers, states and jumps may leave the task channel."""
+        return tuple(
+            TaskLink(
+                j.number,
+                j.state,
+                j.card.jump_url if j.card else None,
+                j.question.message.jump_url
+                if j.question and j.question.open and j.question.message
+                else None,
+            )
+            for j in self._jobs.values()
+        )
 
     @property
     def running_count(self) -> int:
@@ -223,15 +241,17 @@ class TaskBoard:
             if not may_interact(self._deps.guild, by.id, by):
                 return TaskDecision("Not allowed.")
             name = escape_inline(by.display_name)
-            author = f"from **{name}**"
+            author = f"from {name}"
 
             def allowed() -> bool:
                 return self._owner_allows(by) and self._allowed(by)
 
-        if not job.approved:
-            return TaskDecision("Wait for the decision, or reject it and ask again.")
         if not self._owner_allows(by):
             return TaskDecision("Only the bot owner can answer or change a task here.")
+        if not job.approved:
+            return TaskDecision(
+                "Waiting for owner approval. You can make changes after approval."
+            )
         if reason := refusal(text):
             return TaskDecision(reason[1])
         if question:
@@ -242,17 +262,17 @@ class TaskBoard:
                 return TaskDecision("A task can take at most 10 changes.")
             index = len(job.changes) + 1
             action = f"Change {index}"
-        note = TaskNote(index, text, f"Task {number} · {action} {author}", allowed)
+        note = TaskNote(index, text, f"**Task {number} · {action} {author}**", allowed)
         if not note.fits():
-            return TaskDecision("Too long for the task note. Please shorten it.")
+            return TaskDecision(TOO_LONG)
         if question:
             if not question.claim(note):
                 return TaskDecision("Someone is already answering that question.")
-            reply = f"{action} queued for task {number}."
+
         else:
             job.changes.append(note)
             job.changed.set()
-            reply = f"Queued for task {number}."
+        reply = f"Task {number} · {action} queued. Check the public note."
         return TaskDecision(reply, accepted=True, spends_speech=by is None)
 
     def submit(
@@ -274,7 +294,7 @@ class TaskBoard:
             or not current_access_policy().is_restricted
             or (waiting and not self._owner_id)
         ):
-            return _refuse("unavailable", _UNAVAILABLE)
+            return _refuse("unavailable", PI_UNAVAILABLE)
         if by and not may_interact(self._deps.guild, by.id, by):
             return _refuse("access", "Not allowed.")
         replay = call_id in self._calls
@@ -314,7 +334,7 @@ class TaskBoard:
             )
         channel = task_channel(self._deps)
         if not channel:
-            return _refuse("no_card_channel", _UNAVAILABLE)
+            return _refuse("no_card_channel", PI_UNAVAILABLE)
         number = self._next
         card = BoardCard(
             number,
@@ -325,7 +345,7 @@ class TaskBoard:
         )
         if discord_length(card.opening()) > 2000:
             card.stop()
-            return _refuse("too_long", "Too long for the task card. Please shorten it.")
+            return _refuse("too_long", TOO_LONG)
         self._next += 1
         job = Job(
             number,
@@ -340,8 +360,8 @@ class TaskBoard:
         task = asyncio.create_task(self._run(job, channel, self.runner, by))
         self._work.add(task)
         task.add_done_callback(self._work.discard)
-        status = "Accepted" if job.approved else "Waiting for owner approval"
-        return True, f"Task {number}: {status}."
+        status = "posting card…" if job.approved else "needs owner approval."
+        return True, f"Task {number} · {status}"
 
     def _approve(self, job: Job) -> None:
         job.approved = True
@@ -357,14 +377,18 @@ class TaskBoard:
             or not may_interact(self._deps.guild, member.id, member)
         ):
             return False
-        job.cancel("Cancelled.")
+        job.cancel("Earlier actions can’t be undone.")
         return True
 
     def _act(self, job: Job, action: str, member: discord.Member | discord.User) -> str:
         if job.result:
             return "This task has ended."
         if action == "Cancel":
-            return "Cancelled." if self.cancel(job.number, member) else "Not allowed."
+            return (
+                stopping(job.number)
+                if self.cancel(job.number, member)
+                else "Not allowed."
+            )
         if member.id != self._owner_id:
             return "Only the bot owner can decide."
         if job.approved:
@@ -373,8 +397,9 @@ class TaskBoard:
         if action == "Run":
             self._approve(job)
             return "Approved."
-        job.result = "Rejected."
-        return job.result
+        job.terminal = "Rejected"
+        job.result = "The owner declined."
+        return "Rejected."
 
     async def _request(self, job: Job, tool: str, args: dict[str, str]) -> str:
         if not job.alive or not job.card:
@@ -415,7 +440,7 @@ class TaskBoard:
                 self._questions[question.message.id] = job.number
             if not posted:
                 return "Could not post the question."
-            job.view.progress("Has a question")
+            job.view.progress("Waiting for an answer", question=question.message)
             answer = await question.wait_for_answer()
             if answer is None:
                 return SKIP
@@ -450,7 +475,8 @@ class TaskBoard:
                         await job.decision.wait()
                 except TimeoutError:
                     if not job.decision.is_set():
-                        job.result = "Approval expired."
+                        job.terminal = "Not started"
+                        job.result = "Nobody approved it in time."
             if not job.result:
                 if allowed():
                     await job.execute(
@@ -459,10 +485,13 @@ class TaskBoard:
                         lambda tool, args: self._request(job, tool, args),
                     )
                 else:
-                    job.result = "Not started: access denied."
+                    job.terminal = "Not started"
+                    job.result = "Access changed."
         except Exception as exc:
             log_unexpected(logger, "Local task failed", exc=exc)
             if not job.result:
+                if not job.prompted:
+                    job.terminal = "Not started"
                 job.result = (
                     "Task may have run. Check before repeating it."
                     if job.prompted
@@ -498,13 +527,25 @@ class TaskBoard:
             log_unexpected(logger, "Task result delivery failed", exc=exc)
         finally:
             self._deps.news.close(job.ticket)
-        if not await card.finish(job.first_line, job.result):
+            if not self.runner and not self._jobs:
+                self._deps.ui.schedule_update()
+        if not await card.finish(
+            job.first_line,
+            job.terminal,
+            job.result,
+            verified=job.card is not None,
+            author_id=by.id if by else None,
+        ):
             text = (
-                "Could not update the task card."
+                f"Task {job.number} ended. I couldn’t update the card. Check before repeating it."
                 if card.message
-                else "No card. Task did not start."
+                else f"Task {job.number}: no card. Pi didn’t start."
             )
-            self._deps.notices.spawn_notice(f"Task {job.number}: {text}")
+            try:
+                async with asyncio.timeout(3):
+                    await self._deps.notices.send_notice(text, keep=True)
+            except TimeoutError:
+                logger.warning("Task settlement notice timed out")
 
     def close_sync(self) -> None:
         self._closed = True

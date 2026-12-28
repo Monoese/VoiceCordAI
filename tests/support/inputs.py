@@ -101,6 +101,7 @@ class Server:
         ]
         return SimpleNamespace(
             id=card.id,
+            jump_url=card.jump_url,
             channel=card.channel,
             reactions=reactions,
             edit=card.edit,
@@ -236,11 +237,11 @@ async def set_model(server: Server) -> None:
     await server.command("set", "gemini" if server.manual else "gemini-live")
 
 
-async def set_brain(server: Server) -> None:
+async def set_brain(server: Server, via: str = "brain") -> None:
     coordinator = server.session.ai_coordinator
     name = coordinator.preferences.provider_name
     coordinator.preferences = SessionPreferences(name, "local")
-    await server.command("brain", "cloud")
+    await server.command(via, "cloud")
 
 
 async def cancel_task(server: Server) -> None:
@@ -338,7 +339,7 @@ def press_on_task(label: str, *, approval: bool):
 async def choose_task(server: Server) -> None:
     await server.task()
     await server.task("Compare the folders")
-    picker = CancelPicker(server.session, private=True)
+    picker = CancelPicker(server.session)
     (menu,) = picker.children
     with patch.object(type(menu), "values", ["2"]):
         await menu.callback(Click(server.room.people[ALICE]))
@@ -357,7 +358,7 @@ async def detector_failed(server: Server) -> None:
     grant = server.session.consent_registry.snapshot.grants[ALICE]
     pool.on_detector_failed(ALICE, grant.token)
     await server.settle()
-    assert "can't listen for the wake word" in server.room.told[-1]
+    assert "can’t detect" in server.room.told[-1]
 
 
 async def show_text(server: Server) -> None:
@@ -429,10 +430,10 @@ def answer(via: str):
             assert "did not answer" in await request
             return
         else:
-            await click.press(question, "Answer")
+            await click.press(question, "Answer publicly")
             modal = click.response.send_modal.await_args.args[0]
             if via == "open":
-                assert modal.title == "Answer publicly"
+                assert "Task 1" in modal.title and "Public" in modal.title
                 return
             with patch.object(type(modal.answer), "value", "Use blue"):
                 await modal.on_submit(task_click(server, 951))
@@ -506,6 +507,9 @@ INPUTS: dict[str, Input] = {
     "/connect": Input(command("connect")),
     "/disconnect": Input(command("disconnect"), **ENDS),
     "/set": Input(set_model, **KEEPS_THE_CALL),
+    "/set (tasks only)": Input(
+        lambda server: set_brain(server, "set"), **KEEPS_THE_CALL
+    ),
     "/brain": Input(set_brain, **KEEPS_THE_CALL),
     "/clear": Input(command("clear"), audience=NOBODY, **KEEPS_THE_CALL),
     "/hangup": Input(command("hangup"), audience=ONLY_BOB, **STOPS_ALICE),

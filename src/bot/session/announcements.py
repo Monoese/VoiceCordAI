@@ -52,6 +52,7 @@ class Announcements:
         self._thread = threading.get_ident()
         self._jobs: set[Ticket] = set()
         self._items: list[Announcement] = []
+        self.on_empty: Callable[[], None] | None = None
         self.on_ear_off: Callable[[], None] | None = None
         consent.subscribe(self.ear_off)
 
@@ -115,6 +116,10 @@ class Announcements:
             and (item.needed is None or item.needed())
         )
 
+    @property
+    def pending(self) -> bool:
+        return any(self.valid(item) for item in self._items)
+
     def peek(self) -> Announcement | None:
         for item in tuple(self._items):
             if not self.valid(item):
@@ -136,6 +141,8 @@ class Announcements:
         if item in self._items:
             self._items.remove(item)
             self._report(item, outcome)
+            if not self._items and self.on_empty:
+                self.on_empty()
 
     def _report(self, item: Announcement, outcome: str) -> None:
         logger.info(

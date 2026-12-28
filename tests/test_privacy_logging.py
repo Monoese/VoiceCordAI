@@ -159,7 +159,7 @@ async def test_send_notice_discord_error_logs_type_only(caplog):
     ui.standby_message = message
     with caplog.at_level(logging.DEBUG, logger="src.bot.session.session_ui_manager"):
         await ui.send_notice("hello")
-    message.channel.send.assert_awaited_once_with("hello")
+    message.channel.send.assert_awaited_once_with("hello", delete_after=60)
     assert "Failed to send notice in guild 1" in caplog.text
     _assert_type_only(caplog, "HTTPException")
 

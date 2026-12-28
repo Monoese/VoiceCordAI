@@ -250,7 +250,7 @@ async def test_a_press_nobody_told_us_about_is_answered(stage, known):
     assert await session.reconcile_after_gateway_reset()
     await session.wait_quiescent()
     told = [c.args[0] for c in session.notices.send_notice.await_args_list]
-    assert any("reconnecting to Discord" in text for text in told) is not known
+    assert any("Discord reconnected. Please" in text for text in told) is not known
     assert (session.live.runtime.state is S.STANDBY) is not known
     if not known:  # Discord can still send that add, or send it twice.
         await clear(session, provider)
@@ -310,12 +310,12 @@ async def test_the_card_names_everybody_whose_mic_does_nothing(stage):
     await session.live.hangup_live_window(context(BOB))
     await standby(session)
     card = session.ui_manager.get_message_content()
-    assert "Alice" in card and "Bob" in card and "still on" in card
+    assert "Alice" in card and "Bob" in card and "still lit" in card
     await mic(session, ALICE, False)
     card = session.ui_manager.get_message_content()
     assert "Alice" not in card and "Bob" in card
     await mic(session, BOB, False)
-    assert "still on" not in session.ui_manager.get_message_content()
+    assert "still lit" not in session.ui_manager.get_message_content()
 
 
 async def test_a_question_that_was_answered_leaves_no_tip(stage):
@@ -324,4 +324,4 @@ async def test_a_question_that_was_answered_leaves_no_tip(stage):
     await ask(session, call)
     await hang_up(session, provider)
     await standby(session)
-    assert "still on" not in session.ui_manager.get_message_content()
+    assert "still lit" not in session.ui_manager.get_message_content()

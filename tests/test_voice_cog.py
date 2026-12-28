@@ -51,7 +51,7 @@ def _in_session(mode, provider="openai"):
 async def test_brain_shows_or_switches_where_tasks_run():
     cog, session, ctx = _in_session("cloud")
     await cog.brain_command.callback(cog, ctx)
-    assert "cloud. Available: cloud, local." in ctx.send.await_args.args[0]
+    assert "Pi off" in ctx.send.await_args.args[0]
     session.switcher.set_brain.assert_not_awaited()
     await cog.brain_command.callback(cog, ctx, "local")
     session.switcher.set_brain.assert_awaited_once_with(ctx, "local", acknowledge=None)
@@ -63,13 +63,13 @@ async def test_brain_shows_or_switches_where_tasks_run():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["cloud", "local"])
-async def test_settings_mention_pi_only_when_it_is_used(mode):
+async def test_settings_show_profile_only_when_pi_is_used(mode):
     cog, _session, ctx = _in_session(mode)
     await cog.settings_command.callback(cog, ctx)
     text = ctx.send.await_args.args[0]
-    assert f"Background tasks: {mode}" in text
+    assert ("Pi on" if mode == "local" else "Pi off") in text
     assert "Live storage" not in text
-    assert ("Pi" in text) == (mode == "local")
+    assert ("Pi profile" in text) == (mode == "local")
 
 
 @pytest.mark.asyncio
@@ -78,9 +78,9 @@ async def test_settings_show_approval_and_job_limit(monkeypatch):
     monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
     session.board.owner_known = False
     await cog.settings_command.callback(cog, ctx)
-    assert "Auto-release after 30s of silence" in ctx.send.await_args.args[0]
+    assert "auto-releases after 30s" in ctx.send.await_args.args[0]
     text = ctx.send.await_args.args[0]
-    assert "approval: owner" in text and "limit 3" in text and "Pi: unavailable" in text
+    assert "3 slots" in text and "Pi unavailable" in text
 
 
 @pytest.mark.asyncio
@@ -88,7 +88,7 @@ async def test_settings_show_both_silence_limits_of_a_shared_call():
     cog, _session, ctx = _in_session("cloud", "openai-live")
     await cog.settings_command.callback(cog, ctx)
     text = ctx.send.await_args.args[0]
-    assert "30s after the wake word, 900s after Join" in text
+    assert "15 min after Join · 30s after Alexa" in text
     assert "Handoff" not in text
 
 
@@ -126,7 +126,7 @@ async def test_disconnect_grace_expiry_posts_notice(monkeypatch, notice_error):
     await asyncio.wait_for(probe.cog_disconnect_timers(cog)[guild.id], 1)
     session.send_notice.assert_awaited_once()
     notice = session.send_notice.await_args.args[0]
-    assert "0.01 s" in notice and f"{Config.COMMAND_PREFIX}connect" in notice
+    assert "0.01s" in notice and f"{Config.COMMAND_PREFIX}connect" in notice
     session.cleanup.assert_awaited_once()
     calls = [call[0] for call in session.mock_calls]
     assert [name for name in calls if "voice_connection" not in name] == [
@@ -360,9 +360,8 @@ class TestVoiceCogCommands:
 
         await voice_cog._handle_connect_command(mock_ctx)
 
-        mock_ctx.send.assert_called_once_with(
-            "I'm already in a session in this server. Use `/disconnect` to end it first."
-        )
+        mock_ctx.send.assert_awaited_once()
+        assert "Already in voice" in mock_ctx.send.await_args.args[0]
 
     @pytest.mark.asyncio
     @patch("src.bot.cogs.voice_cog.GuildSession")
@@ -424,9 +423,9 @@ class TestVoiceCogCommands:
 
         await voice_cog._handle_connect_command(mock_ctx)
 
-        mock_ctx.send.assert_called_once_with(
-            "An unexpected internal error occurred. The session will now terminate."
-        )
+        mock_ctx.send.assert_awaited_once()
+        assert "couldn’t finish" in mock_ctx.send.await_args.args[0]
+
         mock_session.cleanup.assert_called_once()
         assert 789 not in probe.cog_sessions(voice_cog)
 
@@ -435,9 +434,8 @@ class TestVoiceCogCommands:
         """Test set provider command when no session exists."""
         await voice_cog.set_provider_command.callback(voice_cog, mock_ctx, "openai")
 
-        mock_ctx.send.assert_called_once_with(
-            "The bot is not currently in a session. Use `/connect` first."
-        )
+        mock_ctx.send.assert_awaited_once()
+        assert "connect" in mock_ctx.send.await_args.args[0]
 
     @pytest.mark.asyncio
     async def test_set_provider_command_success(self, voice_cog, mock_ctx):
@@ -462,9 +460,9 @@ class TestVoiceCogCommands:
 
         await voice_cog.set_provider_command.callback(voice_cog, mock_ctx, "openai")
 
-        mock_ctx.send.assert_called_once_with(
-            "An unexpected internal error occurred. The session will now terminate."
-        )
+        mock_ctx.send.assert_awaited_once()
+        assert "couldn’t recover" in mock_ctx.send.await_args.args[0]
+
         mock_session.cleanup.assert_called_once()
         assert 789 not in probe.cog_sessions(voice_cog)
 
@@ -473,9 +471,8 @@ class TestVoiceCogCommands:
         """Test disconnect command when no session exists."""
         await voice_cog.disconnect_command.callback(voice_cog, mock_ctx)
 
-        mock_ctx.send.assert_called_once_with(
-            "The bot is not currently in a session in this server."
-        )
+        mock_ctx.send.assert_awaited_once()
+        assert "No active session" in mock_ctx.send.await_args.args[0]
 
     @pytest.mark.asyncio
     async def test_disconnect_command_success(self, voice_cog, mock_ctx):
@@ -497,9 +494,9 @@ class TestVoiceCogCommands:
 
         await voice_cog.disconnect_command.callback(voice_cog, mock_ctx)
 
-        mock_ctx.send.assert_called_once_with(
-            "An unexpected internal error occurred during cleanup. The session has been forcefully removed."
-        )
+        mock_ctx.send.assert_awaited_once()
+        assert "couldn’t confirm cleanup" in mock_ctx.send.await_args.args[0]
+
         assert 789 not in probe.cog_sessions(voice_cog)
 
     @pytest.mark.asyncio
@@ -511,9 +508,9 @@ class TestVoiceCogCommands:
 
         await voice_cog.disconnect_command.callback(voice_cog, mock_ctx)
 
-        mock_ctx.send.assert_called_once_with(
-            "An error occurred during cleanup. The session has been forcefully removed."
-        )
+        mock_ctx.send.assert_awaited_once()
+        assert "couldn’t confirm cleanup" in mock_ctx.send.await_args.args[0]
+
         assert 789 not in probe.cog_sessions(voice_cog)
 
 
@@ -804,9 +801,8 @@ class TestVoiceCogConcurrency:
 
         assert init_calls == 1
         assert list(probe.cog_sessions(voice_cog).keys()) == [789]
-        mock_ctx.send.assert_awaited_once_with(
-            "A voice change is in progress. Try again shortly."
-        )
+        mock_ctx.send.assert_awaited_once()
+        assert "Still connecting" in mock_ctx.send.await_args.args[0]
 
     @pytest.mark.asyncio
     async def test_concurrent_disconnect_commands(self, voice_cog, mock_ctx):
@@ -828,7 +824,7 @@ class TestVoiceCogConcurrency:
         # Only one cleanup should occur; the second caller gets the exact "not in session" notice.
         assert mock_session.cleanup.call_count == 1
         sent = [call.args[0] for call in mock_ctx.send.await_args_list]
-        assert sent == ["The bot is not currently in a session in this server."]
+        assert sorted(sent) == ["No active session.", "Session ended."]
         del task1, task2
         gc.collect()
         assert len(voice_cog._session_locks) == 0  # session ended: lock pruned
@@ -894,7 +890,7 @@ class TestVoiceCogAutoLeave:
             voice_cog._update_empty_channel_timer(guild)
             await asyncio.sleep(0.05)
 
-        session.send_notice.assert_awaited_once()
+        session.send_notice.assert_not_awaited()
         session.cleanup.assert_awaited_once()
         assert self.GUILD_ID not in probe.cog_sessions(voice_cog)
         assert self.GUILD_ID not in voice_cog._empty_channel_timers

@@ -5,6 +5,7 @@ from __future__ import annotations
 from src.ai_services.registry import ProviderSpec
 from src.utils.safe_log import safe_code
 
+ASK_AGAIN = "If you got no answer, ask again."
 _BAD_COMMAND = "{vendor} rejected a command from the bot"
 _TOOL_RESULT = "a background tool result was missing"
 # Codes documented for Live sessions; no vendor publishes a full list.
@@ -50,7 +51,7 @@ def call_error(code: object, spec: ProviderSpec | None) -> str:
     vendor = vendor_name(spec)
     code = safe_code(code, "error")
     if code == "error":
-        return f": {vendor} gave no error code"
+        return f"{vendor} gave no error code"
     if reason := _CALL_ERRORS.get(code):
-        return f": {reason.format(vendor=vendor)} (`{code}`)"
-    return f" (`{code}`)"
+        return f"{reason.format(vendor=vendor)} (`{code}`)"
+    return f"{vendor} reported `{code}`"

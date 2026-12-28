@@ -187,4 +187,4 @@ async def test_guild_session_set_provider_promotes_live_provider():
         session.ai_coordinator.active_ai_service_manager, FakeLiveProvider
     )
     assert session.bot_state.active_ai_provider_name == "openai-live"
-    assert "OPENAI-LIVE" in ctx.send.call_args[0][0]
+    assert "OpenAI Live" in ctx.send.call_args[0][0]

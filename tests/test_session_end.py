@@ -95,17 +95,20 @@ def _cog(session) -> VoiceCog:
     return cog
 
 
-async def test_an_automatic_end_is_silent_before_it_says_goodbye(monkeypatch):
+async def test_an_empty_room_is_silent_before_cleanup(monkeypatch):
     monkeypatch.setattr(Config, "EMPTY_CHANNEL_TIMEOUT_SECONDS", 0.01)
     session, provider = await live_session()
     call = await open_call(session, provider)
     posting, posted = asyncio.Event(), asyncio.Event()
 
-    async def slow(_text):
+    cleanup = session.ui_manager.cleanup
+
+    async def slow():
         posting.set()
         await posted.wait()
+        await cleanup()
 
-    session.send_notice = AsyncMock(side_effect=slow)
+    session.ui_manager.cleanup = slow
     cog = _cog(session)
     session.guild.voice_client = SimpleNamespace(
         channel=SimpleNamespace(voice_states={})
@@ -230,7 +233,7 @@ async def test_a_connect_that_loses_its_session_says_why(cause):
         await asyncio.wait_for(asyncio.gather(connect, event), 2)
     await cog.cog_unload()
     (answer,) = (call.args[0] for call in ctx.send.await_args_list)
-    assert ("moved out" if cause == "moved" else "was reset") in answer
+    assert ("I was moved" if cause == "moved" else "reset the connection") in answer
 
 
 @pytest.mark.parametrize("connected", [True, False])

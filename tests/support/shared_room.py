@@ -142,6 +142,7 @@ class Room:
         card = MagicMock(
             id=100 + len(self.cards) + len(self.tasks), content=content, view=view
         )
+        card.jump_url = f"https://discord.com/channels/1/8/{card.id}"
         card.reply = AsyncMock(side_effect=self.post)
         card.channel = self.text
 
@@ -181,8 +182,14 @@ class Room:
     @property
     def listed(self) -> str:
         """The line of the card that says who is in the call."""
-        (line,) = (line for line in self.card.splitlines() if "**In the call**" in line)
-        return line
+        return next(
+            (
+                line
+                for line in self.card.splitlines()
+                if line.startswith(("**Mics in", "**Waiting:", "**Still in:"))
+            ),
+            "",
+        )
 
     @property
     def told(self) -> list[str]:
@@ -199,11 +206,11 @@ class Room:
         people = call.status.people if call is not None else ()
         heard = any(p.user_id == uid and p.connected for p in people)
         inside = any(p.user_id == uid for p in people)
-        if "I hear you" in text:
+        if text.startswith(("You’re in.", "Still in.")):
             assert heard and not self.session.flags.deafened, text
-        elif "You're in the call" in text:
+        elif "Reconnecting." in text:
             assert inside, text
-        elif "earlier click" not in text and "out of date" not in text:
+        elif "earlier click" not in text and "server-deafened" not in text:
             assert not inside, text
 
     def new_click(self, uid) -> Click:

@@ -90,11 +90,11 @@ async def waiting(server):
 async def test_a_later_disconnect_cancels_a_waiting_connect(server, waiting):
     connect, ctx = waiting
     disconnect, later = await server.run("disconnect")
-    assert disconnect.done() and "Cancelled the unfinished" in said(later)[0]
+    assert disconnect.done() and "Connection cancelled" in said(later)[0]
     server.teardown.set()
     await connect
     assert not server.joined and not server.sessions
-    assert "was cancelled" in said(ctx)[0]
+    assert "cancelled" in said(ctx)[0]
 
 
 async def test_connect_after_that_disconnect_still_joins(server, waiting):
@@ -106,13 +106,13 @@ async def test_connect_after_that_disconnect_still_joins(server, waiting):
     assert len(server.joined) == 1 and server.sessions
     # The old one took only its own place out: this one may be stopped as well.
     third, ctx = await server.run("connect")
-    assert third.done() and "already in a session" in said(ctx)[0]
+    assert third.done() and "Already in voice" in said(ctx)[0]
 
 
 async def test_only_one_connect_waits(server, waiting):
     connect, _ = waiting
     second, ctx = await server.run("connect")
-    assert second.done() and "in progress" in said(ctx)[0]
+    assert second.done() and "Still connecting" in said(ctx)[0]
     server.teardown.set()
     await connect
     assert len(server.joined) == 1
@@ -162,7 +162,7 @@ async def test_disconnect_while_connect_is_joining_says_what_it_did(server):
         await joining.wait()
         disconnect, ctx = await server.run("disconnect")
         await asyncio.gather(connect, disconnect)
-    assert said(ctx) == ["Cancelled the unfinished `/connect`."]
+    assert said(ctx) == ["Connection cancelled."]
     assert not server.sessions
 
 
@@ -210,23 +210,23 @@ def model(room):
 async def test_an_earlier_set_does_not_undo_a_later_one(room):
     bot = await command_bot(room.session.ai_coordinator.provider_specs, room.session)
     menu = SlowMenu(room.people[ALICE])
-    earlier = await start(room, bot, menu, "set", provider_name="gemini-live")
+    earlier = await start(room, bot, menu, "set", model="gemini-live")
     reply = await text_command(
         bot, room.session.guild, room.people[ALICE], "set", "openai-live"
     )
-    assert "already set" in reply.await_args.args[0]
+    assert "Already using" in reply.await_args.args[0]
     menu.go.set()
     await earlier
     assert model(room) == "openai-live"
     assert "newer change" in menu.public
 
 
-async def test_brain_and_set_share_one_order(room, monkeypatch):
+async def test_task_and_model_changes_share_one_order(room, monkeypatch):
     bot = await command_bot(room.session.ai_coordinator.provider_specs, room.session)
     room.session.ai_coordinator.preferences = SessionPreferences("openai-live", "local")
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE}))
     menu = SlowMenu(room.people[ALICE])
-    earlier = await start(room, bot, menu, "brain", mode="cloud")
+    earlier = await start(room, bot, menu, "set", tasks="cloud")
     await room.session.set_provider(room.ctx, "gemini-live")
     menu.go.set()
     await earlier
@@ -238,7 +238,7 @@ async def test_brain_and_set_share_one_order(room, monkeypatch):
 async def test_an_invalid_request_replaces_nothing(room, args):
     bot = await command_bot(room.session.ai_coordinator.provider_specs, room.session)
     menu = SlowMenu(room.people[ALICE])
-    valid = await start(room, bot, menu, "set", provider_name="gemini-live")
+    valid = await start(room, bot, menu, "set", model="gemini-live")
     await text_command(bot, room.session.guild, room.people[ALICE], "set", args)
     menu.go.set()
     await valid
@@ -263,7 +263,7 @@ async def test_a_request_during_a_switch_is_refused_and_replaces_nothing(room):
 async def test_a_lost_acknowledgement_blocks_nobody(room):
     bot = await command_bot(room.session.ai_coordinator.provider_specs, room.session)
     menu = SlowMenu(room.people[ALICE], fails=True)
-    lost = await start(room, bot, menu, "set", provider_name="gemini-live")
+    lost = await start(room, bot, menu, "set", model="gemini-live")
     menu.go.set()
     await asyncio.gather(lost, return_exceptions=True)
     assert model(room) == "openai-live"
@@ -274,7 +274,7 @@ async def test_a_lost_acknowledgement_blocks_nobody(room):
 async def test_a_reconnect_during_the_acknowledgement_cancels_the_switch(room):
     bot = await command_bot(room.session.ai_coordinator.provider_specs, room.session)
     menu = SlowMenu(room.people[ALICE])
-    switch = await start(room, bot, menu, "set", provider_name="gemini-live")
+    switch = await start(room, bot, menu, "set", model="gemini-live")
     await room.session.handle_voice_connection_update(7, None)
     await room.session.handle_voice_connection_update(None, 7)
     menu.go.set()
@@ -289,4 +289,4 @@ async def test_a_switch_that_breaks_early_does_not_block_the_next_one(room):
         await room.session.set_provider(room.ctx, "gemini-live")
     connected.side_effect = None
     await room.session.set_provider(room.ctx, "gemini-live")
-    assert "switched to" in room.ctx.send.await_args.args[0]
+    assert "Google Gemini Live" in room.ctx.send.await_args.args[0]

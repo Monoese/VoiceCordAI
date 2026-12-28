@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 import secrets
 import time
 from collections.abc import Awaitable, Callable
@@ -13,7 +14,7 @@ from discord.ext import commands
 
 from src.ai_services.interface import LiveProvider
 from src.bot.session.call_card import JOIN, LEAVE, CallCard, duration
-from src.bot.session.call_errors import call_error, open_error, vendor_name
+from src.bot.session.call_errors import ASK_AGAIN, call_error, open_error, vendor_name
 from src.bot.session.context import (
     SessionDeps,
     SessionFlags,
@@ -40,6 +41,9 @@ from src.bot.session.live_call import (
 )
 from src.bot.session.live_policy import LiveWindowState
 from src.bot.session.notices import (
+    DEAFENED,
+    RECEIPT_S,
+    receipt,
     IgnoredReason,
     escape_inline,
     member_display_name,
@@ -110,10 +114,23 @@ def cannot_join(
     return connection_issue(flags, deps.voice) or ("deaf" if flags.deafened else None)
 
 
-def not_in_call(opted_out: bool) -> str:
+EARLIER_CLICK = "That was an earlier click. Check the card for current mics."
+
+
+def stop_text(
+    deps: SessionDeps, user_id: int, ended: bool, opted_out: bool, *, turn: bool = False
+) -> str:
+    if turn:
+        text = "Your turn ended." if ended else "You have no turn to end."
+    else:
+        text = "Your mic is out of the call." if ended else "You’re not in the call."
+    if user_id in deps.consent.snapshot.grants:
+        text += f" Remove {Config.REACTION_GRANT_CONSENT} to turn off “{wake_word_name()}” too."
     if opted_out:
-        return "You are not in the call, and I won't read results aloud for you."
-    return "You are not in the call."
+        text += " You opted out of spoken updates. Others may still hear them."
+    if deps.ui.has_work():
+        text += f" Tasks continue. Use `{Config.COMMAND_PREFIX}cancel` to stop one."
+    return text
 
 
 class CallDesk:
@@ -182,10 +199,16 @@ class CallDesk:
         await outcome
         # Anything may have happened since, so the text is made only now.
         text = self._join_text(user, outcome.result(), permit)
-        if not waiting or not await deliver(
-            interaction.followup.send(text, ephemeral=True)
-        ):
-            self._tell_in_channel(user)
+        if waiting:
+            try:
+                reply = await interaction.followup.send(text, ephemeral=True, wait=True)
+            except Exception as exc:
+                logger.warning("Could not answer a click (%s).", type(exc).__name__)
+            else:
+                with suppress(Exception):
+                    await reply.delete(delay=RECEIPT_S)
+                return
+        self._tell_in_channel(user)
 
     def _permit(self, user_id: int) -> ConsentGrant | None:
         """One stay in the call: another one, in any call, has another permit."""
@@ -195,28 +218,21 @@ class CallDesk:
         """Always possible, also for somebody who may not join any more."""
         user_id = interaction.user.id
         left, opted_out = self._stop_user(user_id)
-        await self._answer(interaction, self._left_text(user_id, left, opted_out))
-
-    def _left_text(self, user_id: int, left: bool, opted_out: bool) -> str:
-        if not left:
-            return not_in_call(opted_out)
-        text = "You left. Nothing you say is sent any more."
-        if user_id in self._deps.consent.snapshot.grants:
-            text += f" I still listen for '{wake_word_name()}'."
-        if self.call.status.people:
-            return f"{text} The others go on."
-        return f"{text} Nobody is in the call any more, so it ends."
+        await self._answer(interaction, stop_text(self._deps, user_id, left, opted_out))
 
     async def _answer(self, interaction: discord.Interaction, text: str) -> None:
-        if not await deliver(interaction.response.send_message(text, ephemeral=True)):
+        if not await deliver(
+            interaction.response.send_message(
+                text, ephemeral=True, delete_after=RECEIPT_S
+            )
+        ):
             self._tell_in_channel(interaction.user)
 
     def _tell_in_channel(self, user: discord.User | discord.Member) -> None:
         """Discord lost a private answer. This stays true whatever they do next."""
         name = member_display_name(self._deps.guild, user.id, user)
         self._deps.notices.spawn_notice(
-            f"{escape_inline(name)}: I couldn't answer your click. "
-            "The status card shows who is in the call."
+            f"{escape_inline(name)}: check the card for your mic status."
         )
 
     def _link_ok(self) -> bool:
@@ -246,22 +262,17 @@ class CallDesk:
         why = self._deps.notices.why
         now = self._permit(user.id)
         if now is not permit and (now or outcome in ("joined", "again")):
-            return "That was an earlier click. The status card shows who is in the call now."
+            return EARLIER_CLICK
         limit = duration(Config.LIVE_BUTTON_IDLE_SECONDS)
         if now is not None and self._flags.deafened:
-            return "You're in the call, but I can't hear you: I'm server-deafened."
+            return DEAFENED
         if now is not None and not self.call.hears(user.id):
-            return (
-                "You're in the call, but I'm connecting again. Wait for 🟢 on the card."
-            )
+            return "Reconnecting. Wait for 🟢 on the card."
         match outcome:
             case "joined":
-                return (
-                    f"You're in. I hear you now. Press **{LEAVE}** to stop. "
-                    f"After {limit} without a word from you, you are out."
-                )
+                return f"You’re in. **{LEAVE}** stops your mic. You’re out after {limit} of silence."
             case "again":
-                return f"You're already in the call. I hear you, for another {limit}."
+                return f"Still in. Your {limit} silence timer restarted."
             case "left":
                 return "You left before the call was ready."
             case "absent" | "ending":
@@ -269,7 +280,7 @@ class CallDesk:
         if reason := cannot_join(self._deps, self._flags, user):
             return why("join", reason)
         if outcome == "failed":
-            return "That didn't work, so you are not in the call. The status card says why."
+            return "You’re not connected. Check the card for the reason."
         return why("join", "voice")
 
     def said_wake_word(self, user_id: int, grant_token: int, after_seq: int) -> None:
@@ -289,7 +300,7 @@ class CallDesk:
                 still = self._permit(user_id) is permit and self.call.hears(user_id)
                 if still and not self._flags.deafened and not self._cue():
                     self._deps.notices.spawn_notice(
-                        f"{escape_inline(name)}: you're in the call, and I hear you."
+                        f"{escape_inline(name)}, you can speak now."
                     )
 
         outcome.add_done_callback(answer)
@@ -314,12 +325,12 @@ class CallDesk:
         uid = ctx.author.id
         text = normalize(text)
         if not in_voice_channel(self._deps.voice, uid):
-            reply = "Join my voice channel first."
+            reply = "Join my voice channel first. You can stay muted."
         elif reason := typed_refusal(text):
             reply = reason
         else:
             reply = await self.call.say(uid, text, acknowledge=acknowledge)
-        await ctx.send(reply)
+        await receipt(ctx, reply)
 
     def end_for_switch(self) -> None:
         if self.call.hangup("handoff"):
@@ -329,7 +340,7 @@ class CallDesk:
         self, ctx: commands.Context, left: bool, opted_out: bool
     ) -> None:
         """`/hangup` took out only whoever sent it."""
-        await ctx.send(self._left_text(ctx.author.id, left, opted_out))
+        await receipt(ctx, stop_text(self._deps, ctx.author.id, left, opted_out))
 
     # ---------------------------------------------------------------- news
     def _interrupted(self) -> None:
@@ -372,8 +383,7 @@ class CallDesk:
             case PersonLeft(person, "idle") if person.way == "button":
                 limit = duration(Config.LIVE_BUTTON_IDLE_SECONDS)
                 notices.spawn_notice(
-                    f"{escape_inline(person.name)}: you said nothing for {limit}, so I "
-                    f"took you out of the call. Press **{JOIN}** to come back."
+                    f"{escape_inline(person.name)}: you left the call after {limit} of silence. **{JOIN}** to return."
                 )
             case PersonLeft(_, "voice_lost"):
                 self._interrupted()
@@ -383,12 +393,12 @@ class CallDesk:
                 pass  # They did it themselves, or everybody is told why.
             case ToolFailed():
                 notices.spawn_notice(
-                    "The last request may not have worked. "
-                    "If it was a task, check its card before you ask again."
+                    "I couldn’t confirm that request. Check the task card before repeating it.",
+                    keep=True,
                 )
             case SpeechLost():
                 notices.spawn_notice(
-                    "I missed some words while connecting. Please repeat them when the card turns green."
+                    "I missed some words. Please repeat them when the card shows 🟢."
                 )
             case CallFailed(category, False, code, tries):
                 ref = secrets.token_hex(4)
@@ -400,36 +410,31 @@ class CallDesk:
                 )
                 refused = category == "connection" and code is not None
                 reason = (
-                    call_error(code, spec)
-                    if refused
-                    else f": {open_error(category, spec)}"
+                    call_error(code, spec) if refused else open_error(category, spec)
                 )
                 if tries:
                     self._ended(reason, tries)
                 else:
                     self._broke_off(
-                        f"Couldn't start the call{reason}.", f" (ref `{ref}`)"
+                        f"Couldn’t start the call: {reason}.", f" (ref `{ref}`)"
                     )
             case CallFailed(category, tries=tries):
-                cause = f": {_ENDED[category]}" if category in _ENDED else None
+                cause = _ENDED.get(category)
                 self._ended(cause or call_error(category, spec), tries)
             case CallQuiet(seconds):
                 notices.spawn_notice(
-                    f"Nobody has spoken for {duration(seconds)}. I'm still connected to "
-                    f"{vendor_name(spec)}. Even silence can cost money. "
-                    f"Press **{LEAVE}** if you're done."
+                    f"Still connected to {vendor_name(spec)} after {duration(seconds)} of silence. This can cost money. **{LEAVE}** if you’re done."
                 )
             case CallTrouble(code):
                 notices.spawn_notice(
-                    f"The call goes on, but it hit an error{call_error(code, spec)}. "
-                    "If you didn't get an answer, please ask again."
+                    f"Call continues, but {call_error(code, spec)}. {ASK_AGAIN}"
                 )
 
     def _ended(self, cause: str, tries: int) -> None:
         after = f" after {tries} tries" if tries > 1 else ""
         self._broke_off(
-            f"The call ended for everybody{after}{cause}.",
-            f" Press **{JOIN}** or say '{wake_word_name()}' to start again.",
+            f"Call ended for everyone{after}: {cause}.",
+            f" Press **{JOIN}** to return.",
         )
 
     def _broke_off(self, what: str, more: str) -> None:

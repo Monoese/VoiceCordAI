@@ -139,6 +139,7 @@ class Click:
 
     def __init__(self, user):
         self.user = user
+        self.private = True
         self.response = SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock())
         self.followup = SimpleNamespace(send=AsyncMock())
 
@@ -154,7 +155,7 @@ class Click:
             *self.response.send_message.await_args_list,
             *self.followup.send.await_args_list,
         ]
-        assert all(call.kwargs["ephemeral"] for call in sent)
+        assert all(call.kwargs["ephemeral"] is self.private for call in sent)
         (call,) = sent
         return call.args[0] if call.args else call.kwargs["content"]
 

@@ -124,7 +124,7 @@ async def test_the_word_of_somebody_who_lost_access_calls_nobody(room, monkeypat
         room.people[uid].roles = []
     await room.say_alexa(ALICE)
     assert room.inside == {BOB}  # Losing access throws nobody out of a call.
-    assert "not on the list" in room.told[-1]
+    assert "restricted" in room.told[-1]
 
 
 async def test_leave_on_an_old_card_stops_a_turn_too(room):

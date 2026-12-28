@@ -30,7 +30,8 @@ except ConfigurationError as error:
 
 from src.ai_services import registry
 from src.ai_services.registry import PROVIDERS
-from src.bot.cogs.voice_cog import MenuContext, VoiceCog
+from src.bot.cogs.voice_cog import PUBLIC_COMMANDS, MenuContext, VoiceCog
+from src.bot.session.notices import RECEIPT_S
 from src.audio.opus import verify_opus_available
 from src.audio.dave_adapter import verify_dave_receive_environment
 from src.utils.logger import configure_logging, get_logger
@@ -85,8 +86,10 @@ async def on_menu_error(
     log_unexpected(logger, "Could not run menu command", exc=error)
     if not interaction.response.is_done():
         await interaction.response.send_message(
-            "That command isn't available. Try the text command instead.",
-            ephemeral=True,
+            f"The menu is out of date. Send `{Config.COMMAND_PREFIX}help` in chat.",
+            ephemeral=isinstance(error, discord.app_commands.CheckFailure)
+            or (interaction.data or {}).get("name") not in PUBLIC_COMMANDS,
+            delete_after=RECEIPT_S,
         )
 
 

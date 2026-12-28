@@ -61,6 +61,7 @@ from src.bot.session.open_errors import classify_open_error
 from src.bot.session.show_text import PendingPosts, TextChannel, outputs
 from src.bot.session.task_board import TaskDecision
 from src.core.consent import ConsentGrant, ConsentRegistry
+from src.config.config import Config
 from src.exceptions import AIConnectionError, ConfigurationError
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected, safe_code
@@ -1065,14 +1066,14 @@ class LiveCall:
         """One message to this connection. Nobody joins by typing."""
         conn = self._conn
         if not self._roster:
-            return "Nobody is in the call. Press Join first; you can stay muted."
+            return f"No active call. Mute in Discord, press **Join**, then try `{Config.COMMAND_PREFIX}say`."
         if (
             conn is None
             or conn.state is not LiveWindowState.ACTIVE
             or not isinstance(session := conn.session, TypedInputSession)
             or not self._may_visit()
         ):
-            return "Wait for a connected call with working voice and try again."
+            return "Wait for 🟢 and check that I’m not muted."
         token = conn.typists.setdefault(user_id, object())
         due: _Answer | None = None
 
@@ -1115,14 +1116,14 @@ class LiveCall:
         except TimeoutError:
             sent = None if due else False
         if sent is None:
-            return "I don't know whether it was sent."
+            return "I can’t confirm delivery. I won’t resend it."
         if not sent:
             if conn.answer_due is due:
                 conn.answer_due = None
             return "Not sent. Check the call and try again."
         if not current():
             return "Sent. You may not hear an answer now."
-        return "Sent. The answer comes by voice."
+        return "Sent to the call. Listen for the answer."
 
     # ======================================================== announcements
     def _audience(self, item: Announcement) -> bool:

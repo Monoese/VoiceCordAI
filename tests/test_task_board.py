@@ -55,6 +55,7 @@ class Room:
         )
         self.cards = []
         self.notes = []
+        self.replies = []
         self.members = {42: FRIEND, 99: OWNER}
         deps.guild.get_member = self.members.get
         self.runner = FakeRunner()
@@ -65,9 +66,9 @@ class Room:
         assert not allowed_mentions.everyone
         assert "AI may read this task." in content
         assert len(content.encode("utf-16-le")) <= 4000
-        if "Approve?" in content:
-            assert [user.id for user in allowed_mentions.users] == [OWNER.id]
-            assert f"<@{OWNER.id}>" in content
+        if "Approve?" in content or "Needs approval" in content:
+            (owner,) = allowed_mentions.users
+            assert f"<@{owner.id}>" in content
         else:
             assert not allowed_mentions.users
         assert not allowed_mentions.roles and suppress_embeds
@@ -81,12 +82,21 @@ class Room:
             msg.content, msg.view = content, view
             return msg
 
+        msg.jump_url = f"https://discord.com/channels/1/7/{msg.id}"
         msg.edit = AsyncMock(side_effect=edit)
         msg.reply = AsyncMock(side_effect=self.note)
         self.cards.append(msg)
         return msg
 
-    async def note(self, content, *, allowed_mentions, suppress_embeds):
+    async def note(self, content, *, allowed_mentions, suppress_embeds, **kw):
+        if "**Pi · Task" in content:
+            check_payload(content, allowed_mentions=allowed_mentions, **kw)
+            reply = SimpleNamespace(
+                content=content,
+                jump_url=f"https://discord.com/channels/1/7/{900 + len(self.replies)}",
+            )
+            self.replies.append(reply)
+            return reply
         check_payload(content, allowed_mentions=allowed_mentions)
         assert suppress_embeds and not allowed_mentions.users
         note = SimpleNamespace(id=500 + len(self.notes), content=content)
@@ -155,7 +165,8 @@ async def test_only_posted_approved_tasks_can_be_read_or_changed(
     assert "No such" in room.tell()
     card = await room.card()
     assert "No such" in room.read()
-    assert "Wait for the decision" in room.tell(source=2, by=OWNER)
+    assert "Waiting for owner approval" in room.tell(source=2, by=OWNER)
+    assert "Only the bot owner" in room.tell(source=5, by=FRIEND)
     await Click(OWNER).press(card, "Run")
     job = await room.runner.started()
     assert "Count the files" in room.read()
@@ -163,11 +174,11 @@ async def test_only_posted_approved_tasks_can_be_read_or_changed(
     decision = room.tool("tell_task", fresh=True, text="yes", number=1)
     assert not decision.accepted and "Only the bot owner" in decision.text
     assert "Already" in room.tell(by=OWNER)
-    assert "Queued" in room.tell(source=4, by=OWNER)
+    assert "queued" in room.tell(source=4, by=OWNER)
     await wait_until(lambda: job.changes)
     job.finish()
     await room.board.wait_settled()
-    assert "Pi has read it." in room.read()
+    assert "Pi read this." in room.read()
     room.submit("Never shown", "b")
     await Click(OWNER).press(await room.card(1), "Reject")
     await room.board.wait_settled()
@@ -181,7 +192,7 @@ async def test_approval_then_a_change_and_cancel_in_the_same_turn(
     room.submit()
     card = await room.card()
     await Click(OWNER).press(card, "Run")
-    assert "Queued" in room.tell(by=OWNER)
+    assert "queued" in room.tell(by=OWNER)
     assert room.board.cancel(1, OWNER)
     await room.board.wait_settled()
     assert not room.runner.jobs
@@ -206,24 +217,22 @@ async def test_changes_are_posted_and_delivered_once_in_admission_order(room):
         return "read"
 
     job.delivery.side_effect = read
-    assert room.tell("first") == "Queued for task 1."
+    assert "Change 1 queued" in room.tell("first")
     assert "Already" in room.tell("different")
     await wait_until(lambda: job.changes)
-    assert (
-        room.notes[0].content
-        == "Task 1 · Change 1 from **Alice**\n```\nfirst\n```\nSending…"
-    )
+    note = room.notes[0].content
+    assert "Task 1 · Change 1 from Alice" in note and "\n```\nfirst\n```\n" in note
     args = dict(number=1, text="second")
     assert not room.tool("tell_task", key="early", **args).accepted
     assert not room.tool("tell_task", key="early", fresh=True, **args).accepted
     decision = room.tool("tell_task", fresh=True, **args)
     assert decision.accepted and decision.spends_speech
-    assert decision.text == "Queued for task 1."
+    assert "Change 2 queued" in decision.text
     assert not room.tool("tell_task", fresh=True, **args).accepted
-    assert "Queued" in room.tell("third", source=1002)
+    assert "queued" in room.tell("third", source=1002)
     await asyncio.sleep(0)
     assert card.reply.await_count == 1
-    assert "Pi has read" not in room.read()
+    assert "Pi read" not in room.read()
     gate.set()
     await wait_until(lambda: len(job.changes) == 3)
     job.finish()
@@ -234,7 +243,7 @@ async def test_changes_are_posted_and_delivered_once_in_admission_order(room):
         "Change 3 to this task:\nthird",
     ]
     assert "Change 2 by voice" in room.notes[1].content
-    assert all(n.content.endswith("Pi has read it.") for n in room.notes)
+    assert all(n.content.endswith("Pi read this.") for n in room.notes)
     assert [line.text for line in room.deps.memory.current.lines][1:4] == [
         'Change for task 1: "first"',
         'Change for task 1: "second"',
@@ -265,13 +274,13 @@ async def test_note_must_match_before_pi_gets_it_and_edit_never_retries(
         return note
 
     card.reply.side_effect = bad
-    assert "Queued" in room.tell("private change")
+    assert "queued" in room.tell("private change")
     await wait_until(lambda: card.reply.called)
     job.finish()
     await room.board.wait_settled()
     sent = failure == "edit"
     assert len(job.changes) == int(sent)
-    assert ("Pi has read it" in room.read()) is sent
+    assert ("Pi read this" in room.read()) is sent
     assert ("private change" in room.read()) is sent
     assert ("Result of task" in room.submit(call_id="repeat")) is not sent
     assert "private" not in caplog.text and "Alice" not in caplog.text
@@ -292,7 +301,7 @@ async def test_stop_during_note_post_fences_the_write(room, stop, monkeypatch):
     if stop == "clear":
         assert room.tool("tell_task", number=1, text="Change", fresh=True).accepted
     else:
-        assert "Queued" in room.tell()
+        assert "queued" in room.tell()
     await wait_until(lambda: card.reply.called)
     if stop == "cancel":
         assert room.board.cancel(1, FRIEND)
@@ -327,7 +336,7 @@ async def test_change_waits_for_streaming_and_rechecks_access(room, stop):
     room.submit()
     await room.card()
     job = room.runner.jobs[0]
-    assert "Queued" in room.tell()
+    assert "queued" in room.tell()
     await wait_until(lambda: room.notes)
     assert not job.changes
     if stop == "close":
@@ -344,7 +353,7 @@ async def test_uncached_author_can_still_change_a_task_with_a_role(room):
     room.members.clear()
     room.submit()
     job = await room.runner.started()
-    assert "Queued" in room.tell()
+    assert "queued" in room.tell()
     await wait_until(lambda: job.changes)
     assert job.changes == ["Change 1 to this task:\nCompare instead"]
 
@@ -360,8 +369,8 @@ async def test_result_wins_while_changes_are_still_settling(room):
         return await room.note(*args, **kwargs)
 
     card.reply.side_effect = slow
-    assert "Queued" in room.tell("First")
-    assert "Queued" in room.tell("Never publish", 2)
+    assert "queued" in room.tell("First")
+    assert "queued" in room.tell("Never publish", 2)
     await wait_until(lambda: card.reply.called)
     try:
         job.finish()
@@ -383,7 +392,7 @@ async def test_repeat_only_gives_the_answer_if_pi_cannot_have_changed_it(room, o
     room.submit()
     job = await room.runner.started()
     job.delivery.return_value = outcome
-    assert "Queued" in room.tell()
+    assert "queued" in room.tell()
     await wait_until(lambda: job.changes)
     job.finish()
     await room.board.wait_settled()
@@ -415,7 +424,7 @@ async def test_clear_purges_records_not_running_tasks_or_typed_changes(room):
     assert room.submit("Second", "c") == "That is already running."
     assert "No such" in room.read(1) and "No such" in room.read(2)
     assert not room.tool("tell_task", number=2, text="Again", fresh=True).accepted
-    assert "Queued" in room.tell(number=2)
+    assert "queued" in room.tell(number=2)
     await wait_until(lambda: job.changes)
     job.finish()
     await room.board.wait_settled()
@@ -447,18 +456,18 @@ async def test_tell_validates_text_name_and_limit(room):
     job = await room.runner.started()
     assert "Not allowed" in room.tell(by=OTHER)
     assert "password" in room.tell("sk-" + "a" * 25, 1)
-    assert "code fences" in room.tell("```", 2)
+    assert "backticks" in room.tell("```", 2)
     who = SimpleNamespace(id=42, roles=FRIEND.roles, display_name="*" * 32)
-    assert "shorten" in room.tell("😀" * 950, 3, who)
+    assert "Shorten" in room.tell("😀" * 950, 3, who)
     for i in range(10):
-        assert "Queued" in room.tell("😀" * 900, 10 + i, who)
+        assert "queued" in room.tell("😀" * 900, 10 + i, who)
     assert "10 changes" in room.tell(source=30)
     await wait_until(lambda: len(job.changes) == 10)
     assert r"\*\*" in room.notes[0].content
     job.finish()
     await room.board.wait_settled()
     result = room.read()
-    assert "Change 10: Pi has read it." in result and "Result: Done" in result
+    assert "Change 10: Pi read this." in result and "Result: Done" in result
     assert "(cut)" in result and len(result) <= 6000
 
 
@@ -493,7 +502,7 @@ async def test_start_live_mode_connects_pi_then_cloud_stops_new_admissions(
             "a", "Count the files\n*literally*", fresh_speech=True
         )[0]
         await session.board.wait_settled()
-        assert "好了" in room.cards[0].content
+        assert "好了" in room.replies[0].content
         await session.live.teardown_live_mode()
         coord.active_pi_launch = None
         assert await session.live.start_live_mode(coord.active_ai_service_manager)
@@ -516,7 +525,7 @@ async def test_open_role_only_posts_before_running_and_reports_once(room):
 
     room.channel.send.side_effect = slow_post
     reply = room.submit(text)
-    assert "Accepted" in reply
+    assert "posting card" in reply
     await wait_until(lambda: room.channel.send.called)
     assert not room.runner.jobs
     gate.set()
@@ -529,12 +538,15 @@ async def test_open_role_only_posts_before_running_and_reports_once(room):
     job.result = TaskResult(job.job_id, "Count: 2. token=private")
     job.finish()
     await room.board.wait_settled()
-    assert job.closed and msg.view is None
-    assert "Count: 2" in msg.content and "private" not in msg.content
+    assert job.closed and msg.view.children[0].url == room.replies[0].jump_url
+    assert (
+        "Count: 2" in room.replies[0].content
+        and "private" not in room.replies[0].content
+    )
     assert room.results == [
         'Result of task 1 ("Count *these* files"): Count: 2. [redacted]'
     ]
-    assert "Count *these* files" in msg.content and "@everyone" not in msg.content
+    assert text in msg.content and "@everyone" not in room.replies[0].content
 
 
 @pytest.mark.parametrize("problem", ["empty", "owner", "runner"])
@@ -564,10 +576,10 @@ async def test_unavailable_never_opens(room, problem, monkeypatch):
         ("aws_secret_key=abcdefghijklmnopqrstuvwxyz", "password or key"),
         ("jump\u202e left", "hidden"),
         ("hide\u200b this", "hidden"),
-        ("close ``` early", "code fences"),
-        ("/review please", "Pi command"),
-        (" /skill:name text", "Pi command"),
-        ("   ", "empty"),
+        ("close ``` early", "backticks"),
+        ("/review please", "slash command"),
+        (" /skill:name text", "slash command"),
+        ("   ", "Enter"),
     ],
 )
 async def test_only_whole_visible_requests(room, text, reason, monkeypatch):
@@ -593,9 +605,9 @@ async def test_post_failure_is_final(room, failure, caplog):
     assert "private error" not in caplog.text
     if failure != "altered":
         await wait_until(lambda: room.deps.notices.send_notice.called)
-        assert "No card" in room.deps.notices.send_notice.call_args.args[0]
+        assert "no card" in room.deps.notices.send_notice.call_args.args[0]
     room.channel.send.side_effect = room.post
-    assert "Accepted" in room.submit(call_id="b")
+    assert "posting card" in room.submit(call_id="b")
 
 
 @pytest.fixture
@@ -610,7 +622,11 @@ async def test_one_decision_before_discord_answers(room, approval, first, second
     assert "approval" in room.submit()
     msg = await room.card()
     initial = msg.view
-    assert f"<@{OWNER.id}>" in msg.content and "15 min" in msg.content
+    assert msg.content.startswith("**Pi · Task 1 · Needs approval** · voice\n")
+    assert (
+        f"\n```\n<@{OWNER.id}> Run this on the host? You have 15 min.\n-# Voice AI"
+        in msg.content
+    )
     assert not room.deps.memory.current.lines
     assert room.board.running_count == 0
     await room.board.wait_idle()
@@ -641,8 +657,11 @@ async def test_one_decision_before_discord_answers(room, approval, first, second
         (['Task 1 accepted: "Count the files"'] if first == "Run" else [])
         + room.results
     )
-    assert initial.is_finished() and msg.view is None
-    assert ("Rejected" if first == "Reject" else "Done") in msg.content
+    assert initial.is_finished() and msg.view.children[0].label == "View result"
+    assert "Voice AI may read" not in msg.content
+    assert (
+        "Rejected**\nThe owner declined." if first == "Reject" else "Done"
+    ) in room.replies[0].content
 
 
 async def test_longest_request_fits_with_the_owner_and_history_notice(room, approval):
@@ -684,7 +703,10 @@ async def test_expired_approval_cannot_run(room, approval, monkeypatch):
     msg = await room.card()
     run = next(b for b in msg.view.children if b.label == "Run")
     await room.board.wait_settled()
-    assert "expired" in msg.content and msg.view is None
+    assert (
+        "Nobody approved it in time." in room.replies[0].content
+        and "Not started" in msg.content
+    )
     await run.callback(Click(OWNER))
     assert not room.runner.jobs
     assert "approval" in room.submit(call_id="b")
@@ -713,6 +735,7 @@ async def test_cancel_during_start_obeys_access_and_waits_for_reaping(room, via)
     assert job.closed and room.board.running_count == 0
     await room.board.wait_settled()
     assert "Cancelled" in msg.content
+    assert "Cancelled" in room.results[0] and "Cancelled" in room.read()
 
 
 @pytest.mark.parametrize("mode", ["off", "owner"])
@@ -738,8 +761,8 @@ async def test_a_result_keeps_its_formatting_and_cannot_ping(room):
     job.finish()
     await room.board.wait_settled()
     (card,) = room.cards
-    assert card.content.endswith(report + " hidden <@123>")
-    allowed = card.edit.await_args.kwargs["allowed_mentions"]
+    assert room.replies[0].content.endswith(report + " hidden <@123>")
+    allowed = card.reply.await_args.kwargs["allowed_mentions"]
     assert allowed.to_dict() == discord.AllowedMentions.none().to_dict()
 
 
@@ -749,20 +772,34 @@ async def test_a_result_needs_no_permission_to_attach_files(room, size):
     room.submit()
     job = await room.runner.started()
     msg = await room.card()
-    edit = msg.edit.side_effect
+    send = msg.reply.side_effect
 
-    async def strict(**kwargs):
-        if "attachments" in kwargs:
+    async def strict(content, **kwargs):
+        if "file" in kwargs:
             response = SimpleNamespace(status=403, reason="Forbidden")
             raise discord.Forbidden(response, "Missing Permissions")
+        return await send(content, **kwargs)
+
+    edit = msg.edit.side_effect
+
+    async def strict_edit(**kwargs):
+        if "attachments" in kwargs:
+            raise discord.Forbidden(
+                SimpleNamespace(status=403, reason="Forbidden"), "Missing Permissions"
+            )
         return await edit(**kwargs)
 
-    msg.edit.side_effect = strict
+    msg.reply.side_effect = strict
+    msg.edit.side_effect = strict_edit
     job.result = TaskResult(job.job_id, "Answer\n```\n" + "x" * size + "\n```")
     job.finish()
     await room.board.wait_settled()
+    assert msg.reply.await_count == 1
+    if size == 10:
+        assert "Answer" in room.replies[0].content
+        return
     assert "Answer" in msg.content and msg.view is None
-    assert ("(cut)" in msg.content) is (size > 10)
+    assert "Text cut off" in msg.content and len(msg.content) > 1900
     assert msg.content.count("```") % 2 == 0  # The cut leaves no block open.
     assert len(msg.content.encode("utf-16-le")) <= 4000
     room.deps.notices.send_notice.assert_not_called()
@@ -793,7 +830,7 @@ async def test_a_similar_request_is_another_task(room, pair, running):
     if not running:
         job.finish()
         await room.board.wait_settled()
-    assert room.submit(pair[1], "b") == "Task 2: Accepted."
+    assert room.submit(pair[1], "b") == "Task 2 · posting card…"
 
 
 @pytest.mark.parametrize(
@@ -856,6 +893,85 @@ async def test_a_refusal_is_logged_by_its_reason_only(room, caplog):
     assert "private" not in caplog.text
 
 
+@pytest.mark.parametrize("outcome", ["timeout", "edit_failure", "accepted"])
+async def test_typed_result_pings_once_even_if_discord_loses_confirmation(
+    room, outcome
+):
+    text = "Private request"
+    assert room.board.submit("typed", text, fresh_speech=True, by=FRIEND)[0]
+    job = await room.runner.started()
+    card = await room.card()
+    original = card.view
+    delivered, release = asyncio.Event(), asyncio.Event()
+
+    async def reply(body, **kwargs):
+        assert original.is_finished()
+        message = await room.note(body, **kwargs)
+        delivered.set()
+        await release.wait()
+        if outcome == "timeout":
+            raise TimeoutError
+        return message
+
+    card.reply.side_effect = reply
+    if outcome == "edit_failure":
+        card.edit.side_effect = OSError
+    job.result = TaskResult(job.job_id, "Result body <@99> @everyone token=private")
+    job.finish()
+    try:
+        await asyncio.wait_for(delivered.wait(), 1)
+        room.deps.memory.forget()
+        room.board.close_sync()
+        assert job.closed
+    finally:
+        release.set()
+    await room.board.wait_settled()
+    (post,) = room.replies
+    assert post.content.startswith(f"<@{FRIEND.id}> ") and "private" not in post.content
+    card.reply.assert_awaited_once()
+    sent = card.reply.await_args.kwargs
+    assert sent["allowed_mentions"].to_dict() == {"parse": [], "users": [FRIEND.id]}
+    assert sent["suppress_embeds"] and not sent.get("delete_after")
+    assert not room.deps.memory.current.lines
+    final = card.edit.await_args.kwargs
+    assert (
+        final["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
+    )
+    if outcome == "timeout":
+        assert "Result body" in card.content and card.view is None
+    else:
+        assert text in final["content"] and "Result body" not in final["content"]
+        (link,) = final["view"].children
+        assert link.url == post.jump_url
+
+
+@pytest.mark.parametrize("action", ["Cancel", "Reject"])
+async def test_max_request_and_approval_ping_are_separate_from_completion(
+    room, approval, action
+):
+    owner = 10**19
+    room.board = TaskBoard(room.deps, room.runner, owner_id=owner)
+    text = "🐙" * 950
+    assert room.board.submit("typed", text, fresh_speech=True, by=FRIEND)[0]
+    card = await room.card()
+    assert (
+        text in card.content
+        and "Alice" in card.content
+        and f"<@{owner}>" in card.content
+    )
+    actor = SimpleNamespace(id=owner) if action == "Reject" else FRIEND
+    await Click(actor).press(card, action)
+    await room.board.wait_settled()
+    assert text in card.content and not room.runner.jobs
+    assert action in room.replies[0].content
+    if action == "Cancel":
+        assert "Earlier actions can’t be undone." in room.replies[0].content
+    assert card.reply.await_args.kwargs["allowed_mentions"].to_dict() == {
+        "parse": [],
+        "users": [FRIEND.id],
+    }
+
+
 async def test_result_survives_a_failed_card_edit(room):
     room.submit()
     msg = await room.card()
@@ -863,10 +979,11 @@ async def test_result_survives_a_failed_card_edit(room):
     job = await room.runner.started()
     job.finish()
     await room.board.wait_settled()
-    assert msg.edit.await_count == 3
+    assert msg.reply.await_count == len(room.replies) == 1
     assert room.results == ['Result of task 1 ("Count the files"): Done']
     await wait_until(lambda: room.deps.notices.send_notice.called)
     assert "Task 1" in room.deps.notices.send_notice.call_args.args[0]
+    assert room.deps.notices.send_notice.call_args.kwargs["keep"]
 
 
 async def test_approval_edit_failure_cannot_stop_pi(room, approval):
@@ -883,7 +1000,10 @@ async def test_approval_edit_failure_cannot_stop_pi(room, approval):
     job = await room.runner.started()
     job.finish()
     await room.board.wait_settled()
-    assert "Done" in msg.content and msg.view is None
+    assert (
+        "Done" in room.replies[0].content
+        and msg.view.children[0].url == room.replies[0].jump_url
+    )
 
 
 async def test_first_job_finishing_does_not_signal_an_empty_room(room):
@@ -918,9 +1038,9 @@ async def test_disconnect_fences_pending_starting_and_running(room, approval):
     assert "unavailable" in room.submit("other", "d")
     await room.board.aclose()
     assert len(room.runner.jobs) == 2 and starting.closed and running.closed
-    assert all(msg.view is None for msg in room.cards)
+    assert all(msg.view.children[0].label == "View result" for msg in room.cards)
     assert len(room.results) == 3 and room.runner.closed
-    assert all("Stopped: the session ended." in msg.content for msg in room.cards)
+    assert all("Stopped: the session ended." in msg.content for msg in room.replies)
 
 
 async def test_disconnect_during_post_cannot_launch(room):
@@ -936,7 +1056,7 @@ async def test_disconnect_during_post_cannot_launch(room):
     room.board.close_sync()
     gate.set()
     await room.board.aclose()
-    assert not room.runner.jobs and room.cards[0].view is None
+    assert not room.runner.jobs and "Cancelled" in room.cards[0].content
 
 
 async def test_repeats_across_calls_and_fresh_input(room, approval, monkeypatch):
@@ -988,12 +1108,12 @@ async def test_uncertain_work_takes_fresh_speech_after_a_minute(
         "cancel": "Check what ran",
         "error": "may have run",
     }
-    assert expected[case] in room.cards[0].content
+    assert expected[case] in room.replies[0].content
     assert "just ended" in room.submit(call_id="b")
     now += 61
     assert "speech" in room.submit(call_id="c", fresh=False)
     assert len(room.runner.jobs) == 1
-    assert "Accepted" in room.submit(call_id="d")
+    assert "posting card" in room.submit(call_id="d")
 
 
 @pytest.mark.parametrize("action", ["Cancel", "Reject"])
@@ -1012,7 +1132,7 @@ async def test_pi_never_received_the_prompt(room):
     job.result = TaskResult(job.job_id, "Please retry", NOT_STARTED)
     job.finish()
     await room.board.wait_settled()
-    assert "Accepted" in room.submit(call_id="b")
+    assert "posting card" in room.submit(call_id="b")
 
 
 async def test_one_speech_snapshot_for_all_calls_answering_an_utterance(room):
@@ -1036,46 +1156,63 @@ async def test_jobs_and_cancel_use_the_number_on_the_card(room, approval):
     room.submit("Compare apples\nwith pears")
     room.submit("Count oranges", "b")
     second = await room.card(1)
-    assert room.board.jobs() == (
-        (1, "Compare apples", "waiting for approval"),
-        (2, "Count oranges", "waiting for approval"),
-    )
+    assert [(j.number, j.state) for j in room.board.jobs()] == [
+        (1, "waiting for approval"),
+        (2, "waiting for approval"),
+    ]
+
     await Click(OWNER).press(second, "Run")
     job = await room.runner.started()
-    assert room.board.jobs()[1] == (2, "Count oranges", "working")
+    assert (
+        room.board.jobs()[1].card == second.jump_url
+        and room.board.jobs()[1].state == "working"
+    )
     assert room.board.cancel(2, FRIEND)
     await room.board.wait_idle()
     assert job.closed and not room.board.cancel(2, FRIEND)
-    assert room.board.jobs() == ((1, "Compare apples", "waiting for approval"),)
+    assert [j.number for j in room.board.jobs()] == [1]
 
 
 @pytest.mark.parametrize("fail", [False, True])
-async def test_long_result_attaches_scrubbed_text_or_marks_the_cut(room, fail):
+async def test_long_result_gets_a_fresh_scrubbed_file_after_an_ambiguous_reply(
+    room, fail
+):
     room.submit("Summarize " + "q" * 300 + "\nSecond line")
     job = await room.runner.started()
     msg = await room.card()
-    edit = msg.edit.side_effect
+    send = msg.reply.side_effect
     files = []
 
-    async def upload(**kwargs):
-        if attachments := kwargs.get("attachments"):
-            (file,) = attachments
+    async def upload(content, **kwargs):
+        if file := kwargs.get("file"):
             assert file.filename == "task-1.txt"
             files.append(file.fp.read().decode())
             if fail:
-                raise OSError
-        await edit(**kwargs)
+                file.close()
+                raise TimeoutError
+        return await send(content, **kwargs)
 
-    msg.edit.side_effect = upload
-    result = "Report: token=private\n" + "😀" * 3000 + " end"
+    msg.reply.side_effect = upload
+    result = "Report: token=private\nRun `git status`\n\n" + "😀" * 3000 + " end"
     job.result = TaskResult(job.job_id, result)
     job.finish()
     await room.board.wait_settled()
     assert files == [result.replace("token=private", "[redacted]")]
     assert len(msg.content.encode("utf-16-le")) <= 4000
-    assert "Summarize" in msg.content and "q" * 200 not in msg.content
+    assert ("q" * 200 in msg.content) is not fail and "Summarize" in msg.content
+    msg = msg if fail else room.replies[0]
     assert "Report:" in msg.content and "private" not in msg.content
-    assert ("cut" if fail else "attached") in msg.content
+    assert "Run `git status`\nFull text attached." in msg.content
+    card = room.cards[0]
+    card.reply.assert_awaited_once()
+    if fail:
+        final = card.edit.await_args.kwargs
+        assert final["view"] is None and final["allowed_mentions"].to_dict() == {
+            "parse": []
+        }
+        (file,) = final["attachments"]
+        assert file is not card.reply.await_args.kwargs["file"]
+        assert file.fp.read().decode() == files[0]
 
 
 async def test_prompt_normalizes_only_layout(room):
@@ -1127,7 +1264,7 @@ async def test_result_reaches_card_after_callback_and_cleanup_errors(
     job.aclose = fail
     job.finish()
     await room.board.wait_settled()
-    assert "Done" in room.cards[0].content and not room.board.jobs()
+    assert "Done" in room.replies[0].content and not room.board.jobs()
     assert "private" not in caplog.text
 
 
@@ -1139,7 +1276,7 @@ async def test_lone_surrogate_in_rpc_result_cannot_strand_idle(room, tmp_path):
     room.submit("Count the files\n*literally*")
     await room.board.wait_settled()
     await asyncio.wait_for(room.board.wait_idle(), 1)
-    assert "ok�" in room.cards[0].content and "ok�" in room.read()
+    assert "ok�" in room.replies[0].content and "ok�" in room.read()
 
 
 async def test_queued_note_waits_for_a_step_longer_than_the_ack_timeout(
@@ -1152,8 +1289,8 @@ async def test_queued_note_waits_for_a_step_longer_than_the_ack_timeout(
     )
     room.submit("Count the files\n*literally*")
     await room.card()
-    assert "Queued" in room.tell("MARKER ")
-    queued = "Pi reads it after its current step."
+    assert "queued" in room.tell("MARKER ")
+    queued = "Queued for Pi’s next step."
     try:
         await wait_until(lambda: room.notes and queued in room.notes[0].content)
         loop = asyncio.get_running_loop()
@@ -1164,7 +1301,7 @@ async def test_queued_note_waits_for_a_step_longer_than_the_ack_timeout(
     finally:
         trace.with_suffix(".release").touch()
     await asyncio.wait_for(room.board.wait_settled(), 3)
-    assert room.notes[0].content.endswith("Pi has read it.")
+    assert room.notes[0].content.endswith("Pi read this.")
     assert trace.read_text().splitlines().count("steer") == 1
 
 
@@ -1185,7 +1322,7 @@ async def test_close_joins_the_worker_during_a_real_steer(room, tmp_path):
         await asyncio.wait_for(board.aclose(), 3)
         assert not runner.jobs
         assert trace.read_text().splitlines().count("steer") == 1
-        assert "I don't know whether Pi got it" in room.notes[0].content
+        assert "Delivery unknown" in room.notes[0].content
         (record,) = room.deps.memory.current.tasks
         assert "Too late" in record.changes[1][1]
     finally:
@@ -1226,7 +1363,9 @@ async def test_exact_prompt_and_real_process_cleanup(room, tmp_path, case, monke
             assert not trace.exists() and "Cancelled" in msg.content
         else:
             assert trace.read_text().splitlines().count("prompt") == 1
-            assert ("timed out" if case == "silent" else "好了") in msg.content
+            assert ("timed out" if case == "silent" else "好了") in room.replies[
+                0
+            ].content
         assert not runner.jobs and not list((tmp_path / "jobs").iterdir())
     finally:
         release.set()

@@ -80,7 +80,7 @@ async def test_tools_through_rpc_even_while_a_change_waits_for_its_echo(
     server.room.text.send.side_effect = publish
     assert board.submit("rpc", "Count the files\n*literally*", fresh_speech=True)[0]
     await wait_until(lambda: server.room.tasks)
-    card = server.room.tasks[0]
+
     if via == "ask":
         assert board.tell(
             1, "MARKER ", by=server.room.people[ALICE], source_id=1
@@ -89,19 +89,20 @@ async def test_tools_through_rpc_even_while_a_change_waits_for_its_echo(
         assert "Open question: Which file?" in tool(server).text
         assert board.tell(1, "Notes", by=server.room.people[BOB], source_id=2).accepted
     await asyncio.wait_for(board.wait_settled(), 5)
-    assert not runner.jobs and "好了" in card.content
+    assert not runner.jobs and "好了" in server.room.tasks[-1].content
     assert trace.read_text().count("extension_ui_response") == (
         1 if via == "ask" else 6
     )
     if via == "ask":
-        _, change, question, answer = server.room.tasks
-        assert "Pi has read it" in change.content
+        _, change, question, answer, _ = server.room.tasks
+        assert "Pi read this" in change.content
         assert "Notes" in answer.content and "Bob" in answer.content
         assert not question.view and "closed" in question.content
         assert trace.read_text().count("steer") == 1
     else:
         assert sorted(uploads) == [
-            ("Here [redacted]", f"notes-{n}", b"actual file") for n in range(5)
+            ("**Pi · Task 1 · File**\nHere [redacted]", f"notes-{n}", b"actual file")
+            for n in range(5)
         ]
     assert "MARKER" not in caplog.text and "Which file" not in caplog.text
 
@@ -150,7 +151,7 @@ async def test_only_one_claim_and_stale_targets_never_retarget(server, first):
     board = server.session.board
     pending, question = await ask(server, job)
     click = task_click(server)
-    await click.press(question, "Answer")
+    await click.press(question, "Answer publicly")
     modal = click.response.send_modal.await_args.args[0]
     skip = task_click(server, 51)
     who = server.room.people[BOB]
@@ -386,13 +387,13 @@ async def test_a_late_discord_post_cannot_revive_a_question(
     job.finish()
     await asyncio.wait_for(board.wait_settled(), 2)
     assert not server.room.tasks[1].view
-    assert not job.changes and card.view is None
+    assert not job.changes and card.view.children[0].label == "View result"
     assert "closed" in server.room.tasks[1].content
     if why in {"settle", "deadline"}:
-        assert "Done" in card.content
+        assert "Done" in server.room.tasks[-1].content
     if stage == "answer":
         assert (
-            server.room.tasks[-1].content
+            server.room.tasks[-2].content
             == "The answer did not reach Pi. The question is closed."
         )
     else:
@@ -420,7 +421,7 @@ async def test_every_answer_needs_owner_access_and_visible_text(server, monkeypa
     job = await server.session.board.runner.started()
     pending, question = await ask(server, job)
     denied = task_click(server, uid=BOB)
-    await denied.press(question, "Answer")
+    await denied.press(question, "Answer publicly")
     assert denied.answer == "Not allowed." and not denied.response.send_modal.called
     visitor = task_click(server, uid=BOB)
     await visitor.press(question, "Skip")
@@ -436,6 +437,21 @@ async def test_every_answer_needs_owner_access_and_visible_text(server, monkeypa
     assert await pending == task_question.SKIP
 
 
+async def test_clipped_code_question_keeps_the_public_deadline_outside_the_fence(
+    server,
+):
+    await server.task()
+    job = await server.session.board.runner.started()
+    pending, question = await ask(server, job, "```\n" + "😀" * 1400 + "\n```")
+    text = question.content
+    assert len(text.encode("utf-16-le")) <= 4000
+    assert text.count("```") == 2 and "\n```\nAnyone with access:" in text
+    await task_click(server, 3).press(question, "Skip")
+    assert await pending == task_question.SKIP
+    await wait_until(lambda: not question.view)
+    assert question.content.endswith("\n```") and question.content.count("```") == 2
+
+
 async def test_question_limit_is_independent_of_changes_and_scrubs_before_display(
     server,
 ):
@@ -449,6 +465,8 @@ async def test_question_limit_is_independent_of_changes_and_scrubs_before_displa
         pending, question = await ask(server, job, "token=MARKER " + "😀" * 1400)
         assert "[redacted]" in question.content and "MARKER" not in question.content
         assert len(question.content.encode("utf-16-le")) <= 4000
+        before = question.content.splitlines()
+        assert "Anyone with access" in before[-1] and "<t:" in before[-1]
         assert (
             len(server.session.conversation_memory.current.lines[-1].text.encode())
             <= 1200
@@ -457,6 +475,9 @@ async def test_question_limit_is_independent_of_changes_and_scrubs_before_displa
             1, "Yes", by=server.room.people[ALICE], source_id=10 + n
         ).accepted
         assert await pending == "Yes"
+        await wait_until(lambda q=question: not q.view)
+        assert "closed" in question.content and "<t:" not in question.content
+        assert before[1] in question.content
     assert "limit" in await job.tool(question="Sixth?")
     assert len(job.changes) == 10
 
@@ -507,13 +528,13 @@ async def test_question_then_stopping_take_priority_over_tool_progress(
     job = await server.session.board.runner.started()
     _, question = await ask(server, job)
     job.on_progress("Reading files")
-    await wait_until(lambda: "Has a question" in card.content)
+    await wait_until(lambda: "Waiting for an answer" in card.content)
     job.close_allowed.clear()
     try:
         assert server.session.board.cancel(1, server.room.people[ALICE])
         job.on_progress("Changing files")
         await wait_until(lambda: "Stopping" in card.content)
-        assert "Reply to" not in card.content
+        assert "Reply to" not in card.content and not card.view.children
     finally:
         job.close_allowed.set()
     await server.session.board.wait_settled()
@@ -546,5 +567,5 @@ async def test_progress_is_coalesced_and_drained_before_the_result(server, monke
     assert card.edit.await_count == 2
     release.set()
     await server.session.board.wait_settled()
-    assert card.edit.await_count == 3 and "Done" in card.content
-    assert card.view is None
+    assert card.edit.await_count == 3 and "Done" in server.room.tasks[-1].content
+    assert card.view.children[0].url == server.room.tasks[-1].jump_url

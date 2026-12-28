@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from collections.abc import Awaitable, Callable
 
 from discord.ext import commands
@@ -11,10 +10,14 @@ from discord.ext import commands
 from src.ai_services.interface import LiveProvider
 from src.bot.session.context import SessionDeps, SessionFlags
 from src.bot.session.live_controller import LiveModeController
-from src.bot.session.notices import wake_word_name
+from src.bot.session.notices import RECONNECTING, reader_notice, receipt
+from src.bot.session.ai_service_coordinator import PI_UNAVAILABLE, model_line
 from src.config.config import Config
-from src.core.tasks import DELEGATION_MODES
-from src.ai_services.registry import NO_LOCAL_TASKS, resolve_preferences
+from src.ai_services.registry import (
+    NO_LOCAL_TASKS,
+    resolve_preferences,
+    usable_provider_names,
+)
 from src.exceptions import ConfigurationError
 from src.bot.session.live_policy import LiveWindowState
 from src.utils.logger import get_logger
@@ -22,7 +25,7 @@ from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
-IN_PROGRESS = "A provider switch is already in progress. Try again in a moment."
+IN_PROGRESS = "A switch is in progress. Try again when the card updates."
 SWITCH_CLOSE_S = 5.0  # Allow final transcripts through the adapters’ 3 s close.
 
 
@@ -57,8 +60,7 @@ class ProviderSwitcher:
     def _cancelled(why: str, provider_name: str, mode: str | None) -> str:
         wanted = f"{provider_name} {mode}" if mode else provider_name
         return (
-            f"The change was cancelled: {why}. "
-            f"Try `{Config.COMMAND_PREFIX}set {wanted}` again."
+            f"Switch cancelled: {why}. Try `{Config.COMMAND_PREFIX}set {wanted}` again."
         )
 
     @property
@@ -71,7 +73,7 @@ class ProviderSwitcher:
         if provider is None:
             return False
         if self._flags.closed or not await self._live.start_live_mode(provider):
-            await ctx.send("Failed to start listening in the voice channel.")
+            await receipt(ctx, "I couldn’t start listening.")
             return False
         self._deps.restore_detectors()
         return True
@@ -102,15 +104,8 @@ class ProviderSwitcher:
         provider_name = provider_name.lower()
         coord = self._deps.coordinator
         if provider_name not in coord.provider_specs:
-            valid = ", ".join(coord.provider_specs)
-            label = (
-                provider_name
-                if re.fullmatch("[a-z0-9-]{1,32}", provider_name)
-                else "unknown"
-            )
-            await ctx.send(
-                f"Invalid provider name '{label}'. Valid options are: {valid}."
-            )
+            valid = ", ".join(usable_provider_names(coord.provider_specs))
+            await receipt(ctx, f"Choose a model: {valid or 'none available'}.")
             return
         spec = coord.provider_specs[provider_name]
         try:
@@ -118,15 +113,15 @@ class ProviderSwitcher:
         except ConfigurationError:
             asked = mode or coord.preferences.requested_mode
             if asked.strip().lower() != "local":
-                text = f"Background tasks run in one of: {', '.join(DELEGATION_MODES)}."
+                text = "Choose `cloud` (Pi off) or `local` (Pi on)."
             elif not spec.local_tasks:
                 text = NO_LOCAL_TASKS
             else:
-                text = "Local tasks unavailable. Check ALLOWED_USER_IDS or ALLOWED_ROLE_IDS and Pi configuration on the host."
-            await ctx.send(text)
+                text = PI_UNAVAILABLE
+            await receipt(ctx, text)
             return
         if self._busy:
-            await ctx.send(IN_PROGRESS)
+            await receipt(ctx, IN_PROGRESS)
             return
         self._newest_request = request = object()
         voice_epoch = self._flags.voice_epoch
@@ -140,7 +135,7 @@ class ProviderSwitcher:
             if self._flags.closed or self._flags.control_lost:
                 return
             if self._newest_request is not request:
-                refused = "A newer change of model or task mode replaced this one."
+                refused = "A newer change replaced this one."
             elif self._busy:
                 refused = IN_PROGRESS
             elif voice_epoch != self._flags.voice_epoch:
@@ -153,16 +148,13 @@ class ProviderSwitcher:
                 )
                 self._switch_ticket = ticket
         if refused is not None:
-            await ctx.send(refused)
+            await receipt(ctx, refused)
             return
         try:
-            mode_before = coord.preferences.delegation_mode
             try:
                 launch = await coord.preflight(preferences)
             except ConfigurationError:
-                await ctx.send(
-                    "Local tasks unavailable. Check Pi configuration on the host."
-                )
+                await receipt(ctx, PI_UNAVAILABLE)
                 return
             candidate = await coord.prepare_candidate_provider(
                 provider_name,
@@ -222,34 +214,27 @@ class ProviderSwitcher:
                     cancel_reason or "session ended",
                 )
                 if cancel_reason is not None and not self._flags.closed:
-                    await ctx.send(self._cancelled(cancel_reason, provider_name, mode))
+                    await receipt(
+                        ctx, self._cancelled(cancel_reason, provider_name, mode)
+                    )
                 return
             result = await asyncio.shield(handoff)
             if result is None or self._flags.closed or self._flags.control_lost:
                 return
+            text = model_line(spec, preferences)
             if not result:
-                await ctx.send(
-                    f"Switched to '{provider_name.upper()}', but voice listening failed to restart. "
-                    f"Try `{Config.COMMAND_PREFIX}disconnect` and `{Config.COMMAND_PREFIX}connect`."
-                )
-                return
-            notice = (
-                f" Background tasks: {preferences.delegation_mode}."
-                if mode or preferences.delegation_mode != mode_before
-                else ""
-            )
-            if continued and self._deps.consent.snapshot.calls:
-                notice += " Everybody stays in the call, and I'm connecting again."
+                text += " " + reader_notice()
+            elif continued and self._deps.consent.snapshot.calls:
+                text += " " + RECONNECTING
             elif in_call and not continued:
-                gesture = (
-                    f"press {Config.REACTION_TRIGGER_PTT} again"
+                text += (
+                    f" Previous turn ended. Add {Config.REACTION_TRIGGER_PTT} again to ask."
                     if spec.manual_turns
-                    else "press **Join**"
+                    else " Previous call ended. Press **Join** to talk."
                 )
-                notice += f" The previous call ended. Say '{wake_word_name()}' with {Config.REACTION_GRANT_CONSENT} or {gesture} to start another."
-            await ctx.send(
-                f"AI provider switched to '{provider_name.upper()}'.{notice}"
-            )
+            if self._deps.ui.has_work():
+                text += " Existing tasks continue."
+            await receipt(ctx, text)
         finally:
             if self._switch_ticket is ticket and self._handoff is None:
                 self._switch_ticket = None

@@ -189,18 +189,22 @@ async def test_every_command_checks_access_by_text_and_menu(monkeypatch, name):
     restrict(monkeypatch, roles=[ROLE])
     bot = await command_bot()
     guild = MagicMock(id=1)
-    options = {"provider_name": "example"} if name == "set" else {}
+    options = {"model": "example"} if name == "set" else {}
     for allowed in [False, True]:
         user = _discord_member(1, ROLE if allowed else OTHER_ROLE)
         user.voice = None
         sent = await text_command(bot, guild, user, name, " ".join(options.values()))
+        if name == "brain":
+            assert (sent.await_count == 1) is allowed
+            assert bot.tree.get_command(name) is None
+            continue
         request = Menu(user)
-        await request.invoke(bot, guild, name, **options)
+        await request.invoke(bot, guild, name, denied=not allowed, **options)
         if allowed:
             assert request.answer == sent.await_args.args[0]
         else:
             sent.assert_not_awaited()
-            assert "not allowed" in request.answer
+            assert "don’t have access" in request.answer
 
 
 @pytest.mark.asyncio

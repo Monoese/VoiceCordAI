@@ -1,6 +1,7 @@
 """A public question belongs to one Pi request, even after the next one opens."""
 
 import asyncio
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -8,8 +9,9 @@ import discord
 
 from src.bot.session.announcements import Announcement, Ticket
 from src.bot.session.conversation_memory import Line
-from src.bot.session.notices import clip
-from src.bot.session.task_cards import TaskNote, scrub, visible
+from src.bot.session.notices import RECEIPT_S
+from src.bot.session.task_cards import TaskNote, clip_markdown, scrub, visible
+from src.config.config import Config
 from src.core.tasks import RESULT_LINE_BYTES
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -22,13 +24,15 @@ SKIP = "The person did not answer. Decide yourself or finish without it."
 
 class AnswerModal(discord.ui.Modal, title="Answer publicly"):
     answer = discord.ui.TextInput(
-        label="Answer for Pi and the task channel",
+        label="Sent to Pi and posted in the task channel",
         style=discord.TextStyle.paragraph,
         max_length=1900,
     )
 
     def __init__(self, question: "Question"):
-        super().__init__(timeout=WAIT_S)
+        super().__init__(
+            title=f"Task {question.number} · Public answer", timeout=WAIT_S
+        )
         self.question = question
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
@@ -52,7 +56,7 @@ class Question(discord.ui.View):
     ):
         super().__init__(timeout=None)
         self.number = number
-        self.text = clip(visible(scrub(text)).strip()[:1500], 1950)
+        self.text = visible(scrub(text)).strip()[:1500]
         self.ticket = ticket
         self.alive = alive
         self.may_answer = may_answer
@@ -94,7 +98,14 @@ class Question(discord.ui.View):
     async def post(self, card: discord.Message) -> bool:
         if not self.text or not self.alive():
             return False
-        content = f"Task {self.number} asks:\n{self.text}"
+        audience = (
+            "Bot owner" if Config.TASK_APPROVAL == "owner" else "Anyone with access"
+        )
+        deadline = int(time.time() + self.deadline - asyncio.get_running_loop().time())
+        header = f"**Pi · Task {self.number} · Question**\n"
+        footer = f"\n{audience}: answer publicly by <t:{deadline}:t> or skip and let Pi decide."
+        self.text = clip_markdown(self.text, 2000 - len(header + footer))
+        content = header + self.text + footer
         try:
             async with asyncio.timeout(5):
                 self.message = await card.reply(
@@ -160,7 +171,7 @@ class Question(discord.ui.View):
             if self.message:
                 async with asyncio.timeout(3):
                     await self.message.edit(
-                        content=f"Task {self.number} asked (closed):\n{self.text}",
+                        content=f"**Pi · Task {self.number} · Question closed**\n{self.text}",
                         view=None,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )
@@ -171,14 +182,20 @@ class Question(discord.ui.View):
 
     async def respond(self, interaction: discord.Interaction, text: str | None) -> None:
         reply = self.submit(interaction, text) if self.open else CLOSED
-        await interaction.response.send_message(reply, ephemeral=True)
+        await interaction.response.send_message(
+            reply, ephemeral=True, delete_after=RECEIPT_S
+        )
 
-    @discord.ui.button(label="Answer", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="Answer publicly", style=discord.ButtonStyle.primary)
     async def answer(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not self.open:
-            await interaction.response.send_message(CLOSED, ephemeral=True)
+            await interaction.response.send_message(
+                CLOSED, ephemeral=True, delete_after=RECEIPT_S
+            )
         elif not self.may_answer(interaction.user):
-            await interaction.response.send_message("Not allowed.", ephemeral=True)
+            await interaction.response.send_message(
+                "Not allowed.", ephemeral=True, delete_after=RECEIPT_S
+            )
         else:
             await interaction.response.send_modal(AnswerModal(self))
 

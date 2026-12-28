@@ -5,8 +5,12 @@ Gemini share one streaming pipeline. Manual models (`openai`, `gemini`) serve on
 person at a time: they ask on push-to-talk release, then play the answer, and can
 delegate background tasks to local Pi. `openai-live` and `gemini-live` hold one call
 that everybody shares, mixed into one stream. `openai-live` can also delegate to Pi.
-Switch with `/set <provider>`. The same commands and access checks serve Discord's
-`/` menu and text messages (`COMMAND_PREFIX`, default `/`). Register once at login.
+Switch with `/set [model] [tasks]` (text: `/set local` or `/set cloud` for tasks).
+The same commands and access checks serve Discord's `/` menu and text messages
+(`COMMAND_PREFIX`, default `/`). Only the hidden text alias `brain` is extra.
+Register once at login. Menu set, clear and disconnect are public from defer on;
+access refusals, other menu commands and buttons are private. Expire only bot
+receipts, mistakes and transient notices after 60s; keep work and session endings.
 
 ## Where things live
 
@@ -119,6 +123,9 @@ new branch of a listener.
   enable Pi.
 - `/task` goes straight to the board in local mode, even outside voice.
   Name the author on the card, not in the request. Recheck access at the write.
+  Reply once to the verified card on settlement. Allow a completion ping only
+  for the typed requester; never guess a speaker. Unconfirmed reply: edit the
+  card without mentions. Never resend a possibly delivered reply.
 - One `TaskBoard` per session. A call answers each tool request immediately,
   with one fresh-speech check per delegation. In a shared call, count speech
   since the last accepted request, even without a pause. No connection waits

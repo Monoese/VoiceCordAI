@@ -61,22 +61,19 @@ class TextChannel:
             async with asyncio.timeout(POST_TIMEOUT_S) as deadline:
                 title = " ".join(scrub(title).split())[:120]
                 body = scrub(body)
-                header = f"**{title}**\n"
-                content, file = message_parts(header, body, body, "details.txt")
+                header = f"**Voice AI · {title}**\n"
+                content, file = message_parts(header, body, "details.txt")
                 if not current():
                     return FAILED
                 shown = "Shown in the text channel"
                 try:
-                    await _send(
-                        card.channel,
-                        content + ("… (full text attached)" if file else ""),
-                        file,
-                    )
+                    await _send(card.channel, content, file)
                 except discord.Forbidden:
                     # A rejected upload is safe to replace. A timeout may have posted.
                     if not file or not current() or deadline.expired():
                         return FAILED
-                    await _send(card.channel, content + "… (cut)")
+                    content, _ = message_parts(header, body)
+                    await _send(card.channel, content)
                     shown = "Only the beginning could be shown in the text channel"
                     body = content.removeprefix(header)
         except Exception as exc:

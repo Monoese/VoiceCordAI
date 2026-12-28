@@ -17,6 +17,7 @@ from src.ai_services.registry import (
 )
 from src.ai_services.harness import PiLaunch
 from src.core.preferences import SessionPreferences
+from src.bot.session.notices import receipt
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
 from src.exceptions import ConfigurationError
@@ -24,6 +25,16 @@ from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
+
+
+PI_PAUSED = "Pi paused on this model · resumes on supported models."
+PI_UNAVAILABLE = "Pi unavailable. Check access and Pi setup on the host."
+
+
+def model_line(spec: ProviderSpec, preferences: SessionPreferences) -> str:
+    enabled = "on" if preferences.delegation_mode == "local" else "off"
+    text = f"{spec.label} · Pi {enabled}."
+    return text if preferences.local_supported else f"{text} {PI_PAUSED}"
 
 
 class AIServiceCoordinator:
@@ -161,7 +172,7 @@ class AIServiceCoordinator:
                 type(exc).__name__,
             )
             problem = self._config_error_text(provider_name, exc, initial)
-            await ctx.send(f"{problem} (ref `{reference}`)")
+            await receipt(ctx, f"{problem} (ref `{reference}`)")
             return
         # Provider exceptions may contain credentials or user content.
         logger.error(
@@ -172,7 +183,7 @@ class AIServiceCoordinator:
             type(exc).__name__,
         )
         problem = f"AI configuration failed for `{provider_name}`."
-        await ctx.send(f"{problem} Reference {reference}.")
+        await receipt(ctx, f"{problem} Reference {reference}.")
 
     async def _create_and_set_manager(
         self, provider_name: str, ctx: commands.Context
@@ -212,9 +223,7 @@ class AIServiceCoordinator:
                 logger.warning("Local tasks unavailable: %s", error.message)
             except Exception as exc:
                 log_unexpected(logger, "Local tasks unavailable", exc=exc)
-            raise ConfigurationError(
-                "Local tasks unavailable. Check Pi configuration on the host."
-            )
+            raise ConfigurationError(PI_UNAVAILABLE)
         return None
 
     async def prepare_candidate_provider(
@@ -227,7 +236,7 @@ class AIServiceCoordinator:
         """Build a candidate without disturbing the active provider."""
         preferences = preferences or SessionPreferences(provider_name)
         if not is_voice_connected:
-            await ctx.send("Connect to voice before switching providers.")
+            await receipt(ctx, "Connect to voice before switching providers.")
             return None
         if (
             self.bot_state.active_ai_provider_name == provider_name
@@ -235,7 +244,11 @@ class AIServiceCoordinator:
             and self.active_ai_service_manager is not None
             and self.bot_state.current_state != BotStateEnum.CONNECTION_ERROR
         ):
-            await ctx.send(f"AI provider is already set to '{provider_name.upper()}'.")
+            await receipt(
+                ctx,
+                "Already using "
+                + model_line(self.provider_specs[provider_name], preferences),
+            )
             return None
 
         candidate: LiveProvider | None = None

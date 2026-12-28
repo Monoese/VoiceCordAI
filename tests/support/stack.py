@@ -487,7 +487,7 @@ class Stack:
         """Press push-to-talk or Join, or say the wake word, until the call is up."""
         calls = self.model.calls
         if self.trigger == "press" and self.shared:
-            assert "You're in" in (await self.click("Join")).answer
+            assert "You’re in" in (await self.click("Join")).answer
         elif self.trigger == "press":
             await self.session.handle_pushtotalk_reaction(USER, True, self.member)
         else:

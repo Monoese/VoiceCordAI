@@ -34,12 +34,10 @@ async def test_card_names_only_configured_companies_and_the_task_destination(
     try:
         card = session.ui_manager.get_message_content()
         assert "OpenAI" in card and "Google" not in card
-        assert (
-            "**Local tasks** (off)" in card and "Pi runs commands on the host" in card
-        )
-        assert "channel 123456" not in card
+        assert "**Pi off**" in card and "Pi can run host commands" in card
+        assert "<#123456>" not in card
         session.ai_coordinator.active_pi_launch = object()
-        assert "channel 123456" in session.ui_manager.get_message_content()
+        assert "<#123456>" in session.ui_manager.get_message_content()
         specs["gemini-live"] = spec("gemini-live", api_key=lambda: "offline")
         assert "OpenAI and Google Gemini" in session.ui_manager.get_message_content()
     finally:
@@ -66,7 +64,7 @@ async def test_set_provider_keeps_one_status_message(monkeypatch):
         card = session.ui_manager.standby_message
         await session.set_provider(ctx, "gemini-live")
         reply = ctx.send.call_args[0][0]
-        assert "GEMINI-LIVE" in reply
+        assert "Google Gemini Live" in reply
         assert session.ui_manager.standby_message is card
         assert "OpenAI" in session.ui_manager.get_message_content()
         assert "Google Gemini" in session.ui_manager.get_message_content()
@@ -124,7 +122,7 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     await session.wait_quiescent()
     assert session.notices.send_notice.await_count == 1
     busy_text = session.notices.send_notice.call_args[0][0]
-    assert "is speaking" in busy_text
+    assert "has the mic" in busy_text
     assert "Please wait or use" not in busy_text
 
     # open_failed deduped per epoch and names OPENAI_API_KEY + ref
@@ -147,7 +145,7 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
 
     # A provider's error code is shown, with the cause when we know it
     for epoch, code, expected in (
-        (5, "some_code", "hit an error (`some_code`)"),
+        (5, "some_code", "reported `some_code`"),
         (6, "server_error", "OpenAI had a server problem (`server_error`)"),
         (7, "error", "OpenAI gave no error code"),
     ):
@@ -157,8 +155,8 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
         assert expected in session.notices.send_notice.call_args[0][0]
 
     for kind, expected in (
-        ("eof_without_closed", "dropped unexpectedly"),
-        ("no_answer", "did not answer in time"),
+        ("eof_without_closed", "connection dropped"),
+        ("no_answer", "No answer in time"),
     ):
         epoch += 1
         session.notices.notice_at.clear()
@@ -169,7 +167,7 @@ async def test_live_busy_health_and_wake_ptt_notices(monkeypatch):
     # A lost question is never hidden by a recent call error.
     await session.live.on_health(LiveHealthNotice(20, "incomplete", user_id=1))
     await session.wait_quiescent()
-    assert "Please ask again" in session.notices.send_notice.call_args[0][0]
+    assert "Please repeat" in session.notices.send_notice.call_args[0][0]
 
     # Wake-opened Live call + PTT add explains /hangup
     fake_rt = MagicMock()
@@ -292,7 +290,7 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
         assert session.live.cued_epoch == 1
         assert session.audio_playback_manager.is_playing_cue() is True
         active_card = session.ui_manager.get_message_content()
-        assert f"**AI**: `🟢 In a call ({Config.REACTION_TRIGGER_PTT})" in active_card
+        assert active_card.startswith("🟢") and "Alice" in active_card.splitlines()[0]
         assert f"remove {Config.REACTION_TRIGGER_PTT}" in active_card
 
         # Verify wake-opened card copy and STANDBY truthful stale tip.
@@ -307,9 +305,9 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
             last_close_opened=True,
         )
         wake_card = session.ui_manager.get_message_content()
-        assert "In a call (Alexa)" in wake_card
-        assert "/hangup to end" in wake_card
-        assert "Tip" not in wake_card  # Never shown while ACTIVE!
+        assert "via Alexa" in wake_card
+        assert "/hangup` to stop" in wake_card
+        assert "still lit" not in wake_card  # Never shown while ACTIVE!
 
         # A waiting mic may still be lit after someone else’s call ended.
         await session.live.hangup_live_window(ctx)
@@ -325,20 +323,20 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
         )
         standby_card = session.ui_manager.get_message_content()
         # Being in the channel is not being connected to the provider.
-        assert "**Voice**: `🟢 In channel, waiting" in standby_card
-        assert "**AI**: `⚪ Not connected" in standby_card
+        assert "Ready" in standby_card
+        assert not standby_card.startswith("🟢")
         assert (
-            f"{Config.REACTION_TRIGGER_PTT} is still on for Alice, but does nothing now."
+            f"{Config.REACTION_TRIGGER_PTT} is still lit for Alice, but isn’t recording."
             in standby_card
         )
-        assert "Remove it and add it again to speak." in standby_card
+        assert "Remove and add it again to speak." in standby_card
         assert "handed" not in standby_card
 
         # Verify CONNECTION_ERROR card mentions auto-reconnect + provider line.
         await session.bot_state.set_state(BotStateEnum.CONNECTION_ERROR)
         err_card = session.ui_manager.get_message_content()
-        assert "Reconnecting automatically" in err_card
-        assert "`OPENAI`" in err_card
+        assert "trying to rejoin" in err_card
+        assert "OpenAI" in err_card
     finally:
         await session.cleanup()
 
@@ -371,7 +369,7 @@ async def test_anybody_may_clear_the_shared_conversation():
     await session.live.runtime.wait_idle()
     ctx = SimpleNamespace(author=SimpleNamespace(id=2), send=AsyncMock())
     await session.live.clear_history(ctx)
-    assert "Done." in ctx.send.await_args.args[0]
+    assert "cleared" in ctx.send.await_args.args[0]
     await open_call(session, provider, 2)
     assert not provider.calls[-1]["history"]
     await session.cleanup()

@@ -13,7 +13,7 @@ import discord
 
 from src.ai_services.harness.pi_rpc import Delivery
 from src.bot.session.context import SessionDeps
-from src.bot.session.notices import discord_length
+from src.bot.session.notices import RECEIPT_S, clip, discord_length
 from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -21,7 +21,7 @@ from src.utils.safe_log import log_unexpected
 logger = get_logger(__name__)
 APPROVAL_MINUTES = 15
 EDIT_INTERVAL_S = 5.0
-_RESULT_NOTICE = "AI may read this task."
+_RESULT_NOTICE = "-# Voice AI may read this task."
 # Only start at a token boundary. A long word must never be scanned once per
 # suffix. Possessive quoted values also redact unterminated/truncated strings.
 _SECRET = re.compile(
@@ -51,22 +51,40 @@ def visible(text: str) -> str:
     )
 
 
-def message_parts(
-    header: str, body: str, full_text: str, filename: str
-) -> tuple[str, discord.File | None]:
-    """Keep the preview inside Discord's 2,000 UTF-16 units, including the notice."""
-    room = 4000 - len(header.encode("utf-16-le"))
-    encoded = body.encode("utf-16-le")
-    if len(encoded) <= room:
-        return header + body, None
-    preview = encoded[: room - 64].decode("utf-16-le", errors="ignore")
-    preview = preview.rstrip("`")  # The cut may have split a fence.
+def clip_markdown(text: str, limit: int) -> str:
+    """Keep complete spans. Reserve a closing fence before Discord's footer."""
+    preview = clip(text, limit)
     if preview.count("```") % 2:
-        preview += "\n```\n"
-    file = discord.File(
-        io.BytesIO(full_text.encode("utf-8", errors="replace")), filename=filename
-    )
-    return header + preview, file
+        preview = clip(text, limit - 4)
+        if preview.count("```") % 2:
+            preview += "\n```"
+    return preview
+
+
+def message_parts(
+    header: str, body: str, filename: str | None = None
+) -> tuple[str, discord.File | None]:
+    """No upload: leave as much as possible on Discord, including the warning."""
+    text = visible(body)
+    room = 2000 - discord_length(header)
+    if discord_length(text) <= room:
+        return header + text, None
+    file = None
+    suffix = "\nText cut off · couldn’t attach the full version."
+    if filename:
+        file = discord.File(
+            io.BytesIO(body.encode("utf-8", errors="replace")), filename=filename
+        )
+        text = text.strip().partition("\n\n")[0]
+        room = 450
+        suffix = "\nFull text attached."
+    else:
+        room -= discord_length(suffix)
+    return header + clip_markdown(text, room) + suffix, file
+
+
+def stopping(number: int) -> str:
+    return f"Stopping task {number}. This won’t undo earlier actions."
 
 
 def task_channel(deps: SessionDeps):
@@ -88,15 +106,15 @@ type Stage = (
     Delivery | Literal["pending", "writing", "queued", "denied", "not_posted", "posted"]
 )
 _STATUS = {
-    "posted": "Posted on Discord.",
+    "posted": "Posted in Discord.",
     "pending": "Sending…",
     "writing": "Sending…",
-    "queued": "Pi reads it after its current step.",
+    "queued": "Queued for Pi’s next step.",
     "denied": "Not sent: access or conversation ended.",
     "not_posted": "Not sent: could not post the note.",
-    "read": "Pi has read it.",
+    "read": "Pi read this.",
     "late": "Too late: the task had already ended.",
-    "unknown": "I don't know whether Pi got it. Check before you repeat it.",
+    "unknown": "Delivery unknown. Check before repeating.",
 }
 
 
@@ -164,7 +182,7 @@ async def report_changes(
 
 
 class BoardCard(discord.ui.View):
-    """One message per task. Only posting it gates execution."""
+    """Only the verified request gates execution. Its result gets one reply."""
 
     def __init__(
         self,
@@ -176,12 +194,12 @@ class BoardCard(discord.ui.View):
     ):
         super().__init__(timeout=None)
         self.number = number
-        self.title = f"Task {number}" + (f" · **{author}**" if author else "")
-        self.request = f"\n{_RESULT_NOTICE}\n```\n{text}\n```"
+        self.author = author
+        self.request = f"\n```\n{text}\n```"
         self.owner_id = owner_id
         self.act = act
         self.message: discord.Message | None = None
-        self._pending = ""
+        self._pending: tuple[str, str] | None = None
         self._next_edit = 0.0
         self._updater: asyncio.Task[None] | None = None
         self._ended = asyncio.Event()
@@ -189,11 +207,38 @@ class BoardCard(discord.ui.View):
             self.remove_item(self.run)
             self.remove_item(self.reject)
 
+    def _heading(self, status: str) -> str:
+        return f"**Pi · Task {self.number} · {status}**"
+
+    def _content(
+        self,
+        status: str,
+        hint: str = "",
+        *,
+        opening: bool = False,
+        finished: bool = False,
+    ) -> str:
+        request = self.request if finished else f"{self.request}\n{_RESULT_NOTICE}"
+        body = f" · {self.author or 'voice'}{request}"
+        content = self._heading(status) + body
+        if discord_length(content) > 2000:
+            content = f"Task {self.number} · {status}{body}"
+        if discord_length(content) > 2000 and not (opening and self.author):
+            content = f"Task {self.number} · {status}{request}"
+        if hint and discord_length(content + "\n" + hint) <= 2000:
+            content += "\n" + hint
+        return content
+
     def opening(self) -> str:
-        status = "Accepted"
-        if self.owner_id:
-            status = f"<@{self.owner_id}> Approve? {APPROVAL_MINUTES} min"
-        return f"{self.title} · {status}{self.request}"
+        if not self.owner_id:
+            return self._content("Starting", opening=True)
+        body = f" · {self.author or 'voice'}{self.request}\n<@{self.owner_id}>"
+        deadline = f"{APPROVAL_MINUTES} min"
+        content = f"{self._heading('Needs approval')}{body} Run this on the host? You have {deadline}.\n{_RESULT_NOTICE}"
+        if discord_length(content) > 2000:
+            # Compress only the prompt, never the request or requester.
+            content = f"Task {self.number}{body} Approve? {deadline}\n{_RESULT_NOTICE}"
+        return content
 
     async def publish(self, channel: discord.abc.Messageable) -> None:
         mentions = discord.AllowedMentions.none()
@@ -210,10 +255,16 @@ class BoardCard(discord.ui.View):
         if self.message.content != content:
             raise ValueError("Task card changed")
 
-    def progress(self, status: str) -> None:
+    def progress(self, status: str, *, question: discord.Message | None = None) -> None:
         if self._ended.is_set() or not self.message:
             return
-        self._pending = status
+        if question:
+            hint = f"[Open question]({question.jump_url})"
+        elif self.owner_id:
+            hint = "Only the bot owner can answer or change this task."
+        else:
+            hint = "Reply to answer an open question or change this task."
+        self._pending = status, hint
         if not self._updater or self._updater.done():
             self._updater = asyncio.create_task(self._update())
 
@@ -228,19 +279,18 @@ class BoardCard(discord.ui.View):
                 except TimeoutError:
                     if self._ended.is_set():
                         return
-            status, self._pending = self._pending, ""
+            (status, hint), self._pending = self._pending, None
             self._next_edit = loop.time() + EDIT_INTERVAL_S
-            await self._edit(status)
+            await self._edit(status, hint)
 
-    async def _edit(self, status: str) -> None:
+    async def _edit(self, status: str, hint: str) -> None:
         assert self.message
-        self.run.disabled = self.reject.disabled = True
-        content = f"{self.title} · {status}{self.request}"
-        if discord_length(content) > 2000:
-            content = f"Task {self.number} · {status}{self.request}"
-        hint = "\nReply to answer an open question or change this task."
-        if status != "Stopping" and discord_length(content + hint) <= 2000:
-            content += hint
+        self.remove_item(self.run)
+        self.remove_item(self.reject)
+        if status == "Stopping":
+            self.clear_items()
+            hint = ""
+        content = self._content(status, hint)
         try:
             async with asyncio.timeout(3):
                 await self.message.edit(
@@ -254,50 +304,95 @@ class BoardCard(discord.ui.View):
     def end_progress(self) -> None:
         self._ended.set()
 
-    async def finish(self, first_line: str, result: str) -> bool:
+    async def _reply(
+        self, status: str, result: str, author_id: int | None
+    ) -> discord.Message:
+        assert self.message
+        mentions = discord.AllowedMentions.none()
+        header = self._heading(status)
+        if author_id:
+            header = f"<@{author_id}> " + header
+            mentions.users = [discord.Object(id=author_id)]
+        content, file = message_parts(header + "\n", result, f"task-{self.number}.txt")
+        upload: dict[str, Any] = {"file": file} if file else {}
+        async with asyncio.timeout(5):
+            return await self.message.reply(
+                content, **upload, allowed_mentions=mentions, suppress_embeds=True
+            )
+
+    async def finish(
+        self,
+        first_line: str,
+        status: str,
+        result: str,
+        *,
+        verified: bool,
+        author_id: int | None,
+    ) -> bool:
         self.end_progress()
         if self._updater:
             await self._updater
         self.stop()
         if not self.message:
             return False
-        header = f"{self.title} · {_RESULT_NOTICE}\n```\n{first_line}\n```\n"
-        preview, file = message_parts(
-            header,
-            visible(result),
-            result,
-            f"task-{self.number}.txt",
-        )
-        # Discord refuses even an empty attachment list without Attach Files, so
-        # only a real file names it. The second edit still shows a preview.
-        for attempt in range(2):
-            content = preview
-            upload: dict[str, Any] = {}
-            if file and not attempt:
-                content += "… (full result attached)"
-                upload["attachments"] = [file]
-            elif file:
-                content += "… (cut)"
+        # A timeout may have delivered the ping. Never retry the reply.
+        view = None
+        if verified:
             try:
-                async with asyncio.timeout(3):
-                    await self.message.edit(
-                        content=content,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                        view=None,
-                        suppress=True,
-                        **upload,
-                    )
-                return True
+                reply = await self._reply(status, result, author_id)
             except Exception as exc:
-                log_unexpected(logger, "Task result card failed", exc=exc)
-        return False
+                log_unexpected(logger, "Task result reply failed", exc=exc)
+            else:
+                view = discord.ui.View()
+                view.add_item(
+                    discord.ui.Button(label="View result", url=reply.jump_url)
+                )
+        try:
+            async with asyncio.timeout(3):
+                if view:
+                    await self._settle(self._content(status, finished=True), view)
+                else:
+                    header = f"{self._heading(status)} · {self.author or 'voice'}\n```\n{first_line}\n```\n{_RESULT_NOTICE}\n"
+                    # The attempted reply may have consumed or closed its file.
+                    content, file = message_parts(
+                        header, result, f"task-{self.number}.txt"
+                    )
+                    try:
+                        await self._settle(content, None, file)
+                    except discord.Forbidden:
+                        if not file:
+                            raise
+                        content, _ = message_parts(header, result)
+                        await self._settle(content, None)
+            return True
+        except Exception as exc:
+            log_unexpected(logger, "Task result card failed", exc=exc)
+            return False
+
+    async def _settle(
+        self,
+        content: str,
+        view: discord.ui.View | None,
+        file: discord.File | None = None,
+    ) -> None:
+        assert self.message
+        upload: dict[str, Any] = {"attachments": [file]} if file else {}
+        await self.message.edit(
+            content=content,
+            allowed_mentions=discord.AllowedMentions.none(),
+            view=view,
+            suppress=True,
+            **upload,
+        )
 
     async def _click(self, interaction: discord.Interaction, action: str) -> None:
         if self.is_finished():
             answer = "This task card is no longer active."
         else:
             answer = self.act(action, interaction.user)
-        await interaction.response.send_message(answer, ephemeral=True)
+        await interaction.response.send_message(
+            answer, ephemeral=True, delete_after=RECEIPT_S
+        )
 
     @discord.ui.button(label="Run", style=discord.ButtonStyle.success)
     async def run(self, interaction: discord.Interaction, button: discord.ui.Button):

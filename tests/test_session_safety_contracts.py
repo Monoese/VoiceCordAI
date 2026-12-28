@@ -118,7 +118,7 @@ async def test_cog_ends_session_when_moved_to_another_channel():
     )
     assert 1 not in probe.cog_sessions(cog)
     session.cleanup.assert_awaited_once()
-    assert "moved out" in session.send_notice.await_args.args[0]
+    assert "I was moved" in session.send_notice.await_args.args[0]
     assert not probe.cog_disconnect_timers(cog)
 
 
@@ -371,7 +371,7 @@ async def test_status_message_bounded_and_escaped(name):
     consent.grant(1)
     content = ui.get_message_content()
     assert len(content.encode("utf-16-le")) <= 2 * 2000
-    assert "more" in content and "Use `" in content
+    assert "more" in content and "help" in content
     escaped = escape_inline("**@everyone** _x_")
     assert "@everyone" not in escaped and "\\*\\*" in escaped
     assert escaped in content
@@ -382,20 +382,22 @@ async def test_status_message_bounded_and_escaped(name):
 async def test_the_card_explains_every_model_in_plain_words(name, monkeypatch):
     monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {7})
     model = PROVIDERS[name]
+    state = BotState()
+    await state.set_state(BotStateEnum.STANDBY)
     ui = SessionUIManager(
         SimpleNamespace(id=1),
-        BotState(),
+        state,
         spec_lookup=lambda: model,
         local_tasks_on=lambda: True,
     )
     card = ui.get_message_content()
-    assert "**Memory**" in card and len(card) <= 2000
-    assert f"audio goes to {model.vendor_label} only during a call" in card
+    assert "Earlier words" in card and len(card) <= 2000
+    assert f"{model.vendor_label} gets your voice as you speak" in card
     assert "share one conversation" in card
-    assert "Pi can execute commands on the host" in card
+    assert "Pi can run host commands" in card
     # The wake word needs the consent reaction, so that is named first.
-    assert card.index(Config.REACTION_GRANT_CONSENT) < card.index("then say")
-    assert "remove it to get the answer" in card
+    assert card.index(Config.REACTION_GRANT_CONSENT) < card.index("say “")
+    assert "remove it for the answer" in card
 
 
 @pytest.mark.asyncio

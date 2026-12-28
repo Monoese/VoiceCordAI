@@ -128,7 +128,9 @@ class TaskHarness:
         s.origin_channel_id = self.voice.id
         self.consent = s.consent_registry
         s.voice_connection.current_channel = lambda: self.voice
-        s.ui_manager.standby_message = SimpleNamespace(channel=self.channel)
+        s.ui_manager.standby_message = SimpleNamespace(
+            channel=self.channel, jump_url="https://discord.com/channels/1/7/80"
+        )
         self.cards = []
         self.sending = asyncio.Event()
         self.sent = asyncio.Event()
@@ -140,6 +142,8 @@ class TaskHarness:
             await self.sent.wait()
             msg = SimpleNamespace(
                 id=100 + len(self.cards),
+                jump_url=f"https://discord.com/channels/1/7/{100 + len(self.cards)}",
+                reply=AsyncMock(side_effect=send),
                 content=content,
                 kwargs=kwargs,
                 edit=AsyncMock(side_effect=lambda **kwargs: check_payload(**kwargs)),

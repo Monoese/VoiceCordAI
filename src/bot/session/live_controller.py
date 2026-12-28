@@ -25,9 +25,10 @@ from src.bot.session.call_desk import (
     CallDesk,
     cannot_join,
     deliver,
-    not_in_call,
+    EARLIER_CLICK,
+    stop_text,
 )
-from src.bot.session.call_errors import call_error, open_error
+from src.bot.session.call_errors import ASK_AGAIN, call_error, open_error
 from src.bot.session.context import (
     SessionDeps,
     SessionFlags,
@@ -42,6 +43,10 @@ from src.bot.session.live_window import (
     LiveWindowStatus,
 )
 from src.bot.session.notices import (
+    RECEIPT_S,
+    RECONNECTING,
+    receipt,
+    wake_word_name,
     IgnoredReason,
     escape_inline,
     member_display_name,
@@ -138,19 +143,18 @@ class LiveModeController:
         if notice.kind == "replaced":
             who = self._deps.notices.member_name(notice.user_id)
             self._deps.notices.spawn_notice(
-                f"{who}: someone else took over before your answer. "
-                "Please ask again if you still need it."
+                f"{who}: someone took over before your answer. Ask again if needed."
             )
             return
         if notice.kind == "incomplete":
             who = self._deps.notices.member_name(notice.user_id)
             self._deps.notices.spawn_notice(
-                f"{who}: I missed part of your question. Please ask again."
+                f"{who}: I missed part of your question. Please repeat it."
             )
             return
         if notice.kind == "expired":
             self._deps.notices.spawn_notice(
-                "The call reached the provider's time limit. Start a new turn to continue."
+                "The call reached the provider’s time limit. Start a new turn to continue."
             )
             return
         if notice.kind == "unknown_event":
@@ -163,6 +167,7 @@ class LiveModeController:
             return
 
         spec = self._deps.coordinator.active_spec
+        keep = False
         text: str | None = None
         if notice.kind == "open_failed":
             ref = secrets.token_hex(4)
@@ -175,35 +180,32 @@ class LiveModeController:
             )
             reason = open_error(notice.detail, spec)
             who = self._deps.notices.member_name(notice.user_id)
-            text = f"Couldn't start the call for {who}: {reason}. (ref `{ref}`)"
+            text = f"{who}: Couldn’t start the call: {reason}. (ref `{ref}`)"
         elif notice.kind == "error":
             if notice.detail == "requires_reconnection":
                 return
-            advice = (
-                "If you asked for a task, check its card before asking again."
-                if self._deps.coordinator.active_pi_launch is not None
-                else "If you didn't get an answer, please ask again."
-            )
-            text = f"The call hit an error{call_error(notice.detail, spec)}. {advice}"
+            keep = self._deps.coordinator.active_pi_launch is not None
+            advice = "Check the task card before repeating work." if keep else ASK_AGAIN
+            text = f"The call hit an error: {call_error(notice.detail, spec)}. {advice}"
         elif notice.kind == "eof_without_closed":
-            text = "The call's connection dropped unexpectedly."
+            text = "The voice AI connection dropped."
         elif notice.kind == "no_speech":
             who = self._deps.notices.member_name(notice.user_id)
-            text = f"{who}: I didn't hear anything, so nothing was asked."
+            text = f"{who}: I didn’t hear speech. Nothing was asked."
         elif notice.kind == "no_answer":
-            text = "The model did not answer in time."
+            text = "No answer in time."
 
         if text is None:
             return
         self._health_noticed_epochs.append(notice.window_epoch)
         self._deps.notices.notice_at[("live_health",)] = now
-        self._deps.notices.spawn_notice(text)
+        self._deps.notices.spawn_notice(text, keep=keep)
 
     async def on_busy(self, notice: BusyNotice) -> None:
         requester = self._deps.notices.member_name(notice.user_id)
         holder = self._deps.notices.member_name(notice.active_owner_user_id)
         again = retry("word" if notice.source == "wake_word" else "ptt")
-        text = f"{holder} is speaking. When they finish, {again}."
+        text = f"{holder} has the mic. When they finish, {again}."
         self._deps.notices.throttled_notice(
             ("busy", notice.user_id, notice.active_owner_user_id),
             f"{requester}: {text}",
@@ -471,16 +473,20 @@ class LiveModeController:
                 return
             if what == "leave":
                 _, opted_out = self.stop_user_sync(interaction.user.id)
-                text = not_in_call(opted_out)
+                text = stop_text(self._deps, interaction.user.id, False, opted_out)
             elif buttons.is_finished():
-                text = "This card is out of date. Press **Join** on the newest one."
+                text = EARLIER_CLICK
             elif desk is not None:
                 await desk.join_clicked(interaction)
                 return
             else:
                 why = cannot_join(self._deps, self._flags, interaction.user)
                 text = self._deps.notices.why("join", why or "voice")
-            await deliver(interaction.response.send_message(text, ephemeral=True))
+            await deliver(
+                interaction.response.send_message(
+                    text, ephemeral=True, delete_after=RECEIPT_S
+                )
+            )
 
         buttons = CallButtons(press)
         return buttons
@@ -520,22 +526,12 @@ class LiveModeController:
             await self.desk.answer_hangup(ctx, ended, opted_out)
             return
         rt = self.turns
-        if rt is None or not ended:
-            if opted_out:
-                await ctx.send(not_in_call(opted_out))
-            elif rt is not None and rt.status.owner_user_id is not None:
-                await ctx.send("It's someone else's turn. You can only end your own.")
-            else:
-                await ctx.send("You have no turn to end.")
-            return
-        await ctx.defer(ephemeral=True)  # Stop first; closing can take seconds.
-        pending = (
-            f" Tasks continue on their cards; use {Config.COMMAND_PREFIX}cancel to stop them."
-            if self._board.jobs()
-            else ""
+        if rt and ended:
+            await ctx.defer(ephemeral=True)  # Stop first; closing can take seconds.
+            await rt.wait_idle()
+        await receipt(
+            ctx, stop_text(self._deps, ctx.author.id, ended, opted_out, turn=True)
         )
-        await rt.wait_idle()
-        await ctx.send(f"Your turn ended.{pending}")
 
     async def clear_history(self, ctx: commands.Context) -> None:
         """Start over, for everybody. A connection that knows it all ends.
@@ -548,20 +544,12 @@ class LiveModeController:
             self._deps.news.forget()
         known, ended = (memory.forget(), False) if runtime is None else runtime.forget()
         if not (known or ended):
-            await ctx.send("There is no earlier conversation to forget.")
+            await receipt(ctx, "Nothing to forget.")
             return
-        text = "Done. The next call starts without the earlier conversation."
+        text = "Shared conversation cleared. Discord posts and tasks stay."
         if ended:
-            text = (
-                "Done. I forgot the conversation. Everybody stays in the call, and I'm "
-                "connecting again."
-                if self.desk is not None
-                else "Done. I ended the call and forgot the conversation."
-            )
-        text += " Posted cards stay."
-        if self._board.jobs():
-            text += " A running task goes on."
-        await ctx.send(text)
+            text += " " + (RECONNECTING if self.desk else "The current turn ended.")
+        await receipt(ctx, text)
 
     def on_capture_lost(self) -> None:
         """Voice or its reader is gone: a call nobody can be heard in must not stay open."""
@@ -639,9 +627,7 @@ class LiveModeController:
         if admission == "already_owner" and rt.status.consent_source == "wake_word":
             self._deps.notices.throttled_notice(
                 ("wake_ptt", user_id),
-                f"{escape_inline(name)}: this call was started with the wake word, "
-                f"so {Config.REACTION_TRIGGER_PTT} won't end it. "
-                f"Use `{Config.COMMAND_PREFIX}hangup` when you're done.",
+                f"{escape_inline(name)}: you started with “{wake_word_name()}”. Use `{Config.COMMAND_PREFIX}hangup`, not {Config.REACTION_TRIGGER_PTT}, to stop.",
                 60.0,
             )
 

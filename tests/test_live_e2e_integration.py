@@ -51,7 +51,7 @@ async def test_a_model_without_local_tasks_keeps_its_shared_call_cloud_only(
 ):
     async with stack(GeminiLive, "press", monkeypatch, DELEGATION_MODE="local") as bot:
         await bot.open()
-        assert "Pi can" not in bot.session.ui_manager.get_message_content()
+        assert "**Pi off**" in bot.session.ui_manager.get_message_content()
         assert bot.session.board.runner is None
         assert bot.session.ai_coordinator.preferences.delegation_mode == "cloud"
 
@@ -66,7 +66,7 @@ async def test_voice_cog_hangup_command_routes_to_session():
 
     # No active session
     await cog.hangup_command.callback(cog, ctx)
-    assert "not currently in a session" in ctx.send.call_args[0][0]
+    assert "connect" in ctx.send.call_args[0][0]
 
     # Active session
     fake_session = MagicMock()
