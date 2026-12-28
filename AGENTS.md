@@ -193,8 +193,12 @@ new branch of a listener.
   shared-session and manual-task runs into parallel parts.
 - In `tests/architecture/`, lower the private-access and `getattr` limits when
   their counts shrink. Never raise them to pass.
+- Each fact has one place: README (what it is, first call), `docs/hosting.md`
+  (hosting), `.env.example` (every setting), `/help` and the card (use), this file
+  (development). Change it there, in the same commit. Keep README under 100 lines.
 
 ```sh
+uv sync  # Once, with the development tools.
 uv run --no-sync ruff check --no-cache .
 uv run --no-sync ruff format --check --no-cache .
 uv run --no-sync pyright

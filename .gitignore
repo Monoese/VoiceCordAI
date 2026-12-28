@@ -22,7 +22,9 @@ logs/
 .env
 
 # Development
-docs/
+# Private notes, except the published guide.
+docs/*
+!docs/hosting.md
 .aider*
 .claude/
 CLAUDE.md
