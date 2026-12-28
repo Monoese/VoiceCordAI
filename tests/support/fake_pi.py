@@ -17,9 +17,10 @@ assert sys.argv[3:] == [
     "--offline",
     "--no-approve",
     "--append-system-prompt",
-    "In the language of the request, write a plain-text result with one or two short "
-    "sentences suitable for reading aloud in the first paragraph, followed by details; "
-    "never reveal credentials.",
+    "Write the result in the language of the request. Only the first paragraph is read "
+    "aloud: give the answer itself there, such as the number or finding asked for, not "
+    "just that it worked, in one or two short plain sentences. Then give details in "
+    "Discord Markdown. Never reveal credentials.",
     "--model",
     "vendor/model",
 ]

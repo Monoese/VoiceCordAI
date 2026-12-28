@@ -115,6 +115,8 @@ new branch of a listener.
   with one fresh-speech check per delegation. In a shared call, count speech
   since the last accepted request, even without a pause. No connection waits
   for a job.
+- Tell the `openai-live` front model each backend tool it has (`effective_instructions`):
+  it sees no tool list, and history can come from a call with other tools.
 - Require a user or role list. Pi runs unsandboxed with host privileges. Send
   only the request on the card, after posting and any required owner approval.
   Allowlist the environment; never log task content, bot credentials or raw RPC.
@@ -123,7 +125,8 @@ new branch of a listener.
   the original shared call may also send that line via `AnnouncingSession`, once.
   Wait for quiet for 15 s, then let the model pick a gap even if people keep talking.
   Never send over a pending or playing answer. A replacement socket can take
-  over delivery, but `/clear` and the last departure end it.
+  over delivery, but `/clear` and the last departure end it. For a minute, refusing
+  a repeat also gives that line, only to the same conversation.
 - Anyone with access can cancel. A task outlives a call, withdrawal, a lost link
   and a provider or mode change. Never retry work Pi may have received.
 - Fence the board at session end and join `board.aclose()` in owned cleanup.

@@ -37,6 +37,7 @@ from src.ai_services.providers.openai_live.provider import (
 )
 from src.ai_services.providers.openai_live.config import (
     compute_safety_identifier,
+    effective_instructions,
 )
 from src.audio.contracts import OutputProfile, PlaybackStreamHandle
 from src.exceptions import AIConnectionError, ConfigurationError
@@ -130,7 +131,8 @@ async def test_local_wire_and_privacy(window, search, caplog):
     assert "self-contained" in backend["instructions"]
     assert "several people" in backend["instructions"]
     assert "asked the assistant" in backend["instructions"]
-    assert ("web searches" in params["instructions"]) is search
+    assert ("- Web search:" in params["instructions"]) is search
+    assert "- Local tasks:" in params["instructions"]
     assert "The result comes later." in RUN_LOCAL_TASK["description"]
     assert "commentary" in params["instructions"]
     await server.parallel_tools(
@@ -364,7 +366,7 @@ async def test_fresh_audio_transcript_usage_and_concurrent_close(window):
             "type": "session.start",
             "session": {
                 "model": "gpt-live-1.1",
-                "instructions": "Be helpful",
+                "instructions": effective_instructions(window.config),
                 "audio": {"format": AUDIO_FORMAT, "output": {"voice": "marin"}},
                 "store": False,
                 "safety_identifier": safety,

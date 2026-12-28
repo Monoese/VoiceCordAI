@@ -6,6 +6,7 @@ import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from time import monotonic
+from typing import NamedTuple
 from unicodedata import category
 
 import discord
@@ -14,6 +15,7 @@ from src.ai_services.harness.pi_rpc import PiJob, PiProcess, PiSupervisor
 from src.ai_services.events import ToolCall
 from src.ai_services.local_tools import NOT_AVAILABLE, parse_task
 from src.bot.session.context import SessionDeps, current_access_policy, may_interact
+from src.bot.session.conversation_memory import Conversation
 from src.bot.session.task_cards import APPROVAL_MINUTES, BoardCard, scrub, task_channel
 from src.config.config import Config
 from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN
@@ -56,6 +58,7 @@ class _Job:
     number: int
     request: PiJob
     key: str = field(repr=False)
+    conversation: Conversation = field(repr=False)
     remember: ResultCallback
     notify: ResultCallback | None
     approved: bool = False
@@ -119,6 +122,12 @@ class _Job:
                 self.result += " Check what ran before repeating it."
 
 
+class _Ended(NamedTuple):
+    until: float
+    conversation: Conversation
+    line: str
+
+
 class TaskBoard:
     """The session supplies a runner only in local mode. No call owns it."""
 
@@ -131,7 +140,7 @@ class TaskBoard:
         self._jobs: dict[int, _Job] = {}
         self._next = 1
         self._calls: set[str] = set()
-        self._recent: dict[str, float] = {}
+        self._recent: dict[str, _Ended] = {}
         self._work: set[asyncio.Task[None]] = set()
         self._closed = False
         self.idle_since = 0.0
@@ -153,6 +162,12 @@ class TaskBoard:
     async def wait_idle(self) -> None:
         """Pending approvals alone do not keep an empty room open."""
         await self._idle.wait()
+
+    def _results(self, *keys: str) -> str:
+        """What the model may have missed. Never from a conversation it was cleared of."""
+        current = self._deps.memory.current
+        ended = (self._recent[key] for key in keys)
+        return "".join(f" {e.line}" for e in ended if e.conversation is current)
 
     def submit_tool(
         self,
@@ -202,13 +217,15 @@ class TaskBoard:
                 state = "still running" if job.approved else "waiting for approval"
                 return False, f"Task {job.number} is {state}."
         now = monotonic()
-        self._recent = {k: v for k, v in self._recent.items() if v > now}
+        self._recent = {k: v for k, v in self._recent.items() if v.until > now}
         if key in self._recent:
-            return False, "That task just ended; ask again in a minute."
+            ended = "That task just ended; ask again in a minute to repeat it."
+            return False, ended + self._results(key)
         if replay:
             return False, "Already requested."
         if not fresh_speech:
-            return False, "Wait for new speech before requesting another task."
+            wait = "Wait for new speech before requesting another task."
+            return False, wait + self._results(*self._recent)
         # Reserve even before posting. Approval can never overbook a slot.
         limit = Config.PI_MAX_JOBS_PER_GUILD
         if len(self._jobs) >= limit:
@@ -222,7 +239,8 @@ class TaskBoard:
             number,
             PiJob(secrets.token_hex(6), text),
             key,
-            self._deps.memory.current.task_result_sink(),
+            conversation := self._deps.memory.current,
+            conversation.task_result_sink(),
             on_result,
         )
         self._jobs[number] = job
@@ -309,7 +327,9 @@ class TaskBoard:
                     log_unexpected(logger, "Local task cleanup failed", exc=exc)
             del self._jobs[job.number]
             if job.prompted:
-                self._recent[job.key] = monotonic() + 60
+                self._recent[job.key] = _Ended(
+                    monotonic() + 60, job.conversation, job.result_line()
+                )
             if job.approved and not self.running_count:
                 self.idle_since = monotonic()
                 self._idle.set()

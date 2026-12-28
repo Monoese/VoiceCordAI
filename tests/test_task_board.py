@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import discord
 import pytest
 import pytest_asyncio
 
@@ -352,17 +353,59 @@ async def test_last_slot_is_taken_before_posting(room, monkeypatch, mode):
     job.finish()
 
 
-async def test_discord_result_cannot_ping_or_change_the_formatting(room):
+async def test_a_result_keeps_its_formatting_and_cannot_ping(room):
     room.submit()
     job = await room.runner.started()
-    job.result = TaskResult(
-        job.job_id, "**report** @everyone <@123> ```x```\u202ehidden\nnext"
-    )
+    report = "**5050**\n\n```py\nif a < b: print(`@everyone`)\n```\n"
+    job.result = TaskResult(job.job_id, report + "\u202ehidden <@123>")
     job.finish()
     await room.board.wait_settled()
-    content = room.cards[0].content.split("```")[-1]
-    assert r"\*\*report\*\*" in content and "hidden\nnext" in content
-    assert all(s not in content for s in ("@everyone", "<@123>", "`", "\u202e"))
+    (card,) = room.cards
+    assert card.content.endswith(report + " hidden <@123>")
+    allowed = card.edit.await_args.kwargs["allowed_mentions"]
+    assert allowed.to_dict() == discord.AllowedMentions.none().to_dict()
+
+
+@pytest.mark.parametrize("size", [10, 5000])
+async def test_a_result_needs_no_permission_to_attach_files(room, size):
+    """Without it Discord refuses every edit that names attachments, even none."""
+    room.submit()
+    job = await room.runner.started()
+    msg = await room.card()
+    edit = msg.edit.side_effect
+
+    async def strict(**kwargs):
+        if "attachments" in kwargs:
+            response = SimpleNamespace(status=403, reason="Forbidden")
+            raise discord.Forbidden(response, "Missing Permissions")
+        return await edit(**kwargs)
+
+    msg.edit.side_effect = strict
+    job.result = TaskResult(job.job_id, "Answer\n```\n" + "x" * size + "\n```")
+    job.finish()
+    await room.board.wait_settled()
+    assert "Answer" in msg.content and msg.view is None
+    assert ("(cut)" in msg.content) is (size > 10)
+    assert msg.content.count("```") % 2 == 0  # The cut leaves no block open.
+    assert len(msg.content.encode("utf-16-le")) <= 4000
+    room.deps.notices.send_notice.assert_not_called()
+
+
+async def test_asking_again_gives_the_result_until_the_conversation_is_cleared(room):
+    room.submit("Add 1 to 100")
+    job = await room.runner.started()
+    job.result = TaskResult(job.job_id, "The sum is 5050.\n\nDetails")
+    job.finish()
+    await room.board.wait_settled()
+    again = room.submit("add 1 TO 100", "b")
+    unasked = room.submit("Check the sum", "c", fresh=False)
+    assert "just ended" in again and "speech" in unasked
+    for reply in (again, unasked):
+        assert reply.endswith('Result of task 1 ("Add 1 to 100"): The sum is 5050.')
+    room.deps.memory.forget()
+    assert "5050" not in room.submit("Add 1 to 100", "d")
+    assert "5050" not in room.submit("Check the sum", "e", fresh=False)
+    assert len(room.runner.jobs) == 1
 
 
 async def test_result_survives_a_failed_card_edit(room):

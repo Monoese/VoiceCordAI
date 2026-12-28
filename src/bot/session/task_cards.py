@@ -11,7 +11,6 @@ from typing import Any
 import discord
 
 from src.bot.session.context import SessionDeps
-from src.bot.session.notices import escape_inline
 from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -39,15 +38,13 @@ def scrub(text: str) -> str:
     return text
 
 
-def _escaped(text: str) -> str:
-    text = re.sub(
+def _visible(text: str) -> str:
+    """Keep the formatting. `AllowedMentions.none()` already stops pings."""
+    return re.sub(
         r"[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]",
         " ",
-        text,
+        text.replace("\r\n", "\n"),
     )
-    text = "\n".join(escape_inline(line) for line in text.splitlines())
-    text = text.replace("@", "@\u200b").replace("<", "‹").replace("`", "ˋ")
-    return text
 
 
 def message_parts(
@@ -59,6 +56,9 @@ def message_parts(
     if len(encoded) <= room:
         return header + body, None
     preview = encoded[: room - 64].decode("utf-16-le", errors="ignore")
+    preview = preview.rstrip("`")  # The cut may have split a fence.
+    if preview.count("```") % 2:
+        preview += "\n```\n"
     file = discord.File(
         io.BytesIO(full_text.encode("utf-8", errors="replace")), filename=filename
     )
@@ -136,27 +136,28 @@ class BoardCard(discord.ui.View):
         header = f"Task {self.number} · {_RESULT_NOTICE}\n```\n{first_line}\n```\n"
         preview, file = message_parts(
             header,
-            await asyncio.to_thread(_escaped, result),
+            _visible(result),
             result,
             f"task-{self.number}.txt",
         )
-        # If attachments aren't allowed, the second edit still shows a preview.
+        # Discord refuses even an empty attachment list without Attach Files, so
+        # only a real file names it. The second edit still shows a preview.
         for attempt in range(2):
             content = preview
-            files = []
+            upload: dict[str, Any] = {}
             if file and not attempt:
                 content += "… (full result attached)"
-                files.append(file)
+                upload["attachments"] = [file]
             elif file:
                 content += "… (cut)"
             try:
                 async with asyncio.timeout(3):
                     await self.message.edit(
                         content=content,
-                        attachments=files,
                         allowed_mentions=discord.AllowedMentions.none(),
                         view=None,
                         suppress=True,
+                        **upload,
                     )
                 return True
             except Exception as exc:

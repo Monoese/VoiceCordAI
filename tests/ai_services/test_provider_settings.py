@@ -14,6 +14,7 @@ from src.ai_services.providers.openai_realtime.config import OpenAIRealtimeSetti
 from src.ai_services.providers.openai_live.config import (
     OpenAILiveSettings,
     build_delegation_param,
+    effective_instructions,
 )
 from src.ai_services.local_tools import SHOW_TEXT
 from src.config.config import Config
@@ -91,6 +92,24 @@ def test_gemini_live_validate_rules():
     dataclasses.replace(GEMINI_LIVE_BASE, api_key=None).validate()
     with pytest.raises(ConfigurationError, match="GEMINI_LIVE_MODEL must not be empty"):
         dataclasses.replace(GEMINI_LIVE_BASE, model="").validate()
+
+
+@pytest.mark.parametrize("mode", ["cloud", "local"])
+@pytest.mark.parametrize("search", [False, True])
+def test_the_live_model_is_told_exactly_what_its_backend_can_do(mode, search):
+    settings = dataclasses.replace(
+        OPENAI_LIVE_BASE, delegation_mode=mode, enable_web_search=search
+    )
+    told = effective_instructions(settings)
+    tools = build_delegation_param(settings)["responses"]["tools"]
+    assert told.startswith("Be brief.\n\n")
+    assert [line.split(":")[0] for line in told.splitlines() if line[:2] == "- "] == [
+        "- show_text",
+        *(["- Web search"] if search else []),
+        *(["- Local tasks"] if mode == "local" else []),
+    ]
+    assert len(tools) == 1 + search + (mode == "local")
+    assert "never conclude from them" in told  # A call in another mode came before.
 
 
 def test_delegation_and_create_params_take_settings():
