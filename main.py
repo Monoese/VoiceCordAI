@@ -68,12 +68,17 @@ class VoiceBot(commands.Bot):
 
 
 # --- Configure Discord Bot ---
-intents = discord.Intents.default()
-intents.message_content = True
+def bot_intents() -> discord.Intents:
+    intents = discord.Intents.default()
+    intents.message_content = True
+    intents.members = bool(Config.ALLOWED_ROLE_IDS)
+    return intents
+
+
 bot = VoiceBot(
     command_prefix=Config.COMMAND_PREFIX,
     help_command=None,
-    intents=intents,
+    intents=bot_intents(),
     allowed_mentions=discord.AllowedMentions.none(),
 )
 
@@ -206,7 +211,10 @@ def run() -> None:
     except discord.LoginFailure:
         problem = "Discord rejected DISCORD_TOKEN."
     except discord.PrivilegedIntentsRequired:
-        problem = "Enable Message Content Intent for this bot in the Discord Developer Portal."
+        required = "Message Content Intent"
+        if Config.ALLOWED_ROLE_IDS:
+            required += " and Server Members Intent"
+        problem = f"Enable {required} for this bot in the Discord Developer Portal."
     except Exception as exc:
         log_unexpected(logger, "The bot stopped", exc=exc, level=logging.CRITICAL)
         sys.exit(1)

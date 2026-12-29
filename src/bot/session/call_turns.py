@@ -33,6 +33,7 @@ class Delegation(NamedTuple):
     targets: Targets
     speech_ms: int
     written: int
+    users: frozenset[int]
     confirmed: bool
     pending: tuple[Answer, ...]
     searching: bool = False
@@ -47,8 +48,9 @@ class CallTurns:
         self._threshold_ms = max(1, ceil(min_speech_s * 1000))
         self._heard_ms = self._used_ms = 0
         # Two independent high-water marks: audio duration and /say write order.
-        self._written = self._accepted = self._spent = 0
-        self._pending: dict[Answer, tuple[int, object]] = {}
+        self._written = self._spent = 0
+        self._confirmed: dict[int, int] = {}
+        self._pending: dict[Answer, tuple[int, int, object]] = {}
         self.waits: dict[str, Delegation] = {}
         self._show_at = inf
         self._owed: deque[Answer] = deque()
@@ -57,10 +59,12 @@ class CallTurns:
     def heard(self, ms: int) -> None:
         self._heard_ms += ms
 
-    def typed(self, now: float, *, playing: bool, token: object) -> Answer:
+    def typed(
+        self, now: float, *, playing: bool, user_id: int, token: object
+    ) -> Answer:
         due = self.expect(now, playing=playing)
         self._written += 1
-        self._pending[due] = self._written, token
+        self._pending[due] = self._written, user_id, token
         return due
 
     def settle(self, due: Answer, *, accepted: bool) -> bool:
@@ -68,19 +72,38 @@ class CallTurns:
         entry = self._pending.pop(due, None)
         if entry is None:
             return False
-        if accepted:
-            self._accepted = max(self._accepted, entry[0])
-        else:
+        n, uid, _ = entry
+        if accepted and n > self._spent:
+            self._confirmed[uid] = max(self._confirmed.get(uid, 0), n)
+        elif not accepted:
             due.withdrawn = True  # Never unspend an already admitted job.
         return accepted
 
     def stop(self, token: object) -> None:
-        for due, (_, sender) in tuple(self._pending.items()):
+        for due, (_, _, sender) in tuple(self._pending.items()):
             if sender is token:
                 self.settle(due, accepted=False)
 
+    def senders(self) -> set[int]:
+        return self._confirmed.keys() | {
+            uid for n, uid, _ in self._pending.values() if n > self._spent
+        }
+
+    def invalidate(self) -> None:
+        """A mixed request cannot be attributed. Keep only response timers."""
+        self._used_ms, self._spent = self._heard_ms, self._written
+        self._confirmed.clear()
+        for due in tuple(self._pending):
+            self.settle(due, accepted=False)
+        for key, wait in self.waits.items():
+            self.waits[key] = wait._replace(confirmed=False, pending=())
+
     def start(
-        self, event: DelegationStartedEvent, now: float, targets: Targets
+        self,
+        event: DelegationStartedEvent,
+        now: float,
+        targets: Targets,
+        participants: frozenset[int] = frozenset(),
     ) -> None:
         if not self.waits:
             self._show_at = now + SHOW_AFTER_S
@@ -91,8 +114,9 @@ class CallTurns:
             targets,
             self._heard_ms,
             self._written,
-            voice or self._accepted > self._spent,
-            tuple(due for due, (n, _) in self._pending.items() if n > self._spent),
+            participants | self.senders(),
+            voice or bool(self._confirmed),
+            tuple(due for due, (n, _, _) in self._pending.items() if n > self._spent),
         )
 
     def search(self, event: DelegationSearchEvent) -> None:
@@ -112,6 +136,9 @@ class CallTurns:
     def spend(self, request: Delegation) -> None:
         self._used_ms = max(self._used_ms, request.speech_ms)
         self._spent = max(self._spent, request.written)
+        self._confirmed = {
+            uid: n for uid, n in self._confirmed.items() if n > self._spent
+        }
 
     def finish(self, event: DelegationFinishedEvent) -> None:
         for key, wait in tuple(self.waits.items()):
@@ -141,6 +168,7 @@ class CallTurns:
         if quiet:
             self._used_ms = self._heard_ms
             self._spent = self._written
+            self._confirmed.clear()
         due = self.expect(now, playing=False)
         due.voice_ms = self._heard_ms
         due.ambiguous = self._heard_ms > self._used_ms

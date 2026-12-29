@@ -13,7 +13,8 @@ after a change.
 2. **Installation:** set **Install Link** to **None**.
 3. **Bot:** press **Reset Token** and save the token as `DISCORD_TOKEN`. Turn **Public Bot**
    off, so that nobody else can invite it. Turn **Message Content Intent** on: chat
-   commands and replies to task cards need it.
+   commands and replies to task cards need it. For `ALLOWED_ROLE_IDS`, also turn on
+   **Server Members Intent**.
 4. **OAuth2 → URL Generator:** choose `bot` and `applications.commands`, and the permissions
    View Channels, Send Messages, Add Reactions, Read Message History, Attach Files, Connect
    and Speak. In threads the bot needs Send Messages in Threads.
@@ -47,9 +48,9 @@ model explicitly: who is heard and how the call is billed have changed.
 
 - **Who may use it:** `ALLOWED_USER_IDS` and `ALLOWED_ROLE_IDS`. If both are empty, everyone
   in the server may. Pi needs at least one of them.
-- **Taking access away** counts from the person's next command, reaction or button press.
-  It doesn't stop a microphone that is on, and “Alexa” may work until Discord tells the bot
-  about the change. Remove their 👂 to stop that. `/disconnect` stops everybody at once.
+- **Taking access away** removes that person from the AI call as soon as the bot
+  receives the change. 👂 keeps listening locally but can't rejoin without access.
+  Started tasks continue; new prompts and changes need access when sent.
 - **Memory:** one conversation per session, only in the bot's memory. When it is full the
   oldest lines go. Pi's questions and short results are part of it. What the AI companies
   keep is up to their terms; the bot asks for no stored sessions where they offer the choice.

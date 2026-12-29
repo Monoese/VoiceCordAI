@@ -60,6 +60,11 @@ new branch of a listener.
   tasks go on. A shared call keeps its people and reconnects. A forgotten
   conversation ignores late writes.
 - Authorize audio by packet arrival, not callback time.
+- Role lists require Members intent. Recheck access from the current guild
+  cache, never the original message. On loss stop just that caller, not
+  their ear. Clear mixed speech and /say credit, including in-flight
+  delegations. Recheck participants (including typists) at each Pi write;
+  restored access counts.
 - The gateway (reactions, commands) and voice link fail independently. After 5 s
   without the gateway, `LinkRecovery` suspends capture, including wake audio, until
   the card's reactions are re-read. Revoke only entries older than that read.

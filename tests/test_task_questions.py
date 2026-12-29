@@ -51,6 +51,31 @@ def tool(server, name="read_task", key="one", **args):
     return board.submit_tool(call, fresh_speech=True, targets=board.targets())
 
 
+@pytest.mark.parametrize("restored", [False, True])
+async def test_approval_rechecks_a_non_listener_who_used_say(
+    server, monkeypatch, restored
+):
+    room = server.room
+    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    await room.click(ALICE)
+    assert "Sent" in await room.call.say(BOB, "Take notes")
+    await server.calls_a_tool("run_task", text="Notes")
+    card = room.tasks[-1]
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE})
+    server.session.live.recheck_access()
+    if restored:
+        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE, BOB})
+    await task_click(server).press(card, "Run")
+    await server.settle()
+    board = server.session.board
+    if restored:
+        (await board.runner.started()).finish()
+    else:
+        assert not board.runner.jobs
+    await board.wait_settled()
+    assert ("Access changed" in room.tasks[-1].content) is not restored
+
+
 async def test_gemini_local_allows_text_but_no_forged_pi_tools(server, monkeypatch):
     from src.ai_services.local_tools import NOT_AVAILABLE
 

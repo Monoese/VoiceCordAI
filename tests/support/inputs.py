@@ -200,6 +200,18 @@ async def cancel_task(server: Server) -> None:
     await wait_until(lambda: not server.session.board.jobs())
 
 
+def lose_access(event):
+    async def drive(s):
+        member = SimpleNamespace(guild=s.guild, id=ALICE)
+        with patch.object(Config, "ALLOWED_USER_IDS", frozenset({BOB})):
+            if event == "on_member_update":
+                await s.event(event, member, member)
+            else:
+                await s.event(event, member)
+
+    return drive
+
+
 async def leave_and_return(server: Server) -> None:
     here = server.room.channel.id
     await server.move(ALICE, here, None)
@@ -510,6 +522,9 @@ INPUTS: dict[str, Input] = {
     "/tell (finished)": Input(continuation("tell")),
     "CancelPicker.choose": Input(choose_task),
     # Voice, the card and the gateway
+    "on_member_update": Input(lose_access("on_member_update"), **STOPS_ALICE),
+    "on_member_remove": Input(lose_access("on_member_remove"), **STOPS_ALICE),
+    "on_guild_role_delete": Input(lose_access("on_guild_role_delete"), **STOPS_ALICE),
     "on_voice_state_update (a person)": Input(leave_and_return, **STOPS_ALICE),
     "on_voice_state_update (the bot is away)": Input(bot_loses_voice, **STOPS_ALL),
     "on_voice_state_update (the bot is moved)": Input(bot_is_moved, **ENDS),

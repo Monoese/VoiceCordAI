@@ -520,6 +520,7 @@ async def test_task_outside_voice_names_the_author_only_on_the_card(
         assert not session.board.runner.jobs
         call = room.vendor.sessions[-1]
         assert not call.notes
+        room.people[ALICE] = user  # Loaded in the guild cache, still outside voice.
         await Click(user).press(card, "Run")
         job = await session.board.runner.started()
         await room.settle()
@@ -691,8 +692,10 @@ async def test_lookup_and_change_need_everyones_access_but_only_change_spends_sp
         monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE}))
         await server.calls_a_tool("read_task")
         await server.calls_a_tool("tell_task", number=1, text="No")
-        assert all("not available" in r for r in window.replies)
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
+        assert "not available" in window.replies[0]
+        assert "new speech" in window.replies[1]
+        assert server.inside == {ALICE}
+        await server.room.talk(ALICE, frames=24)
         await server.calls_a_tool("read_task")
         assert "Compare the files" in window.replies[-1]
         assert caplog.text.count("accepted=0 refused=0 lookups=1") == 2

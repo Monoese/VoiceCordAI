@@ -449,6 +449,25 @@ class VoiceCog(commands.Cog):
             return _connected(session)
         return None
 
+    def _recheck_access(self, guild: discord.Guild) -> None:
+        session = self._sessions.get(guild.id)
+        if session and session.guild is guild and not session.is_closed:
+            session.live.recheck_access()
+
+    @commands.Cog.listener()
+    async def on_member_update(
+        self, before: discord.Member, after: discord.Member
+    ) -> None:
+        self._recheck_access(after.guild)
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member) -> None:
+        self._recheck_access(member.guild)
+
+    @commands.Cog.listener()
+    async def on_guild_role_delete(self, role: discord.Role) -> None:
+        self._recheck_access(role.guild)
+
     # --- Voice state ---
 
     @commands.Cog.listener()

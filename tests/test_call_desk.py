@@ -572,6 +572,80 @@ async def test_lost_access_in_the_mix_refuses_new_work_not_the_original_job(
     call.request("two", "New notes")
     await room.settle()
     assert "not available" in call.replies[-1]
+    assert room.inside == {ALICE}
+    assert room.session.board.runner.jobs == [job] and not job.abort
+    await room.talk(ALICE, frames=24)
+    call.request("three", "New work")
+    await room.settle()
+    assert "posting card" in call.replies[-1]
+
+
+@pytest.mark.parametrize("at", ["chunk", "replay", "gateway"])
+async def test_role_loss_fences_kept_audio_and_does_not_remove_the_ear(
+    room, monkeypatch, at
+):
+    session = room.session
+    role = SimpleNamespace(id=7)
+    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {7})
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+    room.people[ALICE].roles = [role]
+    await room.ear(ALICE)
+    await room.say_alexa(ALICE)
+    await room.click(BOB)
+    old = session.consent_registry.snapshot.calls[ALICE]
+    vendor = room.vendor
+    if at == "replay":
+        vendor.may_open.clear()
+        vendor.sessions[-1].hang_up("disconnect")
+        await room.let(1)
+    await room.talk(ALICE, BOB)
+    if at == "gateway":
+        message = session.ui_manager.standby_message
+        card = Card(session, ear=[ALICE])
+        session.ui_manager.standby_message = message
+        session.links.gateway_lost()
+        card.release.clear()
+        read = asyncio.create_task(session.reconcile_after_gateway_reset())
+        await card.reading.wait()
+    room.people[ALICE].roles.clear()
+    if at == "gateway":
+        try:
+            session.live.recheck_access()
+            assert room.inside == {BOB}
+            room.people[ALICE].roles.append(role)
+        finally:
+            card.release.set()
+            await read
+    elif at == "replay":
+        vendor.may_open.set()
+        await room.settle()
+    else:
+        await room.talk(ALICE, BOB)
+    assert room.inside == {BOB} and ALICE in session.consent_registry.snapshot.grants
+    assert vendor.sessions[-1].voices == {BOB} and not vendor.violations
+    room.people[ALICE].roles = [role]
+    await room.say_alexa(ALICE)
+    assert session.consent_registry.snapshot.calls[ALICE].token != old.token
+
+
+@pytest.mark.parametrize("microphone", [True, False])
+async def test_revocation_invalidates_inflight_delegation_even_after_regrant(
+    room, local, monkeypatch, microphone
+):
+    call, job = local
+    if microphone:
+        await room.click(BOB)
+        await room.talk(BOB, frames=24)
+    else:
+        assert "Sent" in await room.call.say(BOB, "More")
+    call.request("started")
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE})
+    room.session.live.recheck_access()
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE, BOB})
+    call.request("started", "Late", batch="later")
+    call.request("after", "No new speech")
+    await room.settle()
+    assert all("new speech" in line for line in call.replies[-2:])
     assert room.session.board.runner.jobs == [job] and not job.abort
 
 
@@ -1280,6 +1354,10 @@ async def test_automatic_write_rechecks_discord_even_in_a_normal_call(
         await session.reconcile_after_gateway_reset()
     me.voice = SimpleNamespace(mute=False)
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE, BOB})
+    if issue == "access":
+        assert not room.inside and not call.open
+        await room.click(ALICE)
+        call = room.vendor.sessions[-1]
     await room.let(1)
     assert len(call.announcements) == 1
 

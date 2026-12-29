@@ -298,7 +298,7 @@ class TaskBoard:
         guild = self._deps.guild
         if by is None:
             return all(may_interact(guild, uid) for uid in voice_users)
-        return may_interact(guild, by.id, guild.get_member(by.id) or by)
+        return may_interact(guild, by.id)
 
     def _owner_allows(self, by: discord.Member | discord.User | None) -> bool:
         return Config.TASK_APPROVAL != "owner" or (

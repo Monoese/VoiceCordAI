@@ -362,13 +362,13 @@ async def test_change_waits_for_streaming_and_rechecks_access(room, stop):
     assert bool(job.changes) is (stop == "none")
 
 
-async def test_uncached_author_can_still_change_a_task_with_a_role(room):
+async def test_uncached_author_cannot_use_a_stale_role(room):
     room.members.clear()
     room.submit()
     job = await room.runner.started()
     assert "queued" in room.tell()
-    await wait_until(lambda: job.changes)
-    assert job.changes == ["Change 1 to this task:\nCompare instead"]
+    await wait_until(lambda: room.notes or job.changes)
+    assert not job.changes and "Not sent" in room.notes[-1].content
 
 
 async def test_result_wins_while_changes_are_still_settling(room):

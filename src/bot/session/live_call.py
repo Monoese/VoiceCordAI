@@ -274,7 +274,8 @@ class LiveCall:
         settings: LiveWindowSettings | None = None,
         news: Announcements,
         may_visit: Callable[[], bool],
-        may_hear: Callable[[int], bool],
+        has_access: Callable[[int], bool],
+        on_access_lost: Callable[[int], object],
         tick_interval_s: float | None = 0.5,
         on_status_change: Callable[[CallStatus], None] | None = None,
         on_notice: Callable[[CallNotice], None] | None = None,
@@ -293,7 +294,8 @@ class LiveCall:
         self._clock = news.clock
         self._news = news
         self._may_visit = may_visit
-        self._may_hear = may_hear
+        self._has_access = has_access
+        self._on_access_lost = on_access_lost
         self._loop = asyncio.get_running_loop()
         self._loop_thread = threading.get_ident()
         self._tick_interval_s = tick_interval_s
@@ -429,6 +431,7 @@ class LiveCall:
             self._tell(self._on_capture_lost, capture.reader_epoch)
 
     def _on_chunk(self, chunk: CallChunk) -> None:
+        self.recheck_access()
         if not self._link_ok():
             return
         now, conn = self._clock(), self._conn
@@ -564,8 +567,28 @@ class LiveCall:
             seq=0,
         )
 
+    def _may_hear(self, uid: int) -> bool:
+        return self._is_member_present(uid) and self._has_access(uid)
+
+    def recheck_access(self) -> None:
+        """Also fence non-mic typists and pending delegations while disconnected."""
+        users = set(self._identities)
+        conn = self._conn
+        if conn:
+            users.update(conn.typists)
+            users.update(conn.turns.senders())
+            for wait in conn.turns.waits.values():
+                if wait.fresh:
+                    users.update(wait.users)
+        for uid in users:
+            if not self._has_access(uid):
+                if conn:
+                    conn.turns.invalidate()
+                self._on_access_lost(uid)
+
     def _check_listeners(self) -> bool:
         """Revalidate before opening, and again before sending kept voices."""
+        self.recheck_access()
         capture = self._capture
         # Discord can change voice servers without leaving the channel.
         # A momentary disconnect blocks publication; on_voice_lost ends the call.
@@ -965,7 +988,12 @@ class LiveCall:
                 pass
             case DelegationStartedEvent():
                 targets = self._board.targets() if self._board else {}
-                conn.turns.start(event, self._clock(), targets)
+                conn.turns.start(
+                    event,
+                    self._clock(),
+                    targets,
+                    frozenset(self._consent.snapshot.calls),
+                )
             case DelegationSearchEvent():
                 conn.turns.search(event)
                 self._emit_status()
@@ -1002,7 +1030,10 @@ class LiveCall:
         key = event.delegation_id
         wait = conn.turns.waits.get(key) if key else None
         # A mixed voice cannot tell us which participant made the request.
-        allowed = heard and all(map(self._may_hear, self._consent.snapshot.calls))
+        users = set(self._consent.snapshot.calls)
+        if wait:
+            users.update(wait.users)
+        allowed = heard and all(map(self._has_access, users))
         accepted = refused = lookups = 0
 
         def submit(call: ToolCall) -> str:
@@ -1012,7 +1043,7 @@ class LiveCall:
                     call,
                     fresh_speech=bool(wait and wait.fresh),
                     targets=wait.targets if wait else {},
-                    voice_users=tuple(self._consent.snapshot.calls),
+                    voice_users=tuple(users),
                 )
                 if allowed and self.provider.capabilities.pi_tools and self._board
                 else TaskDecision(NOT_AVAILABLE)
@@ -1090,7 +1121,9 @@ class LiveCall:
             if not current():
                 return False
             playing = self._output.snapshot().speech_state != "idle"
-            due = conn.turns.typed(self._clock(), playing=playing, token=token)
+            due = conn.turns.typed(
+                self._clock(), playing=playing, user_id=user_id, token=token
+            )
             position = conn.conversation.reserve_typed()
             return True
 

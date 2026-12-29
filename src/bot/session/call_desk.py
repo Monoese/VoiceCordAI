@@ -26,6 +26,7 @@ from src.bot.session.context import (
 from src.bot.session.show_text import TextChannel
 from src.bot.session.task_board import TaskBoard
 from src.bot.session.task_text import normalize, typed_refusal
+from src.ai_services.events import CloseReason
 from src.bot.session.live_call import (
     CallFailed,
     CallNotice,
@@ -137,7 +138,7 @@ class CallDesk:
         flags: SessionFlags,
         provider: LiveProvider,
         on_capture_lost: Callable[[int], None],
-        stop_user: Callable[[int], tuple[bool, bool]],
+        stop_user: Callable[[int, CloseReason], tuple[bool, bool]],
         *,
         board: TaskBoard,
         text_channel: TextChannel,
@@ -161,9 +162,8 @@ class CallDesk:
             memory=deps.memory,
             news=deps.news,
             may_visit=self._may_visit,
-            may_hear=lambda uid: (
-                in_voice_channel(deps.voice, uid) and may_interact(deps.guild, uid)
-            ),
+            has_access=lambda uid: may_interact(deps.guild, uid),
+            on_access_lost=lambda uid: stop_user(uid, "access"),
             is_member_present=lambda uid: in_voice_channel(deps.voice, uid),
             link_ok=self._link_ok,
             on_status_change=self._on_status,
@@ -212,7 +212,7 @@ class CallDesk:
     async def leave_clicked(self, interaction: discord.Interaction) -> None:
         """Always possible, also for somebody who may not join any more."""
         user_id = interaction.user.id
-        left, opted_out = self._stop_user(user_id)
+        left, opted_out = self._stop_user(user_id, "user_hangup")
         await self._answer(interaction, stop_text(self._deps, user_id, left, opted_out))
 
     async def _answer(self, interaction: discord.Interaction, text: str) -> None:

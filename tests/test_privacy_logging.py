@@ -255,6 +255,22 @@ def test_a_problem_only_a_person_can_fix_has_its_own_exit_status(
     assert hint in caplog.text and MARKER not in caplog.text
 
 
+@pytest.mark.parametrize("roles", [frozenset(), frozenset({7})])
+def test_members_intent_only_for_role_deployments(monkeypatch, caplog, roles):
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({123}))
+    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", roles)
+    intents = main.bot_intents()
+    assert intents.members is bool(roles)
+    assert intents.message_content
+    monkeypatch.setattr(
+        main, "main", AsyncMock(side_effect=discord.PrivilegedIntentsRequired(None))
+    )
+    with pytest.raises(SystemExit) as stopped:
+        main.run()
+    assert stopped.value.code == 78 and "Message Content Intent" in caplog.text
+    assert ("Server Members Intent" in caplog.text) is bool(roles)
+
+
 def test_asyncio_errors_are_logged_by_type(monkeypatch, capsys):
     monkeypatch.setattr(Config, "LOG_FILE", "")
     root = logging.getLogger()

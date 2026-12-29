@@ -67,7 +67,7 @@ def test_only_new_voice_extends_the_commentary_wait():
 def test_a_long_answer_to_a_crossing_say_leaves_room_for_commentary():
     turns = CallTurns(0.2)
     turns.announce(0, quiet=True)
-    typed = turns.typed(1, playing=False, token=object())
+    typed = turns.typed(1, playing=False, user_id=1, token=object())
     turns.settle(typed, accepted=True)
     turns.observe(2, playing=True)
     turns.observe(21, playing=False)
@@ -85,10 +85,21 @@ def test_overlapping_deadlines_expire_independently():
     assert not turns.busy
 
 
+def test_access_loss_invalidates_pending_credit_but_preserves_delegation_timers():
+    turns = CallTurns(0.2)
+    turns.heard(250)
+    pending = turns.typed(1, playing=False, token=object(), user_id=7)
+    assert start(turns, "pending").users == {7}
+    turns.invalidate()
+    assert not turns.settle(pending, accepted=True)
+    assert not turns.waits["pending"].fresh and not start(turns, "later").fresh
+    assert turns.expire(12, 10) == ["pending", "later"]
+
+
 def test_accepted_request_spends_only_speech_heard_at_its_start():
     turns = CallTurns(0.2)
 
-    turns.typed(0, playing=False, token=object())
+    turns.typed(0, playing=False, user_id=1, token=object())
     first = start(turns, "first")
     turns.heard(199)
     turns.spend(first)
@@ -109,7 +120,7 @@ def start(turns, key):
 @pytest.mark.parametrize("after_spend", [True, False])
 def test_a_refusal_withdraws_the_write_even_from_an_unfinished_delegation(after_spend):
     turns = CallTurns(0.2)
-    due = turns.typed(0, playing=False, token=object())
+    due = turns.typed(0, playing=False, user_id=1, token=object())
     request = start(turns, "one")
     assert request.fresh
     if after_spend:
@@ -124,9 +135,9 @@ def test_a_refusal_withdraws_the_write_even_from_an_unfinished_delegation(after_
 @pytest.mark.parametrize("accepted", [True, False])
 def test_late_confirmation_never_spends_or_restores_another_write(accepted):
     turns = CallTurns(0.2)
-    first = turns.typed(0, playing=False, token=object())
+    first = turns.typed(0, playing=False, user_id=1, token=object())
     one = start(turns, "one")
-    second = turns.typed(0, playing=False, token=object())
+    second = turns.typed(0, playing=False, user_id=1, token=object())
     turns.settle(second, accepted=True)
     turns.spend(one)
     turns.settle(first, accepted=accepted)

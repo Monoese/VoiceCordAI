@@ -14,6 +14,7 @@ CloseReason = Literal[
     "user_hangup",
     "cleared",
     "member_left",
+    "access",
     "consent_revoked",
     "voice_lost",
     "channel_moved",

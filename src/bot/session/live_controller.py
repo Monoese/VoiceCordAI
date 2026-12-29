@@ -288,6 +288,14 @@ class LiveModeController:
             await rt.shutdown()
             self._deps.ui.call_card = None  # Its last word is not about the next one.
 
+    def recheck_access(self) -> None:
+        if self.runtime:
+            self.runtime.recheck_access()
+        # An ear without a mic may have a wake word still being recognized.
+        for uid in self._deps.consent.snapshot.grants:
+            if self.ingress and not may_interact(self._deps.guild, uid):
+                self.ingress.forget_wake(uid)
+
     def stop_user_sync(
         self, user_id: int, reason: CloseReason = "user_hangup"
     ) -> tuple[bool, bool]:
