@@ -18,7 +18,7 @@ from src.ai_services.harness.pi_rpc import (
 )
 from src.bot.session.announcements import Ticket
 from src.bot.session.conversation_memory import Conversation
-from src.bot.session.task_cards import (
+from src.bot.tasks.task_cards import (
     BoardCard,
     TaskNote,
     quoted_line,
@@ -27,13 +27,13 @@ from src.bot.session.task_cards import (
     task_label,
     visible,
 )
-from src.bot.session.task_question import Question
+from src.bot.tasks.task_question import Question
 from src.core.tasks import MEMORY_LOST, OUTCOME_UNKNOWN, RESULT_CHARS, RESULT_LINE_BYTES
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
 if TYPE_CHECKING:
-    from src.bot.session.task_sleep import Sleeper
+    from src.bot.tasks.task_sleep import Sleeper
 
 logger = get_logger(__name__)
 PI_TURNED_OFF = "Pi was turned off."

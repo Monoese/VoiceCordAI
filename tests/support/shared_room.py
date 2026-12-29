@@ -8,7 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from src.audio.ingress import ScanQueue
-from src.bot.session import call_desk, live_controller, task_board
+from src.bot.session import call_desk, live_controller
+from src.bot.tasks import task_board
 from src.bot.session.live_call import LiveCall
 from src.config.config import Config
 from tests.support.discord_payload import check_payload

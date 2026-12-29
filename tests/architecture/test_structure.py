@@ -529,7 +529,7 @@ def _task_imports(source: str) -> list[int]:
 
 def test_neutral_task_boundary():
     for name in ("task_cards.py", "task_board.py"):
-        assert not _task_imports((SESSION_DIR / name).read_text())
+        assert not _task_imports((SESSION_DIR.parent / "tasks" / name).read_text())
     for bad in (
         "import src.ai_services.providers.openai_live as live",
         "from src.ai_services import providers as p",

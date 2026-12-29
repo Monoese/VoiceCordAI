@@ -18,7 +18,7 @@ from src.ai_services.events import (
     ToolCall,
 )
 from src.ai_services.harness import PiLaunch, PiSupervisor
-from src.bot.session import task_cards, task_question
+from src.bot.tasks import task_cards, task_question
 from src.config.config import Config
 from src.core.preferences import SessionPreferences
 from tests.support.commands import Menu

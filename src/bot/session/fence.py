@@ -12,7 +12,7 @@ from src.utils.safe_log import attempt_all, log_unexpected
 if TYPE_CHECKING:
     from src.bot.session.context import SessionDeps, SessionFlags
     from src.bot.session.live_controller import LiveModeController
-    from src.bot.session.task_board import TaskBoard
+    from src.bot.tasks.task_board import TaskBoard
 
 logger = get_logger(__name__)
 

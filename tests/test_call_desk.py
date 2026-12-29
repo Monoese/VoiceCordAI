@@ -22,7 +22,8 @@ from src.ai_services.events import (
 )
 from src.ai_services.registry import PROVIDERS
 from src.audio.contracts import CallChunk
-from src.bot.session import link_recovery, provider_switcher, task_board
+from src.bot.session import link_recovery, provider_switcher
+from src.bot.tasks import task_board
 from src.bot.session.call_card import CallCard
 from src.bot.session.live_call import CallStatus, Participant
 from src.bot.session.call_settings import LiveWindowState

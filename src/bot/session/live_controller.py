@@ -34,7 +34,7 @@ from src.bot.session.notices import (
     receipt,
 )
 from src.bot.session.show_text import TextChannel
-from src.bot.session.task_board import TaskBoard
+from src.bot.tasks.task_board import TaskBoard
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 

@@ -20,16 +20,16 @@ from src.bot.session.ai_service_coordinator import PI_UNAVAILABLE
 from src.bot.session.context import SessionDeps, current_access_policy, may_interact
 from src.bot.session.conversation_memory import Conversation
 from src.bot.session.notices import discord_length, escape_inline
-from src.bot.session.task_cards import (
+from src.bot.tasks.task_cards import (
     APPROVAL_MINUTES,
     BoardCard,
     TaskNote,
     stopping,
     task_channel,
 )
-from src.bot.session.task_job import Job, PI_TURNED_OFF
-from src.bot.session.task_question import CLOSED, SKIP, Question
-from src.bot.session.task_sleep import (
+from src.bot.tasks.task_job import Job, PI_TURNED_OFF
+from src.bot.tasks.task_question import CLOSED, SKIP, Question
+from src.bot.tasks.task_sleep import (
     CHANGED,
     JUST_SETTLED,
     RUNNING,
@@ -40,7 +40,7 @@ from src.bot.session.task_sleep import (
     Targets,
     TaskSleep,
 )
-from src.bot.session.task_text import TOO_LONG, normalize, refusal
+from src.bot.tasks.task_text import TOO_LONG, normalize, refusal
 from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected

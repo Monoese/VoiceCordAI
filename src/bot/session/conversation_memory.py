@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Literal
 from src.ai_services.events import ContinuityMessage as Line, History, WindowCloseResult
 
 if TYPE_CHECKING:
-    from src.bot.session.task_job import TaskRecord
+    from src.bot.tasks.task_job import TaskRecord
 
 MAX_CONTINUITY_MESSAGES = 128
 """Hard cap on replayed messages, comfortably under ``SessionConfigParam.input`` limits."""

@@ -24,8 +24,8 @@ from src.bot.session.context import (
     refusal,
 )
 from src.bot.session.show_text import TextChannel
-from src.bot.session.task_board import TaskBoard
-from src.bot.session.task_text import normalize, typed_refusal
+from src.bot.tasks.task_board import TaskBoard
+from src.bot.tasks.task_text import normalize, typed_refusal
 from src.ai_services.events import CloseReason
 from src.bot.session.live_call import (
     CallFailed,

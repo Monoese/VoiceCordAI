@@ -23,8 +23,8 @@ from discord.ext.commands.view import StringView
 from src.ai_services.registry import ProviderSpec, removed_provider_hint
 from src.bot.session.call_card import duration
 from src.bot.session.provider_switcher import IN_PROGRESS
-from src.bot.session.task_cards import stopping
-from src.bot.session.task_sleep import pi_off
+from src.bot.tasks.task_cards import stopping
+from src.bot.tasks.task_sleep import pi_off
 from src.bot.session.context import current_access_policy
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.notices import RECEIPT_S, receipt, wake_word_name

@@ -15,9 +15,9 @@ import pytest_asyncio
 from src.ai_services.events import ToolCall
 from src.ai_services.harness import PiLaunch, PiSupervisor
 from src.ai_services.harness.pi_workspace import PiWorkspace
-from src.bot.session import task_board
-from src.bot.session.task_board import TaskBoard
-from src.bot.session.task_cards import BoardCard, scrub
+from src.bot.tasks import task_board
+from src.bot.tasks.task_board import TaskBoard
+from src.bot.tasks.task_cards import BoardCard, scrub
 from src.config.config import Config
 from src.core.tasks import (
     OUTCOME_UNKNOWN,

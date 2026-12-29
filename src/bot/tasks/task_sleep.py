@@ -11,8 +11,8 @@ import discord
 from src.ai_services.harness.pi_workspace import MemoryLost, PiWorkspace
 from src.bot.session.conversation_memory import Conversation
 from src.bot.session.notices import RECEIPT_S
-from src.bot.session.task_cards import NO_CONTINUE, task_label
-from src.bot.session.task_job import Job, TaskRecord
+from src.bot.tasks.task_cards import NO_CONTINUE, task_label
+from src.bot.tasks.task_job import Job, TaskRecord
 from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected

@@ -14,7 +14,7 @@ from src.ai_services.events import (
     DelegationStartedEvent,
 )
 
-from src.bot.session.task_sleep import Targets
+from src.bot.tasks.task_sleep import Targets
 
 SPEAK_WITHIN_S = 10.0
 SHOW_AFTER_S = 2.0

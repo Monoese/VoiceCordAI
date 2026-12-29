@@ -10,7 +10,7 @@ import discord
 from src.bot.session.announcements import Announcement, Ticket
 from src.bot.session.conversation_memory import Line
 from src.bot.session.notices import RECEIPT_S
-from src.bot.session.task_cards import (
+from src.bot.tasks.task_cards import (
     TaskNote,
     clip_markdown,
     quoted_line,

@@ -15,7 +15,7 @@ from src.ai_services.local_tools import NOT_AVAILABLE, parse_display
 from src.bot.session.context import SessionDeps
 from src.bot.session.conversation_memory import Conversation
 from src.bot.session.display_links import clip_links, display_links
-from src.bot.session.task_cards import message_parts, scrub, visible
+from src.bot.tasks.task_cards import message_parts, scrub, visible
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 

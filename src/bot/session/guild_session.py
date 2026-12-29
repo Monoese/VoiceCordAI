@@ -22,7 +22,7 @@ from src.bot.session.live_controller import LiveModeController
 from src.bot.session.notices import SessionNotices, reader_notice, receipt
 from src.bot.session.provider_switcher import ProviderSwitcher
 from src.bot.session.session_ui_manager import SessionUIManager
-from src.bot.session.task_board import TaskBoard
+from src.bot.tasks.task_board import TaskBoard
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config

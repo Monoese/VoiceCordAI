@@ -63,7 +63,7 @@ from src.bot.session.call_settings import LiveWindowSettings, LiveWindowState
 from src.bot.session.open_errors import classify_open_error, transient_open_error
 from src.bot.session.notices import wake_word_name
 from src.bot.session.show_text import PendingPosts, TextChannel, outputs
-from src.bot.session.task_board import TaskBoard, TaskDecision
+from src.bot.tasks.task_board import TaskBoard, TaskDecision
 from src.core.consent import ConsentGrant, ConsentRegistry
 from src.config.config import Config
 from src.exceptions import AIConnectionError, ConfigurationError

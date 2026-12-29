@@ -22,7 +22,7 @@ from src.ai_services.events import (
 from src.ai_services.harness import PiLaunch, PiSupervisor
 from src.ai_services.harness.pi_workspace import PiWorkspace
 from src.bot.cogs.voice_cog import CancelPicker
-from src.bot.session import task_board, task_sleep
+from src.bot.tasks import task_board, task_sleep
 from src.config.config import Config
 from src.core.preferences import SessionPreferences
 from src.core.tasks import OUTCOME_UNKNOWN, TaskResult

@@ -11,7 +11,7 @@ import pytest
 
 from src.bot.session.live_call import CallFailed, CostReminder, WakeWord
 from src.bot.session.call_settings import LiveWindowState as S
-from src.bot.session.task_board import TaskDecision
+from src.bot.tasks.task_board import TaskDecision
 from src.ai_services.events import (
     DelegationStartedEvent,
     ToolBatchRequestedEvent,

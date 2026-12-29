@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from discord.ext import commands
 
 from src.ai_services.interface import LiveProvider
-from src.bot.session.task_board import TaskBoard
+from src.bot.tasks.task_board import TaskBoard
 from src.bot.session.context import SessionDeps, SessionFlags
 from src.bot.session.live_controller import LiveModeController
 from src.bot.session.notices import RECONNECTING, reader_notice, receipt
