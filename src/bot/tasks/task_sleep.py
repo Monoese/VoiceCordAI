@@ -168,7 +168,11 @@ class TaskSleep:
 
     def button_target(self, number: int, follow_up: int, local: bool) -> Target | str:
         task = self.tasks.get(number)
-        if not task or task.record.follow_up != follow_up:
+        if (
+            not task
+            or task.record.follow_up != follow_up
+            or task.workspace.job_id in self.busy
+        ):
             return CHANGED
         if not local:
             return pi_off()
@@ -196,6 +200,11 @@ class TaskSleep:
         for view in self.views.values():
             view.stop()
         self.views.clear()
+
+    def expire(self, saved: Saved) -> None:
+        self.tasks.pop(saved.number, None)
+        if view := self.views.pop(saved.job_id, None):
+            view.stop()
 
     def take(self, number: int) -> None:
         del self.tasks[number]
@@ -245,12 +254,17 @@ class TaskSleep:
                     if new:
                         new.message = edited
                         new.saved = saved
-                    elif view.route.card and view.route.card.id != message.id:
-                        card = view.route.card
-                        await card.edit(
-                            content=card.content.replace(old.notice, saved.notice),
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        )
+                    elif old.card != message.id:
+                        async with asyncio.timeout(3):
+                            await view.route.load()
+                            card = view.route.card
+                            if card:
+                                await card.edit(
+                                    content=card.content.replace(
+                                        old.notice, saved.notice
+                                    ),
+                                    allowed_mentions=discord.AllowedMentions.none(),
+                                )
                 except Exception as exc:
                     log_unexpected(logger, "Pi retention update failed", exc=exc)
                     text += " Check the host; the message may be out of date."
@@ -381,14 +395,20 @@ class TaskSleep:
         return task, view, saved
 
     async def posted(
-        self, job: Job, task: Sleeper | None, view: Continue | None, saved: Saved | None
+        self,
+        job: Job,
+        task: Sleeper | None,
+        view: Continue | None,
+        saved: Saved | None,
+        *,
+        updated: bool,
     ) -> None:
         card = job.view
         message = card.reply or card.fallback
         if message:
             self.finished[message.id] = job.number
         if saved and message:
-            saved = replace(saved, result=message.id, repair=False)
+            saved = replace(saved, result=message.id, repair=not updated)
             if self.store:
                 await self.store.save(saved)
             if view:
@@ -404,7 +424,7 @@ class TaskSleep:
     async def restore(self, saved: Saved, access: TaskAccess) -> None:
         assert self.store
         guild = access.guild
-        if not guild or not saved.card or saved.job_id in self.busy:
+        if not guild or not saved.card:
             return
         channel = guild.get_channel_or_thread(saved.channel)
         if not channel:
@@ -422,7 +442,6 @@ class TaskSleep:
         if saved.result:
             self.finished[saved.result] = saved.number
         if saved.repair and self.store.valid:
-            self.busy.add(saved.job_id)
             try:
                 async with asyncio.timeout(6):
                     await route.load()
@@ -432,8 +451,7 @@ class TaskSleep:
                     updated = replace(saved, repair=False, result=saved.card)
                     button = (
                         Continue(updated, route, self)
-                        if (updated.success or updated.kept)
-                        and updated.result == saved.card
+                        if updated.success or updated.kept
                         else None
                     )
                     content = f"**Pi · {task_label(saved.number, saved.round)} · {saved.terminal}**\n-# {saved.notice}\n{visible(scrub(saved.preview))}"
@@ -446,8 +464,6 @@ class TaskSleep:
                 saved = updated
             except Exception as exc:
                 log_unexpected(logger, "Task card recovery failed", exc=exc)
-            finally:
-                self.busy.discard(saved.job_id)
         if self.closed or not (saved.success or saved.kept):
             return
         view = Continue(saved, route, self)

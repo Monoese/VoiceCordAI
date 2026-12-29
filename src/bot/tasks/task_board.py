@@ -130,6 +130,11 @@ class TaskBoard:
         self._recent: dict[str, _Ended] = {}
         self._work: set[asyncio.Task[None]] = set()
 
+    def expire(self, saved: Saved) -> None:
+        if saved.guild_id == self.access.guild_id:
+            self.records.pop(saved.number, None)
+            self._sleep.expire(saved)
+
     async def restore(self) -> None:
         if self._restored or self._restoring or not self.store or self._sleep.closed:
             return
@@ -138,21 +143,29 @@ class TaskBoard:
             for saved in sorted(self.store.saved.values(), key=lambda s: s.used):
                 if self._sleep.closed:
                     return
-                if (
-                    saved.guild_id != self.access.guild_id
-                    or saved.job_id in self.store.busy
-                ):
+                if saved.guild_id != self.access.guild_id:
                     continue
+                key = saved.job_id
+                await self.store.busy.wait_idle(key)
+                if self._sleep.closed:
+                    return
+                current = self.store.saved.get(key)
+                if not current or current.deleting or current.phase != "settled":
+                    continue
+                saved = current
                 if saved.approved:
                     self.records[saved.number] = record_of(saved)
                     if len(self.records) > 20:
                         del self.records[next(iter(self.records))]
                 if saved.thread:
                     self._threads[saved.thread] = saved.number
+                self.store.busy.add(saved.job_id)
                 try:
                     await self._sleep.restore(saved, self.access)
                 except Exception as exc:
                     log_unexpected(logger, "Task destination unavailable", exc=exc)
+                finally:
+                    self.store.busy.discard(saved.job_id)
             self._restored = True
         finally:
             self._restoring = False
@@ -1028,6 +1041,7 @@ class TaskBoard:
             job.updates.bind()
             if not self.runner and not self._jobs and self._ui:
                 self._ui.schedule_update()
+        posted = False
         try:
             posted = await card.finish(
                 job.first_line,
@@ -1060,7 +1074,7 @@ class TaskBoard:
                 logger.warning("Task settlement notice timed out")
         finally:
             job.full_result = ""
-            await self._sleep.posted(job, task, view, saved)
+            await self._sleep.posted(job, task, view, saved, updated=posted)
 
     def close_sync(self) -> None:
         self._sleep.close()

@@ -62,6 +62,11 @@ MIGRATIONS = (
         UNIQUE(guild_id,number)
     ) STRICT""",
     ),
+    (
+        """ALTER TABLE tasks ADD COLUMN deleting TEXT NOT NULL DEFAULT ''
+           CHECK(deleting='' OR (phase='settled' AND NOT kept AND NOT continuable))""",
+        "ALTER TABLE counters ADD COLUMN checked INTEGER NOT NULL DEFAULT 0 CHECK(checked>=0)",
+    ),
 )
 
 
@@ -117,6 +122,7 @@ class Saved:
     approved: bool = False
     size: int = 0
     repair: bool = False
+    deleting: str = ""
 
     @property
     def success(self) -> bool:
@@ -160,6 +166,13 @@ class Saved:
                 for v in (self.kept, self.continuable, self.approved, self.repair)
             )
         )
+        if self.deleting:
+            check(
+                bool(re.fullmatch("[0-9]{1,20}:[0-9]{1,20}", self.deleting))
+                and not self.kept
+                and not self.continuable
+                and self.phase == "settled"
+            )
         check(type(self.preview) is str and len(self.preview) <= 350)
         self.preview.encode()
         check(
@@ -235,7 +248,7 @@ def persist(db: sqlite3.Connection, job: Saved) -> None:
     # The counters never move backwards, including out-of-order card posts.
     if job.phase == "posting" and not job.attempt and not job.card:
         db.execute(
-            "INSERT INTO counters VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET next=max(next,excluded.next)",
+            "INSERT INTO counters(guild_id,next) VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET next=max(next,excluded.next)",
             (job.guild_id, job.number + 1),
         )
         names = ",".join(data)
@@ -250,6 +263,23 @@ def persist(db: sqlite3.Connection, job: Saved) -> None:
         check(changed.rowcount == 1)
 
 
+class Reservations(set[str]):
+    """Loop-only. Startup may overlap a previous board closing or an expiry check."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.changed = asyncio.Event()
+
+    def discard(self, key: str) -> None:
+        super().discard(key)
+        self.changed.set()
+        self.changed.clear()
+
+    async def wait_idle(self, key: str) -> None:
+        while key in self:
+            await self.changed.wait()
+
+
 class TaskStore:
     def __init__(self, root: Path):
         self.root = root
@@ -257,8 +287,9 @@ class TaskStore:
         self.database: Database
         self.valid = False
         self.saved: dict[str, Saved] = {}
-        self.busy: set[str] = set()
+        self.busy = Reservations()
         self.next: dict[int, int] = {}
+        self.checked = 0
 
     @classmethod
     async def open(cls, root: Path, data: Path) -> TaskStore:
@@ -288,12 +319,18 @@ class TaskStore:
 
     def _load(self, db: sqlite3.Connection) -> None:
         self.next = dict(db.execute("SELECT guild_id,next FROM counters"))
+        self.checked = db.execute(
+            "SELECT coalesce(max(checked),0) FROM counters"
+        ).fetchone()[0]
         names = set(os.listdir(self.fd))
         for row in db.execute("SELECT * FROM tasks").fetchall():
             original = Saved.read(row)
             check(self.next[original.guild_id] > original.number)
             key = original.job_id
             names.discard(key)
+            if original.deleting:
+                self.saved[key] = original
+                continue
             job = original.recover()
             try:
                 with directory(self.fd, key) as fd:
@@ -312,6 +349,8 @@ class TaskStore:
             self.saved[key] = job
         if names:
             logger.info("Untouched unknown Pi entries: %d", len(names))
+        if not self.checked:
+            self.checked = min((s.used for s in self.saved.values()), default=0)
         self.warn_size()
 
     def issue(self, guild_id: int) -> int | None:
@@ -331,6 +370,7 @@ class TaskStore:
         check(self.valid and job.job_id in self.busy)
         job.validate(job.job_id)
         old = self.saved.get(job.job_id)
+        check(not job.deleting and not (old and old.deleting))
 
         def write(db: sqlite3.Connection) -> None:
             with directory(self.fd, job.job_id) as fd:
@@ -346,6 +386,41 @@ class TaskStore:
 
         await self.database.transaction(write)
         self.saved[job.job_id] = job
+
+    async def checkpoint(self, now: int) -> None:
+        await self.database.transaction(
+            lambda db: db.execute("UPDATE counters SET checked=?", (now,)).rowcount
+        )
+        self.checked = now
+
+    async def mark(self, job: Saved, identity: str) -> Saved:
+        marked = replace(job, deleting=identity, continuable=False)
+        marked.validate(job.job_id)
+        check(job.job_id in self.busy and not job.kept and not job.deleting)
+
+        def write(db: sqlite3.Connection) -> None:
+            row = db.execute(
+                "SELECT * FROM tasks WHERE job_id=?", (job.job_id,)
+            ).fetchone()
+            check(row is not None and Saved.read(row) == job)
+            persist(db, marked)
+
+        await self.database.transaction(write)
+        self.saved[job.job_id] = marked
+        return marked
+
+    async def removed(self, job: Saved) -> None:
+        check(job.job_id in self.busy and bool(job.deleting))
+
+        def remove(db: sqlite3.Connection) -> None:
+            changed = db.execute(
+                "DELETE FROM tasks WHERE job_id=? AND deleting=? AND NOT kept",
+                (job.job_id, job.deleting),
+            )
+            check(changed.rowcount == 1)
+
+        await self.database.transaction(remove)
+        del self.saved[job.job_id]
 
     @property
     def large(self) -> bool:

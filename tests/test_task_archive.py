@@ -1,6 +1,9 @@
 """Crash images and real card/runner boundaries, always under tmp_path."""
 
 import asyncio
+import fcntl
+import threading
+import time
 import sqlite3
 import os
 import random
@@ -13,7 +16,9 @@ import discord
 import pytest
 import pytest_asyncio
 
-from src.bot.tasks import task_store
+from src.bot.tasks import task_store, task_retention
+from src.bot.tasks.task_retention import Expiry
+from tests.support.sessions import wait_until
 from src.bot.tasks.task_board import TaskBoard
 from src.bot.tasks.task_store import TaskStore, MIGRATIONS
 from src.storage import Database
@@ -370,6 +375,297 @@ async def test_keep_survives_failed_followup(host):
     await host.press(result, "Stop keeping")
     assert not host.saved.kept and not result.view
     assert "kept on the host for 7 days" in result.content
+
+
+def expiry(host, advance=task_store.WEEK + 60):
+    start = time.time()
+    clock = Expiry(
+        host.store, host.board.expire, wall=lambda: start, steady=lambda: 0.0
+    )
+    clock.wall = lambda: start + advance
+    clock.steady = lambda: float(advance)
+    return clock
+
+
+async def test_expiry_keeps_roots_outside_targets_and_counter(host):
+    await host.submit()
+    jobs = host.path / "jobs"
+    root = jobs / host.saved.job_id
+    other = jobs / "aaaaaaaaaaaa"
+    other.mkdir()
+    (other / "outside").write_text("safe")
+    (root / "work" / "escape").symlink_to(other)
+    (root / "work" / "cycle").symlink_to(jobs)
+    (root / "work" / "file").symlink_to(other / "outside")
+    result = host.room.tasks[-1]
+    stale = result.view.resume.custom_id
+    await expiry(host, task_store.WEEK - 2).scan()
+    assert root.exists() and host.board.sleeping() == (1,)
+    await expiry(host).scan()
+    assert not root.exists() and not host.store.saved and not host.board.sleeping()
+    assert (other / "outside").read_text() == "safe"
+    assert not host.tell().accepted
+    click = task_click(host)
+    click.message = result
+    await host.board.dispatch_button(stale, click)
+    assert "expired" in click.answer
+    await host.close()
+    await host.boot()
+    assert host.store.issue(1) == 2
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "link",
+        "renamed_jobs",
+        "locked",
+        "root_mtime",
+        "session_mtime",
+        "future",
+        "unexpected",
+        "hardlink",
+        "session_link",
+        "record_changed",
+        "wrong_owner",
+    ],
+)
+async def test_ambiguous_expiry_is_not_a_deletion(host, case, monkeypatch):
+    await host.submit()
+    key = host.saved.job_id
+    root = host.path / "jobs" / key
+    (file,) = (root / "session").iterdir()
+    outside = host.path / "outside"
+    outside.mkdir()
+    fd = None
+    if case == "missing":
+        root.rename(outside / "lost")
+    elif case == "link":
+        root.rename(outside / "moved")
+        root.symlink_to(outside / "moved")
+    elif case == "renamed_jobs":
+        root.parent.rename(outside / "moved")
+        root.parent.symlink_to(outside / "moved")
+    elif case == "locked":
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    elif case in {"root_mtime", "session_mtime", "future"}:
+        when = time.time() + (2 * task_store.WEEK if case == "future" else 180)
+        os.utime(root if case == "root_mtime" else file, (when, when))
+    elif case == "unexpected":
+        (root / "other").write_text("owner")
+    elif case == "hardlink":
+        (outside / "mine").hardlink_to(file)
+    elif case == "session_link":
+        file.rename(outside / "mine")
+        file.symlink_to(outside / "mine")
+    elif case == "record_changed":
+        await host.store.database.transaction(
+            lambda db: db.execute("UPDATE tasks SET kept=1").rowcount
+        )
+    elif case == "wrong_owner":
+        original = os.getuid()
+        monkeypatch.setattr(os, "getuid", lambda: original + 1)
+    try:
+        await expiry(host).scan()
+        assert not host.saved.deleting
+        assert (outside / "lost" if case == "missing" else root).exists()
+        assert list(host.path.rglob("*.jsonl")) or case == "session_link"
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+@pytest.mark.parametrize("first", ["keep", "continue", "expire"])
+async def test_expiry_and_reservation_cannot_both_win(host, first, monkeypatch):
+    await host.submit()
+    result = host.room.tasks[-1]
+    root = host.path / "jobs" / host.saved.job_id
+    if first == "continue":
+        assert host.tell().accepted
+        await expiry(host).scan()
+        await host.board.wait_settled()
+        assert root.exists() and host.saved.round == 1
+        return
+    entered, release = threading.Event(), threading.Event()
+    target = "purge" if first == "expire" else "persist"
+    module = task_retention if first == "expire" else task_store
+    original = getattr(module, target)
+
+    def pause(*args):
+        entered.set()
+        assert release.wait(4)
+        return original(*args)
+
+    monkeypatch.setattr(module, target, pause)
+    work = asyncio.create_task(
+        expiry(host).scan() if first == "expire" else host.press(result, "Keep")
+    )
+    try:
+        await wait_until(entered.is_set)
+        if first == "expire":
+            assert host.saved.deleting
+            assert not host.tell().accepted
+            assert "expired" in (await host.press(result, "Keep")).answer
+        else:
+            await expiry(host).scan()
+            assert root.exists()
+    finally:
+        release.set()
+    await work
+    if first == "keep":
+        await expiry(host).scan()
+        assert root.exists() and host.saved.kept
+    else:
+        assert not root.exists()
+
+
+@pytest.mark.parametrize("when", ["mark", "mid", "rmdir", "swap"])
+async def test_crash_mid_delete_never_resurrects_or_deletes_replacement(
+    host, monkeypatch, when
+):
+    await host.submit()
+    root = host.path / "jobs" / host.saved.job_id
+    purge = task_retention.purge
+
+    def crash(*args):
+        if when == "mid":
+            (root / "work" / "poem").unlink()
+        elif when == "rmdir":
+            purge(*args)
+        elif when == "swap":
+            root.rename(host.path / "moved")
+            root.mkdir(mode=0o700)
+            (root / "foreign").write_text("safe")
+        raise OSError("MARKER")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_retention, "purge", crash)
+        await expiry(host).scan()
+    assert host.saved.deleting
+    await host.close()
+    await host.boot()
+    assert not host.board.sleeping()
+    await expiry(host).scan()
+    if when == "swap":
+        assert (root / "foreign").read_text() == "safe"
+    else:
+        assert not root.exists() and not host.store.saved
+
+
+async def test_fast_wall_clock_cannot_expire_recent_work(host):
+    await host.submit()
+    clock = expiry(host, 365 * 86400)
+    clock.steady = lambda: 3600.0
+    await clock.scan()
+    assert host.board.sleeping() and not host.saved.deleting
+    await host.close()
+    await host.boot()
+    future = time.time() + 365 * 86400
+    restarted = Expiry(
+        host.store, host.board.expire, wall=lambda: future, steady=lambda: 0.0
+    )
+    await restarted.scan()
+    assert host.board.sleeping() and not host.saved.deleting
+
+
+async def test_mount_boundary_refuses_the_entire_tree(host, monkeypatch):
+    await host.submit()
+    root = host.path / "jobs" / host.saved.job_id
+    mount = root / "work" / "external"
+    mount.mkdir()
+    (mount / "other").write_bytes(b"unrelated")
+    identity = mount.stat()
+
+    def mount_id(fd):
+        return 7 if os.path.samestat(identity, os.fstat(fd)) else 3
+
+    monkeypatch.setattr(task_retention, "mount_id", mount_id)
+    await expiry(host).scan()
+    assert not host.saved.deleting
+    assert (mount / "other").read_bytes() == b"unrelated"
+    assert (root / "work" / "poem").is_file()
+
+
+async def test_failed_deleting_commit_cannot_remove_files(host, monkeypatch):
+    await host.submit()
+    root = host.path / "jobs" / host.saved.job_id
+    persist = task_store.persist
+
+    def full(db, job):
+        persist(db, job)
+        if job.deleting:
+            raise sqlite3.OperationalError("MARKER")
+
+    monkeypatch.setattr(task_store, "persist", full)
+    await expiry(host).scan()
+    assert root.exists() and not host.saved.deleting and host.board.sleeping()
+    await host.close()
+    await host.boot()
+    assert host.board.sleeping() and not host.saved.deleting
+
+
+async def test_unload_waits_for_actual_directory_removal_even_if_cancelled(
+    host, monkeypatch
+):
+    await host.submit()
+    key = host.saved.job_id
+    root = host.path / "jobs" / key
+    await host.close()
+    # An expired task and a recent, persisted clock sample at startup.
+    past = int(time.time() - task_store.WEEK - 90)
+    with closing(sqlite3.connect(host.meta)) as db:
+        db.execute("UPDATE tasks SET used=?", (past,))
+        db.execute("UPDATE counters SET checked=?", (int(time.time()),))
+        db.commit()
+    for path in (root, *root.joinpath("session").iterdir()):
+        os.utime(path, (past, past))
+    entered, release = threading.Event(), threading.Event()
+    purge = task_retention.purge
+
+    def pause(*args):
+        entered.set()
+        assert release.wait(4)
+        purge(*args)
+
+    monkeypatch.setattr(task_retention, "purge", pause)
+    from tests.support.commands import command_bot
+
+    bot = await command_bot()
+    try:
+        await wait_until(entered.is_set)
+        unload = asyncio.create_task(bot.get_cog("VoiceCog").cog_unload())
+        await asyncio.sleep(0)
+        unload.cancel()
+        await asyncio.sleep(0)
+        assert not unload.done() and root.exists()
+        with pytest.raises(BlockingIOError):
+            await TaskStore.open(host.path, host.path / "other")
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await unload
+    assert not root.exists()
+    await host.boot()
+    assert not host.store.saved
+
+
+async def test_old_clock_sample_limits_recovery_to_one_per_hour(host):
+    await host.submit()
+    await host.close()
+    await host.boot()
+    await host.submit("Sea")
+    start = time.time() + task_store.WEEK + 3600
+    clock = Expiry(
+        host.store, host.board.expire, wall=lambda: start, steady=lambda: 0.0
+    )
+    clock.steady = lambda: 3600
+    await clock.scan()
+    assert len(host.store.saved) == 2
+    clock.steady = lambda: 86400
+    await clock.scan()
+    assert len(host.store.saved) == 1
 
 
 async def test_restart_fuzz(host):

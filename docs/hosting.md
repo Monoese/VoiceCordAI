@@ -136,6 +136,11 @@ Good to know:
   always back up and restore them together.** An old database can miss a later
   Keep decision. Untracked folders from older versions are left alone. Check
   disk usage yourself; above 10 GB the bot warns in `/settings` and the log.
+- The bot checks for expiry hourly. It uses the latest of the task timestamp,
+  folder modification time and Pi session file modification time. Cleanup can
+  be late: it skips uncertain ownership, busy folders and clock jumps. After
+  a gap of over a day, allow a day of uptime and at most one deletion per hour
+  until caught up. Don't put other data or mounts inside `jobs/`.
 - Leaving voice, changing models, a Discord reconnect and `/clear` do not stop
   tasks. Stopping a task cannot undo actions or stop programs Pi left running.
 - On `openai-live` the bot says questions and results to those who joined, even if the call has

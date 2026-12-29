@@ -17,7 +17,8 @@ from src.bot.session.call_card import duration
 from src.bot.session.provider_switcher import IN_PROGRESS
 from src.bot.tasks.task_cards import stopping
 from src.bot.tasks.task_board import TaskBoard, PI_UNAVAILABLE
-from src.bot.tasks.task_store import TaskStore
+from src.bot.tasks.task_store import TaskStore, Saved
+from src.bot.tasks.task_retention import Expiry
 from src.bot.tasks.task_buttons import TaskButton, expired
 from src.ai_services.harness import PiLaunch
 from src.bot.tasks.task_sleep import pi_off
@@ -193,6 +194,8 @@ class VoiceCog(commands.Cog):
         self._closing = False
         self._default_launch: PiLaunch | None = None
         self._store: TaskStore | None = None
+        self._expiry: Expiry | None = None
+        self._maintenance: asyncio.Task[None] | None = None
         self.voice_preflight_error = voice_preflight_error
         self._sessions: dict[int, GuildSession] = {}
         # Weak values: a lock held by `async with` is strongly referenced by the
@@ -226,6 +229,14 @@ class VoiceCog(commands.Cog):
                 logger.warning(
                     "Pi unavailable at startup. Try /set local after fixing the host setup."
                 )
+
+        if self._store.valid:
+            self._expiry = Expiry(self._store, self._expired)
+            self._maintenance = asyncio.create_task(self._expiry.run())
+
+    def _expired(self, saved: Saved) -> None:
+        if board := self._boards.get(saved.guild_id):
+            board.expire(saved)
 
     async def task_button(self, key: str, interaction: discord.Interaction) -> None:
         if interaction.guild_id and (board := self._boards.get(interaction.guild_id)):
@@ -302,6 +313,10 @@ class VoiceCog(commands.Cog):
         for guild_id in set(self._empty_channel_timers) | set(self._disconnect_timers):
             self._cancel_timers(guild_id)
         self._closing = True
+        if self._expiry and self._maintenance:
+            self._expiry.stopping.set()
+            self._cleanup_tasks.add(self._maintenance)
+            self._maintenance.add_done_callback(self._cleanup_tasks.discard)
         self._connecting.clear()
         for guild_id in tuple(self._boards):
             self._remove_board(guild_id)

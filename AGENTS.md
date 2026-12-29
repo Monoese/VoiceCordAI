@@ -169,6 +169,10 @@ new branch of a listener.
   previews, never raw input or voice history. Dynamic task buttons check guild,
   message, job, attempt and question. Keep lasts indefinitely; Stop keeping resets
   the 7 days after use. Failures retain files, not continuation rights.
+- Only Expiry deletes: hold the reservation and directory lease; require an
+  expired, idle, unkept SQLite record still identical at commit. Mark deleting
+  before unlinking beneath the jobs fd; resume only the same physical tree.
+  Never follow links, guess at orphaned files or delete through a clock jump.
 - A round is a Job. Only a complete, reaped round can sleep. Keep its unlocked
   workspace (send only from `work/`, never `session/`), not a process or slot.
   On wake verify the original session file and Pi's state before the prompt.
