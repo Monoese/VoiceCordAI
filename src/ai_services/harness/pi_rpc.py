@@ -30,7 +30,14 @@ from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
 
-type RequestHandler = Callable[[str, dict[str, str]], Awaitable[str]]
+
+@dataclass(frozen=True, slots=True)
+class DialogAnswer:
+    text: str = field(repr=False)
+    delivered: Callable[[bool], None]
+
+
+type RequestHandler = Callable[[str, dict[str, str]], Awaitable[str | DialogAnswer]]
 MAX_RECORD = 8 * 1024 * 1024
 ACK_TIMEOUT_S = 15.0
 _NOT_STARTED = "The task did not start. Please retry. / 任务没有开始，请重试。"
@@ -491,21 +498,30 @@ class PiProcess:
     async def _respond(
         self, key: str, request: tuple[str, dict[str, str]] | None
     ) -> None:
+        answer = None
+        sent = False
         try:
             response: dict[str, str | bool] = {
                 "type": "extension_ui_response",
                 "id": key,
             }
             if request and self.streaming and self._on_request:
-                response["value"] = await self._on_request(*request)
+                answer = await self._on_request(*request)
+                response["value"] = (
+                    answer.text if isinstance(answer, DialogAnswer) else answer
+                )
             else:
                 response["cancelled"] = True
             if not self.ended:
                 await self._write(response)
+                sent = True
         except Exception as exc:
             log_unexpected(logger, "Pi dialog failed", exc=exc)
             self._outcome = "rpc_error"
             self.abort_sync()
+        finally:
+            if isinstance(answer, DialogAnswer):
+                answer.delivered(sent)
 
     def _event(self, data: dict) -> None:
         kind = data.get("type")

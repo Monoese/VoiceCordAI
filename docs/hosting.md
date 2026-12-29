@@ -17,7 +17,8 @@ after a change.
    **Server Members Intent**.
 4. **OAuth2 → URL Generator:** choose `bot` and `applications.commands`, and the permissions
    View Channels, Send Messages, Add Reactions, Read Message History, Attach Files, Connect
-   and Speak. In threads the bot needs Send Messages in Threads.
+   and Speak. For task threads grant Create Public Threads and Send Messages
+   in Threads. Without them the bot replies to the task card instead.
 5. Open the URL and invite the bot.
 
 Without Attach Files long answers are cut and Pi can't send files. People need **Use
@@ -114,7 +115,9 @@ somebody is on the access list, everyone on it can turn Pi on.
 
 Good to know:
 
-- Requests, changes, questions, answers, files and results are public in the card's channel.
+- Requests, changes, questions, answers, files and results are public in the
+  card's channel or its task thread. The bot requests three days of inactivity
+  before auto-archive. If it can't reopen or use the thread, check the card.
   Channel boundaries do not isolate tasks: people with access across the server
   can ask the voice AI about them, even after `/clear`.
 - Pi gets the request, the changes and the answers, not the conversation. Files it sends are

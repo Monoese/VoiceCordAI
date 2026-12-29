@@ -140,8 +140,11 @@ new branch of a listener.
   tasks or public answers to their questions.
 - `/task` goes straight to the board in local mode, even outside voice.
   Name the author on the card, not in the request. Recheck access at the write.
-  Reply once to the verified card on settlement. Allow a completion ping only
-  for the typed requester; never guess a speaker. Unconfirmed reply: edit the
+  Create a public thread on the verified card when possible. Use it for notes,
+  questions, files and results. Reopen archives; on definite failure reply to
+  the original card. Ping only the typed requester on completion and questions
+  (owner instead for questions in owner mode). Never guess a speaker.
+  Unconfirmed result: edit the
   card without mentions. Never resend a possibly delivered reply. Carry
   result truncation through every fallback; keep only a bounded summary
   for the model and sleepers.
@@ -162,20 +165,28 @@ new branch of a listener.
 - A round is a Job. Only a complete, reaped round can sleep. Keep its locked
   workspace (send only from `work/`, never `session/`), not a process or slot.
   On wake verify the original session file and Pi's state before the prompt.
-  A follow-up reserves synchronously, uses the same number but a new card,
-  approval and limits. Restore the sleeper only on a certain non-send, never
+  A follow-up reserves synchronously, reuses the original card and thread,
+  and gets fresh approval and limits. Verify the new request in public before
+  editing the card; Run must show that exact request. Use unique attempt IDs
+  and bind question actions to their message. Finish the final card edit
+  before allowing another round. Restore the sleeper only on a certain non-send, never
   with lost memory. Only board close fences sleepers and unstarted follow-ups;
   join all deletions. Voice teardown never closes the board.
 - Bind `tell_task` to round, running or asleep, and question at delegation.
   Refuse for 3 s from settlement, measured at input.
-  Only `tell_task`, `/tell` and **Continue** may wake; plain replies never do.
+  Only `tell_task`, `/tell`, **Continue** and a leading bot mention in the
+  task thread may wake. Reject nested `/task`. Route commands, then exact
+  replies, then mentions without references. Plain chat never reaches Pi.
+  Reject older messages on state changes and bound recent IDs.
   Retire only this task’s pending result. Keep its history.
 - Serialize up to ten changes per round. Verify each public note before steering
   Pi once. Only an exact user echo and a matching queued reply mean "read".
 - Pi's two tools use RPC input dialogs. Never await replies or handlers in the
   reader. `/tell` and card replies answer the job’s one open question. Modal,
   Skip and question replies target exactly that question.
-  Verify a public note before answering, independently of pending changes.
+  A thread input is its own public record: take its original text, not edits.
+  React ✅ only for a confirmed change; a written answer is sent, not read.
+  Otherwise verify a public note before answering, independently of changes.
   Only registered commands win over replies. Reject a leading slash command
   on new prompts (including follow-ups), not on prefixed changes or answers.
   Use the result ticket for the question; retire its line when it closes.

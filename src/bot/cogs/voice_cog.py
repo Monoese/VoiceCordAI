@@ -21,7 +21,7 @@ from src.ai_services.harness import PiLaunch
 from src.bot.tasks.task_sleep import pi_off
 from src.bot.session.context import current_access_policy
 from src.bot.session.guild_session import GuildSession
-from src.bot.session.notices import RECEIPT_S, receipt, wake_word_name
+from src.bot.session.notices import RECEIPT_S, receipt, wake_word_name, discord_length
 from src.config.config import Config
 from src.core.access import Action
 from src.core.tasks import DELEGATION_MODES
@@ -810,10 +810,6 @@ class VoiceCog(commands.Cog):
             not message.guild
             or message.author.bot
             or message.webhook_id is not None
-            or message.type is not discord.MessageType.reply
-            or not reference
-            or reference.type is not discord.MessageReferenceType.default
-            or not reference.message_id
             or not message.content.strip()
             or (
                 message.content.startswith(Config.COMMAND_PREFIX)
@@ -827,7 +823,24 @@ class VoiceCog(commands.Cog):
         board = self._boards.get(message.guild.id)
         if not board or board.access.guild is not message.guild:
             return
-        reply = board.reply_to(reference.message_id, message)
+        if (
+            message.type is discord.MessageType.reply
+            and reference
+            and reference.type is discord.MessageReferenceType.default
+            and reference.message_id
+        ):
+            reply = board.reply_to(reference.message_id, message)
+        elif (
+            message.type is discord.MessageType.default
+            and reference is None
+            and self.bot.user
+        ):
+            words = message.content.split(maxsplit=1)
+            if len(words) != 2 or words[0] != f"<@{self.bot.user.id}>":
+                return
+            reply = board.mentioned(message, words[1])
+        else:
+            return
         if not reply or reply.accepted:
             return
         try:
@@ -1141,7 +1154,9 @@ class VoiceCog(commands.Cog):
         """Give Pi a public task, even without voice."""
         assert ctx.guild
         board = self.board_for(ctx.guild.id)
-        if not board.runner:
+        if board.thread_task(ctx.channel.id):
+            reply = "Start a new task outside this task thread."
+        elif not board.runner:
             reply = pi_off()
         else:
             source = ctx.interaction or ctx.message
@@ -1187,7 +1202,12 @@ class VoiceCog(commands.Cog):
         board = self.board_for(ctx.guild.id)
         source = ctx.interaction or ctx.message
         reply = board.tell(
-            number, text, by=ctx.author, source_id=source.id, channel=ctx.channel
+            number,
+            text,
+            by=ctx.author,
+            source_id=source.id,
+            channel=ctx.channel,
+            issued=source.created_at,
         )
         await receipt(ctx, reply.text)
 
@@ -1277,8 +1297,8 @@ class VoiceCog(commands.Cog):
             lines.append(
                 f"Voice tools not updated. Retry `{Config.COMMAND_PREFIX}set`."
             )
-        if sleeping := board.sleeping():
-            numbers = ", ".join(map(str, sleeping))
+        if sleeping := board.sleep_links():
+            numbers = ", ".join(f"[{n}]({url})" for n, url in sleeping.items())
             lines.append(
                 f"Can continue: {numbers}" + ("" if local else " · turn Pi on first")
             )
@@ -1286,7 +1306,13 @@ class VoiceCog(commands.Cog):
             lines.append(
                 f"-# Pi profile: {'custom' if Config.PI_AGENT_DIR else 'default'} · Clean context: {'on' if Config.PI_CLEAN_CONTEXT else 'off'}"
             )
-        await ctx.send("\n".join(lines), suppress_embeds=True)
+        page = ""
+        for line in lines:
+            if discord_length(page + "\n" + line) > 2000:
+                await ctx.send(page, suppress_embeds=True)
+                page = ""
+            page = f"{page}\n{line}" if page else line
+        await ctx.send(page, suppress_embeds=True)
 
     @commands.hybrid_command(name="help", ignore_extra=False)
     @commands.guild_only()
@@ -1345,7 +1371,8 @@ class VoiceCog(commands.Cog):
 
 **Pi** · 启用后可用，任务公开
 无需连接语音：`/task 安排六人晚餐`。本服务器有使用权的人都能通过文字或语音看到任务。不要发送秘密。
-任务进行中，回复任务卡或发 `/tell 3 改成素食` 就能修改。有问题时，这算作回答，也可以点 **Answer publicly**。
+在任务帖子里，开头 @我 可以修改、回答或续做。普通聊天不会发给 Pi。编辑或删除不会撤回。
+任务进行中，回复任务卡、修改记录或发 `/tell 3 改成素食` 就能修改。有问题时，这算作回答，也可以直接回复问题或点 **Answer publicly**。
 任务完成后，点 **Continue**、用 `/tell` 或在 OpenAI Live 里直接说就能接着做。Pi 还能用之前的文件和对话。只回复消息不会重启任务。
 `/cancel` 选择要停止的任务，`/cancel all` 全部停止。即使没人说话，OpenAI Live 也可能回来播报。
 
@@ -1367,7 +1394,8 @@ I detect “{word}” locally during calls too. Try “{word}, stop listening to
 
 **Pi** · public tasks when enabled
 `/task Plan dinner for six` works without voice. Anyone with access on this server can see tasks in voice or text. No secrets.
-While it runs, reply to the card or use `/tell 3 Make it vegan` to change it. An open question takes that as an answer. Or use **Answer publicly**.
+In its thread, start with @me to change, answer or continue. Ordinary chat stays out of Pi. Edits and deletions don't undo input.
+While it runs, reply to the card or change note, or use `/tell 3 Make it vegan` to change it. An open question takes that as an answer. Or reply to the question or use **Answer publicly**.
 After it finishes, ask OpenAI Live aloud, use `/tell` or press **Continue** to keep working with the same files and memory. A reply alone won’t start work.
 `/cancel` stops a task. `/cancel all` stops all current tasks.
 OpenAI Live may read updates to the room even after silence.

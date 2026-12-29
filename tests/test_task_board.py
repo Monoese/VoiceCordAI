@@ -418,8 +418,12 @@ async def test_repeat_only_gives_the_answer_if_pi_cannot_have_changed_it(room, o
 @pytest.mark.parametrize("number", [1000, 10**40])
 async def test_working_card_keeps_a_maximum_request_with_a_large_number(room, number):
     text = "😀" * 950
-    card = BoardCard(number, text, None, lambda *_: "")
-    await card.publish(room.channel)
+    from src.bot.tasks.task_route import TaskRoute
+
+    card = BoardCard(
+        number, text, None, lambda *_: "", TaskRoute(room.board.access, room.channel)
+    )
+    await card.publish()
     card.progress("Working")
     await wait_until(lambda: room.cards[0].edit.called)
     assert text in room.cards[0].content and "Working" in room.cards[0].content
@@ -710,6 +714,7 @@ async def test_one_decision_before_discord_answers(room, approval, first, second
     assert room.board.running_count == 0
     assert not room.runner.jobs
     a, b = Click(OWNER), Click(OWNER)
+    a.message = b.message = msg
     gate = asyncio.Event()
 
     async def slow_ack(*args, **kwargs):

@@ -8,6 +8,7 @@ from pytest import MonkeyPatch
 
 from tests.support.sessions import session_with_board
 from src.config.config import Config
+from src.ai_services.harness.pi_rpc import DialogAnswer
 from src.core.tasks import NOT_STARTED, TaskResult
 from tests.support.discord_payload import check_payload
 from tests.support.live_harness import FakeClock, FakeProvider
@@ -50,7 +51,14 @@ class FakeHandle:
         return await self.delivery()
 
     def tool(self, tool="discord_ask", **args):
-        task = asyncio.create_task(self.on_request(tool, args))
+        async def respond():
+            answer = await self.on_request(tool, args)
+            if isinstance(answer, DialogAnswer):
+                answer.delivered(True)
+                return answer.text
+            return answer
+
+        task = asyncio.create_task(respond())
         self.requests.append(task)
         return task
 

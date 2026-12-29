@@ -8,7 +8,7 @@ from typing import Any
 import discord
 
 from src.bot.session.announcements import Announcement, Updates
-from src.bot.tasks.task_access import TaskAccess
+from src.bot.tasks.task_route import TaskRoute
 from src.bot.session.conversation_memory import Line
 from src.bot.session.notices import RECEIPT_S
 from src.bot.tasks.task_cards import (
@@ -42,7 +42,7 @@ class AnswerModal(discord.ui.Modal, title="Answer publicly"):
         self.question = question
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        await self.question.respond(interaction, self.answer.value)
+        await self.question.respond(interaction, self.answer.value, modal=True)
 
     async def on_error(
         self, interaction: discord.Interaction, error: Exception
@@ -56,7 +56,8 @@ class Question(discord.ui.View):
         number: str,
         text: str,
         updates: Updates,
-        access: TaskAccess,
+        route: TaskRoute,
+        question_id: str,
         alive: Callable[[], bool],
         may_answer: Callable[[discord.Member | discord.User], bool],
         submit: Callable[[discord.Interaction, str | None], str],
@@ -65,7 +66,10 @@ class Question(discord.ui.View):
         self.number = number
         self.text = visible(scrub(text)).strip()[:1500]
         self.updates = updates
-        self.access = access
+        self.route = route
+        self.access = route.access
+        self.answer.custom_id = f"task:answer:{question_id}"
+        self.skip.custom_id = f"task:skip:{question_id}"
         self.alive = alive
         self.may_answer = may_answer
         self.submit = submit
@@ -104,7 +108,7 @@ class Question(discord.ui.View):
         self.ready.set()
         return True
 
-    async def post(self, card: discord.Message) -> bool:
+    async def post(self, notify: int | None) -> bool:
         if not self.text or not self.alive():
             return False
         audience = (
@@ -112,15 +116,19 @@ class Question(discord.ui.View):
         )
         deadline = int(time.time() + self.deadline - asyncio.get_running_loop().time())
         header = f"**Pi · Task {self.number} · Question**\n"
+        mentions = discord.AllowedMentions.none()
+        if notify:
+            header = f"<@{notify}> " + header
+            mentions.users = [discord.Object(id=notify)]
         footer = f"\n{audience}: answer publicly by <t:{deadline}:t> or skip and let Pi decide."
         self.text = clip_markdown(self.text, 2000 - len(header + footer))
         content = header + self.text + footer
         try:
             async with asyncio.timeout(5):
-                self.message = await card.reply(
+                self.message = await self.route.send(
                     content,
                     view=self,
-                    allowed_mentions=discord.AllowedMentions.none(),
+                    allowed_mentions=mentions,
                     suppress_embeds=True,
                 )
             return self.open and self.message.content == content
@@ -148,7 +156,7 @@ class Question(discord.ui.View):
             " When somebody answers, delegate, so that the backend sends the answer with tell_task.",
         )
 
-    async def wait_for_answer(self) -> str | None:
+    async def wait_for_answer(self) -> TaskNote | None:
         assert self.message
         line = quoted_line(f"Task {self.number} asks: ", self.text)
         if ticket := self.updates.ticket:
@@ -167,26 +175,32 @@ class Question(discord.ui.View):
             self.ready.clear()
             if await self.access.wait(lambda: self.open) and note.allowed():
                 try:
-                    await note.publish(self.message)
+                    await note.publish(self.route, self.message)
                 except Exception as exc:
                     log_unexpected(logger, "Task answer post failed", exc=exc)
                 else:
                     if await self.access.wait(lambda: self.open) and note.allowed():
                         note.record(self.updates.ticket, self.number, answer=True)
                         self.note = None
-                        return note.text
+                        return note
             self._retire_line()  # Reopen for answers, not for another announcement.
             self.note = None
-            await self._not_sent()
+            await self._not_sent(note)
         return None
 
-    async def _not_sent(self) -> None:
+    async def _not_sent(self, note: TaskNote) -> None:
         assert self.message
         state = "still open" if self.open else "closed"
+        if note.original:
+            await note.react(
+                "⚠️", f"The answer did not reach Pi. The question is {state}."
+            )
+            return
         try:
             async with asyncio.timeout(3):
-                await self.message.reply(
+                await self.route.send(
                     f"The answer did not reach Pi. The question is {state}.",
+                    reply_to=self.message,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
         except Exception as exc:
@@ -195,7 +209,7 @@ class Question(discord.ui.View):
     async def dismiss(self) -> None:
         try:
             if self.note:  # Cancelled with an answer still pending.
-                await self._not_sent()
+                await self._not_sent(self.note)
             if self.message:
                 async with asyncio.timeout(3):
                     await self.message.edit(
@@ -208,15 +222,36 @@ class Question(discord.ui.View):
         finally:
             self.stop()
 
-    async def respond(self, interaction: discord.Interaction, text: str | None) -> None:
-        reply = self.submit(interaction, text) if self.open else CLOSED
+    def matches(self, interaction: discord.Interaction) -> bool:
+        return bool(
+            self.open
+            and self.message
+            and interaction.message
+            and interaction.guild_id == self.access.guild_id
+            and interaction.message.id == self.message.id
+        )
+
+    async def respond(
+        self, interaction: discord.Interaction, text: str | None, *, modal: bool = False
+    ) -> None:
+        reply = (
+            self.submit(interaction, text)
+            if self.matches(interaction)
+            or (
+                modal
+                and self.open
+                and interaction.message is None
+                and interaction.guild_id == self.access.guild_id
+            )
+            else CLOSED
+        )
         await interaction.response.send_message(
             reply, ephemeral=True, delete_after=RECEIPT_S
         )
 
     @discord.ui.button(label="Answer publicly", style=discord.ButtonStyle.primary)
     async def answer(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not self.open:
+        if not self.matches(interaction):
             await interaction.response.send_message(
                 CLOSED, ephemeral=True, delete_after=RECEIPT_S
             )

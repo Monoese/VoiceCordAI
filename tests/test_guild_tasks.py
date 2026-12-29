@@ -261,8 +261,8 @@ async def test_only_use_the_requested_task_channel(monkeypatch, destination):
         if destination == "missing":
             assert not board.submit(42, "No channel", fresh_speech=True, by=user)[0]
             return
-        source = MagicMock(spec=discord.TextChannel, guild=s.guild)
-        chosen = MagicMock(spec=discord.TextChannel, guild=s.guild)
+        source = MagicMock(spec=discord.TextChannel, guild=s.guild, id=12)
+        chosen = MagicMock(spec=discord.TextChannel, guild=s.guild, id=999)
         source.send = AsyncMock(side_effect=s.room.post)
         chosen.send = AsyncMock(side_effect=s.room.post)
         if destination != "command":
@@ -277,6 +277,7 @@ async def test_only_use_the_requested_task_channel(monkeypatch, destination):
             assert "unavailable" in menu.answer and not board.jobs()
         else:
             await board.runner.started()
+        assert ("<#999>" in menu.answer) == (destination == "configured")
         assert source.send.called == (destination == "command")
         assert chosen.send.called == (destination == "configured")
         s.room.text.send.assert_not_called()

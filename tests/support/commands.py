@@ -34,6 +34,7 @@ async def text_command(bot, guild, user, name, args=""):
         message=MagicMock(
             guild=guild,
             author=user,
+            created_at=discord.utils.utcnow(),
             channel=guild.get_channel_or_thread(8)
             if hasattr(guild, "get_channel_or_thread")
             else MagicMock(),
@@ -82,6 +83,7 @@ class Menu(Click):
         interaction = MagicMock(
             spec=discord.Interaction,
             client=bot,
+            created_at=discord.utils.utcnow(),
             guild=guild,
             user=self.user,
             channel=channel or MagicMock(guild=guild),

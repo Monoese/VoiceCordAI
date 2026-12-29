@@ -11,6 +11,7 @@ from src.ai_services.harness.pi_workspace import MemoryLost, PiWorkspace
 from src.bot.session.notices import RECEIPT_S
 from src.bot.tasks.task_cards import NO_CONTINUE, task_label
 from src.bot.tasks.task_job import Job, TaskRecord
+from src.bot.tasks.task_route import Recent, TaskRoute
 from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -68,16 +69,27 @@ class ContinueModal(discord.ui.Modal, title="Continue publicly"):
 
 
 class Continue(discord.ui.View):
-    def __init__(self, number: int, follow_up: int, press: Press):
+    def __init__(self, job: Job, press: Press):
         super().__init__(timeout=None)
-        self.number = number
-        self.follow_up = follow_up
+        self.number = job.number
+        self.follow_up = job.view.follow_up
+        self.route = job.view.route
+        self.resume.custom_id = f"task:continue:{job.view.attempt}"
         self.press = press
         self.message: discord.Message | None = None
 
     @discord.ui.button(label="Continue", style=discord.ButtonStyle.primary)
     async def resume(self, interaction: discord.Interaction, button: discord.ui.Button):
-        action = self.press(self.number, self.follow_up, interaction)
+        if (
+            self.is_finished()
+            or not self.message
+            or not interaction.message
+            or interaction.message.id != self.message.id
+            or interaction.guild_id != self.route.access.guild_id
+        ):
+            action = CHANGED
+        else:
+            action = self.press(self.number, self.follow_up, interaction)
         if isinstance(action, str):
             await interaction.response.send_message(
                 action, ephemeral=True, delete_after=RECEIPT_S
@@ -114,6 +126,10 @@ class Sleeper:
     token: object = field(default_factory=object)
     ready_at: float = 0.0
 
+    @property
+    def route(self) -> TaskRoute:
+        return self.view.route
+
     def target(self, at: float) -> Target:
         return Target(self.token, True, too_soon=at < self.ready_at)
 
@@ -123,7 +139,7 @@ class TaskSleep:
         self.clock = clock
         self.press = press
         self.tasks: dict[int, Sleeper] = {}
-        self.finished: dict[int, int] = {}  # Message IDs only. Never wake from a reply.
+        self.finished = Recent[int, int]()  # Message IDs only. Never wake from a reply.
         self.closed = False
         self._work: set[asyncio.Task[None]] = set()
 
@@ -160,20 +176,27 @@ class TaskSleep:
         if pending := [task for task in self._work if not task.done()]:
             await asyncio.shield(asyncio.gather(*pending))
 
-    def _retire(self, view: Continue) -> None:
+    def _retire(self, view: Continue, *, replaced: bool = False) -> None:
         if not view.is_finished():
             view.stop()
-            if view.message:
+            if view.message and not (
+                replaced and view.route.card and view.message.id == view.route.card.id
+            ):
                 self._own(view.dismiss())
 
-    def posted(self, job: Job, view: Continue | None) -> None:
+    def posted(self, job: Job, task: Sleeper | None) -> None:
         card = job.view
         if card.reply:
             self.finished[card.reply.id] = job.number
-        if view:
-            view.message = card.reply or card.fallback
-            if view.is_finished():  # Close or eviction during Discord's write.
-                self._own(view.dismiss())
+        if task:
+            if task is not job.previous:
+                task.view.message = card.reply or card.fallback
+            if self.closed:
+                self._own(asyncio.to_thread(task.workspace.delete))
+                self._retire(task.view)
+            else:
+                task.route.changed()
+                self._keep(task)
 
     def _drop(self, number: int) -> None:
         old = self.tasks[number]
@@ -199,7 +222,7 @@ class TaskSleep:
             oldest = min(self.tasks.values(), key=lambda t: t.since)
             self._drop(oldest.record.number)
 
-    async def settle(self, job: Job) -> Continue | None:
+    async def settle(self, job: Job) -> Sleeper | None:
         """Handoff only after reaping and draining. Every other exit deletes."""
         workspace = job.request.workspace
         previous = job.previous
@@ -208,22 +231,25 @@ class TaskSleep:
             await job.reap()
             if job.card:
                 self.finished[job.card.id] = job.number
+                for note in job.changes:
+                    if note.message_id and not note.original:
+                        self.finished[note.message_id] = job.number
             if self.closed:
                 return None
             if previous and job.unchanged:
                 previous.token = object()
-                self._keep(previous)
                 kept = True
-                return None
+                return previous
             if not job.completed or job.view.follow_up >= MAX_FOLLOW_UPS:
                 return None
             size = await asyncio.to_thread(workspace.measure)
             if self.closed or size > MAX_BYTES:
                 return None
-            view = Continue(job.number, job.view.follow_up, self.press)
-            self._keep(Sleeper(workspace, size, job.record(), view, self.clock()))
+            task = Sleeper(
+                workspace, size, job.record(), Continue(job, self.press), self.clock()
+            )
             kept = True
-            return view
+            return task
         except MemoryLost:
             return None
         except Exception as exc:
@@ -232,5 +258,5 @@ class TaskSleep:
         finally:
             if not kept:
                 self._own(asyncio.to_thread(workspace.delete))
-            if previous and self.tasks.get(job.number) is not previous:
-                self._retire(previous.view)
+            if previous and not (kept and job.unchanged):
+                self._retire(previous.view, replaced=True)

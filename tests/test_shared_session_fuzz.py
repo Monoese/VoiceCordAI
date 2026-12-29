@@ -9,6 +9,10 @@ import os
 import random
 
 import pytest
+from types import SimpleNamespace
+
+from main import VoiceBot
+from tests.support.task_threads import message, threads
 
 from src.config.config import Config
 from tests.support.shared_history import PEOPLE, OPERATIONS, History, card_of
@@ -26,6 +30,11 @@ async def run(seed: int, monkeypatch) -> None:
     model = "openai-live" if continuing else rng.choice(["openai-live", "gemini-live"])
     room = await Room.open(monkeypatch, model)
     history, done = History(room, rng), []
+    monkeypatch.setattr(VoiceBot, "user", SimpleNamespace(id=99))
+    failed = seed % 3 == 0
+    created = threads(room, fail=failed)
+    bot = await command_bot(session=room.session)
+    cog = bot.get_cog("VoiceCog")
 
     async def read():
         return card_of(history)
@@ -37,6 +46,14 @@ async def run(seed: int, monkeypatch) -> None:
             await history.join(uid)
             await history.task(uid)
             first = await history.runner.started()
+            card = room.tasks[0]
+            assert card.create_thread.called and bool(created) != failed
+            if created:
+                await cog.on_message(
+                    message(room, created[card.id], "<@99> add detail", 800, uid=uid)
+                )
+                await room.settle()
+                assert len(first.changes) == 1
             first.finish()
             await room.session.board.wait_settled()
             room.clock.advance(4)
@@ -57,13 +74,23 @@ async def run(seed: int, monkeypatch) -> None:
                     "task",
                     "finish",
                     "disconnect",
+                    "thread",
                 ]
             )
             if continuing and step == 0:
                 name = "disconnect"  # In the middle of a real follow-up.
             done.append(name)
             uid = rng.choice(PEOPLE)
-            if name == "disconnect":
+            if name == "thread":
+                if created:
+                    thread = rng.choice(list(created.values()))
+                    text = rng.choice(
+                        ["Thanks!", "<@99> Another idea", "hi <@99>", "/help"]
+                    )
+                    msg = message(room, thread, text, 1000 + step, uid=uid)
+                    await cog.on_message(msg)
+                    await cog.on_message(msg)
+            elif name == "disconnect":
                 await history.settled()
                 board = room.session.board
                 active = [j for j in history.runner.jobs if j.streaming]
@@ -77,9 +104,12 @@ async def run(seed: int, monkeypatch) -> None:
                 )
                 assert all(not v.connected and not v.violations for v in room.vendors)
                 assert all(j.streaming and not j.abort for j in active)
+                tasks = room.tasks
                 room = history.room = await Room.open(
                     monkeypatch, rng.choice(["openai-live", "gemini-live"]), rejoin=room
                 )
+                room.tasks = tasks
+                threads(room, fail=failed, existing=created)
                 history.lit.clear()
                 room.session.ui_manager.fetch_status_message = read
                 assert room.session.board is board and not room.inside

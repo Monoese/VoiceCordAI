@@ -117,7 +117,7 @@ async def test_turning_pi_off_invalidates_open_forms_and_restores_pending_sleepe
     form = await modal(server, result)
     monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
     assert tell(server).accepted
-    await wait_until(lambda: len(server.room.tasks) == 3)
+    await wait_until(lambda: len(server.room.tasks) == 4)
     board.use(None)
     await board.wait_settled()
     assert board.sleeping() == (1,) and not workspace.deleted
@@ -135,7 +135,7 @@ async def test_turning_pi_off_invalidates_open_forms_and_restores_pending_sleepe
     assert not tell(server, 103).accepted
 
 
-async def test_continue_uses_one_new_slot_card_and_result_per_round(
+async def test_continue_reuses_the_card_with_one_slot_and_result_per_round(
     server, monkeypatch
 ):
     s = server
@@ -153,7 +153,7 @@ async def test_continue_uses_one_new_slot_card_and_result_per_round(
     assert "can continue" in read(s) and "Sea" in read(s)
     settings = await text_command(s.bot, s.guild, s.room.people[ALICE], "settings")
     assert (
-        "Can continue: 1" in settings.await_args.args[0]
+        f"Can continue: [1]({card.jump_url})" in settings.await_args.args[0]
         and "Sea" not in settings.await_args.args[0]
     )
     for message in (card, result):
@@ -243,18 +243,18 @@ async def test_a_follow_up_that_never_started_restores_the_original(
     original = s.room.tasks[-1]
     before = board.targets()
     if via == "card":
-        s.room.text.send.side_effect = OSError
+        s.room.tasks[0].reply.side_effect = OSError
     elif via in ("reject", "approval_timeout", "access"):
         monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
         if via == "approval_timeout":
             monkeypatch.setattr(task_board, "APPROVAL_SECONDS", 0)
     assert tell(s).accepted
     if via in ("reject", "access"):
-        await wait_until(lambda: len(s.room.tasks) == 3)
+        await wait_until(lambda: len(s.room.tasks) == 4)
         if via == "access":
             monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE})
         await task_click(s).press(
-            s.room.tasks[-1], "Reject" if via == "reject" else "Run"
+            s.room.tasks[0], "Reject" if via == "reject" else "Run"
         )
     if via == "cancel":
         assert board.cancel(1, s.room.people[ALICE])
@@ -277,8 +277,8 @@ async def test_voice_follow_up_needs_new_owner_approval_and_a_verified_card(
     await sleep(s)
     monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
     assert "approval" in voice(s, board.targets()).text
-    await wait_until(lambda: len(s.room.tasks) == 3)
-    approval = s.room.tasks[-1]
+    await wait_until(lambda: len(s.room.tasks) == 4)
+    approval = s.room.tasks[0]
     assert "Mountains" in approval.content and "Needs approval" in approval.content
     assert len(board.runner.jobs) == 1 and "Mountains" not in read(s)
     await task_click(s).press(approval, "Run")
@@ -301,8 +301,8 @@ async def test_only_board_close_fences_both_sides_of_the_wake(
     if when != "before":
         assert tell(s).accepted
         if when in {"posted", "approved"}:
-            await wait_until(lambda: len(s.room.tasks) == 3)
-            approval = s.room.tasks[-1]
+            await wait_until(lambda: len(s.room.tasks) == 4)
+            approval = s.room.tasks[0]
             if when == "approved":
                 await task_click(s).press(approval, "Run")
         else:
@@ -444,9 +444,9 @@ async def test_voice_writes_recheck_every_original_participant(
         if action == "answer":
             answer = job.tool(question="Where?")
             await wait_until(lambda: board.targets()[1].question)
-        post = s.room.tasks[-1].reply
+        post = s.room.tasks[-1 if action == "answer" else 0].reply
     else:
-        post = s.room.text.send
+        post = s.room.tasks[0].reply if action == "wake" else s.room.text.send
     await s.room.click(ALICE)
     await s.room.click(BOB)
     await s.room.talk(ALICE, frames=40)
@@ -543,9 +543,9 @@ async def test_repeat_hidden_only_during_reservation_without_replaying_audio(
     monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
     assert tell(s).accepted and not news.valid(old)
     assert old.line.text not in repeat("pending")
-    await wait_until(lambda: len(s.room.tasks) == 3)
+    await wait_until(lambda: len(s.room.tasks) == 4)
     s.room.clock.advance(50)
-    await task_click(s).press(s.room.tasks[-1], "Reject")
+    await task_click(s).press(s.room.tasks[0], "Reject")
     await board.wait_settled()
     assert old.line.text in repeat("restored") and not news.valid(old)
     assert news.peek() and "Rejected" in news.peek().line.text
@@ -771,24 +771,20 @@ async def test_direct_worker_cancellation_never_abandons_a_round(
     reply = asyncio.Event()
     if point == "reply":
 
-        async def delay_result(*args, **kwargs):
-            entered.set()
-            await reply.wait()
-            return await s.room.post(*args, **kwargs)
+        async def delay_result(content, **kwargs):
+            if "Result" in content:
+                entered.set()
+                await reply.wait()
+            return await s.room.post(content, **kwargs)
 
-        async def post(*args, **kwargs):
-            message = await s.room.post(*args, **kwargs)
-            message.reply.side_effect = delay_result
-            return message
-
-        s.room.text.send.side_effect = post
+        s.room.tasks[0].reply.side_effect = delay_result
     elif point == "posting":
 
         async def stall(*args, **kwargs):
             entered.set()
             await asyncio.Event().wait()
 
-        s.room.text.send.side_effect = stall
+        s.room.tasks[0].reply.side_effect = stall
     if point in ("prepare", "measure"):
         operation = PiWorkspace.prepare if point == "prepare" else PiWorkspace.measure
 

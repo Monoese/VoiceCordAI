@@ -116,6 +116,7 @@ class Job:
     access: TaskAccess = field(repr=False)
     view: BoardCard = field(repr=False)
     previous: "Sleeper | None" = None
+    user_id: int | None = None
     token: object = field(default_factory=object)
     question_epoch: object = field(default_factory=object)
     completed: bool = False
@@ -175,7 +176,7 @@ class Job:
                 closing(discord.File(stream, filename=name)) as file,
             ):
                 async with asyncio.timeout(30):
-                    await self.card.reply(
+                    await self.view.route.send(
                         f"**Pi · {self.view.label} · File**\n{visible(scrub(caption))[:300]}".rstrip(),
                         file=file,
                         allowed_mentions=discord.AllowedMentions.none(),
@@ -225,7 +226,7 @@ class Job:
                 note.stage = "unknown" if note.may_have_changed else "late"
                 missed.append(note)
         if missed and self.card:
-            await report_changes(self.card, self.ref, missed)
+            await report_changes(self.view.route, self.ref, missed)
 
     def repeat_line(self) -> str:
         if (
@@ -240,16 +241,22 @@ class Job:
         assert self.card
         if handle.ended:
             return
-        if not await self.access.wait(lambda: not handle.ended) or not note.allowed():
-            note.stage = "denied"
-            await report_changes(self.card, self.ref, [note])
+        streaming = handle.streaming
+
+        def timely() -> bool:
+            # A change can also be admitted before the first prompt.
+            return not handle.ended and (not streaming or handle.streaming)
+
+        if not await self.access.wait(timely) or not note.allowed():
+            note.stage = "denied" if timely() else "late"
+            await report_changes(self.view.route, self.ref, [note])
             return
         try:
-            message = await note.publish(self.card)
+            message = await note.publish(self.view.route)
         except Exception as exc:
             log_unexpected(logger, "Task note failed", exc=exc)
             note.stage = "not_posted"
-            await report_changes(self.card, self.ref, [note])
+            await report_changes(self.view.route, self.ref, [note])
             return
 
         async def queued() -> None:
@@ -264,7 +271,7 @@ class Job:
                 not await self.access.wait(lambda: handle.streaming)
                 or not note.allowed()
             ):
-                note.stage = "denied"
+                note.stage = "denied" if handle.streaming else "late"
             else:
                 note.stage = "writing"
                 note.stage = await handle.tell(

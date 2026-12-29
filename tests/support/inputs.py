@@ -358,6 +358,8 @@ async def tell(server: Server) -> None:
 def task_reply(server: Server, target: int, message_id=900):
     return SimpleNamespace(
         guild=server.session.guild,
+        channel=server.room.text,
+        created_at=discord.utils.utcnow(),
         author=server.room.people[ALICE],
         webhook_id=None,
         type=discord.MessageType.reply,
@@ -368,6 +370,19 @@ def task_reply(server: Server, target: int, message_id=900):
         content="Use blue",
         reply=AsyncMock(),
     )
+
+
+async def mention(server: Server) -> None:
+    from tests.support.task_threads import message, threads
+
+    created = threads(server.room)
+    await server.command("task", "Count files")
+    await server.session.board.runner.started()
+    thread = next(iter(created.values()))
+    await server.event(
+        "on_message", message(server.room, thread, f"<@{BOT}> Use blue", 910, uid=ALICE)
+    )
+    await check_change(server)
 
 
 async def reply(server: Server) -> None:
@@ -507,6 +522,7 @@ INPUTS: dict[str, Input] = {
     "/say": Input(say, needs_connection=True),
     "/tell": Input(tell),
     "on_message": Input(reply),
+    "on_message (task thread mention)": Input(mention),
     "on_message (a task question)": Input(answer("reply")),
     "Question.answer": Input(answer("open")),
     "Question.skip": Input(answer("skip")),

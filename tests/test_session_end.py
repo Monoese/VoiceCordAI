@@ -37,7 +37,17 @@ async def test_a_waiting_task_can_start_after_the_session_ends(end, monkeypatch)
     board.runner = runner
 
     async def post(content, *, view, **_):
-        card = SimpleNamespace(content=content, view=view, edit=AsyncMock())
+        card = SimpleNamespace(
+            id=100,
+            content=content,
+            view=view,
+            edit=AsyncMock(),
+            reply=AsyncMock(
+                return_value=SimpleNamespace(
+                    id=101, jump_url="https://discord.com/channels/1/7/101"
+                )
+            ),
+        )
         cards.append(card)
         return card
 

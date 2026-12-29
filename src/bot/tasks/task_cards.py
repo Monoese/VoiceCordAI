@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import re
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -16,6 +17,7 @@ from src.ai_services.harness.pi_rpc import Delivery
 from src.bot.session.announcements import BACKGROUND, Ticket
 from src.bot.session.display_links import clip_links
 from src.bot.session.notices import RECEIPT_S, discord_length
+from src.bot.tasks.task_route import TaskRoute
 from src.config.config import Config
 from src.core.tasks import RESULT_LINE_BYTES
 from src.utils.logger import get_logger
@@ -157,6 +159,7 @@ class TaskNote:
     source: Literal["voice", "text", "skip"]
     stage: Stage = "pending"
     message_id: int | None = None
+    original: discord.Message | None = field(default=None, repr=False)
 
     @property
     def status(self) -> str:
@@ -187,11 +190,37 @@ class TaskNote:
     def fits(self) -> bool:
         return discord_length(self.content(_STATUS["unknown"])) <= 2000
 
-    async def publish(self, card: discord.Message) -> discord.Message:
+    async def react(self, emoji: str, notice: str = "") -> None:
+        if not self.original:
+            return
+        try:
+            async with asyncio.timeout(3):
+                if emoji != "⏳" and self.original.guild:
+                    await self.original.remove_reaction("⏳", self.original.guild.me)
+                await self.original.add_reaction(emoji)
+        except Exception as exc:
+            log_unexpected(logger, "Task reaction failed", exc=exc)
+        if notice:
+            try:
+                async with asyncio.timeout(3):
+                    await self.original.reply(
+                        notice, allowed_mentions=discord.AllowedMentions.none()
+                    )
+            except Exception as exc:
+                log_unexpected(logger, "Task input receipt failed", exc=exc)
+
+    async def publish(
+        self, route: TaskRoute, question: discord.Message | None = None
+    ) -> discord.Message:
+        if self.original:
+            self.message_id = self.original.id
+            await self.react("⏳")
+            return self.original
         content = self.content(self.status)
         async with asyncio.timeout(5):
-            message = await card.reply(
+            message = await route.send(
                 content,
+                reply_to=question,
                 allowed_mentions=discord.AllowedMentions.none(),
                 suppress_embeds=True,
             )
@@ -201,6 +230,12 @@ class TaskNote:
         return message
 
     async def update(self, message: discord.Message) -> None:
+        if self.original:
+            if self.stage == "read":
+                await self.react("✅")
+            elif self.stage != "queued":
+                await self.react("⚠️", self.status)
+            return
         try:
             async with asyncio.timeout(3):
                 await message.edit(
@@ -211,14 +246,19 @@ class TaskNote:
             log_unexpected(logger, "Task note update failed", exc=exc)
 
 
-async def report_changes(
-    card: discord.Message, number: str, notes: list[TaskNote]
-) -> None:
+async def report_changes(route: TaskRoute, number: str, notes: list[TaskNote]) -> None:
     """A change without a note still needs an answer, never its contents."""
-    lines = [f"Change {note.number}: {note.status}" for note in notes]
+    lines = []
+    for note in notes:
+        if note.original:
+            await note.react("⚠️", note.status)
+        else:
+            lines.append(f"Change {note.number}: {note.status}")
+    if not lines:
+        return
     try:
         async with asyncio.timeout(3):
-            await card.reply(
+            await route.send(
                 f"Task {number}\n" + "\n".join(lines),
                 allowed_mentions=discord.AllowedMentions.none(),
                 suppress_embeds=True,
@@ -236,11 +276,16 @@ class BoardCard(discord.ui.View):
         text: str,
         owner_id: int | None,
         act: Callable[[str, discord.Member | discord.User], str],
+        route: TaskRoute,
         author: str | None = None,
         follow_up: int = 0,
     ):
         super().__init__(timeout=None)
         self.number = number
+        self.route = route
+        self.attempt = uuid.uuid4().hex
+        for item in (self.run, self.reject, self.cancel):
+            item.custom_id = f"task:{item.label}:{self.attempt}"
         self.follow_up = follow_up
         self.label = task_label(number, follow_up)
         self.reply: discord.Message | None = None
@@ -297,20 +342,44 @@ class BoardCard(discord.ui.View):
         line = content + "\n-# " + _RETENTION
         return line if discord_length(line) <= 2000 else content
 
-    async def publish(self, channel: discord.abc.Messageable) -> None:
+    async def publish(self) -> None:
         mentions = discord.AllowedMentions.none()
         if self.owner_id:
             mentions.users = [discord.Object(id=self.owner_id)]
         content = self._notice(self.opening())
+        route = self.route
         async with asyncio.timeout(15):
-            self.message = await channel.send(
-                content,
-                view=self,
-                allowed_mentions=mentions,
-                suppress_embeds=True,
-            )
+            if route.card is None:
+                self.message = await route.channel.send(
+                    content,
+                    view=self,
+                    allowed_mentions=mentions,
+                    suppress_embeds=True,
+                )
+                route.initial = f"{self.label} · {self.author or 'voice'}{self.request}"
+            else:
+                # Keep the original request before replacing the outer card.
+                if route.initial:
+                    await route.record(route.initial, discord.AllowedMentions.none())
+                    route.initial = ""
+                record = f"{self.label} · {self.author or 'voice'}{self.request}"
+                if self.owner_id:
+                    record += f"\n<@{self.owner_id}> Review on the task card."
+                await route.record(record, mentions)
+                clear: dict[str, Any] = (
+                    {"attachments": []} if route.card.attachments else {}
+                )
+                self.message = await route.card.edit(
+                    content=content,
+                    view=self,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                    suppress=True,
+                    **clear,
+                )
         if self.message.content != content:
             raise ValueError("Task card changed")
+        route.card = self.message
+        route.changed()
 
     def progress(self, status: str, *, question: discord.Message | None = None) -> None:
         if self._ended.is_set() or not self.message:
@@ -379,7 +448,7 @@ class BoardCard(discord.ui.View):
         if continuation:
             upload["view"] = continuation
         async with asyncio.timeout(5):
-            return await self.message.reply(
+            return await self.route.send(
                 content,
                 **upload,
                 allowed_mentions=mentions,
@@ -434,7 +503,13 @@ class BoardCard(discord.ui.View):
         try:
             async with asyncio.timeout(3):
                 if view:
-                    await self._settle(self._content(status, finished=True), view)
+                    content = self._content(status, finished=True)
+                    if self.route.thread_id:
+                        preview = clip_markdown(visible(result), 350)
+                        content = f"{self._heading(status)} · {self.author or 'voice'}\n{preview}"
+                        if truncated or len(preview) < len(visible(result)):
+                            content += "\nSee result for details."
+                    await self._settle(content, view)
                 else:
                     header = f"{self._heading(status)} · {self.author or 'voice'}\n```\n{first_line}\n```\n{_RESULT_NOTICE}\n"
                     # The attempted reply may have consumed or closed its file.
@@ -459,16 +534,23 @@ class BoardCard(discord.ui.View):
     ) -> discord.Message:
         assert self.message
         upload: dict[str, Any] = {"attachments": [file]} if file else {}
-        return await self.message.edit(
+        self.route.card = await self.message.edit(
             content=content,
             allowed_mentions=discord.AllowedMentions.none(),
             view=view,
             suppress=True,
             **upload,
         )
+        return self.route.card
 
     async def _click(self, interaction: discord.Interaction, action: str) -> None:
-        if self.is_finished():
+        if (
+            self.is_finished()
+            or not self.message
+            or not interaction.message
+            or self.message.id != interaction.message.id
+            or interaction.guild_id != self.route.access.guild_id
+        ):
             answer = "This task card is no longer active."
         else:
             answer = self.act(action, interaction.user)

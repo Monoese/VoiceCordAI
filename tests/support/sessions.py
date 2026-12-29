@@ -177,6 +177,8 @@ class Click:
 
     def __init__(self, user):
         self.user = user
+        self.message = None
+        self.guild_id = 1
         self.private = True
         self.response = SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock())
         self.followup = SimpleNamespace(send=AsyncMock())
@@ -184,6 +186,8 @@ class Click:
     async def press(self, message, label):
         (button,) = (b for b in message.view.children if b.label == label)
         assert not message.view.is_finished(), "Discord knows no such button any more"
+        self.message = message
+        self.guild_id = 1
         await button.callback(self)
 
     @property

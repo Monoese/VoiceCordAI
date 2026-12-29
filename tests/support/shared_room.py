@@ -127,6 +127,7 @@ class Room:
         room.text = MagicMock(
             spec=discord.TextChannel, id=8, parent_id=None, guild=session.guild
         )
+        room.thread_factory = None
         room.cards = []
         room.tasks = []
         room.text.send = AsyncMock(side_effect=room.post)
@@ -155,10 +156,14 @@ class Room:
         card = MagicMock(
             id=100 + len(self.cards) + len(self.tasks), content=content, view=view
         )
+        card.attachments = []
         card.embeds = [kwargs["embed"]] if kwargs.get("embed") else []
         card.jump_url = f"https://discord.com/channels/1/8/{card.id}"
         card.reply = AsyncMock(side_effect=self.post)
         card.channel = self.text
+        card.create_thread = AsyncMock(
+            side_effect=self.thread_factory or PermissionError
+        )
 
         async def edit(*, content, **_):
             check_payload(content, **{k: v for k, v in _.items() if k != "view"})
