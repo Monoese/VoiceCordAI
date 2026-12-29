@@ -350,6 +350,16 @@ async def say(server: Server) -> None:
     assert server.room.vendor.sessions[-1].messages == ["Hello"]
 
 
+async def give_ai(server: Server) -> None:
+    from tests.support.task_threads import message
+
+    target = message(server.room, server.room.text, "Read this", 702, uid=BOB)
+    click = task_click(server)
+    await server.cog.give_to_ai(click, target)
+    assert "Sent to the call" in click.answer
+    assert "Read this" in server.room.vendor.sessions[-1].messages[-1]
+
+
 async def tell(server: Server) -> None:
     await server.task()
     await server.command("tell", "1 Use blue")
@@ -594,6 +604,7 @@ INPUTS: dict[str, Input] = {
     "/cancel (all)": Input(lambda s: cancel_task(s, "all")),
     "/task": Input(task),
     "/say": Input(say, needs_connection=True),
+    "/say (Give to AI)": Input(give_ai, needs_connection=True),
     "/tell": Input(tell),
     "on_message": Input(reply),
     "on_message (task thread mention)": Input(mention),

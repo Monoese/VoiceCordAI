@@ -171,7 +171,7 @@ async def test_menu_descriptions_modes_and_only_usable_models():
         )
     )
     menus = bot.tree.get_commands(type=discord.AppCommandType.message)
-    assert {cmd.name for cmd in menus} == {"Give to Pi"}
+    assert {cmd.name for cmd in menus} == {"Give to Pi", "Give to AI"}
     assert all(cmd.guild_only for cmd in menus)
     menu = {
         cmd.name: cmd
@@ -416,3 +416,16 @@ async def test_removed_name_never_switches_models(name, connected):
     finally:
         if session:
             await session.cleanup()
+
+
+async def test_context_menu_conflict_rolls_back_only_our_registration():
+    bot = await command_bot()
+    cog = bot.get_cog("VoiceCog")
+    await bot.remove_cog("VoiceCog")
+    conflict = discord.app_commands.ContextMenu(
+        name="Give to AI", callback=cog.give_to_ai
+    )
+    bot.tree.add_command(conflict)
+    with pytest.raises(discord.app_commands.CommandAlreadyRegistered):
+        await bot.add_cog(voice_cog.VoiceCog(bot, {}))
+    assert bot.tree.get_commands(type=discord.AppCommandType.message) == [conflict]

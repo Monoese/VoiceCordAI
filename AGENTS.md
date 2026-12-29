@@ -107,6 +107,8 @@ new branch of a listener.
   A provider restart without a deadline is immediate. A Discord outage still
   ends the call. `LiveCall` runs on the event loop only and its callbacks are
   synchronous. `BotState` only says whether the session is connected.
+- Give to AI uses the clicker’s `/say` path. Bind before deferring, validate
+  the whole text with attribution, never read attachments.
 - `/say` requires typed input, access, presence and an active shared call
   with people. It opens nothing. At the write recheck the exact connection, conversation
   and sender's stop token, even without a mic. Queue its answer and credit

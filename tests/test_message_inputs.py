@@ -525,3 +525,117 @@ async def test_link_in_place_of_file_never_overwritten_or_sent(s, tmp_path):
     await mention(s, files=[f])
     await s.board.wait_settled()
     assert not s.board.runner.jobs and other.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("actor", [ALICE, BOB])
+async def test_give_ai_uses_clicker_and_never_opens_files(
+    s, monkeypatch, actor, caplog
+):
+    await s.room.click(ALICE)
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE})
+    target = source(
+        s, "PrivateMarker\nhttps://example.org", uid=BOB if actor == ALICE else ALICE
+    )
+    target.attachments = [attachment()]
+    click = await give(s, target, actor=actor, name="Give to AI")
+    call = s.room.vendor.sessions[-1]
+    if actor == ALICE:
+        assert "Sent to the call" in click.answer
+        assert click.response.defer.await_args.kwargs["ephemeral"]
+        assert len(call.messages) == 1
+        assert "Bob" in call.messages[0] and target.content in call.messages[0]
+        assert s.session.conversation_memory.current.lines[-1].text == call.messages[0]
+    else:
+        assert click.answer and not click.response.defer.called and not call.messages
+    assert not target.attachments[0].read.called and "PrivateMarker" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["end", "leave", "move", "clear", "access", "new_connection", "conversation"],
+)
+async def test_give_ai_binds_before_acknowledgement(s, change, monkeypatch):
+    await s.room.click(BOB)
+    await s.room.click(ALICE)
+    click = task_click(s)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def defer(**kwargs):
+        entered.set()
+        await release.wait()
+
+    click.response.defer.side_effect = defer
+    cmd = s.bot.tree.get_command("Give to AI", type=discord.AppCommandType.message)
+    assert cmd
+    pending = asyncio.create_task(cmd.callback(click, source(s)))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        if change == "end":
+            await s.room.click(ALICE, "Leave")
+            await s.room.click(BOB, "Leave")
+            await s.room.click(BOB)
+        elif change == "leave":
+            await s.room.click(ALICE, "Leave")
+            await s.room.click(ALICE)
+        elif change == "move":
+            await s.room.leave_voice(ALICE)
+            await s.room.leave_voice(ALICE, back=True)
+        elif change == "clear":
+            await s.command("clear")
+        elif change == "access":
+            monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {BOB})
+        elif change == "new_connection":
+            s.room.vendor.sessions[-1].hang_up()
+            await s.room.let(1)
+        else:
+            s.session.conversation_memory.forget()
+    finally:
+        release.set()
+        await pending
+    assert "Not sent" in click.answer
+    assert not any(call.messages for call in s.room.vendor.sessions)
+    assert not s.session.conversation_memory.current.lines
+
+
+async def test_give_ai_file_only_link_only_name_and_model(s):
+    target = source(s, "notes")
+    assert "Join" in (await give(s, target, name="Give to AI")).answer
+    await s.room.click(ALICE)
+    call = s.room.vendor.sessions[-1]
+    target.content = ""
+    target.attachments = [attachment()]
+    assert "Give to Pi" in (await give(s, target, name="Give to AI")).answer
+    assert not target.attachments[0].read.called
+    target.attachments = []
+    target.content = "x" * 998
+    assert "1,000 bytes" in (await give(s, target, name="Give to AI")).answer
+    target.content = "text"
+    target.author.display_name = "sk-" + "a" * 24
+    assert "key" in (await give(s, target, name="Give to AI")).answer
+    assert not call.messages
+    target.author.display_name = "Bob"
+    target.content = ""
+    target.embeds = [discord.Embed(url="https://example.org")]
+    assert "Sent" in (await give(s, target, name="Give to AI")).answer
+    assert "https://example.org" in call.messages[-1]
+    from tests.support.shared_call import MODELS
+
+    s.room.vendor.capabilities = MODELS["gemini-live"]
+    assert "doesn’t support typed" in (await give(s, target, name="Give to AI")).answer
+    assert len(call.messages) == 1
+
+
+async def test_both_message_actions_fit_help_with_controls(s, monkeypatch):
+    from src.config.config import Config
+    from tests.support.commands import Menu
+
+    monkeypatch.setattr(Config, "COMMAND_PREFIX", "🐙" * 32)
+    card = s.session.ui_manager.standby_message
+    card.jump_url = "https://discord.com/channels/" + "/".join(["1" * 20] * 3)
+    for language in ("zh", "en"):
+        menu = Menu(s.room.people[ALICE])
+        await menu.invoke(s.bot, s.guild, "help", language=language)
+        assert "Give to Pi" in menu.answer and "Give to AI" in menu.answer
+        assert card.jump_url in menu.answer
+        assert len(menu.answer.encode("utf-16-le")) <= 4000

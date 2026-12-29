@@ -330,19 +330,15 @@ class CallDesk:
             return False
 
     # ------------------------------------------------------------- commands
-    async def say(self, ctx: commands.Context, text: str) -> None:
-        async def acknowledge() -> None:
-            await ctx.defer(ephemeral=True)
-
-        uid = ctx.author.id
+    async def say(
+        self, uid: int, text: str, acknowledge: Callable[[], Awaitable[None]]
+    ) -> str:
         text = normalize(text)
         if not in_voice_channel(self._deps.voice, uid):
-            reply = "Join my voice channel first. You can stay muted."
-        elif reason := typed_refusal(text):
-            reply = reason
-        else:
-            reply = await self.call.say(uid, text, acknowledge=acknowledge)
-        await receipt(ctx, reply)
+            return "Join my voice channel first. You can stay muted."
+        if reason := typed_refusal(text):
+            return reason
+        return await self.call.say(uid, text, acknowledge=acknowledge)
 
     def end_for_switch(self) -> None:
         self.call.hangup("handoff")

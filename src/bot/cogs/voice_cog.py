@@ -1,9 +1,10 @@
 """One task board and at most one voice session per guild."""
 
 import asyncio
+import json
 import logging
 import weakref
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from typing import Any, cast
 
@@ -94,18 +95,31 @@ class MenuContext(commands.Context):
         kwargs.setdefault("ephemeral", self.private)
         self.answered = True
         if interaction.response.is_done():
-            delay = kwargs.pop("delete_after", None)
-            message = await interaction.followup.send(
-                content=content or "", wait=True, **kwargs
-            )
-            if delay is not None:
-                with suppress(Exception):
-                    await message.delete(delay=delay)
-            return message
+            return await _followup(interaction, content or "", **kwargs)
         response = await interaction.response.send_message(content=content, **kwargs)
         if isinstance(response.resource, discord.InteractionMessage):
             return response.resource
         return await interaction.original_response()
+
+
+async def _followup(
+    interaction: discord.Interaction, content: str, **kwargs: Any
+) -> discord.Message:
+    delay = kwargs.pop("delete_after", None)
+    message = await interaction.followup.send(content=content, wait=True, **kwargs)
+    if delay is not None:
+        with suppress(Exception):
+            await message.delete(delay=delay)
+    return message
+
+
+async def _private(interaction: discord.Interaction, text: str) -> None:
+    if interaction.response.is_done():
+        await _followup(interaction, text, ephemeral=True, delete_after=RECEIPT_S)
+    else:
+        await interaction.response.send_message(
+            text, ephemeral=True, delete_after=RECEIPT_S
+        )
 
 
 def _stop_all(
@@ -224,6 +238,7 @@ class VoiceCog(commands.Cog):
         try:
             for menu in (
                 app_commands.ContextMenu(name="Give to Pi", callback=self.give_to_pi),
+                app_commands.ContextMenu(name="Give to AI", callback=self.give_to_ai),
             ):
                 self.bot.tree.add_command(menu)
                 self._menus.append(menu)
@@ -252,66 +267,106 @@ class VoiceCog(commands.Cog):
                 self.bot.tree.remove_command(menu.name, type=menu.type)
         self._menus.clear()
 
+    def _message_board(
+        self, interaction: discord.Interaction, message: discord.Message
+    ) -> TaskBoard | None:
+        # Context menus don't run cog_check. The target author isn't the actor.
+        gid = interaction.guild_id
+        board = self._boards.get(gid) if gid else None
+        if (
+            not board
+            or self._closing
+            or not board.access.available()
+            or board.access.guild is not message.guild
+            or interaction.guild is not message.guild
+            or message.channel.id != interaction.channel_id
+            or not board.settings.allows(interaction.user.id)
+        ):
+            return None
+        return board
+
     @app_commands.guild_only()
     async def give_to_pi(
         self, interaction: discord.Interaction, message: discord.Message
     ) -> None:
+        board = self._message_board(interaction, message)
+        if not board:
+            return await _private(interaction, DENIED)
         gid, actor, channel_id = (
-            interaction.guild_id,
+            board.access.guild_id,
             interaction.user.id,
-            interaction.channel_id,
+            message.channel.id,
         )
-        board = self._boards.get(gid) if gid else None
-        if (
-            not board
-            or not channel_id
-            or self._closing
-            or not board.access.available()
-            or board.access.guild is not message.guild
-            or message.channel.id != channel_id
-            or not board.settings.allows(actor)
-        ):
-            reason = DENIED
-        elif not (reason := board.new_task_refusal(channel_id)):
-            materials = message_snapshot(message)
-            if not isinstance(materials, str):
-                admission = board.task_admission
+        if reason := board.new_task_refusal(channel_id):
+            return await _private(interaction, reason)
+        materials = message_snapshot(message)
+        if isinstance(materials, str):
+            return await _private(interaction, materials)
+        admission = board.task_admission
 
-                def proceed(action: discord.Interaction, text: str) -> str:
-                    channel = action.channel
-                    if (
-                        not gid
-                        or self._boards.get(gid) is not board
-                        or self._closing
-                        or action.guild_id != gid
-                        or action.user.id != actor
-                        or action.channel_id != channel_id
-                        or not isinstance(channel, discord.abc.Messageable)
-                        or not board.access.available()
-                        or not board.settings.allows(actor)
-                    ):
-                        return DENIED
-                    if error := board.new_task_refusal(channel_id):
-                        return error
-                    if admission is not board.task_admission:
-                        return "Pi changed. Use Give to Pi again."
-                    return board.submit(
-                        action.id,
-                        text,
-                        fresh_speech=True,
-                        by=action.user,
-                        channel=channel,
-                        materials=materials,
-                    )[1]
+        def proceed(action: discord.Interaction, text: str) -> str:
+            channel = action.channel
+            if (
+                self._boards.get(gid) is not board
+                or self._closing
+                or action.guild_id != gid
+                or action.user.id != actor
+                or action.channel_id != channel_id
+                or not isinstance(channel, discord.abc.Messageable)
+                or not board.access.available()
+                or not board.settings.allows(actor)
+            ):
+                return DENIED
+            if error := board.new_task_refusal(channel_id):
+                return error
+            if admission is not board.task_admission:
+                return "Pi changed. Use Give to Pi again."
+            return board.submit(
+                action.id,
+                text,
+                fresh_speech=True,
+                by=action.user,
+                channel=channel,
+                materials=materials,
+            )[1]
 
-                await interaction.response.send_modal(
-                    TaskModal("Give to Pi · Public task", proceed, materials=True)
-                )
-                return
-            reason = materials
-        await interaction.response.send_message(
-            reason, ephemeral=True, delete_after=RECEIPT_S
+        await interaction.response.send_modal(
+            TaskModal("Give to Pi · Public task", proceed, materials=True)
         )
+
+    @app_commands.guild_only()
+    async def give_to_ai(
+        self, interaction: discord.Interaction, message: discord.Message
+    ) -> None:
+        if not self._message_board(interaction, message):
+            return await _private(interaction, DENIED)
+        content = message.content
+        for embed in message.embeds:
+            if (
+                embed.type in ("link", "article", "rich")
+                and embed.url
+                and embed.url.startswith(("https://", "http://"))
+                and embed.url not in content
+            ):
+                content = f"{content}\n{embed.url}".lstrip()
+        if not content.strip():
+            return await _private(
+                interaction, "AI in the call can’t open files. Use Give to Pi."
+            )
+        author = json.dumps(message.author.display_name, ensure_ascii=False)
+        text = f"Message from {author}: {content}"
+
+        async def acknowledge() -> None:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+
+        try:
+            answer = await self._say(
+                self.session_for(interaction), interaction.user.id, text, acknowledge
+            )
+        except Exception as exc:
+            log_unexpected(logger, "Call message failed", exc=exc)
+            answer = "I can’t confirm delivery. I won’t resend it."
+        await _private(interaction, answer)
 
     def _config(self, gid: int) -> GuildConfig:
         if gid not in self._configs:
@@ -1406,7 +1461,9 @@ class VoiceCog(commands.Cog):
             if s.is_usable() and current.lower() in s.name
         ]
 
-    def session_for(self, ctx: commands.Context) -> GuildSession | None:
+    def session_for(
+        self, ctx: commands.Context | discord.Interaction
+    ) -> GuildSession | None:
         session = self._sessions.get(ctx.guild.id) if ctx.guild else None
         return session if session and session.is_closed is not True else None
 
@@ -1435,20 +1492,31 @@ class VoiceCog(commands.Cog):
     @app_commands.describe(text="Shared with the AI, not private")
     async def say_command(self, ctx: commands.Context, *, text: str) -> None:
         """Type into an active shared call. Everyone in voice hears the answer."""
-        session = self.session_for(ctx)
+
+        async def acknowledge() -> None:
+            await ctx.defer(ephemeral=True)
+
+        answer = await self._say(
+            self.session_for(ctx), ctx.author.id, text, acknowledge
+        )
+        await receipt(ctx, answer)
+
+    @staticmethod
+    async def _say(
+        session: GuildSession | None,
+        actor: int,
+        text: str,
+        acknowledge: Callable[[], Awaitable[None]],
+    ) -> str:
         if not session:
-            await receipt(ctx, _connect_first())
-        elif session.flags.switching_provider:
-            await receipt(ctx, IN_PROGRESS)
-        elif not (desk := session.live.desk):
-            await receipt(ctx, "Wait for the call controls.")
-        elif not desk.call.provider.capabilities.typed_input:
-            await receipt(
-                ctx,
-                f"This model doesn’t support typed messages. Use `{Config.COMMAND_PREFIX}set` to change models.",
-            )
-        else:
-            await desk.say(ctx, text)
+            return _connect_first()
+        if session.flags.switching_provider:
+            return IN_PROGRESS
+        if not (desk := session.live.desk):
+            return "Wait for the call controls."
+        if not desk.call.provider.capabilities.typed_input:
+            return f"This model doesn’t support typed messages. Use `{Config.COMMAND_PREFIX}set` to change models."
+        return await desk.say(actor, text, acknowledge)
 
     @commands.hybrid_command(name="tell")
     @commands.guild_only()
@@ -1662,6 +1730,7 @@ class VoiceCog(commands.Cog):
             lines.append(f"""**语音**
 进入语音频道，发 `/connect`，先读控制卡。
 多人通话：点 **Join** 加入，**Leave** 退出。OpenAI Live 通话中可用 `/say 内容` 打字，大家都能听到回答。
+消息右键 → Apps → **Give to AI** 只转发文字和链接。和 `/say` 一样，可能触发 Pi 任务。
 先点 {ear}，再说“{word}”。取消 {ear} 会停止免手动加入并退出靠唤醒加入的通话，不影响 **Join**。
 通话中本机也识别“{word}”。说“{word}，没你事了”可请求退出；没认出来就按 **Leave**。
 `/hangup` 只结束你这边的通话，取消为你播报任务消息，{ear} 仍然有效。
@@ -1687,24 +1756,25 @@ class VoiceCog(commands.Cog):
             lines.append(f"""**Talk**
 Join voice → `/connect` → read the card.
 Shared: **Join** · **Leave** · `/say text` while muted (OpenAI Live).
-Hands-free: add {ear}, then say “{word}”. Remove {ear} to stop hands-free joining.
-I detect “{word}” locally during calls too. Try “{word}, stop listening to me.” If unsure, press **Leave**.
+Apps → **Give to AI** shares text and links with the call. Like `/say`, it can trigger Pi tasks.
+Hands-free: add {ear}, say “{word}”. Remove {ear} to stop.
+Wake detection is local, even in calls. Try “{word}, stop listening to me” or press **Leave**.
 `/hangup` stops your part and opts you out of spoken updates. {ear} stays on.
 
 **Pi** · public tasks when enabled
 `/task Plan dinner for six` works without voice. Anyone with access on this server can see tasks in voice or text. No secrets.
 Apps → **Give to Pi** or start with @me + a request. Reply to include a message. Files: new tasks and follow-ups only.
-In its thread, start with @me to change, answer or continue. Ordinary chat stays out of Pi. Edits and deletions don't undo input.
-While it runs, reply to the card or change note, or use `/tell 3 Make it vegan` to change it. An open question takes that as an answer. Or reply to the question or use **Answer publicly**.
-After it finishes, ask OpenAI Live aloud, use `/tell` or press **Continue** to keep working with the same files and memory. A reply alone won’t start work.
+In task threads start with @me to change, answer or continue. Chat is ignored. Edits and deletions don't undo input.
+Reply to the card or change note, or use `/tell 3 Make it vegan` to change a task or answer an open question. Or reply to the question or use **Answer publicly**.
+To reuse files and memory, ask OpenAI Live, use `/tell` or press **Continue**. A reply alone won’t restart work.
 Voice history stays in RAM. Task files and Pi memory stay on the bot’s computer for 7 days after use. **Keep** saves indefinitely; **Stop keeping** restarts 7 days.
-`/cancel` stops a task. `/cancel all` stops all current tasks.
-OpenAI Live may read updates to the room even after silence.
+`/cancel` stop one · `/cancel all` stop all
+OpenAI Live may announce updates even after silence.
 
 **For everyone**
 `/set` saves the model and Pi switch. Open `/settings` in the `/` menu for voice and timers. Owner: add people in **Access**, set approval in **Pi**. Opening voice to everyone turns Pi off.
 `/clear` forget the conversation · `/disconnect` leave voice
-Tasks keep running and stay visible after either. Restarting the bot interrupts them.""")
+Tasks continue and stay visible. A bot restart interrupts them.""")
         await ctx.send("\n".join(lines), suppress_embeds=True)
 
     @commands.hybrid_command(name="hangup", ignore_extra=False)
