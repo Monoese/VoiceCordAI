@@ -110,7 +110,8 @@ class FakeRunner:
     def workspace(self):
         return FakeWorkspace()
 
-    def __init__(self):
+    def __init__(self, launch=None):
+        self.launch = launch
         self.jobs = []
         self.configure = lambda job: None
         self.closed = False

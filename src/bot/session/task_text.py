@@ -24,7 +24,7 @@ def normalize(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
 
 
-def refusal(text: str) -> tuple[str, str] | None:
+def refusal(text: str, *, prompt: bool) -> tuple[str, str] | None:
     """A fixed code for the log, and what the model is told."""
     if not text.strip():
         return "empty", _EMPTY
@@ -34,8 +34,11 @@ def refusal(text: str) -> tuple[str, str] | None:
         return "code_fence", "Remove triple backticks."
     if any(c not in "\n\u200c\u200d" and category(c).startswith("C") for c in text):
         return "hidden_characters", _HIDDEN
-    if re.match(r"\s*/[^/\s]+(?:\s|$)", text):
-        return "pi_command", "Describe the request without a slash command."
+    if prompt and re.match(r"\s*/[^/\s]+(?:\s|$)", text):
+        return (
+            "pi_command",
+            "Pi may treat the first word as a slash command. Start with a description instead.",
+        )
     return _credentials(text)
 
 
@@ -52,8 +55,7 @@ def typed_refusal(text: str) -> str | None:
 
 
 def _credentials(text: str) -> tuple[str, str] | None:
-    keys = (Config.DISCORD_TOKEN, Config.OPENAI_API_KEY, Config.GEMINI_API_KEY)
-    if _KEY.search(text) or any(k and k in text for k in keys):
+    if _KEY.search(text) or any(k in text for k in Config.credential_values()):
         return (
             "credentials",
             "This looks like it contains a password or key. Ask without it.",

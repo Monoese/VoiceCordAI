@@ -28,7 +28,7 @@ JUST_SETTLED = "That task just ended. Wait three seconds and ask again."
 
 
 def pi_off() -> str:
-    return f"Turn on Pi first with `{Config.COMMAND_PREFIX}set local`."
+    return f"Turn on Pi with `/set` → tasks: **Pi on** or type `{Config.COMMAND_PREFIX}set local` to allow host commands."
 
 
 @dataclass(frozen=True, slots=True)

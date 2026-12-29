@@ -529,36 +529,26 @@ async def test_typing_sends_one_message_without_a_name_or_a_microphone(model, ca
     async with wire(model) as (h, server):
         assert await h.join(BOB) == "joined"
         text = 'Read "我的 notes" \\ please'
+        if model is GeminiLive:
+            assert "doesn’t support" in await h.call.say(ALICE, text)
+            assert not server.of_type("input") and not h.memory.current.lines
+            return
         pending = asyncio.create_task(h.call.say(ALICE, text))
-        await wait_until(
-            lambda: (
-                len(server.frames) >= 2
-                if model is OpenAILive
-                else server.of_type("input")
-            )
-        )
-        if model is OpenAILive:
-            assert not pending.done() and not h.memory.current.lines
-            frame = server.frames[1]
-            assert frame["event_id"]
-            await accept_message(server, frame)
-            assert server.frames[1:] == [
-                {
-                    "type": "session.thinking.append",
-                    "event_id": frame["event_id"],
-                    "delegation_id": None,
-                    "content": "Somebody in the call typed this message (JSON string): "
-                    + json.dumps(text, ensure_ascii=False)
-                    + ". Reply aloud now.",
-                }
-            ]
-        else:
-            assert server.of_type("input") == [
-                {
-                    "event_type": "input",
-                    "content": [{"type": "text", "text": text}],
-                }
-            ]
+        await wait_until(lambda: len(server.frames) >= 2)
+        assert not pending.done() and not h.memory.current.lines
+        frame = server.frames[1]
+        assert frame["event_id"]
+        await accept_message(server, frame)
+        assert server.frames[1:] == [
+            {
+                "type": "session.thinking.append",
+                "event_id": frame["event_id"],
+                "delegation_id": None,
+                "content": "Somebody in the call typed this message (JSON string): "
+                + json.dumps(text, ensure_ascii=False)
+                + ". Reply aloud now.",
+            }
+        ]
         assert await pending == "Sent to the call. Listen for the answer."
         assert h.people == {BOB} and len(server.connections) == 1
         assert "notes" not in caplog.text
@@ -756,18 +746,12 @@ async def test_refusal_releases_only_its_own_answer_deadline(newer):
         assert (h.news.peek() is not None) is newer
 
 
-@BOTH
-async def test_uncertain_typed_write_is_not_retried_or_logged(
-    model, monkeypatch, caplog
-):
+async def test_uncertain_typed_write_is_not_retried_or_logged(monkeypatch, caplog):
     caplog.set_level("INFO")
-    async with wire(model) as (h, server):
+    async with wire(OpenAILive) as (h, server):
         await h.join(ALICE)
         attempt = AsyncMock(side_effect=OSError("PrivateMarker"))
-        if model is OpenAILive:
-            monkeypatch.setattr(AsyncLiveSessionThinkingResource, "append", attempt)
-        else:
-            monkeypatch.setattr(InteractionWebSocketConnection, "send", attempt)
+        monkeypatch.setattr(AsyncLiveSessionThinkingResource, "append", attempt)
         reply = await h.call.say(ALICE, "PrivateMarker")
         assert reply == "I can’t confirm delivery. I won’t resend it."
         await h.let(20)

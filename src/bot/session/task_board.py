@@ -27,7 +27,7 @@ from src.bot.session.task_cards import (
     stopping,
     task_channel,
 )
-from src.bot.session.task_job import Job
+from src.bot.session.task_job import Job, PI_TURNED_OFF
 from src.bot.session.task_question import CLOSED, SKIP, Question
 from src.bot.session.task_sleep import (
     CHANGED,
@@ -88,7 +88,6 @@ class TaskBoard:
         self._thread = threading.get_ident()
         self._deps = deps
         self.runner = runner
-        self._launch: PiLaunch | None = None
         self._admission = object()
         self._owner_id = owner_id
         self._jobs: dict[int, Job] = {}
@@ -109,11 +108,10 @@ class TaskBoard:
         if self._sleep.closed:
             return
         if launch is not None:
-            if launch != self._launch:
+            if self.runner is None or self.runner.launch != launch:
                 self.runner = PiSupervisor(launch)
-            self._launch = launch
         elif self.runner is not None:
-            self.runner = self._launch = None
+            self.runner = None
             self._admission = object()
             for job in self._jobs.values():
                 job.stop_unstarted()
@@ -386,7 +384,7 @@ class TaskBoard:
             return TaskDecision(
                 "Waiting for owner approval. You can make changes after approval."
             )
-        if reason := refusal(text):
+        if reason := refusal(text, prompt=False):
             return TaskDecision(reason[1])
         if question:
             index = job.questions
@@ -488,7 +486,7 @@ class TaskBoard:
         if by and not may_interact(self._deps.guild, by.id, by):
             return _refuse("access", "Not allowed.")
         text = normalize(text)
-        if reason := refusal(text):
+        if reason := refusal(text, prompt=True):
             return _refuse(*reason)
         if not previous and (repeat := self._repeat(text, by, replay, fresh)):
             return repeat
@@ -744,11 +742,14 @@ class TaskBoard:
         posted = await card.finish(
             job.first_line,
             job.terminal,
-            job.result,
+            job.full_result or job.result,
+            truncated=job.truncated,
+            file_limit=self._deps.guild.filesize_limit,
             verified=job.card is not None,
             author_id=by.id if by else None,
             continuation=continuation,
         )
+        job.full_result = ""
         self._sleep.posted(job, continuation)
         if not posted:
             text = (
@@ -756,6 +757,8 @@ class TaskBoard:
                 if card.message
                 else f"Task {job.number}: no card. Pi didn’t start."
             )
+            if job.result == PI_TURNED_OFF and not job.prompted:
+                text = f"Task {job.number} · Not started. {PI_TURNED_OFF}"
             try:
                 async with asyncio.timeout(3):
                     await self._deps.notices.send_notice(text, keep=True)

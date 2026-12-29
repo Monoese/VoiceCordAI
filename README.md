@@ -20,7 +20,7 @@ Pi is an optional [coding agent](docs/hosting.md#pi) on the computer that runs t
 
 | To… | Use |
 | --- | --- |
-| type instead of talking, while a shared call is on | `/say` |
+| type instead of talking, while a shared call is on | OpenAI Live: `/say` |
 | give Pi a task, change it or continue it later in the session | `/task`, `/tell`, **Continue** |
 | switch the model, or turn Pi on and off, for everyone | `/set` |
 | leave the call yourself | **Leave** or `/hangup` |

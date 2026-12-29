@@ -48,12 +48,12 @@ _SECRET = re.compile(
 )
 
 
-def scrub(text: str) -> str:
-    text = _SECRET.sub("[redacted]", text[:12000])
-    for value in (Config.DISCORD_TOKEN, Config.OPENAI_API_KEY, Config.GEMINI_API_KEY):
-        if value:
-            text = text.replace(value, "[redacted]")
-    return text
+def scrub(text: str, *, limit: int = 12_000) -> str:
+    """Bound the input. Replacement can expand it; budget the output separately."""
+    text = Config.safe_prefix(text, limit)
+    for value in sorted(Config.credential_values(), key=len, reverse=True):
+        text = text.replace(value, "[redacted]")
+    return _SECRET.sub("[redacted]", text)
 
 
 def quoted_line(
@@ -87,25 +87,39 @@ def clip_markdown(text: str, limit: int) -> str:
 
 
 def message_parts(
-    header: str, body: str, filename: str | None = None, *, spare: int = 0
+    header: str,
+    body: str,
+    filename: str | None = None,
+    *,
+    spare: int = 0,
+    truncated: bool = False,
+    file_limit: int | None = None,
 ) -> tuple[str, discord.File | None]:
     """No upload: leave as much as possible on Discord, including the warning."""
     text = visible(body)
     room = 2000 - discord_length(header) - spare
-    if discord_length(text) <= room:
-        return header + text, None
-    file = None
-    suffix = "\nText cut off · couldn’t attach the full version."
+    suffix = "\nText cut off." if truncated else ""
+    if discord_length(text + suffix) <= room:
+        return header + text + suffix, None
     if filename:
-        file = discord.File(
-            io.BytesIO(body.encode("utf-8", errors="replace")), filename=filename
-        )
-        text = text.strip().partition("\n\n")[0]
-        room = 450
-        suffix = "\nFull text attached."
-    else:
-        room -= discord_length(suffix)
-    return header + clip_markdown(text, room) + suffix, file
+        data = body.encode("utf-8", errors="replace")
+        if file_limit is not None and len(data) > file_limit:
+            body = data[:file_limit].decode(errors="ignore")
+            data = body.encode()
+            truncated = True
+        if data:
+            file = discord.File(io.BytesIO(data), filename=filename)
+            preview = visible(body).strip().partition("\n\n")[0]
+            suffix = (
+                f"\nFirst {len(body):,} characters attached."
+                if truncated
+                else "\nFull text attached."
+            )
+            return header + clip_markdown(
+                preview, min(450, room - discord_length(suffix))
+            ) + suffix, file
+    suffix = "\nText cut off · couldn’t attach the full version."
+    return header + clip_markdown(text, room - discord_length(suffix)) + suffix, None
 
 
 def stopping(number: int) -> str:
@@ -357,7 +371,7 @@ class BoardCard(discord.ui.View):
     async def _reply(
         self,
         status: str,
-        result: str,
+        parts: Callable[[str, bool], tuple[str, discord.File | None]],
         author_id: int | None,
         continuation: discord.ui.View | None,
     ) -> discord.Message:
@@ -367,12 +381,7 @@ class BoardCard(discord.ui.View):
         if author_id:
             header = f"<@{author_id}> " + header
             mentions.users = [discord.Object(id=author_id)]
-        content, file = message_parts(
-            header + "\n",
-            result,
-            f"task-{self.number}.txt",
-            spare=len(NO_CONTINUE) + 1 if continuation else 0,
-        )
+        content, file = parts(header + "\n", True)
         upload: dict[str, Any] = {"file": file} if file else {}
         if continuation:
             upload["view"] = continuation
@@ -392,6 +401,8 @@ class BoardCard(discord.ui.View):
         *,
         verified: bool,
         author_id: int | None,
+        truncated: bool,
+        file_limit: int,
         continuation: discord.ui.View | None = None,
     ) -> bool:
         self.end_progress()
@@ -400,14 +411,25 @@ class BoardCard(discord.ui.View):
         self.stop()
         if not self.message:
             return False
-        if status == "Result" and continuation is None:
-            result = NO_CONTINUE + "\n" + result
+
+        def parts(header: str, attach: bool) -> tuple[str, discord.File | None]:
+            if status == "Result" and continuation is None:
+                header += NO_CONTINUE + "\n"
+            return message_parts(
+                header,
+                result,
+                f"task-{self.number}.txt" if attach else None,
+                spare=len(NO_CONTINUE) + 1 if continuation else 0,
+                truncated=truncated,
+                file_limit=file_limit,
+            )
+
         # A timeout may have delivered the ping. Never retry the reply.
         view = None
         if verified:
             try:
                 self.reply = reply = await self._reply(
-                    status, result, author_id, continuation
+                    status, parts, author_id, continuation
                 )
             except Exception as exc:
                 log_unexpected(logger, "Task result reply failed", exc=exc)
@@ -423,22 +445,13 @@ class BoardCard(discord.ui.View):
                 else:
                     header = f"{self._heading(status)} · {self.author or 'voice'}\n```\n{first_line}\n```\n{_RESULT_NOTICE}\n"
                     # The attempted reply may have consumed or closed its file.
-                    content, file = message_parts(
-                        header,
-                        result,
-                        f"task-{self.number}.txt",
-                        spare=len(NO_CONTINUE) + 1 if continuation else 0,
-                    )
+                    content, file = parts(header, True)
                     try:
                         self.fallback = await self._settle(content, continuation, file)
                     except discord.Forbidden:
                         if not file:
                             raise
-                        content, _ = message_parts(
-                            header,
-                            result,
-                            spare=len(NO_CONTINUE) + 1 if continuation else 0,
-                        )
+                        content, _ = parts(header, False)
                         self.fallback = await self._settle(content, continuation)
             return True
         except Exception as exc:

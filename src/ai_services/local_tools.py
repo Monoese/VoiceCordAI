@@ -75,6 +75,20 @@ TELL_TASK = {
     },
 }
 LOCAL_TOOLS = (RUN_LOCAL_TASK, READ_TASK, TELL_TASK)
+OWNER_TASK_RULES = (
+    "New tasks and continuations need the bot owner’s approval. Use tell_task only to continue a "
+    "finished task, never to change running work or pass on an answer. Only the "
+    "bot owner can change a running task or answer its questions in Discord. "
+    "Do not collect spoken answers."
+)
+OWNER_TOOLS = (
+    RUN_LOCAL_TASK,
+    READ_TASK,
+    {
+        **TELL_TASK,
+        "description": OWNER_TASK_RULES + " The request is public in Discord.",
+    },
+)
 
 NO_RESULT = (
     "No result will be given in this call. If the task finishes, its card in the "

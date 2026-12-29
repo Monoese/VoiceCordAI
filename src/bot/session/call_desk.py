@@ -352,8 +352,6 @@ class CallDesk:
             self._cue("live_end")
 
     def _on_status(self, status: CallStatus) -> None:
-        if status.announcing:
-            self._since = None
         if status.reconnecting:
             self._interrupted()
         connected = any(p.connected for p in status.people)
@@ -363,8 +361,9 @@ class CallDesk:
             self._cue()
         self._reconnecting = status.reconnecting
         new = status.window_epoch != self._since_epoch
-        if status.people and status.state is LiveWindowState.ACTIVE and new:
-            self._last = ""
+        if status.state is LiveWindowState.ACTIVE and new:
+            if status.people:
+                self._last = ""
             self._since, self._since_epoch = int(time.time()), status.window_epoch
         self._show(status)
 

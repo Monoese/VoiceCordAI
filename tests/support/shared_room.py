@@ -120,7 +120,7 @@ class Room:
         room.ctx = SimpleNamespace(send=AsyncMock(), channel=room.text, author=None)
         coord.active_ai_service_manager = room.vendor_of(name)
         if tasks:
-            monkeypatch.setattr(task_board, "PiSupervisor", lambda _: FakeRunner())
+            monkeypatch.setattr(task_board, "PiSupervisor", FakeRunner)
             coord.active_pi_launch = MagicMock()
         room.seq = 0
         room.lit = {EAR: set()}  # The reactions on the card.

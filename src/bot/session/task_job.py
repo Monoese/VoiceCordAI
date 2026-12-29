@@ -28,7 +28,7 @@ from src.bot.session.task_cards import (
     visible,
 )
 from src.bot.session.task_question import Question
-from src.core.tasks import MEMORY_LOST, OUTCOME_UNKNOWN, RESULT_LINE_BYTES
+from src.core.tasks import MEMORY_LOST, OUTCOME_UNKNOWN, RESULT_CHARS, RESULT_LINE_BYTES
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from src.bot.session.task_sleep import Sleeper
 
 logger = get_logger(__name__)
+PI_TURNED_OFF = "Pi was turned off."
 _FENCE = re.compile(r"\s*(?:```|~~~)[\w+#.-]*\s*")
 _HEADING = re.compile(r"\s*(?:#{1,6}\s+(.+?)[\s#]*|(\*\*[^*]+\*\*))\s*")
 
@@ -123,6 +124,8 @@ class Job:
     decision: asyncio.Event = field(default_factory=asyncio.Event)
     handle: PiProcess | None = None
     result: str = field(default="", repr=False)
+    full_result: str = field(default="", repr=False)
+    truncated: bool = False
     terminal: str = "Ended"
     card: discord.Message | None = None
     changes: list[TaskNote] = field(default_factory=list)
@@ -330,7 +333,7 @@ class Job:
         if self.result or self.prompted:
             return
         self.terminal = "Not started"
-        self.result = "Pi was turned off."
+        self.result = PI_TURNED_OFF
         self.decision.set()
         if self.handle:
             self.handle.abort_sync()
@@ -377,7 +380,14 @@ class Job:
                     self.terminal = "Not started"
                 elif not result.detail:
                     self.terminal = "Result"
-                self.result = scrub(result.card_md) or "No result."
+                full = scrub(result.card_md, limit=RESULT_CHARS) or "No result."
+                self.truncated = (
+                    result.truncated
+                    or max(len(result.card_md), len(full)) > RESULT_CHARS
+                )
+                self.full_result = full[:RESULT_CHARS]
+                # Only this short version enters records, sleepers and spoken previews.
+                self.result = _cut(self.full_result, 6000, 24000)
             elif result.detail == OUTCOME_UNKNOWN:
                 self.result += " Check what ran before repeating it."
             self.changed.set()

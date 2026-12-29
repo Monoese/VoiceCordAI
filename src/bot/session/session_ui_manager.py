@@ -11,10 +11,12 @@ from collections.abc import Callable, Iterable
 import discord
 
 from src.ai_services.registry import ProviderSpec
+from src.bot.session.call_settings import LiveWindowState
 from src.bot.session.call_card import (
     duration,
     CallCard,
     how_to_lines,
+    billing,
     join_names,
     status_lines,
 )
@@ -57,11 +59,13 @@ class SessionUIManager:
         spec_lookup: Callable[[], ProviderSpec | None] = lambda: None,
         providers: Callable[[], Iterable[ProviderSpec]] = lambda: (),
         local_tasks_on: Callable[[], bool] = lambda: False,
+        typed_input: Callable[[], bool] = lambda: False,
     ):
         self.guild = guild
         self._spec_lookup = spec_lookup
         self._providers = providers
         self._local_tasks_on = local_tasks_on
+        self._typed_input = typed_input
         self.guild_id = guild.id
         self.bot_state = bot_state
         self.standby_message: discord.Message | None = None
@@ -156,6 +160,9 @@ class SessionUIManager:
                 return "🟡 **Listening paused** · checking Discord reactions."
             return "🟡 **Voice lost** · trying to rejoin Discord."
         if self.deafened:
+            card = self.call_card
+            if card and card.status and card.status.state is LiveWindowState.ACTIVE:
+                return f"{DEAFENED}\n**{model}** · {billing(card)}"
             return DEAFENED
         if self.switching():
             return f"🟡 **Switching to {model}** · wait before speaking."
@@ -176,7 +183,7 @@ class SessionUIManager:
             wake = f"Add {ear}, say “{word}”, wait for {wait}."
             silence = duration(Config.LIVE_WINDOW_IDLE_SECONDS)
             top = status_lines(self.call_card or CallCard(), model)
-            top += f"\n{how_to_lines()}\n{wake} You’re out after {silence} of silence."
+            top += f"\n{how_to_lines(self._typed_input())}\n{wake} You’re out after {silence} of silence."
         top += f"\nRemove {ear} to stop “{word}” and calls started that way. "
         top += "If you pressed **Join**, use **Leave**."
         top += f"\n{ear} Enabled for: "

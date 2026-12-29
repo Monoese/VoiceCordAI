@@ -125,6 +125,12 @@ class Question(discord.ui.View):
             return False
 
     def _prompt(self, by_voice: bool) -> str:
+        if Config.TASK_APPROVAL == "owner":
+            return quoted_line(
+                f"Task {self.number} asks: ",
+                self.text,
+                " Say that only the bot owner can answer in Discord. Wait for them; do not ask for a spoken answer.",
+            )
         if not by_voice:
             return quoted_line(
                 f"Task {self.number} asks: ",

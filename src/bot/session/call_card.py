@@ -40,8 +40,16 @@ def join_names(names: Iterable[str], budget: int) -> str:
     return ", ".join(shown)
 
 
-def how_to_lines() -> str:
-    return f"**{JOIN}** to talk · **{LEAVE}** to stop · `{Config.COMMAND_PREFIX}say` to type in a call"
+def how_to_lines(typed_input: bool) -> str:
+    line = f"**{JOIN}** to talk · **{LEAVE}** to stop"
+    if typed_input:
+        line += f" · `{Config.COMMAND_PREFIX}say` to type in a call"
+    return line
+
+
+def billing(card: CallCard) -> str:
+    since = f" <t:{card.since}:R>" if card.since is not None else ""
+    return f"connected{since} · silence costs too"
 
 
 def status_lines(card: CallCard, model: str) -> str:
@@ -62,8 +70,7 @@ def status_lines(card: CallCard, model: str) -> str:
         heading = f"🟡 **Reconnecting to {model}** · only a few seconds of speech fit. Wait for 🟢."
         label = "Still in"
     elif any(person.connected for person in status.people):
-        since = f" <t:{card.since}:R>" if card.since is not None else ""
-        heading = f"🟢 **{model}** · connected{since} · silence costs too"
+        heading = f"🟢 **{model}** · {billing(card)}"
         label = "Mics in the call"
     else:
         heading = f"🟡 **Connecting to {model}** · wait for 🟢 before saying much."

@@ -26,7 +26,6 @@ load_dotenv()
 DELEGATION_MODES = ("cloud", "local")
 _DEFAULT_WORKDIR = "~/.voicecordai/pi-work"
 _DEFAULT_ALLOWLIST = "PATH,HOME,USER,LOGNAME,SHELL,LANG,LC_ALL,LC_CTYPE,TERM,TMPDIR,XDG_CONFIG_HOME,XDG_DATA_HOME,XDG_CACHE_HOME"
-_CREDENTIALS = {"DISCORD_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY"}
 
 _REMOVED = (
     "REACTION_TRIGGER_PTT",
@@ -371,6 +370,29 @@ class Config:
         cls._validate_pi()
 
     @classmethod
+    def credentials(cls) -> dict[str, str | None]:
+        return {
+            "DISCORD_TOKEN": cls.DISCORD_TOKEN,
+            "OPENAI_API_KEY": cls.OPENAI_API_KEY,
+            "GEMINI_API_KEY": cls.GEMINI_API_KEY,
+        }
+
+    @classmethod
+    def credential_values(cls) -> set[str]:
+        return {value for value in cls.credentials().values() if value}
+
+    @classmethod
+    def safe_prefix(cls, text: str, limit: int) -> str:
+        """Cut before a credential rather than leave a fragment we can't redact."""
+        if len(text) <= limit:
+            return text
+        for value in cls.credential_values():
+            start = text.find(value, max(0, limit - len(value) + 1), limit + len(value))
+            if 0 <= start < limit:
+                limit = start
+        return text[:limit]
+
+    @classmethod
     def _validate_pi(cls) -> None:
         if _pi_errors:
             raise ConfigurationError(_pi_errors[0])
@@ -392,7 +414,7 @@ class Config:
             raise ConfigurationError(
                 "PI_MODEL must be a provider/model identifier (max 200 characters)."
             )
-        if cls.PI_ENV_ALLOWLIST & _CREDENTIALS or not all(
+        if cls.PI_ENV_ALLOWLIST & cls.credentials().keys() or not all(
             re.fullmatch("[A-Z_][A-Z0-9_]*", key) for key in cls.PI_ENV_ALLOWLIST
         ):
             raise ConfigurationError(
@@ -402,11 +424,7 @@ class Config:
     @classmethod
     def pi_child_env(cls) -> dict[str, str]:
         cls._validate_pi()
-        secrets = {
-            value
-            for value in (cls.DISCORD_TOKEN, cls.OPENAI_API_KEY, cls.GEMINI_API_KEY)
-            if value
-        }
+        secrets = cls.credential_values()
         env = {
             k: v
             for k, v in _PRE_DOTENV_ENV.items()

@@ -56,6 +56,21 @@ def check_log(caplog, stage, outcome, status):
     assert "MARKER" not in caplog.text and "do it" not in caplog.text
 
 
+@pytest.mark.parametrize("scenario", ["big", "exact", "replace_answer"])
+async def test_result_size_and_truncation_belong_to_the_last_answer(tmp_path, scenario):
+    runner, job, _, _ = build(tmp_path, scenario)
+    try:
+        result = await job.run()
+        assert not result.detail
+        if scenario == "replace_answer":
+            assert result.card_md.startswith("好了。")
+        else:
+            assert result.card_md == "字" * 200000
+        assert result.truncated is (scenario == "big")
+    finally:
+        await runner.aclose()
+
+
 @pytest.mark.parametrize(
     "scenario,stage,outcome,status",
     [

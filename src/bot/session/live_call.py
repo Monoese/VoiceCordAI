@@ -1085,6 +1085,8 @@ class LiveCall:
         acknowledge: Callable[[], Awaitable[None]] | None = None,
     ) -> str:
         """One message to this connection. Nobody joins by typing."""
+        if not self.provider.capabilities.typed_input:
+            return "This model doesn’t support typed messages."
         conn = self._conn
         if not self._roster:
             return f"No active call. Mute in Discord, press **Join**, then try `{Config.COMMAND_PREFIX}say`."

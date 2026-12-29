@@ -18,7 +18,13 @@ from src.ai_services.harness.pi_workspace import MemoryLost, PiWorkspace
 from src.ai_services.interface import PublishCheck
 from src.ai_services.local_tools import parse_pi_input
 from src.config.config import Config
-from src.core.tasks import MEMORY_LOST, NOT_STARTED, OUTCOME_UNKNOWN, TaskResult
+from src.core.tasks import (
+    MEMORY_LOST,
+    NOT_STARTED,
+    OUTCOME_UNKNOWN,
+    RESULT_CHARS,
+    TaskResult,
+)
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -244,7 +250,7 @@ class PiProcess:
         self._sent = False  # The prompt may have reached Pi, so it may have acted.
         self._settled = False
         self._ok = False
-        self._answer = ""
+        self._answer: TaskResult | None = None
         self._prompt_id = secrets.token_hex(16)
         self._ack = self._loop.create_future()
         self._steer: _Steer | None = None
@@ -542,22 +548,27 @@ class PiProcess:
                 self._on_progress(_progress(data.get("toolName")))
             case "agent_start":
                 self._started = True
-                self._answer = ""
+                self._answer = None
             case "auto_retry_start":
-                self._answer = ""
+                self._answer = None
             case "message_end":
                 message = data.get("message")
                 if isinstance(message, dict):
                     if message.get("role") == "user":
-                        self._answer = ""
+                        self._answer = None
                         if self._steer:
                             self._steer.user_message(message.get("content"))
                     elif message.get("role") == "assistant":
-                        self._answer = (
-                            re.sub(r"[\ud800-\udfff]", "�", _text(message)[:12000])
-                            if message.get("stopReason") == "stop"
-                            else ""
-                        )
+                        self._answer = None
+                        if message.get("stopReason") == "stop" and (
+                            text := _text(message)
+                        ):
+                            prefix = Config.safe_prefix(text, RESULT_CHARS)
+                            self._answer = TaskResult(
+                                self.job_id,
+                                re.sub(r"[\ud800-\udfff]", "�", prefix),
+                                truncated=len(prefix) < len(text),
+                            )
             case "agent_settled":
                 self._settled = True
                 self._ok = data.get("aborted") is False
@@ -589,7 +600,8 @@ class PiProcess:
                         and not self._aborted.is_set()
                     ):
                         self._outcome = "completed"
-                        return TaskResult(self.job_id, self._answer)
+                        result, self._answer = self._answer, None
+                        return result
                     if self._settled:
                         self._outcome = "no_answer" if self._ok else "aborted"
         except asyncio.CancelledError:

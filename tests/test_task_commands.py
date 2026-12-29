@@ -226,6 +226,7 @@ async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch
             delete=AsyncMock(),
             jump_url="https://discord.com/channels/1/7/80",
         )
+        h.runner.launch = coord.active_pi_launch
         s.board.runner = h.runner
         assert s.board.submit("job", "Compare", fresh_speech=True)[0]
         job = await h.runner.started()
@@ -358,6 +359,8 @@ async def test_two_people_can_stop_each_others_tasks(menu, monkeypatch):
         await one.callback(Click(h.member))
         await h.board.wait_settled()
         assert all(job.abort for job in h.runner.jobs)
+        await picker.await_args.kwargs["view"].on_timeout()
+        picker.return_value.delete.assert_awaited_once()
     finally:
         await h.close()
 
@@ -596,6 +599,8 @@ async def test_typed_tasks_are_gated_before_pi(monkeypatch, issue):
         else:
             assert not room.tasks and not session.conversation_memory.current.lines
             assert {"cloud": "/set local", "budget": "Shorten"}[issue] in menu.answer
+            if issue == "cloud":
+                assert "tasks" in menu.answer and "Pi on" in menu.answer
         assert not session.board.runner.jobs and not session.board.jobs()
     finally:
         await server.close()

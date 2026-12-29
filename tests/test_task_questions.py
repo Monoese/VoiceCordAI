@@ -111,6 +111,37 @@ async def test_turning_off_still_allows_answers_and_cancel(server, skip):
     assert board.cancel(1, server.room.people[ALICE])
 
 
+@pytest.mark.parametrize(
+    "answer", ["/Users/me/notes", "/tmp", "/cancelled", "/ cancel", "/"]
+)
+async def test_only_registered_commands_win_over_question_replies(server, answer):
+    await server.task()
+    job = await server.session.board.runner.started()
+    pending, question = await ask(server, job)
+    for mid, command in enumerate(("/brain cloud", "/cancel 1", "/help"), 800):
+        ignored = task_reply(server, question.id, mid)
+        ignored.content = command
+        await server.event("on_message", ignored)
+    await server.settle()
+    assert not pending.done() and not question.reply.called
+    msg = task_reply(server, question.id)
+    msg.content = answer
+    await server.event("on_message", msg)
+    await server.settle()
+    assert pending.done() and await pending == answer
+
+
+async def test_slash_in_a_change_is_literal_and_always_prefixed_for_pi(server):
+    card = await server.task()
+    job = await server.session.board.runner.started()
+    msg = task_reply(server, card.id)
+    msg.content = "/tmp"
+    await server.event("on_message", msg)
+    await server.settle()
+    assert job.changes == ["Change 1 to this task:\n/tmp"]
+    assert not job.changes[0].startswith("/")
+
+
 @pytest.mark.parametrize("change", ["tell", "reply"])
 @pytest.mark.parametrize("answer", ["tell", "reply", "modal", "skip"])
 async def test_each_public_text_action_reaches_the_open_call_once(

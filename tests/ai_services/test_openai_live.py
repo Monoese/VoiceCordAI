@@ -45,6 +45,12 @@ from src.ai_services.providers.openai_live.response_steps import ResponseSteps
 from src.ai_services.providers.window_provider import WindowOpenCancelledError
 from src.audio.contracts import PlaybackStreamHandle
 from src.exceptions import AIConnectionError, ConfigurationError
+from src.config.config import Config
+from src.core.preferences import SessionPreferences
+from src.ai_services.providers.openai_live.config import (
+    OpenAILiveSettings,
+    build_delegation_param,
+)
 from tests.ai_services.fake_live_server import FakeLiveWSServer
 from tests.support.live_windows import OWNER, Window
 
@@ -110,6 +116,26 @@ async def test_omitted_store_preserves_requested_off(window):
     assert window.types[-1] == "session.input_audio.append"
     result = await session.close("idle")
     assert result.finalized
+
+
+def test_owner_policy_reaches_front_backend_and_tool_description(monkeypatch):
+    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    settings = OpenAILiveSettings.from_config(
+        SessionPreferences("openai-live", "local")
+    )
+    front = effective_instructions(settings)
+    backend = build_delegation_param(settings)["responses"]
+    tool = next(t for t in backend["tools"] if t["name"] == "tell_task")
+    for prompt in (front, backend["instructions"], tool["description"]):
+        assert "bot owner" in prompt and "Discord" in prompt
+        assert (
+            "continue" in prompt
+            and "even one word" not in prompt
+            and "always delegate" not in prompt
+        )
+    assert "with tell_task at once" not in backend["instructions"]
+    assert "put the question to the people" not in front
+    assert "spoken answers" in front
 
 
 @pytest.mark.asyncio

@@ -67,7 +67,7 @@ async def local(room, monkeypatch, request):
             )
         ),
     )
-    monkeypatch.setattr(task_board, "PiSupervisor", lambda _: FakeRunner())
+    monkeypatch.setattr(task_board, "PiSupervisor", FakeRunner)
     old = room.cards[-1]
     await room.ear(ALICE)
     notice = await room.command(
@@ -2474,6 +2474,47 @@ async def test_the_same_card_catches_up_if_the_reader_dies_during_an_edit(room):
     release.set()
     await room.settle()
     assert room.cards == [card] and "can’t receive audio" in room.card
+
+
+async def test_deafened_call_still_shows_time_and_cost(room):
+    await room.click(ALICE)
+    room.session.notices.server_restricted(SimpleNamespace(mute=False, deaf=True))
+    await room.settle()
+    assert (
+        "server-deafened" in room.card
+        and "connected <t:" in room.card
+        and "silence costs" in room.card
+    )
+
+
+async def test_typing_is_not_advertised_or_sent_on_gemini(room):
+    await room.session.set_provider(room.ctx, "gemini-live")
+    await room.click(ALICE)
+    bot = await command_bot(session=room.session)
+    answer = await text_command(
+        bot, room.session.guild, room.people[ALICE], "say", "My question"
+    )
+    assert "/say" not in room.card and "doesn’t support" in answer.await_args.args[0]
+    assert not room.vendor.sessions[-1].messages
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+async def test_only_an_owner_can_answer_by_text_even_on_a_voice_connection(
+    room, local, monkeypatch, cloud
+):
+    call, job = local
+    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    if cloud:
+        await room.session.switcher.set_brain(room.ctx, "cloud")
+        await room.settle()
+        call = room.vendor.sessions[-1]
+    await room.talk(frames=40)
+    job.tool(question="Which one?")
+    await room.settle()
+    await room.let(16)
+    (prompt,) = call.announcements
+    assert "Which one?" in prompt and "bot owner" in prompt and "Discord" in prompt
+    assert "tell_task" not in prompt and "delegate" not in prompt
 
 
 async def test_the_card_says_that_the_bot_is_deaf_until_it_is_not(room):

@@ -15,7 +15,10 @@ async def make_session(
 ) -> GuildSession:
     """A connected session in STANDBY whose capture has not been started."""
     guild = SimpleNamespace(
-        id=1, voice_client=None, me=SimpleNamespace(voice=SimpleNamespace(mute=False))
+        id=1,
+        filesize_limit=10 * 1024**2,
+        voice_client=None,
+        me=SimpleNamespace(voice=SimpleNamespace(mute=False)),
     )
     session = GuildSession(
         guild, MagicMock(), {}, task_owner_id=task_owner_id, clock=clock
@@ -48,6 +51,7 @@ def make_guild_and_channel(
 ):
     guild = MagicMock()
     guild.id = guild_id
+    guild.filesize_limit = 10 * 1024**2
     guild.name = "LiveTestGuild"
     member = MagicMock()
     member.id = user_id

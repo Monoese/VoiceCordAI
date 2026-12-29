@@ -67,6 +67,10 @@ class GuildSession:
             self.bot_state,
             spec_lookup=lambda: self.ai_coordinator.active_spec,
             local_tasks_on=lambda: self.ai_coordinator.active_pi_launch is not None,
+            typed_input=lambda: bool(
+                (manager := self.ai_coordinator.active_ai_service_manager)
+                and manager.capabilities.typed_input
+            ),
             providers=lambda: (
                 spec
                 for spec in self.ai_coordinator.provider_specs.values()

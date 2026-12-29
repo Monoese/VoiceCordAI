@@ -25,6 +25,7 @@ OUTCOME_UNKNOWN = "outcome_unknown"
 # One line about a result goes into history and to a voice model. OpenAI takes 500
 # tokens at a time, and one Chinese character is three bytes and about one token.
 RESULT_LINE_BYTES = 1200
+RESULT_CHARS = 200_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,3 +33,4 @@ class TaskResult:
     job_id: str
     card_md: str = field(repr=False)
     detail: str = field(default="", repr=False)
+    truncated: bool = False

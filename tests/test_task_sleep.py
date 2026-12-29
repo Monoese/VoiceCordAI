@@ -85,6 +85,16 @@ async def submit(s, form, key, uid=ALICE):
     return click.answer
 
 
+async def test_slash_at_the_start_is_refused_for_new_prompts_including_wakes(server):
+    board = server.session.board
+    accepted, reason = board.submit(700, "/tmp", fresh_speech=True)
+    assert not accepted and "slash command" in reason and not board.jobs()
+    await sleep(server)
+    decision = tell(server, text="/tmp")
+    assert not decision.accepted and "slash command" in decision.text
+    assert board.sleeping() == (1,) and not board.jobs()
+
+
 async def test_turning_pi_off_invalidates_open_forms_and_restores_pending_sleeper(
     server, monkeypatch
 ):

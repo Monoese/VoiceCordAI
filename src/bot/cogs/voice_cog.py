@@ -18,11 +18,13 @@ from typing import Any, cast
 import discord
 from discord import app_commands
 from discord.ext import commands
+from discord.ext.commands.view import StringView
 
 from src.ai_services.registry import ProviderSpec, removed_provider_hint
 from src.bot.session.call_card import duration
 from src.bot.session.provider_switcher import IN_PROGRESS
 from src.bot.session.task_cards import stopping
+from src.bot.session.task_sleep import pi_off
 from src.bot.session.context import current_access_policy
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.notices import RECEIPT_S, receipt, wake_word_name
@@ -110,6 +112,7 @@ class MenuContext(commands.Context):
 class CancelPicker(discord.ui.View):
     def __init__(self, session: GuildSession):
         super().__init__(timeout=90)
+        self.message: discord.Message | None = None
         self.session = session
         self.rounds: dict[int, object] = {}
         for job in session.board.jobs():
@@ -117,6 +120,15 @@ class CancelPicker(discord.ui.View):
             self.choose.add_option(
                 label=f"{job.label} · {job.state}", value=str(job.number)
             )
+
+    async def on_timeout(self) -> None:
+        if self.message:
+            try:
+                await self.message.delete()
+            except discord.HTTPException:
+                pass
+            except Exception as exc:
+                log_unexpected(logger, "Task picker cleanup failed", exc=exc)
 
     @discord.ui.select(placeholder="Choose a task to stop")
     async def choose(
@@ -760,7 +772,13 @@ class VoiceCog(commands.Cog):
             or reference.type is not discord.MessageReferenceType.default
             or not reference.message_id
             or not message.content.strip()
-            or message.content.startswith(Config.COMMAND_PREFIX)
+            or (
+                message.content.startswith(Config.COMMAND_PREFIX)
+                and StringView(
+                    message.content.removeprefix(Config.COMMAND_PREFIX)
+                ).get_word()
+                in self.bot.all_commands
+            )
         ):
             return
         session = self._sessions.get(message.guild.id)
@@ -1059,7 +1077,7 @@ class VoiceCog(commands.Cog):
         if not session or not session.ai_coordinator.active_spec:
             reply = _connect_first()
         elif session.ai_coordinator.preferences.delegation_mode == "cloud":
-            reply = f"Pi is off. Use `{Config.COMMAND_PREFIX}set local` to let Pi run host commands."
+            reply = pi_off()
         else:
             source = ctx.interaction or ctx.message
             _, reply = session.board.submit(
@@ -1077,12 +1095,12 @@ class VoiceCog(commands.Cog):
             await receipt(ctx, _connect_first())
         elif session.flags.switching_provider:
             await receipt(ctx, IN_PROGRESS)
-        elif (
-            not (desk := session.live.desk)
-            or not desk.call.provider.capabilities.typed_input
-        ):
+        elif not (desk := session.live.desk):
+            await receipt(ctx, "Wait for the call controls.")
+        elif not desk.call.provider.capabilities.typed_input:
             await receipt(
-                ctx, f"Typing needs a shared call. See `{Config.COMMAND_PREFIX}set`."
+                ctx,
+                f"This model doesn’t support typed messages. Use `{Config.COMMAND_PREFIX}set` to change models.",
             )
         else:
             await desk.say(ctx, text)
@@ -1115,7 +1133,8 @@ class VoiceCog(commands.Cog):
         if not session or not session.board.jobs():
             await receipt(ctx, NO_TASKS)
         elif number is None:
-            await ctx.send("Which task should stop?", view=CancelPicker(session))
+            picker = CancelPicker(session)
+            picker.message = await ctx.send("Which task should stop?", view=picker)
         else:
             await receipt(
                 ctx,
@@ -1232,7 +1251,7 @@ class VoiceCog(commands.Cog):
             companies = companies or "已配置的模型"
             lines.append(f"""**语音**
 进入语音频道，发 `/connect`，先读控制卡。
-多人通话：点 **Join** 加入，**Leave** 退出。通话中可用 `/say 内容` 打字，大家都能听到回答。
+多人通话：点 **Join** 加入，**Leave** 退出。OpenAI Live 通话中可用 `/say 内容` 打字，大家都能听到回答。
 先点 {ear}，再说“{word}”。取消 {ear} 会关闭本地唤醒，并退出靠唤醒加入的通话，不影响 **Join**。
 `/hangup` 只结束你这边的通话，取消为你播报任务消息，{ear} 仍然有效。
 
@@ -1253,7 +1272,7 @@ class VoiceCog(commands.Cog):
         else:
             lines.append(f"""**Talk**
 Join voice → `/connect` → read the card.
-Shared: **Join** · **Leave** · `/say text` while muted.
+Shared: **Join** · **Leave** · `/say text` while muted (OpenAI Live).
 Hands-free: add {ear}, then say “{word}”. Remove {ear} to stop wake listening.
 `/hangup` stops your part and opts you out of spoken updates. {ear} stays on.
 

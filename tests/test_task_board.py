@@ -17,7 +17,7 @@ from src.ai_services.harness import PiLaunch, PiSupervisor
 from src.ai_services.harness.pi_workspace import PiWorkspace
 from src.bot.session import task_board
 from src.bot.session.task_board import TaskBoard
-from src.bot.session.task_cards import BoardCard
+from src.bot.session.task_cards import BoardCard, scrub
 from src.config.config import Config
 from src.core.tasks import (
     OUTCOME_UNKNOWN,
@@ -495,6 +495,24 @@ async def test_task_number_is_a_positive_integer(room, number):
     assert not job.changes
 
 
+async def test_supplied_supervisor_is_unchanged_for_an_equal_launch(room, tmp_path):
+    runner = PiSupervisor(PiLaunch(("unused",), tmp_path, {}))
+    board = TaskBoard(room.deps, runner, owner_id=OWNER.id)
+    try:
+        board.use(PiLaunch(("unused",), tmp_path, {}))
+        assert board.runner is runner
+    finally:
+        await board.aclose()
+
+
+async def test_off_before_publication_explains_why_the_task_did_not_start(room):
+    room.submit()
+    room.board.use(None)
+    await room.board.wait_settled()
+    assert not room.runner.jobs and not room.cards
+    assert "Pi was turned off" in room.deps.notices.send_notice.call_args.args[0]
+
+
 @pytest.mark.parametrize("stage", ["publish", "spawn", "change"])
 async def test_off_then_on_blocks_old_writes(room, stage, tmp_path):
     entered, release = asyncio.Event(), asyncio.Event()
@@ -837,7 +855,7 @@ async def test_a_result_keeps_its_formatting_and_cannot_ping(room):
     assert allowed.to_dict() == discord.AllowedMentions.none().to_dict()
 
 
-@pytest.mark.parametrize("size", [10, 5000])
+@pytest.mark.parametrize("size", [10, 5000, 210000])
 async def test_a_result_needs_no_permission_to_attach_files(room, size):
     """Without it Discord refuses every edit that names attachments, even none."""
     room.submit()
@@ -1241,6 +1259,94 @@ async def test_jobs_and_cancel_use_the_number_on_the_card(room, approval):
     assert [j.number for j in room.board.jobs()] == [1]
 
 
+@pytest.mark.parametrize("scenario", ["exact", "big", "boundary"])
+async def test_rpc_result_on_discord_has_an_honest_character_count(
+    room, tmp_path, monkeypatch, scenario
+):
+    monkeypatch.setattr(Config, "OPENAI_API_KEY", "CrossingKey")
+    room.board.use(
+        PiLaunch(
+            (
+                sys.executable,
+                str(FAKE_PI),
+                "board_" + scenario,
+                str(tmp_path / "trace"),
+            ),
+            tmp_path,
+            {},
+            "vendor/model",
+        )
+    )
+    room.submit("Count the files\n*literally*")
+    await room.board.wait_settled()
+    result = room.replies[0].content
+    sent = room.cards[0].reply.await_args.kwargs["file"].fp.read().decode()
+    assert "Cross" not in sent
+    assert len(sent) <= 200000 and sent.startswith("字" * 199994)
+    if scenario == "exact":
+        assert len(sent) == 200000 and "Full text attached." in result
+    else:
+        assert (
+            "Full text" not in result
+            and f"First {len(sent):,} characters attached" in result
+        )
+    assert room.board.sleeping() == (1,)
+    assert len(room.deps.memory.current.tasks[0].result) <= 6000
+    assert len(room.results[0].encode()) <= RESULT_LINE_BYTES
+
+
+@pytest.mark.parametrize("edit", [False, True])
+async def test_attachment_respects_the_guild_byte_limit_even_after_reply_failure(
+    room, edit
+):
+    room.deps.guild.filesize_limit = 4003
+    room.submit()
+    job = await room.runner.started()
+    card = room.cards[0]
+    if edit:
+        card.reply.side_effect = TimeoutError
+    job.result = TaskResult(job.job_id, "😀" * 12000)
+    job.finish()
+    await room.board.wait_settled()
+    reply = card if edit else room.replies[0]
+    assert (
+        "First 1,000 characters attached" in reply.content
+        and "Full text" not in reply.content
+    )
+    file = (
+        card.edit.await_args.kwargs["attachments"][0]
+        if edit
+        else card.reply.await_args.kwargs["file"]
+    )
+    assert file.fp.read().decode() == "😀" * 1000
+
+
+async def test_redaction_can_shrink_or_expand_a_truncated_result(room):
+    room.submit()
+    job = await room.runner.started()
+    job.result = TaskResult(job.job_id, 'token="' + "a" * 199993, truncated=True)
+    job.finish()
+    await room.board.wait_settled()
+    assert (
+        "[redacted]" in room.replies[0].content and "cut off" in room.replies[0].content
+    )
+    assert "file" not in room.cards[0].reply.await_args.kwargs
+    room.submit("Second", "b")
+    job = await room.runner.started()
+    job.result = TaskResult(job.job_id, "sk-a " * 40000)
+    job.finish()
+    await room.board.wait_settled()
+    assert "First 200,000 characters attached" in room.replies[1].content
+    assert len(room.cards[1].reply.await_args.kwargs["file"].fp.read()) == 200000
+
+
+async def test_scrub_large_tokens_and_unclosed_values(monkeypatch):
+    monkeypatch.setattr(Config, "DISCORD_TOKEN", "CrossingKey")
+    assert scrub("x" * 200000, limit=200000) == "x" * 200000
+    assert scrub('password="' + "x" * 200000, limit=200000) == "[redacted]"
+    assert "Cross" not in scrub("x" * 11995 + "CrossingKey")
+
+
 @pytest.mark.parametrize("fail", [False, True])
 async def test_long_result_gets_a_fresh_scrubbed_file_after_an_ambiguous_reply(
     room, fail
@@ -1261,7 +1367,7 @@ async def test_long_result_gets_a_fresh_scrubbed_file_after_an_ambiguous_reply(
         return await send(content, **kwargs)
 
     msg.reply.side_effect = upload
-    result = "Report: token=private\nRun `git status`\n\n" + "😀" * 3000 + " end"
+    result = "Report: token=private\nRun `git status`\n\n" + "😀" * 30000 + " end"
     job.result = TaskResult(job.job_id, result)
     job.finish()
     await room.board.wait_settled()

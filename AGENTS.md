@@ -55,7 +55,8 @@ new branch of a listener.
   and bounded. One agreement (👂 or Join) covers the session, all configured
   companies and local tasks. Tell people this on the card. Withdrawal stops
   listening; it never filters earlier words or task summaries out of history.
-  Request no session storage and refuse a session reported as stored.
+  Request no session storage from both. Refuse an explicit OpenAI storage
+  contradiction; an omitted flag or Gemini's response doesn't verify storage.
   `/clear` ends the call and drops whatever was said for the next one;
   tasks go on. A shared call keeps its people and reconnects. A forgotten
   conversation ignores late writes.
@@ -83,8 +84,8 @@ new branch of a listener.
   A provider restart without a deadline is immediate. A Discord outage still
   ends the call. `LiveCall` runs on the event loop only and its callbacks are
   synchronous. `BotState` only says whether the session is connected.
-- `/say` needs access, presence and an active shared call with people; it
-  opens nothing. At the write recheck the exact connection, conversation
+- `/say` requires typed input, access, presence and an active shared call
+  with people. It opens nothing. At the write recheck the exact connection, conversation
   and sender's stop token, even without a mic. Queue its answer and credit
   speech then; withdraw unconfirmed credit without undoing accepted jobs.
   Only a confirmed, still current send enters history in write order and
@@ -119,7 +120,9 @@ new branch of a listener.
   Name the author on the card, not in the request. Recheck access at the write.
   Reply once to the verified card on settlement. Allow a completion ping only
   for the typed requester; never guess a speaker. Unconfirmed reply: edit the
-  card without mentions. Never resend a possibly delivered reply.
+  card without mentions. Never resend a possibly delivered reply. Carry
+  result truncation through every fallback; keep only a bounded summary
+  for the model and sleepers.
 - One `TaskBoard` per session. Answer tools immediately. Shared `CallTurns`
   checks fresh speech once per delegation since last acceptance, even without
   a pause. Playback starts settle answers in order; a refusal drops only its own.
@@ -152,6 +155,8 @@ new branch of a listener.
   reader. `/tell` and card replies answer the job’s one open question. Modal,
   Skip and question replies target exactly that question.
   Verify a public note before answering, independently of pending changes.
+  Only registered commands win over replies. Reject a leading slash command
+  on new prompts (including follow-ups), not on prefixed changes or answers.
   Use the result ticket for the question; retire its line when it closes.
   Send only bounded regular files opened by name relative to the job descriptor,
   without following links. Join all reads and dialogs before removing the directory.

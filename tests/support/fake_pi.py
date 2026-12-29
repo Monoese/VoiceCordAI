@@ -236,6 +236,21 @@ for line in sys.stdin.buffer:
             for size in [8 * 1024 * 1024, 8 * 1024 * 1024 + 1]:
                 print('"' + ("x" * (size - 2)) + '"', flush=True)
             emit("extension_ui_request", id="ui", method="confirm")
+        if scenario in {"big", "exact", "boundary", "replace_answer"}:
+            answer = "字" * 200000
+            if scenario in {"big", "replace_answer"}:
+                answer += "x"
+            if scenario == "boundary":
+                answer = answer[:-6] + "CrossingKey"
+            emit(
+                "message_end",
+                message={"role": "assistant", "stopReason": "stop", "content": answer},
+            )
+            if scenario == "replace_answer":
+                emit("auto_retry_start")
+                finish()
+            else:
+                emit("agent_settled", aborted=False)
         if scenario == "surrogate":
             print(
                 json.dumps(
