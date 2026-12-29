@@ -13,6 +13,9 @@ from tests.support import probe
 from tests.support.sessions import Click
 
 
+opened_bots = []
+
+
 async def command_bot(providers=None, session=None):
     bot = VoiceBot(
         command_prefix="!",
@@ -25,6 +28,7 @@ async def command_bot(providers=None, session=None):
     if session:
         probe.register_session(cog, session)
     await bot.add_cog(cog)
+    opened_bots.append(bot)
     return bot
 
 

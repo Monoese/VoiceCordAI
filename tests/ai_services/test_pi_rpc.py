@@ -40,7 +40,9 @@ def build(tmp_path, scenario, timeout=10, **handlers):
     class Owner(PiSupervisor):
         async def aclose(self):
             await super().aclose()
-            workspace.delete()
+            workspace.release()
+            if workspace.root.exists():
+                shutil.rmtree(workspace.root)
 
     runner = Owner(launch)
     req = PiJob(workspace, "do it")
@@ -500,6 +502,63 @@ async def test_real_pi(tmp_path):
             await child.communicate()
 
 
+@pytest.mark.skipif(
+    os.getenv("VCAI_REAL_PI") != "1", reason="isolated Pi restart handshake"
+)
+async def test_real_pi_reopen(tmp_path):
+    exe = shutil.which("pi")
+    assert exe
+    key = "0a9876543210"
+    first = PiWorkspace(tmp_path, key)
+    first.create()
+    first.release()
+    stamp = "2026-01-01T00:00:00.000Z"
+    lines = [
+        dict(type="session", version=3, id=key, timestamp=stamp, cwd=str(first.work)),
+        dict(
+            type="message",
+            id="abcde123",
+            parentId=None,
+            timestamp=stamp,
+            message=dict(
+                role="user",
+                content=[dict(type="text", text="offline fixture")],
+                timestamp=1767225600000,
+            ),
+        ),
+    ]
+    (first.session / f"2026-01-01T00-00-00-000Z_{key}.jsonl").write_text(
+        "".join(json.dumps(line) + "\n" for line in lines)
+    )
+    launch = PiLaunch(
+        (exe,),
+        tmp_path,
+        {"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        agent_dir=tmp_path / "agent",
+        clean_context=True,
+        timeout_s=15,
+    )
+    runner = PiSupervisor(launch)
+    reopened = PiWorkspace(tmp_path, key, reopen=True)
+    checked = False
+
+    async def refuse():
+        nonlocal checked
+        checked = True
+        return False
+
+    job = runner.reserve(
+        PiJob(reopened, "never sent"), can_send=lambda: True, before_prompt=refuse
+    )
+    try:
+        await job.run()
+        assert checked and not job.prompted
+    finally:
+        await job.aclose()
+        await runner.aclose()
+        reopened.release()
+
+
 async def test_abort_while_encoding_prevents_write(tmp_path, monkeypatch):
     runner, job, _, log = build(tmp_path, "normal")
     entered, revoked = threading.Event(), threading.Event()
@@ -549,6 +608,7 @@ async def test_inherited_pipe_does_not_hold_reaper(tmp_path):
 async def test_readonly_job_tree(tmp_path, monkeypatch):
     runner, job, *_ = build(tmp_path, "readonly")
     assert not (await job.run()).detail
+    (tmp_path / "jobs/testjob/work/readonly").chmod(0o700)
     chmod = os.chmod
 
     def linux_chmod(path, mode, **kwargs):

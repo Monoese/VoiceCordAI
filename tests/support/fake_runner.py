@@ -1,6 +1,10 @@
 """Controllable tasks, Discord cards and a real GuildSession for offline contracts."""
 
 import asyncio
+import secrets
+import sys
+from pathlib import Path
+import discord
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -8,11 +12,17 @@ from pytest import MonkeyPatch
 
 from tests.support.sessions import session_with_board
 from src.config.config import Config
-from src.ai_services.harness.pi_rpc import DialogAnswer
+from src.ai_services.harness.pi_rpc import DialogAnswer, PiLaunch, PiSupervisor
 from src.core.tasks import NOT_STARTED, TaskResult
 from tests.support.discord_payload import check_payload
 from tests.support.live_harness import FakeClock, FakeProvider
 from tests.support.sessions import make_guild_and_channel, wait_until
+
+
+def runner(path, scenario="remember"):
+    peer = Path(__file__).with_name("fake_pi.py")
+    cmd = (sys.executable, str(peer), scenario, str(path / "trace"))
+    return PiSupervisor(PiLaunch(cmd, path, {}, "vendor/model", 6))
 
 
 class FakeHandle:
@@ -103,7 +113,9 @@ class FakeHandle:
 
 
 class FakeWorkspace:
-    job_id = "fake"
+    def __init__(self):
+        self.job_id = secrets.token_hex(6)
+
     size = 100
     deleted = False
 
@@ -111,9 +123,8 @@ class FakeWorkspace:
         assert not self.deleted
         return self.size
 
-    def delete(self):
+    def release(self):
         assert not self.deleted
-        self.deleted = True
 
 
 class FakeRunner:
@@ -169,6 +180,8 @@ class TaskHarness:
             await self.sent.wait()
             msg = SimpleNamespace(
                 id=100 + len(self.cards),
+                created_at=discord.utils.utcnow(),
+                edited_at=None,
                 jump_url=f"https://discord.com/channels/1/7/{100 + len(self.cards)}",
                 reply=AsyncMock(side_effect=send),
                 content=content,

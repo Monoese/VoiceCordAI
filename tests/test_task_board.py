@@ -79,6 +79,8 @@ class Room:
         )
         msg = SimpleNamespace(
             id=100 + len(self.cards),
+            created_at=discord.utils.utcnow(),
+            edited_at=None,
             channel=self.channel,
             content=content,
             view=view,
@@ -101,6 +103,8 @@ class Room:
             check_payload(content, allowed_mentions=allowed_mentions, **kw)
             reply = SimpleNamespace(
                 id=900 + len(self.replies),
+                created_at=discord.utils.utcnow(),
+                edited_at=None,
                 content=content,
                 view=kw.get("view"),
                 edit=AsyncMock(),
@@ -421,7 +425,12 @@ async def test_working_card_keeps_a_maximum_request_with_a_large_number(room, nu
     from src.bot.tasks.task_route import TaskRoute
 
     card = BoardCard(
-        number, text, None, lambda *_: "", TaskRoute(room.board.access, room.channel)
+        number,
+        text,
+        None,
+        lambda *_: "",
+        TaskRoute(room.board.access, room.channel),
+        job_id="test",
     )
     await card.publish()
     card.progress("Working")
@@ -461,8 +470,8 @@ async def test_lookup_is_bounded_scrubbed_and_takes_no_speech(room):
     assert decision.accepted and not decision.spends_speech
     listing = decision.text
     assert len(listing.splitlines()) == 21
-    assert "No such" in room.read(1)
-    assert "Task 2 · ended: Title 1" in listing and "More" not in listing
+    assert "Title 0" in room.read(1) and "Title 0" not in listing
+    assert "Task 2 · ended · can continue: Title 1" in listing and "More" not in listing
     result = room.read(21)
     assert "[redacted]" in result and "private" not in result and "More" in result
     assert len(result) <= 6000 and result.endswith("(cut)")
@@ -1035,7 +1044,9 @@ async def test_typed_result_pings_once_even_if_discord_loses_confirmation(
         final["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
     )
     if outcome == "timeout":
-        assert "Result body" in card.content and card.view is None
+        assert "Result body" in card.content and [
+            item.label for item in card.view.children
+        ] == ["Continue", "Keep"]
     else:
         assert text in final["content"] and "Result body" not in final["content"]
         (link,) = final["view"].children
@@ -1556,8 +1567,9 @@ async def test_exact_prompt_and_real_process_cleanup(room, tmp_path, case, monke
                 0
             ].content
         assert not runner.jobs
-        assert bool(list((tmp_path / "jobs").iterdir())) is (case == "normal")
+        assert list((tmp_path / "jobs").glob("*/session"))
+        assert bool(board.sleeping()) is (case == "normal")
     finally:
         release.set()
         await board.aclose()
-    assert not list((tmp_path / "jobs").iterdir())
+    assert list((tmp_path / "jobs").glob("*/session"))

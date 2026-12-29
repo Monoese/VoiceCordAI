@@ -130,7 +130,13 @@ async def test_text_and_a_job_in_one_batch_start_together(monkeypatch):
         if "view" not in kwargs:
             sending.set()
             await release.wait()
-        return SimpleNamespace(id=1, content=content, edit=AsyncMock())
+        return SimpleNamespace(
+            id=1,
+            content=content,
+            edit=AsyncMock(),
+            created_at=discord.utils.utcnow(),
+            edited_at=None,
+        )
 
     board, runner, deps = await local_tasks(monkeypatch, send=post)
     try:
@@ -359,7 +365,13 @@ async def local_tasks(monkeypatch, *, send=None):
     deps = (await make_session(clock=FakeClock())).deps
 
     async def post(content, **kwargs):
-        return SimpleNamespace(id=1, content=content, edit=AsyncMock())
+        return SimpleNamespace(
+            id=1,
+            content=content,
+            edit=AsyncMock(),
+            created_at=discord.utils.utcnow(),
+            edited_at=None,
+        )
 
     deps.guild.get_member = lambda _: None  # The explicit user IDs suffice.
     deps.ui.standby_message = SimpleNamespace(

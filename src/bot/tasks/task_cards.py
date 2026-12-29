@@ -17,7 +17,9 @@ from src.ai_services.harness.pi_rpc import Delivery
 from src.bot.session.announcements import BACKGROUND, Ticket
 from src.bot.session.display_links import clip_links
 from src.bot.session.notices import RECEIPT_S, discord_length
+from src.bot.tasks.task_buttons import TaskButton, TaskView
 from src.bot.tasks.task_route import TaskRoute
+from src.bot.tasks.task_store import Saved
 from src.config.config import Config
 from src.core.tasks import RESULT_LINE_BYTES
 from src.utils.logger import get_logger
@@ -27,7 +29,7 @@ logger = get_logger(__name__)
 APPROVAL_MINUTES = 15
 EDIT_INTERVAL_S = 5.0
 _RESULT_NOTICE = "-# Voice AI may read this task."
-_RETENTION = "Pi keeps files and memory temporarily on the host, even after /clear."
+_RETENTION = "Pi keeps files and memory on the host for 7 days after use. Keep saves them indefinitely. /clear only clears voice history."
 NO_CONTINUE = "-# This round can’t be continued."
 
 
@@ -267,7 +269,7 @@ async def report_changes(route: TaskRoute, number: str, notes: list[TaskNote]) -
         log_unexpected(logger, "Task change notice failed", exc=exc)
 
 
-class BoardCard(discord.ui.View):
+class BoardCard(TaskView):
     """Only the verified request gates execution. Its result gets one reply."""
 
     def __init__(
@@ -279,11 +281,14 @@ class BoardCard(discord.ui.View):
         route: TaskRoute,
         author: str | None = None,
         follow_up: int = 0,
+        *,
+        job_id: str,
     ):
         super().__init__(timeout=None)
         self.number = number
         self.route = route
-        self.attempt = uuid.uuid4().hex
+        self.token = uuid.uuid4().hex
+        self.attempt = f"{job_id}:{follow_up}:{self.token}"
         for item in (self.run, self.reject, self.cancel):
             item.custom_id = f"task:{item.label}:{self.attempt}"
         self.follow_up = follow_up
@@ -302,6 +307,7 @@ class BoardCard(discord.ui.View):
         if not owner_id:
             self.remove_item(self.run)
             self.remove_item(self.reject)
+        self.dynamic()
 
     def _heading(self, status: str) -> str:
         return f"**Pi · {self.label} · {status}**"
@@ -342,6 +348,21 @@ class BoardCard(discord.ui.View):
         line = content + "\n-# " + _RETENTION
         return line if discord_length(line) <= 2000 else content
 
+    async def placeholder(self) -> None:
+        # No approval button may be stranded if Discord accepts the first send
+        # but we crash before learning its snowflake.
+        content = f"{self._heading('Posting')} · Not started yet."
+        mentions = discord.AllowedMentions.none()
+        if self.owner_id:
+            content += f" <@{self.owner_id}>"
+            mentions.users = [discord.Object(id=self.owner_id)]
+        async with asyncio.timeout(5):
+            self.message = await self.route.channel.send(
+                content, allowed_mentions=mentions, suppress_embeds=True
+            )
+        if self.message.content != content:
+            raise ValueError("Task placeholder changed")
+
     async def publish(self) -> None:
         mentions = discord.AllowedMentions.none()
         if self.owner_id:
@@ -349,13 +370,22 @@ class BoardCard(discord.ui.View):
         content = self._notice(self.opening())
         route = self.route
         async with asyncio.timeout(15):
+            await route.load()
             if route.card is None:
-                self.message = await route.channel.send(
-                    content,
-                    view=self,
-                    allowed_mentions=mentions,
-                    suppress_embeds=True,
-                )
+                if self.message:
+                    self.message = await self.message.edit(
+                        content=content,
+                        view=self,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                        suppress=True,
+                    )
+                else:
+                    self.message = await route.channel.send(
+                        content,
+                        view=self,
+                        allowed_mentions=mentions,
+                        suppress_embeds=True,
+                    )
                 route.initial = f"{self.label} · {self.author or 'voice'}{self.request}"
             else:
                 # Keep the original request before replacing the outer card.
@@ -379,7 +409,7 @@ class BoardCard(discord.ui.View):
         if self.message.content != content:
             raise ValueError("Task card changed")
         route.card = self.message
-        route.changed()
+        route.changed(self.message)
 
     def progress(self, status: str, *, question: discord.Message | None = None) -> None:
         if self._ended.is_set() or not self.message:
@@ -411,17 +441,17 @@ class BoardCard(discord.ui.View):
 
     async def _edit(self, status: str, hint: str) -> None:
         assert self.message
-        self.remove_item(self.run)
-        self.remove_item(self.reject)
+        for item in self.children:
+            if isinstance(item, TaskButton) and item.item is not self.cancel:
+                self.remove_item(item)
         if status == "Stopping":
-            self.clear_items()
             hint = ""
         content = self._notice(self._content(status, hint))
         try:
             async with asyncio.timeout(3):
                 await self.message.edit(
                     content=content,
-                    view=self,
+                    view=None if status == "Stopping" else self,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
         except Exception as exc:
@@ -466,6 +496,7 @@ class BoardCard(discord.ui.View):
         truncated: bool,
         file_limit: int,
         continuation: discord.ui.View | None = None,
+        saved: Saved | None = None,
     ) -> bool:
         self.end_progress()
         if self._updater:
@@ -475,13 +506,24 @@ class BoardCard(discord.ui.View):
             return False
 
         def parts(header: str, attach: bool) -> tuple[str, discord.File | None]:
-            if status == "Result" and continuation is None:
-                header += NO_CONTINUE + "\n"
+            if saved and (saved.success or saved.kept):
+                header += "-# " + saved.notice + "\n"
+            if status == "Result" and (not saved or not saved.continuable):
+                reason = (
+                    "Follow-up limit reached."
+                    if self.follow_up >= 20
+                    else "Memory unavailable."
+                )
+                header += NO_CONTINUE + " " + reason + "\n"
             return message_parts(
                 header,
                 result,
                 f"task-{self.number}.txt" if attach else None,
-                spare=len(NO_CONTINUE) + 1 if continuation else 0,
+                spare=64
+                if saved and saved.kept
+                else len(NO_CONTINUE) + 1
+                if continuation
+                else 0,
                 truncated=truncated,
                 file_limit=file_limit,
             )
@@ -509,10 +551,17 @@ class BoardCard(discord.ui.View):
                         content = f"{self._heading(status)} · {self.author or 'voice'}\n{preview}"
                         if truncated or len(preview) < len(visible(result)):
                             content += "\nSee result for details."
+                    if saved and not saved.success:
+                        line = "\n-# " + saved.notice
+                        if discord_length(content + line) > 2000:
+                            content = self._heading(status)
+                        content += line
                     await self._settle(content, view)
                 else:
                     header = f"{self._heading(status)} · {self.author or 'voice'}\n```\n{first_line}\n```\n{_RESULT_NOTICE}\n"
                     # The attempted reply may have consumed or closed its file.
+                    if saved and not saved.success and not saved.kept:
+                        header += "-# " + saved.notice + "\n"
                     content, file = parts(header, True)
                     try:
                         self.fallback = await self._settle(content, continuation, file)

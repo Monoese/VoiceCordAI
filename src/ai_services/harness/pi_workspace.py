@@ -1,21 +1,12 @@
-"""One task's locked directory across Pi processes. File operations run off-loop."""
+"""One task directory. Only active rounds hold directory descriptors."""
 
 import fcntl
 import os
 import re
-import shutil
 import stat
-import threading
-import time
 from pathlib import Path
 
-from src.utils.logger import get_logger
-from src.utils.safe_log import log_unexpected
-
-logger = get_logger(__name__)
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_swept: set[Path] = set()
-_guard = threading.Lock()
 
 
 class MemoryLost(Exception):
@@ -41,53 +32,10 @@ def _read_file(directory: int, name: str, limit: int) -> bytes:
         os.close(fd)
 
 
-def _remove_job(path: Path) -> None:
-    try:
-        shutil.rmtree(path)
-    except PermissionError:
-        # Restore directory access only inside this disposable tree. Never
-        # follow a symlink left behind by a tool into the host filesystem.
-        if path.is_symlink():
-            raise
-        os.chmod(path, 0o700)
-        for root, dirs, _ in os.walk(path):
-            for name in dirs:
-                directory = Path(root, name)
-                if not directory.is_symlink():
-                    os.chmod(directory, 0o700)
-        shutil.rmtree(path)
-
-
-def _sweep(jobs: Path) -> None:
-    with _guard:
-        if jobs in _swept:
-            return
-        before = time.time() - 60
-        for path in jobs.iterdir():
-            if not re.fullmatch("[0-9a-f]{12}", path.name):
-                continue
-            try:
-                fd = os.open(path, _DIR)
-                try:
-                    info = os.fstat(fd)
-                    if info.st_uid != os.getuid() or info.st_mtime >= before:
-                        continue
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    if os.path.samestat(info, path.lstat()):
-                        _remove_job(path)
-                finally:
-                    os.close(fd)
-            except (BlockingIOError, FileNotFoundError, NotADirectoryError):
-                continue
-            except OSError as exc:
-                log_unexpected(logger, "Pi workspace sweep failed", exc=exc)
-        _swept.add(jobs)
-
-
 class PiWorkspace:
-    """The job or sleeper owns this lease. A process only borrows it."""
+    """Create explicitly before posting; never recreate missing memory on wake."""
 
-    def __init__(self, workdir: Path, job_id: str):
+    def __init__(self, workdir: Path, job_id: str, *, reopen: bool = False):
         if not re.fullmatch("[a-zA-Z0-9_-]{1,64}", job_id):
             raise ValueError("Invalid job id")
         self.job_id = job_id
@@ -95,11 +43,33 @@ class PiWorkspace:
         self.work = self.root / "work"
         self.session = self.root / "session"
         self.file: Path | None = None
-        self._identity: os.stat_result | None = None
+        self._reopen = reopen
         self._root: int | None = None
         self._work: int | None = None
 
-    def _create(self) -> None:
+    def _acquire(self) -> None:
+        self._root = os.open(self.root, _DIR)
+        fcntl.flock(self._root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self._work = os.open(self.work, _DIR)
+        self._check_dirs()
+
+    def _check_dirs(self) -> None:
+        assert self._root is not None and self._work is not None
+        for path, fd in (
+            (self.root, self._root),
+            (self.work, self._work),
+            (self.session, None),
+        ):
+            info = path.lstat()
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_mode & 0o077
+                or (fd is not None and not os.path.samestat(info, os.fstat(fd)))
+            ):
+                raise MemoryLost
+
+    def create(self) -> None:
         jobs = self.root.parent
         jobs.mkdir(mode=0o700, exist_ok=True)
         info = jobs.lstat()
@@ -108,53 +78,45 @@ class PiWorkspace:
             or info.st_uid != os.getuid()
             or info.st_mode & 0o077
             or os.path.lexists(jobs / ".env")
+            or self._reopen
         ):
             raise PermissionError
-        _sweep(jobs)
         self.root.mkdir(mode=0o700)
-        try:
-            self._root = os.open(self.root, _DIR)
-            fcntl.flock(self._root, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BaseException:
-            self.root.rmdir()
-            raise
         self.work.mkdir(mode=0o700)
-        self._work = os.open(self.work, _DIR)
         self.session.mkdir(mode=0o700)
+        self._acquire()
+        assert self._root is not None
+        os.fsync(self._root)
 
     def _verify(self) -> None:
         try:
+            self._check_dirs()
+            (file,) = self.session.glob(f"*_{self.job_id}.jsonl")
+            info = file.lstat()
             if (
-                self._root is None
-                or self._work is None
-                or not os.path.samestat(os.fstat(self._root), self.root.lstat())
-                or not os.path.samestat(os.fstat(self._work), self.work.lstat())
-                or not stat.S_ISDIR(self.session.lstat().st_mode)
-            ):
-                raise MemoryLost
-            if self.file is None:
-                (self.file,) = self.session.glob(f"*_{self.job_id}.jsonl")
-            info = self.file.lstat()
-            if (
-                info.st_uid != os.getuid()
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
                 or info.st_nlink != 1
-                or not stat.S_ISREG(info.st_mode)
                 or not info.st_size
-                or (
-                    self._identity is not None
-                    and not os.path.samestat(info, self._identity)
-                )
             ):
                 raise MemoryLost
-            self._identity = info
+            self.file = file
         except (OSError, ValueError) as exc:
             raise MemoryLost from exc
 
     def prepare(self) -> tuple[str, ...]:
         storage = ("--session-dir", str(self.session))
-        if self._root is None and self.file is None:
-            self._create()
+        if not self._reopen:
+            if self._root is None:
+                self.create()
+            self._check_dirs()
+            self._reopen = True
             return *storage, "--session-id", self.job_id
+        if self._root is None:
+            try:
+                self._acquire()
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                raise MemoryLost from exc
         self._verify()
         return *storage, "--session", str(self.file)
 
@@ -165,7 +127,9 @@ class PiWorkspace:
 
     def measure(self) -> int:
         self._verify()
+        return self.bytes_used()
 
+    def bytes_used(self) -> int:
         def fail(error: OSError) -> None:
             raise error
 
@@ -175,17 +139,8 @@ class PiWorkspace:
             for name in (*dirs, *files)
         )
 
-    def delete(self) -> None:
-        if self._root is None:
-            return
-        try:
-            if self._work is not None:
-                os.close(self._work)
-                self._work = None
-            if os.path.samestat(os.fstat(self._root), self.root.lstat()):
-                _remove_job(self.root)
-        except FileNotFoundError:
-            pass
-        finally:
-            os.close(self._root)
-            self._root = None
+    def release(self) -> None:
+        for fd in (self._work, self._root):
+            if fd is not None:
+                os.close(fd)
+        self._work = self._root = None

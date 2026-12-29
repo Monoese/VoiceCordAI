@@ -33,7 +33,9 @@ and also work as chat messages.
 
 Both `openai-live` (the default) and `gemini-live` share one call.
 Pi works by text even before `/connect`. Only `openai-live` also takes voice tasks.
-Tasks are shared across the server with everyone who has access.
+Tasks are shared across the server with everyone who has access. The bot keeps Pi files
+and memory on its computer for 7 days after use. **Keep** saves them indefinitely;
+**Stop keeping** restarts the 7 days. Restarting the bot interrupts active tasks.
 
 ## What to know before you join
 
@@ -42,7 +44,7 @@ Tasks are shared across the server with everyone who has access.
   or are in the call, including after **Join** without 👂.
 - 👂 or **Join** is your agreement for the session. It covers every AI company the
   card names, and Pi if somebody turns it on.
-- Everyone shares one conversation. Leaving stops your microphone, but what you said stays
+- Everyone shares one conversation, held in RAM only. Leaving stops your microphone, but what you said stays
   until `/clear` or the end of the session. Discord messages and what the AI companies have
   already received are not deleted.
 - An open call can cost money even while nobody speaks. The bot connects only when needed:

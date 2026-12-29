@@ -569,6 +569,10 @@ async def test_visible_buttons_answer_closed_until_the_edit_finishes(server, fai
     view = question.view
     store = ViewStore(None)
     store.add_view(view, question.id)
+    question.flags = discord.MessageFlags()
+    question.components = [
+        discord.components.ActionRow(row) for row in view.to_components()
+    ]
     release = asyncio.Event()
 
     async def delayed(**kwargs):
@@ -580,7 +584,7 @@ async def test_visible_buttons_answer_closed_until_the_edit_finishes(server, fai
     try:
         for n, button in enumerate((view.answer, view.skip)):
             click = task_click(server, 900 + n)
-            click.message, click.data = question, {}
+            click.message, click.data, click.client = question, {}, server.bot
             store.dispatch_view(2, button.custom_id, click)
             await server.settle()
             if n == 0:
@@ -863,7 +867,7 @@ async def test_question_then_stopping_take_priority_over_tool_progress(
         assert server.session.board.cancel(1, server.room.people[ALICE])
         job.on_progress("Changing files")
         await wait_until(lambda: "Stopping" in card.content)
-        assert "Reply to" not in card.content and not card.view.children
+        assert "Reply to" not in card.content and card.view is None
     finally:
         job.close_allowed.set()
     await server.session.board.wait_settled()

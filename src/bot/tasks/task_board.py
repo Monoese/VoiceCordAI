@@ -23,6 +23,8 @@ from src.bot.session.announcements import Announcements, Updates
 from src.bot.session.context import current_access_policy, may_interact
 from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.tasks.task_access import TaskAccess
+from src.bot.tasks.task_buttons import expired
+from src.bot.tasks.task_store import Saved, TaskStore
 from src.bot.tasks.task_route import Calls, Recent, TaskRoute
 from src.exceptions import ConfigurationError
 from src.bot.session.notices import discord_length, escape_inline
@@ -45,6 +47,8 @@ from src.bot.tasks.task_sleep import (
     Target,
     Targets,
     TaskSleep,
+    record_of,
+    Continue,
 )
 from src.bot.tasks.task_text import TOO_LONG, normalize, refusal
 from src.config.config import Config
@@ -102,6 +106,7 @@ class TaskBoard:
         owner_id: int | None,
         ready: bool,
         clock: Callable[[], float] = monotonic,
+        store: TaskStore | None = None,
     ):
         self._loop = asyncio.get_running_loop()
         self.access = TaskAccess(guild_id, lookup, ready)
@@ -114,13 +119,55 @@ class TaskBoard:
         self._admission = object()
         self._owner_id = owner_id
         self._jobs: dict[int, Job] = {}
-        self._sleep = TaskSleep(clock, self._press)
+        self.store = store
+        self._restored = store is None
+        self._restoring = False
+        self._sleep = TaskSleep(clock, self._press, store)
         self._next = 1
         self._calls = Calls()
         self._questions = Recent[int, int]()
         self._threads = Recent[int, int]()
         self._recent: dict[str, _Ended] = {}
         self._work: set[asyncio.Task[None]] = set()
+
+    async def restore(self) -> None:
+        if self._restored or self._restoring or not self.store or self._sleep.closed:
+            return
+        self._restoring = True
+        try:
+            for saved in sorted(self.store.saved.values(), key=lambda s: s.used):
+                if self._sleep.closed:
+                    return
+                if (
+                    saved.guild_id != self.access.guild_id
+                    or saved.job_id in self.store.busy
+                ):
+                    continue
+                if saved.approved:
+                    self.records[saved.number] = record_of(saved)
+                    if len(self.records) > 20:
+                        del self.records[next(iter(self.records))]
+                if saved.thread:
+                    self._threads[saved.thread] = saved.number
+                try:
+                    await self._sleep.restore(saved, self.access)
+                except Exception as exc:
+                    log_unexpected(logger, "Task destination unavailable", exc=exc)
+            self._restored = True
+        finally:
+            self._restoring = False
+
+    async def dispatch_button(self, key: str, interaction: discord.Interaction) -> None:
+        if interaction.guild_id == self.access.guild_id and not self._sleep.closed:
+            for job in self._jobs.values():
+                if await job.view.dispatch(key, interaction):
+                    return
+                if job.question and await job.question.dispatch(key, interaction):
+                    return
+            if view := self._sleep.views.get(key.split(":")[2]):
+                if await view.dispatch(key, interaction):
+                    return
+        await expired(interaction, key)
 
     def attach(
         self, link: Announcements, memory: ConversationMemory, ui: SessionUIManager
@@ -185,6 +232,9 @@ class TaskBoard:
         if self._sleep.closed or request is not self._request_id:
             return SUPERSEDED
         if mode == "local":
+            if self.store and not self.store.valid:
+                return PI_UNAVAILABLE
+            await self.restore()
             try:
                 launch = await self.preflight()
             except ConfigurationError:
@@ -256,11 +306,15 @@ class TaskBoard:
         return tuple(self._sleep.tasks)
 
     def sleep_links(self) -> dict[int, str]:
-        return {
-            n: task.route.card.jump_url
-            for n, task in self._sleep.tasks.items()
-            if task.route.card
-        }
+        links = {}
+        for n, task in list(self._sleep.tasks.items())[-10:]:
+            saved = task.view.saved
+            links[n] = (
+                task.route.card.jump_url
+                if task.route.card
+                else f"https://discord.com/channels/{saved.guild_id}/{saved.channel}/{saved.card}"
+            )
+        return links
 
     def targets(self) -> Targets:
         """Snapshot at delegation, not at tool delivery."""
@@ -352,6 +406,9 @@ class TaskBoard:
             for job in self._jobs.values()
             if job.card and job.approved
         )
+        if number is None:
+            recent = set(sorted(records)[-20:]) | self._jobs.keys()
+            records = {n: r for n, r in records.items() if n in recent}
         lines = [
             record.describe(
                 brief=number is None, continuable=record.number in self._sleep.tasks
@@ -649,7 +706,20 @@ class TaskBoard:
         )
         if not channel:
             return _refuse("no_card_channel", PI_UNAVAILABLE)
-        number = previous.record.number if previous else self._next
+        if not self._restored or (self.store and not self.store.valid):
+            return _refuse("storage", PI_UNAVAILABLE)
+        number = (
+            previous.record.number
+            if previous
+            else self.store.issue(self.access.guild_id)
+            if self.store
+            else self._next
+        )
+        if number is None:
+            return _refuse("number", PI_UNAVAILABLE)
+        workspace = previous.workspace if previous else self.runner.workspace()
+        if workspace.job_id in self._sleep.busy:
+            return _refuse("busy", CHANGED)
         card = BoardCard(
             number,
             text,
@@ -658,6 +728,7 @@ class TaskBoard:
             previous.route if previous else TaskRoute(self.access, channel),
             escape_inline(by.display_name) if by else None,
             previous.record.follow_up + 1 if previous else 0,
+            job_id=workspace.job_id,
         )
         if discord_length(card.opening()) > 2000:
             card.stop()
@@ -666,7 +737,7 @@ class TaskBoard:
         updates.bind(self._news, self._memory)
         job = Job(
             number,
-            PiJob(previous.workspace if previous else self.runner.workspace(), text),
+            PiJob(workspace, text),
             text.strip(),
             updates,
             self.access,
@@ -674,12 +745,13 @@ class TaskBoard:
             previous,
             user_id=user_id,
         )
+        self._sleep.busy.add(workspace.job_id)
         self._jobs[number] = job
         if previous:
             self._sleep.take(number)
             if self._news:
                 self._news.retire(number)
-        else:
+        elif not self.store:
             self._next += 1
         if not waiting:
             self._approve(job)
@@ -764,9 +836,12 @@ class TaskBoard:
         if not job.alive or not job.card:
             return "Task ended."
         if tool == "discord_send_file":
-            return await job.send_file(
+            result = await job.send_file(
                 args["name"], self._file_limit(), args.get("caption", "")
             )
+            if result == "Sent." and self.store:
+                await self._sleep.stage(job, "running")
+            return result
         if job.question:
             return "A question is already pending."
         if job.questions >= 5:
@@ -802,7 +877,7 @@ class TaskBoard:
                 self._questions[question.message.id] = job.number
             if not posted:
                 return "Could not post the question."
-            job.view.route.changed()
+            job.view.route.changed(question.message)
             job.view.progress("Waiting for an answer", question=question.message)
             answer = await question.wait_for_answer()
             if answer is None:
@@ -845,6 +920,9 @@ class TaskBoard:
             )
 
         async def before_prompt() -> bool:
+            if not needed():
+                return False
+            await self._sleep.stage(job, "running")
             if not await self.access.wait(needed):
                 return False
             if not self.access.allowed(users):
@@ -855,8 +933,17 @@ class TaskBoard:
 
         if job.result or admission is not self._admission:
             return
+        await self._sleep.posting(job)
+        if not needed():
+            return
+        if self.store and not job.previous:
+            await job.view.placeholder()
+            await self._sleep.stage(job, "posting")
+            if not needed():
+                return
         await job.view.publish()
         job.card = job.view.message
+        await self._sleep.stage(job, "waiting")
         if job.result:
             return
         if job.approved:
@@ -866,6 +953,7 @@ class TaskBoard:
             await route.start(f"Task {job.number} · {job.first_line}")
             if route.thread_id:
                 self._threads[route.thread_id] = job.number
+                await self._sleep.stage(job, "waiting")
         if not job.approved and not job.result:
             try:
                 async with asyncio.timeout(APPROVAL_SECONDS):
@@ -889,6 +977,12 @@ class TaskBoard:
         return guild.filesize_limit if guild else 0
 
     async def _finalize(self, job: Job) -> None:
+        try:
+            await self._deliver(job)
+        finally:
+            self._sleep.busy.discard(job.request.job_id)
+
+    async def _deliver(self, job: Job) -> None:
         card = job.view
         if not job.result:
             if job.handle and not job.handle.ended:
@@ -901,8 +995,11 @@ class TaskBoard:
                 else "Task did not start."
             )
         task = None
+        storage_failed = False
+        view: Continue | None = None
+        saved: Saved | None = None
         try:
-            task = await self._sleep.settle(job)
+            task, view, saved = await self._sleep.settle(job)
             # While reserved, _results hides this number without modifying its
             # entry. Only an actual change invalidates the repeat preview.
             if job.previous and not job.unchanged:
@@ -924,6 +1021,7 @@ class TaskBoard:
             if ticket := job.updates.ticket:
                 ticket.result(job.result_line())
         except Exception as exc:
+            storage_failed = self.store is not None and saved is None
             log_unexpected(logger, "Task result delivery failed", exc=exc)
         finally:
             del self._jobs[job.number]
@@ -934,12 +1032,15 @@ class TaskBoard:
             posted = await card.finish(
                 job.first_line,
                 job.terminal,
-                job.full_result or job.result,
+                "Storage unavailable. Check the host before repeating this task."
+                if storage_failed
+                else job.full_result or job.result,
                 truncated=job.truncated,
                 file_limit=self._file_limit(),
-                verified=job.card is not None,
+                verified=job.card is not None and not storage_failed,
                 author_id=job.user_id,
-                continuation=task.view if task and task is not job.previous else None,
+                continuation=view,
+                saved=saved,
             )
             if posted:
                 return
@@ -959,7 +1060,7 @@ class TaskBoard:
                 logger.warning("Task settlement notice timed out")
         finally:
             job.full_result = ""
-            self._sleep.posted(job, task)
+            await self._sleep.posted(job, task, view, saved)
 
     def close_sync(self) -> None:
         self._sleep.close()

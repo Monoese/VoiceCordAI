@@ -156,6 +156,8 @@ class Room:
         card = MagicMock(
             id=100 + len(self.cards) + len(self.tasks), content=content, view=view
         )
+        card.created_at = discord.utils.utcnow()
+        card.edited_at = None
         card.attachments = []
         card.embeds = [kwargs["embed"]] if kwargs.get("embed") else []
         card.jump_url = f"https://discord.com/channels/1/8/{card.id}"
@@ -168,6 +170,7 @@ class Room:
         async def edit(*, content, **_):
             check_payload(content, **{k: v for k, v in _.items() if k != "view"})
             card.content = content
+            card.edited_at = discord.utils.utcnow()
             if "view" in _:
                 card.view = _["view"]
             return card

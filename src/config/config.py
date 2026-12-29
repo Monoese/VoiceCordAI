@@ -165,13 +165,13 @@ def _agent_dir() -> Path | None:
     return Path(raw) if raw else None
 
 
-def _workdir() -> Path:
+def _workdir(name: str = "PI_WORKDIR", default: str = _DEFAULT_WORKDIR) -> Path:
     try:
-        path = Path(os.getenv("PI_WORKDIR", _DEFAULT_WORKDIR)).expanduser()
+        path = Path(os.getenv(name, default)).expanduser()
     except (RuntimeError, ValueError, KeyError):
-        raise ConfigurationError("PI_WORKDIR must be an absolute path.") from None
+        raise ConfigurationError(f"{name} must be an absolute path.") from None
     if not path.is_absolute():
-        raise ConfigurationError("PI_WORKDIR must be an absolute path.")
+        raise ConfigurationError(f"{name} must be an absolute path.")
     return path
 
 
@@ -245,6 +245,7 @@ class Config:
     PI_COMMAND = os.getenv("PI_COMMAND", "pi")
     PI_MODEL = _name_env("PI_MODEL", "")
     PI_WORKDIR = _local_setting(_workdir, Path())
+    DATA_DIR = _local_setting(lambda: _workdir("DATA_DIR", "~/.voicecordai"), Path())
     PI_AGENT_DIR = _agent_dir()
     PI_CLEAN_CONTEXT = _local_setting(
         lambda: parse_bool_env("PI_CLEAN_CONTEXT", False), False
@@ -481,7 +482,29 @@ class Config:
             raise ConfigurationError(
                 "PI_COMMAND must identify an executable on a POSIX host."
             )
+        return Path(exe), cls.resolve_pi_workdir()
+
+    @classmethod
+    def storage_paths(cls) -> tuple[Path, Path]:
+        base = cls.BASE_DIR.resolve()
+        data = cls.DATA_DIR.resolve()
+        if (
+            not cls.DATA_DIR.is_absolute()
+            or cls.DATA_DIR.is_symlink()
+            or data.is_relative_to(base)
+            or base.is_relative_to(data)
+            or data.is_relative_to(cls.PI_WORKDIR.resolve() / "jobs")
+            or os.path.lexists(data / ".env")
+        ):
+            raise ConfigurationError("Invalid DATA_DIR")
+        return cls.resolve_pi_workdir(), data
+
+    @classmethod
+    def resolve_pi_workdir(cls) -> Path:
+        """Reading archives does not require Pi or an enabled task runner."""
         try:
+            if cls.PI_WORKDIR.is_symlink():
+                raise ValueError
             work = cls.PI_WORKDIR.resolve()
             base = cls.BASE_DIR.resolve()
             if (
@@ -500,7 +523,7 @@ class Config:
                     and os.access(work, os.R_OK | os.W_OK | os.X_OK)
                     and not os.path.lexists(work / ".env")
                 ):
-                    return Path(exe), work
+                    return work
         except (OSError, ValueError, RuntimeError):
             pass
         raise ConfigurationError(

@@ -446,6 +446,10 @@ def continuation(via: str):
             await server.command("tell", "1 Use blue")
         else:
             click = task_click(server)
+            if via == "keep":
+                await click.press(result, "Keep")
+                await task_click(server, 951).press(result, "Stop keeping")
+                return
             await click.press(result, "Continue")
             modal = click.response.send_modal.await_args.args[0]
             if via == "open":
@@ -548,6 +552,7 @@ INPUTS: dict[str, Input] = {
     "BoardCard.run": Input(press_on_task("Run", approval=True)),
     "BoardCard.reject": Input(press_on_task("Reject", approval=True)),
     "BoardCard.cancel": Input(press_on_task("Cancel", approval=False)),
+    "Continue.keep": Input(continuation("keep")),
     "Continue.resume": Input(continuation("open")),
     "ContinueModal": Input(continuation("submit")),
     "on_message (finished)": Input(continuation("reply")),
@@ -562,6 +567,7 @@ INPUTS: dict[str, Input] = {
     "on_voice_state_update (the bot is away)": Input(bot_loses_voice, **STOPS_ALL),
     "on_voice_state_update (the bot is moved)": Input(bot_is_moved, **ENDS),
     "on_guild_remove": Input(channel_gone("on_guild_remove"), **ENDS),
+    "on_guild_join": Input(lambda s: s.event("on_guild_join", s.guild)),
     "on_guild_available": Input(lambda s: s.event("on_guild_available", s.guild)),
     "on_guild_unavailable": Input(channel_gone("on_guild_unavailable"), **ENDS),
     "on_guild_channel_delete": Input(channel_gone("on_guild_channel_delete"), **ENDS),

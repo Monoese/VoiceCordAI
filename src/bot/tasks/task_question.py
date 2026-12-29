@@ -8,6 +8,7 @@ from typing import Any
 import discord
 
 from src.bot.session.announcements import Announcement, Updates
+from src.bot.tasks.task_buttons import TaskView
 from src.bot.tasks.task_route import TaskRoute
 from src.bot.session.conversation_memory import Line
 from src.bot.session.notices import RECEIPT_S
@@ -50,7 +51,7 @@ class AnswerModal(discord.ui.Modal, title="Answer publicly"):
         log_unexpected(logger, "Task answer unavailable", exc=error)
 
 
-class Question(discord.ui.View):
+class Question(TaskView):
     def __init__(
         self,
         number: str,
@@ -70,6 +71,7 @@ class Question(discord.ui.View):
         self.access = route.access
         self.answer.custom_id = f"task:answer:{question_id}"
         self.skip.custom_id = f"task:skip:{question_id}"
+        self.dynamic()
         self.alive = alive
         self.may_answer = may_answer
         self.submit = submit

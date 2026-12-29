@@ -78,6 +78,19 @@ async def test_end_while_waiting_is_late(s, during):
     assert not job.changes
 
 
+async def test_legacy_mention_and_server_question_time(s):
+    job, _, t = await start(s)
+    await send(s, t, "<@!99> Green")
+    await wait_until(lambda: job.changes)
+    assert job.changes == ["Change 1 to this task:\nGreen"]
+    pending = job.tool(question="Which?")
+    await wait_until(lambda: s.board.targets()[1].question)
+    answer = message(s.room, t, "Two", 901, t.posts[-1].id)
+    answer.created_at = t.posts[-1].created_at
+    await s.event("on_message", answer)
+    assert await asyncio.wait_for(pending, 1) == "Two"
+
+
 async def test_original_input_and_same_card_across_rounds(s):
     job, card, t = await start(s, "Budget @everyone <@77> <@&88>\n" + "a" * 110)
     options = card.create_thread.await_args.kwargs

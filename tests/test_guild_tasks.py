@@ -30,7 +30,14 @@ async def test_commands_before_first_connect(monkeypatch):
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE}))
     monkeypatch.setattr(Config, "validate_local_tasks", lambda: None)
     monkeypatch.setattr(task_board.PiLaunch, "from_config", lambda: object())
-    monkeypatch.setattr(task_board, "PiSupervisor", FakeRunner)
+
+    class DurableFake(FakeRunner):
+        def workspace(self):
+            from src.ai_services.harness.pi_workspace import PiWorkspace
+
+            return PiWorkspace(Config.PI_WORKDIR, "0123456789ab")
+
+    monkeypatch.setattr(task_board, "PiSupervisor", DurableFake)
     await cog.on_ready()
     try:
 
@@ -95,7 +102,9 @@ async def test_all_three_states_across_voice_loss_and_guild_loss(monkeypatch, en
             assert running.abort and not board.sleeping()
             await board.wait_settled()
             assert (
-                first.request.workspace.deleted and running.closed and not board.jobs()
+                not first.request.workspace.deleted
+                and running.closed
+                and not board.jobs()
             )
             return
         assert not running.abort and board.sleeping() == (1,) and len(board.jobs()) == 2

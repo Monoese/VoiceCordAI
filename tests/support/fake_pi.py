@@ -21,7 +21,7 @@ assert sys.argv[3:-4] == [
     "just that it worked, in one or two short plain sentences. Then give details in "
     "Discord Markdown. Never reveal credentials. Use discord_ask only when you "
     "really need a decision from the person. People may continue this task later "
-    "in the same folder with this conversation. Storage is temporary. Use discord_send_file for anything they should keep.",
+    "in the same folder with this conversation. Task files and Pi memory stay on the bot host for seven days after last use unless someone selects Keep. Use discord_send_file to share files.",
     "-e",
     str(Path(__file__).resolve().parents[2] / "src/ai_services/harness/pi_tools.ts"),
     "--model",
@@ -129,7 +129,11 @@ for line in sys.stdin.buffer:
             print(json.dumps(cmd["message"]), file=out)
         if scenario in {"remember", "wrong_id", "wrong_file", "empty_state"}:
             if waking:
-                assert json.loads(history[0]) == Path("poem").read_text() == "Sea"
+                assert json.loads(history[0]) == Path("poem").read_text()
+                assert json.loads(history[0]) in (
+                    "Sea",
+                    "Question\nPRIVATE REQUEST sk-credential",
+                )
                 record("remembered")
             else:
                 Path("poem").write_text(cmd["message"])

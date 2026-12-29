@@ -2,6 +2,7 @@
 
 import os
 import re
+import sys
 from pathlib import Path
 
 # Before src.config is imported: drop every setting this shell happens to have.
@@ -13,6 +14,7 @@ os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 os.environ["DISCORD_TOKEN"] = "test"
 
 import pytest  # noqa: E402
+import pytest_asyncio  # noqa: E402
 
 from src.config.config import Config  # noqa: E402
 
@@ -21,11 +23,23 @@ _CONFIG_SNAPSHOT = {k: v for k, v in vars(Config).items() if k.isupper()}
 
 
 @pytest.fixture(autouse=True)
-def _restore_config():
+def _restore_config(tmp_path):
     """Undo direct `Config.X = ...` writes that bypass monkeypatch."""
+    Config.PI_WORKDIR = tmp_path
+    Config.DATA_DIR = tmp_path / "data"
     yield
     for key in [k for k in vars(Config) if k.isupper() and k not in _CONFIG_SNAPSHOT]:
         delattr(Config, key)
     for key, value in _CONFIG_SNAPSHOT.items():
         if vars(Config).get(key, _MISSING) is not value:
             setattr(Config, key, value)
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _close_test_bots():
+    yield
+    if "tests.support.commands" in sys.modules:
+        from tests.support.commands import opened_bots
+
+        while opened_bots:
+            await opened_bots.pop().remove_cog("VoiceCog")

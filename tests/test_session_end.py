@@ -4,6 +4,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import discord
 import pytest
 
 from src.audio.contracts import PlaybackStreamHandle
@@ -39,6 +40,8 @@ async def test_a_waiting_task_can_start_after_the_session_ends(end, monkeypatch)
     async def post(content, *, view, **_):
         card = SimpleNamespace(
             id=100,
+            created_at=discord.utils.utcnow(),
+            edited_at=None,
             content=content,
             view=view,
             edit=AsyncMock(),

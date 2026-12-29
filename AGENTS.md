@@ -162,7 +162,14 @@ new branch of a listener.
   access, not speech. Only posted, approved tasks on this server are visible:
   active, continuable and the last 20 finished. Clear keeps accepted changes. People may still use `/tell` or reply to a task card or change note.
   Recheck their access at the write. In owner mode changes must be typed by the owner.
-- A round is a Job. Only a complete, reaped round can sleep. Keep its locked
+- Persistent records go only through `src/storage/`, off-loop, one private SQLite
+  database per bot. Lock jobs/ separately. Persist posting and the guild counter
+  together, running before prompt, stable outcome before results. Never replay.
+  Keep a pending attempt separate from the last stable round. Store scrubbed
+  previews, never raw input or voice history. Dynamic task buttons check guild,
+  message, job, attempt and question. Keep lasts indefinitely; Stop keeping resets
+  the 7 days after use. Failures retain files, not continuation rights.
+- A round is a Job. Only a complete, reaped round can sleep. Keep its unlocked
   workspace (send only from `work/`, never `session/`), not a process or slot.
   On wake verify the original session file and Pi's state before the prompt.
   A follow-up reserves synchronously, reuses the original card and thread,
@@ -191,7 +198,7 @@ new branch of a listener.
   on new prompts (including follow-ups), not on prefixed changes or answers.
   Use the result ticket for the question; retire its line when it closes.
   Send only bounded regular files opened by name relative to the job descriptor,
-  without following links. Join all reads and dialogs before removing the directory.
+  without following links. Join all reads and dialogs before releasing the lease.
 - Bind `task_result_sink()` for each unsettled round at admission, voice attach
   and clear. Never replay earlier events. Only verified cards get acceptance
   notes and request labels on scrubbed first paragraphs. Keep up to eight
@@ -218,7 +225,7 @@ new branch of a listener.
   shield cleanup tasks.
 - Keep `VoiceIngress.write()` and `PcmOutputSource.read()` O(1) and lock-light:
   no I/O, resampling or model loads. Load ONNX wake-word models off the event loop.
-- Import only from your layer or below: exceptions/core/config/utils → audio →
+- Import only from your layer or below: exceptions/core/config/utils → audio/storage →
   ai_services → bot. `core` and `config` import only themselves and exceptions.
   Build provider settings at manager creation, not at import.
 - Use declared interfaces and `ProviderSpec` capabilities: no `getattr` probes on

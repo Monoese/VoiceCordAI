@@ -122,12 +122,20 @@ Good to know:
   can ask the voice AI about them, even after `/clear`.
 - Pi gets the request, the changes and the answers, not the conversation. Files it sends are
   not checked for secrets.
-- A finished task keeps its files and Pi conversation on this computer, not a running
-  process. Anyone on the list can ask for up to 20 follow-ups. The bot keeps up to 10
-  finished tasks per server (1 GiB together, oldest out first). Removing the bot
-  from the server or stopping it ends running tasks and drops these workspaces.
-  Cancelled, failed and timed-out rounds don't keep files for follow-ups. After
-  a crash the first new task removes abandoned folders older than a minute.
+- Voice history stays in RAM only. Task files and Pi's own session (including task
+  input) stay on this computer in `PI_WORKDIR/jobs/<id>` for 7 days after last
+  use. **Keep** saves them indefinitely. **Stop keeping** starts a fresh 7 days.
+  Anyone with access may continue a successful task up to 20 times. Cancelled,
+  failed, interrupted and timed-out work is kept for inspection, not continuation.
+  A restart interrupts active work; it is never retried automatically.
+- `DATA_DIR/bot.db` (default `~/.voicecordai/bot.db`, private SQLite) stores
+  task numbers, status, message IDs, retention and short scrubbed result previews,
+  not prompts, credentials or voice history. Use local storage and one bot only.
+  With Docker, mount persistent volumes for both paths (one for their common
+  parent with the defaults). **Stop the bot before copying bot.db and PI_WORKDIR;
+  always back up and restore them together.** An old database can miss a later
+  Keep decision. Untracked folders from older versions are left alone. Check
+  disk usage yourself; above 10 GB the bot warns in `/settings` and the log.
 - Leaving voice, changing models, a Discord reconnect and `/clear` do not stop
   tasks. Stopping a task cannot undo actions or stop programs Pi left running.
 - On `openai-live` the bot says questions and results to those who joined, even if the call has

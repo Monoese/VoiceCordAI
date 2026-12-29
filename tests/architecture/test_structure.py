@@ -556,6 +556,7 @@ LAYERS = {
     "src.utils": 0,
     "src.core": 0,
     "src.audio": 1,
+    "src.storage": 1,
     "src.ai_services": 2,
     "src.bot": 3,
 }

@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+from datetime import datetime
 from typing import Any
 
 import discord
@@ -45,12 +46,27 @@ class TaskRoute:
         self.access = access
         self.channel = channel
         self.card: discord.Message | None = None
+        self.card_id: int | None = None
         self.thread_id: int | None = None
         self.initial = ""
         self.since = discord.utils.utcnow()
 
-    def changed(self) -> None:
-        self.since = discord.utils.utcnow()
+    def changed(self, message: discord.Message | None = None) -> None:
+        if message:
+            if isinstance(message.edited_at, datetime):
+                self.since = message.edited_at
+                return
+            self.since = message.created_at
+        else:
+            self.since = discord.utils.utcnow()
+
+    async def load(self) -> None:
+        if self.card_id and not self.card:
+            self.card = await self.channel.fetch_message(self.card_id)
+            if self.card.id != self.card_id:
+                raise ValueError("Wrong task card")
+            if not self.thread_id:
+                self.initial = self.card.content
 
     async def start(self, title: str) -> None:
         card = self.card

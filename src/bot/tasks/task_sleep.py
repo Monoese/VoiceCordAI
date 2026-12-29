@@ -1,15 +1,19 @@
 """A board's idle workspaces, with no process, deadline or slot."""
 
 import asyncio
+import time
 from collections.abc import Callable, Coroutine
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import discord
 
 from src.ai_services.harness.pi_workspace import MemoryLost, PiWorkspace
 from src.bot.session.notices import RECEIPT_S
-from src.bot.tasks.task_cards import NO_CONTINUE, task_label
+from src.bot.tasks.task_access import TaskAccess
+from src.bot.tasks.task_buttons import TaskView
+from src.bot.tasks.task_cards import NO_CONTINUE, task_label, scrub, visible
+from src.bot.tasks.task_store import Saved, TaskStore, disk
 from src.bot.tasks.task_job import Job, TaskRecord
 from src.bot.tasks.task_route import Recent, TaskRoute
 from src.config.config import Config
@@ -17,8 +21,6 @@ from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
-MAX_SLEEPERS = 10
-MAX_BYTES = 1024**3
 MAX_FOLLOW_UPS = 20
 GUARD_S = 3.0
 CHANGED = "The task changed and nothing was sent; ask the person again."
@@ -68,49 +70,58 @@ class ContinueModal(discord.ui.Modal, title="Continue publicly"):
         log_unexpected(logger, "Task continuation unavailable", exc=error)
 
 
-class Continue(discord.ui.View):
-    def __init__(self, job: Job, press: Press):
+class Continue(TaskView):
+    def __init__(self, saved: Saved, route: TaskRoute, sleep: "TaskSleep"):
         super().__init__(timeout=None)
-        self.number = job.number
-        self.follow_up = job.view.follow_up
-        self.route = job.view.route
-        self.resume.custom_id = f"task:continue:{job.view.attempt}"
-        self.press = press
+        self.saved = saved
+        self.route = route
+        self.sleep = sleep
+        suffix = f"{saved.job_id}:{saved.round}:{saved.attempt}"
+        self.resume.custom_id = f"task:continue:{suffix}"
+        action = "stop" if saved.kept else "keep"
+        self.keep.custom_id = f"task:{action}:{suffix}"
+        self.keep.label = "Stop keeping" if saved.kept else "Keep"
+        if not saved.continuable:
+            self.remove_item(self.resume)
+        self.dynamic()
         self.message: discord.Message | None = None
+
+    def matches(self, interaction: discord.Interaction) -> bool:
+        return bool(
+            not self.is_finished()
+            and interaction.message
+            and interaction.message.id == self.saved.result
+            and interaction.guild_id == self.route.access.guild_id
+            and self.sleep.views.get(self.saved.job_id) is self
+        )
 
     @discord.ui.button(label="Continue", style=discord.ButtonStyle.primary)
     async def resume(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if (
-            self.is_finished()
-            or not self.message
-            or not interaction.message
-            or interaction.message.id != self.message.id
-            or interaction.guild_id != self.route.access.guild_id
-        ):
-            action = CHANGED
-        else:
-            action = self.press(self.number, self.follow_up, interaction)
+        saved = self.saved
+        action = (
+            self.sleep.press(saved.number, saved.round, interaction)
+            if self.matches(interaction)
+            else CHANGED
+        )
         if isinstance(action, str):
             await interaction.response.send_message(
                 action, ephemeral=True, delete_after=RECEIPT_S
             )
         else:
-            label = task_label(self.number, self.follow_up + 1)
+            label = task_label(saved.number, saved.round + 1)
             await interaction.response.send_modal(ContinueModal(label, action))
 
-    async def on_error(
-        self,
-        interaction: discord.Interaction,
-        error: Exception,
-        item: discord.ui.Item[Any],
-    ) -> None:
-        log_unexpected(logger, "Task button unavailable", exc=error)
+    @discord.ui.button(label="Keep")
+    async def keep(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.sleep.toggle(self, interaction)
 
     async def dismiss(self) -> None:
         if self.message:
             async with asyncio.timeout(2):
                 await self.message.edit(
-                    content=self.message.content + "\n" + NO_CONTINUE,
+                    content=self.message.content.replace(
+                        "-# " + self.saved.notice, NO_CONTINUE, 1
+                    ),
                     view=None,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
@@ -119,10 +130,8 @@ class Continue(discord.ui.View):
 @dataclass(slots=True)
 class Sleeper:
     workspace: PiWorkspace
-    size: int
     record: TaskRecord
     view: Continue
-    since: float
     token: object = field(default_factory=object)
     ready_at: float = 0.0
 
@@ -135,11 +144,16 @@ class Sleeper:
 
 
 class TaskSleep:
-    def __init__(self, clock: Callable[[], float], press: Press):
+    def __init__(
+        self, clock: Callable[[], float], press: Press, store: TaskStore | None
+    ):
         self.clock = clock
         self.press = press
+        self.store = store
+        self.busy = store.busy if store else set[str]()
+        self.views: dict[str, Continue] = {}
         self.tasks: dict[int, Sleeper] = {}
-        self.finished = Recent[int, int]()  # Message IDs only. Never wake from a reply.
+        self.finished = Recent[int, int]()
         self.closed = False
         self._work: set[asyncio.Task[None]] = set()
 
@@ -176,57 +190,130 @@ class TaskSleep:
         if pending := [task for task in self._work if not task.done()]:
             await asyncio.shield(asyncio.gather(*pending))
 
-    def _retire(self, view: Continue, *, replaced: bool = False) -> None:
-        if not view.is_finished():
-            view.stop()
-            if view.message and not (
-                replaced and view.route.card and view.message.id == view.route.card.id
-            ):
-                self._own(view.dismiss())
-
-    def posted(self, job: Job, task: Sleeper | None) -> None:
-        card = job.view
-        if card.reply:
-            self.finished[card.reply.id] = job.number
-        if task:
-            if task is not job.previous:
-                task.view.message = card.reply or card.fallback
-            if self.closed:
-                self._own(asyncio.to_thread(task.workspace.delete))
-                self._retire(task.view)
-            else:
-                task.route.changed()
-                self._keep(task)
-
-    def _drop(self, number: int) -> None:
-        old = self.tasks[number]
-        self._own(asyncio.to_thread(old.workspace.delete))
-        del self.tasks[number]
-        self._retire(old.view)
-
     def close(self) -> None:
         self.closed = True
-        for number in tuple(self.tasks):
-            self._drop(number)
+        self.tasks.clear()
+        for view in self.views.values():
+            view.stop()
+        self.views.clear()
 
     def take(self, number: int) -> None:
         del self.tasks[number]
 
-    def _keep(self, task: Sleeper) -> None:
-        task.ready_at = self.clock() + GUARD_S
-        self.tasks[task.record.number] = task
-        while (
-            len(self.tasks) > MAX_SLEEPERS
-            or sum(t.size for t in self.tasks.values()) > MAX_BYTES
-        ):
-            oldest = min(self.tasks.values(), key=lambda t: t.since)
-            self._drop(oldest.record.number)
+    async def toggle(self, view: Continue, interaction: discord.Interaction) -> None:
+        access = view.route.access
+        key = view.saved.job_id
+        if not view.matches(interaction) or self.closed or key in self.busy:
+            text = CHANGED
+        elif not access.available() or not access.allowed((interaction.user.id,)):
+            text = "Not allowed."
+        else:
+            self.busy.add(key)
+            done = asyncio.Event()
 
-    async def settle(self, job: Job) -> Sleeper | None:
-        """Handoff only after reaping and draining. Every other exit deletes."""
+            async def write() -> None:
+                nonlocal text
+                try:
+                    old = view.saved
+                    saved = replace(
+                        old, kept=not old.kept, used=int(time.time()), repair=True
+                    )
+                    if self.store:
+                        await self.store.save(saved)
+                    text = saved.notice
+                    message = interaction.message
+                    assert message
+                    new = Continue(saved, view.route, self) if saved.success else None
+                    view.stop()
+                    self.views.pop(key, None)
+                    if new and not self.closed:
+                        self.views[key] = new
+                        if task := self.tasks.get(saved.number):
+                            task.view = new
+                    content = message.content.replace(
+                        "-# " + old.notice, "-# " + saved.notice, 1
+                    )
+                    async with asyncio.timeout(3):
+                        edited = await message.edit(
+                            content=content,
+                            view=new,
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                    saved = replace(saved, repair=False)
+                    if self.store:
+                        await self.store.save(saved)
+                    if new:
+                        new.message = edited
+                        new.saved = saved
+                    elif view.route.card and view.route.card.id != message.id:
+                        card = view.route.card
+                        await card.edit(
+                            content=card.content.replace(old.notice, saved.notice),
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                except Exception as exc:
+                    log_unexpected(logger, "Pi retention update failed", exc=exc)
+                    text += " Check the host; the message may be out of date."
+                finally:
+                    self.busy.discard(key)
+                    done.set()
+
+            text = "Could not confirm storage."
+            self._own(write())
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            await done.wait()
+            await interaction.followup.send(text, ephemeral=True)
+            return
+        await interaction.response.send_message(
+            text, ephemeral=True, delete_after=RECEIPT_S
+        )
+
+    async def posting(self, job: Job) -> None:
+        if not self.store:
+            return
         workspace = job.request.workspace
-        previous = job.previous
-        kept = False
+        if job.previous:
+            old = job.previous.view.saved
+            await self.store.save(replace(old, phase="posting", pending=job.view.token))
+        else:
+            channel = job.view.route.channel
+            if not isinstance(
+                channel,
+                (discord.abc.GuildChannel, discord.Thread, discord.PartialMessageable),
+            ):
+                raise ValueError("Missing task destination")
+            saved = Saved(
+                job.access.guild_id,
+                workspace.job_id,
+                job.number,
+                channel.id,
+                int(time.time()),
+                pending=job.view.token,
+            )
+            await self.store.create(workspace, saved)
+
+    async def stage(self, job: Job, phase: str) -> None:
+        if self.store:
+            old = self.store.saved[job.request.job_id]
+            assert job.view.message
+            await self.store.save(
+                replace(
+                    old,
+                    phase=phase,
+                    card=job.view.message.id,
+                    thread=job.view.route.thread_id or 0,
+                    used=int(time.time()) if phase == "running" else old.used,
+                )
+            )
+
+    async def settle(
+        self, job: Job
+    ) -> tuple[Sleeper | None, Continue | None, Saved | None]:
+        """Drain before releasing descriptors; commit before offering buttons."""
+        workspace = job.request.workspace
+        old = job.previous
+        can_continue = False
+        size = 0
         try:
             await job.reap()
             if job.card:
@@ -234,29 +321,152 @@ class TaskSleep:
                 for note in job.changes:
                     if note.message_id and not note.original:
                         self.finished[note.message_id] = job.number
-            if self.closed:
-                return None
-            if previous and job.unchanged:
-                previous.token = object()
-                kept = True
-                return previous
-            if not job.completed or job.view.follow_up >= MAX_FOLLOW_UPS:
-                return None
-            size = await asyncio.to_thread(workspace.measure)
-            if self.closed or size > MAX_BYTES:
-                return None
-            task = Sleeper(
-                workspace, size, job.record(), Continue(job, self.press), self.clock()
-            )
-            kept = True
-            return task
+            if job.completed and job.view.follow_up < MAX_FOLLOW_UPS:
+                size = await disk(workspace.measure)
+                can_continue = True
+            elif self.store and not job.unchanged:
+                size = await disk(workspace.bytes_used)
         except MemoryLost:
-            return None
+            pass
         except Exception as exc:
             log_unexpected(logger, "Task settlement failed", exc=exc)
-            return None
         finally:
-            if not kept:
-                self._own(asyncio.to_thread(workspace.delete))
-            if previous and not (kept and job.unchanged):
-                self._retire(previous.view, replaced=True)
+            workspace.release()
+        if old and not job.unchanged:
+            self.views.pop(workspace.job_id, None)
+            old.view.stop()
+            if old.view.message and old.view.message.id != old.view.saved.card:
+                self._own(old.view.dismiss())
+        saved = self.store.saved.get(workspace.job_id) if self.store else None
+        if old and job.unchanged:
+            if self.store and saved and saved.phase != "settled":
+                await self.store.save(old.view.saved)
+            old.token = object()
+            return old, None, None
+        if not saved:
+            if self.store or not job.card:
+                return None, None, None
+            saved = Saved(
+                job.access.guild_id,
+                workspace.job_id,
+                job.number,
+                0,
+                0,
+                card=job.card.id,
+            )
+        saved = replace(
+            saved,
+            phase="settled",
+            attempt=job.view.token,
+            pending="",
+            round=job.view.follow_up,
+            terminal=job.terminal,
+            approved=job.approved and bool(job.card),
+            preview=visible(scrub(job.result))[:350],
+            continuable=can_continue,
+            size=size,
+            used=int(time.time()),
+            result=0,
+            repair=True,
+        )
+        if self.store:
+            await self.store.save(saved)
+            self.store.warn_size()
+        view = (
+            Continue(saved, job.view.route, self)
+            if saved.success or saved.kept
+            else None
+        )
+        task = Sleeper(workspace, job.record(), view) if can_continue and view else None
+        return task, view, saved
+
+    async def posted(
+        self, job: Job, task: Sleeper | None, view: Continue | None, saved: Saved | None
+    ) -> None:
+        card = job.view
+        message = card.reply or card.fallback
+        if message:
+            self.finished[message.id] = job.number
+        if saved and message:
+            saved = replace(saved, result=message.id, repair=False)
+            if self.store:
+                await self.store.save(saved)
+            if view:
+                view.saved = saved
+                view.message = message
+                if not self.closed:
+                    self.views[saved.job_id] = view
+        if task and not self.closed:
+            task.route.changed(message)
+            task.ready_at = self.clock() + GUARD_S
+            self.tasks[job.number] = task
+
+    async def restore(self, saved: Saved, access: TaskAccess) -> None:
+        assert self.store
+        guild = access.guild
+        if not guild or not saved.card or saved.job_id in self.busy:
+            return
+        channel = guild.get_channel_or_thread(saved.channel)
+        if not channel:
+            async with asyncio.timeout(3):
+                channel = await guild.fetch_channel(saved.channel)
+        if (
+            not isinstance(channel, discord.abc.Messageable)
+            or channel.guild.id != guild.id
+        ):
+            return
+        route = TaskRoute(access, channel)
+        route.thread_id = saved.thread or None
+        route.card_id = saved.card
+        self.finished[saved.card] = saved.number
+        if saved.result:
+            self.finished[saved.result] = saved.number
+        if saved.repair and self.store.valid:
+            self.busy.add(saved.job_id)
+            try:
+                async with asyncio.timeout(6):
+                    await route.load()
+                    assert route.card
+                    if self.closed:
+                        return
+                    updated = replace(saved, repair=False, result=saved.card)
+                    button = (
+                        Continue(updated, route, self)
+                        if (updated.success or updated.kept)
+                        and updated.result == saved.card
+                        else None
+                    )
+                    content = f"**Pi · {task_label(saved.number, saved.round)} · {saved.terminal}**\n-# {saved.notice}\n{visible(scrub(saved.preview))}"
+                    route.card = await route.card.edit(
+                        content=content,
+                        view=button,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                await self.store.save(updated)
+                saved = updated
+            except Exception as exc:
+                log_unexpected(logger, "Task card recovery failed", exc=exc)
+            finally:
+                self.busy.discard(saved.job_id)
+        if self.closed or not (saved.success or saved.kept):
+            return
+        view = Continue(saved, route, self)
+        self.views[saved.job_id] = view
+        if saved.continuable:
+            workspace = PiWorkspace(self.store.root, saved.job_id, reopen=True)
+            guard = max(0, min(GUARD_S, saved.used + GUARD_S - time.time()))
+            self.tasks[saved.number] = Sleeper(
+                workspace, record_of(saved), view, ready_at=self.clock() + guard
+            )
+
+
+def record_of(saved: Saved) -> TaskRecord:
+    return TaskRecord(
+        saved.number,
+        "ended",
+        "See the Discord task card.",
+        (),
+        scrub(saved.preview),
+        "",
+        saved.round,
+    )

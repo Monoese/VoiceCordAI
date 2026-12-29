@@ -4,10 +4,7 @@ import asyncio
 import fcntl
 import json
 import os
-import sys
 import threading
-import time
-from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -26,7 +23,7 @@ from src.bot.tasks import task_board, task_sleep
 from src.config.config import Config
 from src.core.tasks import OUTCOME_UNKNOWN, TaskResult
 from tests.support.commands import text_command
-from tests.support.fake_runner import FakeRunner
+from tests.support.fake_runner import FakeRunner, runner
 from tests.support.inputs import ALICE, BOB, Server, task_click, task_reply
 from tests.support.sessions import wait_until
 
@@ -335,53 +332,29 @@ async def test_only_board_close_fences_both_sides_of_the_wake(
         assert job.abort
         job.finish()
     await asyncio.wait_for(board.wait_settled(), 2)
-    assert workspace.deleted and not result.view
+    assert not workspace.deleted and (not result.view or result.view.is_finished())
     assert len(board.runner.jobs) == (2 if when == "running" else 1)
 
 
-@pytest.mark.parametrize("first", ["evict", "wake"])
-async def test_eviction_never_takes_a_reserved_workspace(server, monkeypatch, first):
-    s = server
-    board = s.session.board
-    monkeypatch.setattr(task_sleep, "MAX_SLEEPERS", 1)
-    old = await sleep(s)
-    previous = s.room.tasks[-1]
-    snapshot = board.targets()
-    assert board.submit("two", "Ocean", fresh_speech=True)[0]
-    second = await board.runner.started()
-    if first == "wake":
-        assert voice(s, snapshot).accepted
-    second.finish()
-    await wait_until(lambda: board.sleeping() == (2,))
-    if first == "evict":
-        assert not voice(s, snapshot).accepted
-        await board.wait_settled()
-        assert (
-            old.deleted
-            and not previous.view
-            and "can’t be continued" in previous.content
-        )
-    else:
-        assert not old.deleted
-        assert await finish(s) is old
-        assert second.request.workspace.deleted and board.sleeping() == (1,)
-
-
-async def test_disk_and_round_caps_and_an_oversized_task(server, monkeypatch):
-    s = server
-    board = s.session.board
-    monkeypatch.setattr(task_sleep, "MAX_BYTES", 150)
+async def test_count_and_size_never_evict_another_task_or_prevent_continuation(
+    server, monkeypatch
+):
+    board = server.session.board
     monkeypatch.setattr(task_sleep, "MAX_FOLLOW_UPS", 1)
-    old = await sleep(s)
-    assert board.submit("two", "Ocean", fresh_speech=True)[0]
-    kept = await finish(s)
-    assert old.deleted and board.sleeping() == (2,)
-    assert board.submit("three", "Sand", fresh_speech=True)[0]
-    (await board.runner.started()).request.workspace.size = 151
-    assert (await finish(s)).deleted and not kept.deleted
-    assert tell(s, number=2).accepted
-    assert (await finish(s)).deleted and not board.sleeping()
-    assert "can’t be continued" in s.room.tasks[-1].content
+    first = await sleep(server)
+    snapshot = board.targets()
+    for i in range(2, 13):
+        assert board.submit(str(i), f"Ocean {i}", fresh_speech=True)[0]
+        (await board.runner.started()).request.workspace.size = 2**32
+        assert not (await finish(server)).deleted
+    assert board.sleeping() == tuple(range(1, 13))
+    assert len(board.sleep_links()) == 10
+    assert voice(server, snapshot).accepted
+    assert await finish(server) is first
+    assert not first.deleted and board.sleeping() == tuple(range(2, 13))
+    result = server.room.tasks[-1]
+    assert "can’t be continued" in result.content
+    assert [item.label for item in result.view.children] == ["Keep"]
 
 
 async def test_mode_switch_keeps_a_sleeper_but_never_starts_pi_in_cloud(server):
@@ -574,12 +547,6 @@ async def test_repeat_of_a_newer_same_key_survives_another_tasks_restoration(
     assert "Result of task 2 · Follow-up 1" in reply and "Result of task 1" not in reply
 
 
-def runner(path, scenario="remember"):
-    peer = Path(__file__).with_name("support") / "fake_pi.py"
-    cmd = (sys.executable, str(peer), scenario, str(path / "trace"))
-    return PiSupervisor(PiLaunch(cmd, path, {}, "vendor/model", 6))
-
-
 async def on_disk(s, path, scenario="remember"):
     board = s.session.board
     board.runner = runner(path, scenario)
@@ -658,7 +625,7 @@ async def test_pi_must_reopen_the_same_file_with_messages_before_the_prompt(
             "Pi no longer has this task's memory. Start a new task."
             in s.room.tasks[-1].content
         )
-        assert not board.sleeping() and not root.exists()
+        assert not board.sleeping() and root.exists()
         if bad in {"linked", "hardlink"}:
             assert outside.exists()
     else:
@@ -671,7 +638,7 @@ async def test_pi_must_reopen_the_same_file_with_messages_before_the_prompt(
         s.session.conversation_memory.forget()
         assert board.sleeping() == (1,) and root.exists()
         await board.aclose()
-        assert not root.exists()
+        assert root.exists()
 
 
 @pytest.mark.parametrize(
@@ -710,11 +677,11 @@ async def test_workspace_has_one_owner_on_each_exit(
             monkeypatch.setattr(PiWorkspace, "measure", lambda _: 1 / 0)
         job.finish()
     await board.wait_settled()
-    assert root.exists() == (ending in {"access", "spawn"})
-    assert bool(board.sleeping()) == root.exists()
+    assert root.exists()
+    assert bool(board.sleeping()) == (ending in {"access", "spawn"})
     assert (tmp_path / "trace").read_text().count("prompt") == 1
     await board.aclose()
-    assert not root.exists()
+    assert root.exists()
 
 
 @pytest.mark.parametrize("ending", ["clear", "move", "content", "disconnect"])
@@ -751,8 +718,9 @@ async def test_only_board_close_during_measurement_prevents_sleep(
         release.set()
     await board.wait_settled()
     kept = ending != "disconnect"
-    assert bool(board.sleeping()) == bool(list((tmp_path / "jobs").iterdir())) == kept
-    assert "好了" in s.room.tasks[-1].content and bool(s.room.tasks[-1].view) == kept
+    assert bool(board.sleeping()) == kept
+    assert list((tmp_path / "jobs").glob("*/session"))
+    assert "好了" in s.room.tasks[-1].content and s.room.tasks[-1].view
 
 
 @pytest.mark.parametrize(
@@ -818,7 +786,7 @@ async def test_direct_worker_cancellation_never_abandons_a_round(
         assert root.exists() and board.sleeping() == (1,)
         assert (tmp_path / "trace").read_text().count("prompt") == 1
         await board.aclose()
-    assert not board.jobs() and not board.runner.jobs and not root.exists()
+    assert not board.jobs() and not board.runner.jobs and root.exists()
     closed.assert_called_once()
 
 
@@ -850,111 +818,36 @@ async def test_off_loop_forget_keeps_a_sleeper_until_board_close(server, tmp_pat
     assert conversation.forgotten and not thread.is_alive()
     assert board.sleeping() == (1,) and tell(s).accepted
     await board.aclose()
-    assert not root.exists()
+    assert root.exists()
 
 
-async def test_slow_retirement_edit_cannot_hold_session_end(server, tmp_path):
-    s = server
-    board = s.session.board
-    root = await on_disk(s, tmp_path)
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def stall(**kwargs):
-        entered.set()
-        await release.wait()
-
-    result = s.room.tasks[-1]
-    result.edit.side_effect = stall
-    try:
-        closing = asyncio.create_task(board.aclose())
-        await asyncio.wait_for(entered.wait(), 1)
-        await asyncio.wait_for(s.session.cleanup(), 1)
-        assert result.view.is_finished() and not closing.done()
-    finally:
-        release.set()
-    await closing
-    assert not root.exists() and result.edit.await_count == 1
-
-
-async def test_cancelled_close_still_joins_deletion(server, tmp_path, monkeypatch):
-    s = server
-    board = s.session.board
-    root = await on_disk(s, tmp_path)
-    delete = PiWorkspace.delete
-    entered, release = threading.Event(), threading.Event()
-
-    def slow(workspace):
-        entered.set()
-        assert release.wait(4)
-        delete(workspace)
-
-    monkeypatch.setattr(PiWorkspace, "delete", slow)
-    closing = asyncio.create_task(board.aclose())
-    try:
-        await wait_until(entered.is_set)
-        closing.cancel()
-        await asyncio.sleep(0)
-        assert root.exists() and not closing.done() and not board.sleeping()
-    finally:
-        release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await closing
-    assert not root.exists()
-
-
-async def test_one_sweep_preserves_locked_recent_unrelated_and_linked_directories(
+async def test_close_preserves_result_and_releases_sleeping_descriptors(
     server, tmp_path
 ):
-    jobs = tmp_path / "jobs"
-    jobs.mkdir(mode=0o700)
-    old, locked, recent, link, other = [
-        jobs / name for name in ("a" * 12, "b" * 12, "c" * 12, "d" * 12, "unrelated")
-    ]
-    for path in (old, locked, recent, other):
-        path.mkdir()
-        if path != recent:
-            past = time.time() - 90
-            os.utime(path, (past, past))
-    link.symlink_to(other)
-    fd = os.open(locked, os.O_RDONLY | os.O_DIRECTORY)
+    root = await on_disk(server, tmp_path)
+    result = server.room.tasks[-1]
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        root = await on_disk(server, tmp_path)
-        assert (
-            not old.exists()
-            and locked.exists()
-            and recent.exists()
-            and link.is_symlink()
-            and other.exists()
-        )
-        check = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(check, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        finally:
-            os.close(check)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
         os.close(fd)
-    board = server.session.board
-    assert board.submit("second", "Sea again", fresh_speech=True)[0]
-    await board.wait_settled()
-    assert locked.exists()
+    await server.session.board.aclose()
+    assert result.view.is_finished() and not result.edit.called
+    assert root.exists()
 
-    # A fresh process sweeps again. Its cleanup must respect the sleeping lease,
-    # not just our in-process "already swept" set.
-    os.utime(root, (past, past))
-    child = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-c",
-        "import tests.conftest, sys; from pathlib import Path; "
-        "from src.ai_services.harness.pi_workspace import PiWorkspace; "
-        "ws = PiWorkspace(Path(sys.argv[1]), '000000000000'); ws.prepare(); ws.delete()",
-        str(tmp_path),
-    )
-    assert await child.wait() == 0
-    assert root.exists() and not locked.exists()
+
+async def test_no_sweep_even_of_old_unlocked_legacy_directories(server, tmp_path):
+    jobs = tmp_path / "jobs"
+    jobs.mkdir(mode=0o700, exist_ok=True)
+    paths = [jobs / name for name in ("a" * 12, "b" * 12, "unrelated")]
+    for path in paths:
+        path.mkdir()
+        os.utime(path, (1, 1))
+    link = jobs / ("c" * 12)
+    link.symlink_to(paths[-1])
+    root = await on_disk(server, tmp_path)
     assert tell(server).accepted
-    await board.wait_settled()
+    await server.session.board.wait_settled()
     assert "remembered" in (tmp_path / "trace").read_text()
-    await board.aclose()
-    assert not root.exists()
+    await server.session.board.aclose()
+    assert root.exists() and link.is_symlink() and all(p.exists() for p in paths)
