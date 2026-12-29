@@ -728,3 +728,64 @@ async def test_restart_fuzz(host):
             await h.press(result, "Stop keeping" if kept else "Keep")
             assert h.saved.kept != kept
         assert h.board.sleeping() == (1,)
+
+
+@pytest.mark.parametrize("follow_up", [False, True])
+async def test_restart_during_material_download(host, follow_up):
+    from unittest.mock import MagicMock
+    from tests.support.task_threads import message
+
+    h = host
+    if follow_up:
+        await h.submit()
+    channel = h.guild.get_thread(h.saved.thread) if follow_up else h.room.text
+    msg = message(h.room, channel, "<@99> Review", 923, uid=ALICE)
+    read = asyncio.Event()
+
+    async def download():
+        read.set()
+        await asyncio.Event().wait()
+
+    file = MagicMock(
+        spec=discord.Attachment,
+        filename="x",
+        id=7,
+        size=1,
+        read=download,
+        url="https://cdn.discordapp.com/attachments/1/2/x?hm=PRIVATE",
+    )
+    msg.attachments = [file]
+    assert h.board.mentioned(msg, "Review").accepted
+    await asyncio.wait_for(read.wait(), 3)
+    assert h.saved.phase == "waiting"
+    if follow_up:
+        assert not h.room.tasks[0].attachments
+    else:
+        assert h.room.tasks[0].attachments[0].filename == "message.txt"
+    image = h.path / "restart"
+    shutil.copytree(h.path / "jobs", image / "jobs")
+    (image / "data").mkdir(mode=0o700)
+
+    def backup(db):
+        with closing(sqlite3.connect(image / "data/bot.db")) as target:
+            db.backup(target)
+
+    await h.store.database.run(backup)
+    (image / "data/bot.db").chmod(0o600)
+    assert b"PRIVATE" not in (image / "data/bot.db").read_bytes()
+    assert h.board.cancel(1, h.user)
+    await h.board.wait_settled()
+    restart = Host(image, h.room)
+    try:
+        await restart.boot()
+        assert not (image / "trace").exists()
+        if follow_up:
+            assert restart.board.sleeping() == (1,)
+            assert restart.tell().accepted
+            await restart.board.wait_settled()
+            assert "remembered" in (image / "trace").read_text()
+        else:
+            assert restart.saved.terminal == "Not started"
+            assert not restart.board.sleeping()
+    finally:
+        await restart.close()

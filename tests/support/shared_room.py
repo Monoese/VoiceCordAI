@@ -168,7 +168,7 @@ class Room:
         )
         card.created_at = discord.utils.utcnow()
         card.edited_at = None
-        card.attachments = []
+        card.attachments = [kwargs["file"]] if kwargs.get("file") else []
         card.embeds = [kwargs["embed"]] if kwargs.get("embed") else []
         card.jump_url = f"https://discord.com/channels/1/8/{card.id}"
         card.reply = AsyncMock(side_effect=self.post)
@@ -181,6 +181,8 @@ class Room:
             check_payload(content, **{k: v for k, v in _.items() if k != "view"})
             card.content = content
             card.edited_at = discord.utils.utcnow()
+            if "attachments" in _:
+                card.attachments = _["attachments"]
             if "view" in _:
                 card.view = _["view"]
             return card

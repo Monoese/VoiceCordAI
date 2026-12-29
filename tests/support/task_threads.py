@@ -53,10 +53,13 @@ def message(room, channel, content, mid, target=None, uid=None):
         id=mid,
         created_at=discord.utils.utcnow(),
         content=content,
+        jump_url=f"https://discord.com/channels/1/{channel.id}/{mid}",
+        embeds=[],
+        attachments=[],
         webhook_id=None,
         type=discord.MessageType.reply if target else discord.MessageType.default,
         reference=SimpleNamespace(
-            type=discord.MessageReferenceType.default, message_id=target
+            type=discord.MessageReferenceType.default, message_id=target, resolved=None
         )
         if target
         else None,

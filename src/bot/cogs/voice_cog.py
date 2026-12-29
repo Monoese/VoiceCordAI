@@ -23,7 +23,8 @@ from src.storage import Database, DatabaseBusy, joined
 from src.bot.tasks.task_retention import Expiry
 from src.bot.tasks.task_buttons import TaskButton, expired
 from src.ai_services.harness import PiLaunch
-from src.bot.tasks.task_sleep import pi_off
+from src.bot.tasks.task_sleep import TaskModal
+from src.bot.tasks.task_materials import snapshot as message_snapshot
 from src.bot.settings import DENIED, GuildConfig, load
 from src.bot.settings_ui import Panel, notification, summary
 from src.bot.session.guild_session import GuildSession
@@ -193,6 +194,7 @@ class VoiceCog(commands.Cog):
         self.provider_specs = provider_specs
         self.task_owner_id: int | None = None
         self._boards: dict[int, TaskBoard] = {}
+        self._menus: list[app_commands.ContextMenu] = []
         self._gateway_ready = False
         self._closing = False
         self._database: Database | None = None
@@ -219,11 +221,21 @@ class VoiceCog(commands.Cog):
         logger.info("VoiceCog initialized.")
 
     async def cog_load(self) -> None:
-        self.bot.add_dynamic_items(TaskButton)
+        try:
+            for menu in (
+                app_commands.ContextMenu(name="Give to Pi", callback=self.give_to_pi),
+            ):
+                self.bot.tree.add_command(menu)
+                self._menus.append(menu)
+            self.bot.add_dynamic_items(TaskButton)
+        except Exception:
+            self._remove_menus()
+            raise
         try:
             data = await asyncio.to_thread(Config.data_path)
             self._database = await Database.open(data, MIGRATIONS)
         except DatabaseBusy:
+            self._remove_menus()
             raise ConfigurationError(
                 "Another bot is using this database. Stop it or choose another DATA_DIR."
             ) from None
@@ -233,6 +245,73 @@ class VoiceCog(commands.Cog):
                 "Database unavailable; owner-only voice, Pi disabled. Check DATA_DIR.",
                 exc=exc,
             )
+
+    def _remove_menus(self) -> None:
+        for menu in self._menus:
+            if self.bot.tree.get_command(menu.name, type=menu.type) is menu:
+                self.bot.tree.remove_command(menu.name, type=menu.type)
+        self._menus.clear()
+
+    @app_commands.guild_only()
+    async def give_to_pi(
+        self, interaction: discord.Interaction, message: discord.Message
+    ) -> None:
+        gid, actor, channel_id = (
+            interaction.guild_id,
+            interaction.user.id,
+            interaction.channel_id,
+        )
+        board = self._boards.get(gid) if gid else None
+        if (
+            not board
+            or not channel_id
+            or self._closing
+            or not board.access.available()
+            or board.access.guild is not message.guild
+            or message.channel.id != channel_id
+            or not board.settings.allows(actor)
+        ):
+            reason = DENIED
+        elif not (reason := board.new_task_refusal(channel_id)):
+            materials = message_snapshot(message)
+            if not isinstance(materials, str):
+                admission = board.task_admission
+
+                def proceed(action: discord.Interaction, text: str) -> str:
+                    channel = action.channel
+                    if (
+                        not gid
+                        or self._boards.get(gid) is not board
+                        or self._closing
+                        or action.guild_id != gid
+                        or action.user.id != actor
+                        or action.channel_id != channel_id
+                        or not isinstance(channel, discord.abc.Messageable)
+                        or not board.access.available()
+                        or not board.settings.allows(actor)
+                    ):
+                        return DENIED
+                    if error := board.new_task_refusal(channel_id):
+                        return error
+                    if admission is not board.task_admission:
+                        return "Pi changed. Use Give to Pi again."
+                    return board.submit(
+                        action.id,
+                        text,
+                        fresh_speech=True,
+                        by=action.user,
+                        channel=channel,
+                        materials=materials,
+                    )[1]
+
+                await interaction.response.send_modal(
+                    TaskModal("Give to Pi · Public task", proceed, materials=True)
+                )
+                return
+            reason = materials
+        await interaction.response.send_message(
+            reason, ephemeral=True, delete_after=RECEIPT_S
+        )
 
     def _config(self, gid: int) -> GuildConfig:
         if gid not in self._configs:
@@ -405,6 +484,7 @@ class VoiceCog(commands.Cog):
         for guild_id in set(self._empty_channel_timers) | set(self._disconnect_timers):
             self._cancel_timers(guild_id)
         self._closing = True
+        self._remove_menus()
         if self._expiry and self._maintenance:
             self._expiry.stopping.set()
             self._cleanup_tasks.add(self._maintenance)
@@ -964,7 +1044,7 @@ class VoiceCog(commands.Cog):
             not message.guild
             or message.author.bot
             or message.webhook_id is not None
-            or not message.content.strip()
+            or (not message.content.strip() and not message.attachments)
             or (
                 message.content.startswith(Config.COMMAND_PREFIX)
                 and StringView(
@@ -977,6 +1057,7 @@ class VoiceCog(commands.Cog):
         board = self._boards.get(message.guild.id)
         if not board or board.access.guild is not message.guild:
             return
+        reply = None
         if (
             message.type is discord.MessageType.reply
             and reference
@@ -984,21 +1065,29 @@ class VoiceCog(commands.Cog):
             and reference.message_id
         ):
             reply = board.reply_to(reference.message_id, message)
-        elif (
-            message.type is discord.MessageType.default
-            and reference is None
-            and self.bot.user
-        ):
+        elif message.type is not discord.MessageType.default or reference is not None:
+            return
+        if reply is not None:
+            if reply.accepted:
+                return
+        elif self.bot.user:
             words = message.content.split(maxsplit=1)
-            if len(words) != 2 or words[0] not in (
+            if not words or words[0] not in (
                 f"<@{self.bot.user.id}>",
                 f"<@!{self.bot.user.id}>",
             ):
                 return
-            reply = board.mentioned(message, words[1])
+            if (
+                reference
+                and isinstance(reference.resolved, discord.Message)
+                and reference.resolved.author.id == self.bot.user.id
+            ):
+                # Never turn an evicted task note or old question into a new job.
+                return
+            reply = board.mentioned(message, words[1] if len(words) > 1 else "")
+            if not reply or (reply.accepted and board.thread_task(message.channel.id)):
+                return
         else:
-            return
-        if not reply or reply.accepted:
             return
         try:
             await message.reply(
@@ -1330,13 +1419,7 @@ class VoiceCog(commands.Cog):
         """Give Pi a public task, even without voice."""
         assert ctx.guild
         board = self.board_for(ctx.guild.id)
-        if board.thread_task(ctx.channel.id):
-            reply = "Start a new task outside this task thread."
-        elif self._store and not self._store.valid:
-            reply = PI_UNAVAILABLE
-        elif not board.runner:
-            reply = pi_off()
-        else:
+        if not (reply := board.new_task_refusal(ctx.channel.id)):
             source = ctx.interaction or ctx.message
             _, reply = board.submit(
                 source.id,
@@ -1585,6 +1668,7 @@ class VoiceCog(commands.Cog):
 
 **Pi** · 启用后可用，任务公开
 无需连接语音：`/task 安排六人晚餐`。本服务器有使用权的人都能通过文字或语音看到任务。不要发送秘密。
+消息右键 → Apps → **Give to Pi**，或开头 @我 加要求（回复时带上原消息）。仅新建和续做可附文件。
 在任务帖子里，开头 @我 可以修改、回答或续做。普通聊天不会发给 Pi。编辑或删除不会撤回。
 任务进行中，回复任务卡、修改记录或发 `/tell 3 改成素食` 就能修改。有问题时，这算作回答，也可以直接回复问题或点 **Answer publicly**。
 任务完成后，点 **Continue**、用 `/tell` 或在 OpenAI Live 里直接说就能接着做。Pi 还能用之前的文件和对话。只回复消息不会重启任务。
@@ -1609,6 +1693,7 @@ I detect “{word}” locally during calls too. Try “{word}, stop listening to
 
 **Pi** · public tasks when enabled
 `/task Plan dinner for six` works without voice. Anyone with access on this server can see tasks in voice or text. No secrets.
+Apps → **Give to Pi** or start with @me + a request. Reply to include a message. Files: new tasks and follow-ups only.
 In its thread, start with @me to change, answer or continue. Ordinary chat stays out of Pi. Edits and deletions don't undo input.
 While it runs, reply to the card or change note, or use `/tell 3 Make it vegan` to change it. An open question takes that as an answer. Or reply to the question or use **Answer publicly**.
 After it finishes, ask OpenAI Live aloud, use `/tell` or press **Continue** to keep working with the same files and memory. A reply alone won’t start work.

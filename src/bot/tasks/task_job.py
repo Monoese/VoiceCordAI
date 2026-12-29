@@ -122,6 +122,7 @@ class Job:
     completed: bool = False
     lost_memory: bool = False
     approved: bool = False
+    download: asyncio.Task[str | None] | None = None
     decision: asyncio.Event = field(default_factory=asyncio.Event)
     handle: PiProcess | None = None
     result: str = field(default="", repr=False)
@@ -347,6 +348,8 @@ class Job:
         self.terminal = "Not started"
         self.result = PI_TURNED_OFF
         self.decision.set()
+        if self.download:
+            self.download.cancel()
         if self.handle:
             self.handle.abort_sync()
 
@@ -356,6 +359,8 @@ class Job:
         self.terminal = "Cancelled"
         self.result = message
         self.decision.set()
+        if self.download:
+            self.download.cancel()
         if self.question:
             self.question.close()
         self.view.progress("Stopping")

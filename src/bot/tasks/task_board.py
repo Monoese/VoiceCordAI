@@ -12,6 +12,7 @@ from typing import NamedTuple, TYPE_CHECKING
 import discord
 
 from src.ai_services.harness.pi_rpc import DialogAnswer, PiJob, PiLaunch, PiSupervisor
+from src.ai_services.harness.pi_workspace import PiInputs, MemoryLost
 from src.ai_services.events import ToolCall
 from src.ai_services.local_tools import (
     NOT_AVAILABLE,
@@ -37,6 +38,7 @@ from src.bot.tasks.task_cards import (
     task_channel,
 )
 from src.bot.tasks.task_job import Job, PI_TURNED_OFF, TaskRecord
+from src.bot.tasks.task_materials import FILES_ONLY, Materials, snapshot
 from src.bot.tasks.task_question import CLOSED, SKIP, Question
 from src.bot.tasks.task_sleep import (
     CHANGED,
@@ -51,7 +53,7 @@ from src.bot.tasks.task_sleep import (
     record_of,
     Continue,
 )
-from src.bot.tasks.task_text import TOO_LONG, normalize, refusal
+from src.bot.tasks.task_text import TOO_LONG, credentials, normalize, refusal
 from src.config.config import Config
 from src.core.tasks import DelegationMode
 from src.utils.logger import get_logger
@@ -209,6 +211,10 @@ class TaskBoard:
     @property
     def admission(self) -> object:
         return self._tools
+
+    @property
+    def task_admission(self) -> object:
+        return self._admission
 
     @property
     def mode(self) -> DelegationMode:
@@ -506,7 +512,10 @@ class TaskBoard:
 
     def thread_task(self, channel_id: int) -> int | None:
         for job in self._jobs.values():
-            if job.view.route.thread_id == channel_id:
+            # A public thread has its starter card's ID, even during thread setup.
+            if job.view.route.thread_id == channel_id or (
+                job.card and job.card.id == channel_id
+            ):
                 return job.number
         for n, task in self._sleep.tasks.items():
             if task.route.thread_id == channel_id:
@@ -526,10 +535,18 @@ class TaskBoard:
             route = sleeper.route
         else:
             return TaskDecision("That round has ended. Replies don’t start work.")
+        materials = None
+        if message.attachments:
+            if number in self._jobs:
+                return TaskDecision(FILES_ONLY)
+            materials = snapshot(message)
+            if isinstance(materials, str):
+                return TaskDecision(materials)
         return self.tell(
             number,
             text,
             by=message.author,
+            materials=materials,
             source_id=message.id,
             question_id=question_id,
             issued=message.created_at,
@@ -537,10 +554,68 @@ class TaskBoard:
             channel=message.channel,
         )
 
+    def new_task_refusal(self, channel_id: int) -> str | None:
+        if self.thread_task(channel_id):
+            return "Start a new task outside this task thread."
+        if self.store and not self.store.valid:
+            return PI_UNAVAILABLE
+        if not self.runner:
+            return pi_off()
+        return None
+
     def mentioned(self, message: discord.Message, text: str) -> TaskDecision | None:
         if number := self.thread_task(message.channel.id):
+            # Exact replies have already been routed. Don't retarget other replies.
+            if message.reference:
+                return None
             return self._input(number, message, text)
-        return None
+        if not self.settings.allows(message.author.id):
+            return TaskDecision(DENIED)
+        if reason := self.new_task_refusal(message.channel.id):
+            return TaskDecision(reason)
+        if not text.strip():
+            return TaskDecision("Start with @me followed by what you want Pi to do.")
+        materials = None
+        if reference := message.reference:
+            target = reference.resolved
+            channel = message.channel
+            if not (
+                isinstance(target, discord.Message)
+                and target.type
+                in (discord.MessageType.default, discord.MessageType.reply)
+                and target.guild is message.guild
+                and target.id == reference.message_id
+                and target.channel.id == channel.id
+                and isinstance(channel, (discord.abc.GuildChannel, discord.Thread))
+                and message.guild
+                and (
+                    actor := message.guild.get_member(message.author.id)
+                    or (
+                        message.author
+                        if isinstance(message.author, discord.Member)
+                        else None
+                    )
+                )
+                and (permissions := channel.permissions_for(actor)).view_channel
+                and permissions.read_message_history
+            ):
+                return TaskDecision(
+                    "I can’t verify that reply. Use Give to Pi on the original message."
+                )
+            materials = snapshot(target, message if message.attachments else None)
+        elif message.attachments:
+            materials = snapshot(message)
+        if isinstance(materials, str):
+            return TaskDecision(materials)
+        ok, answer = self.submit(
+            message.id,
+            text,
+            fresh_speech=True,
+            by=message.author,
+            channel=message.channel,
+            materials=materials,
+        )
+        return TaskDecision(answer, accepted=ok)
 
     def reply_to(
         self, message_id: int, message: discord.Message
@@ -584,6 +659,7 @@ class TaskBoard:
         skip: bool = False,
         original: discord.Message | None = None,
         issued: datetime | None = None,
+        materials: Materials | None = None,
     ) -> TaskDecision:
         job = self._jobs.get(number)
         sleeper = self._sleep.tasks.get(number)
@@ -616,7 +692,12 @@ class TaskBoard:
             if sleeper.ready_at > self._sleep.clock():
                 return TaskDecision(JUST_SETTLED)
             accepted, reply = self._submit(
-                text, by, previous=sleeper, voice_users=voice_users, channel=channel
+                text,
+                by,
+                previous=sleeper,
+                voice_users=voice_users,
+                channel=channel,
+                materials=materials,
             )
             return TaskDecision(
                 reply, accepted=accepted, spends_speech=accepted and by is None
@@ -683,6 +764,7 @@ class TaskBoard:
         text: str,
         *,
         fresh_speech: bool,
+        materials: Materials | None = None,
         by: discord.Member | discord.User | None = None,
         channel: discord.abc.Messageable | None = None,
         voice_users: tuple[int, ...] = (),
@@ -697,19 +779,19 @@ class TaskBoard:
             by,
             replay=replay,
             fresh=fresh_speech,
+            materials=materials,
             voice_users=voice_users,
             channel=channel,
         )
 
     def _repeat(
         self,
-        text: str,
+        key: str,
         by: discord.Member | discord.User | None,
         replay: bool,
         fresh_speech: bool,
     ) -> tuple[bool, str] | None:
         # Another case or another space can be another task: ord('a'), ord('A').
-        key = text.strip()
         for job in self._jobs.values():
             if job.key == key:
                 if job.result:
@@ -737,6 +819,7 @@ class TaskBoard:
         by: discord.Member | discord.User | None,
         *,
         previous: Sleeper | None = None,
+        materials: Materials | None = None,
         channel: discord.abc.Messageable | None = None,
         voice_users: tuple[int, ...] = (),
         replay: bool = False,
@@ -758,7 +841,12 @@ class TaskBoard:
         text = normalize(text)
         if reason := refusal(text, prompt=True):
             return _refuse(*reason)
-        if not previous and (repeat := self._repeat(text, by, replay, fresh)):
+        if by and (reason := credentials(by.display_name)):
+            return _refuse(*reason)
+        key = text.strip()
+        if materials:
+            key += "\0" + materials.identity
+        if not previous and (repeat := self._repeat(key, by, replay, fresh)):
             return repeat
         # Reserve even before posting. Approval can never overbook a slot.
         limit = settings.PI_MAX_JOBS_PER_GUILD
@@ -805,6 +893,7 @@ class TaskBoard:
             escape_inline(by.display_name) if by else None,
             previous.record.follow_up + 1 if previous else 0,
             job_id=workspace.job_id,
+            materials=materials,
         )
         if discord_length(card.opening()) > 2000:
             card.stop()
@@ -813,8 +902,10 @@ class TaskBoard:
         updates.bind(self._news, self._memory)
         job = Job(
             number,
-            PiJob(workspace, text),
-            text.strip(),
+            PiJob(
+                workspace, text, PiInputs(workspace, card.token) if materials else None
+            ),
+            key,
             updates,
             self.access,
             card,
@@ -996,10 +1087,7 @@ class TaskBoard:
                 and not self._sleep.closed
             )
 
-        async def before_prompt() -> bool:
-            if not needed():
-                return False
-            await self._sleep.stage(job, "running")
+        async def allowed() -> bool:
             if not await self.access.wait(needed):
                 return False
             if not self.access.allowed(users):
@@ -1008,7 +1096,13 @@ class TaskBoard:
                 return False
             return True
 
-        if job.result or admission is not self._admission:
+        async def before_prompt() -> bool:
+            if not needed():
+                return False
+            await self._sleep.stage(job, "running")
+            return await allowed()
+
+        if not needed():
             return
         await self._sleep.posting(job)
         if not needed():
@@ -1041,10 +1135,29 @@ class TaskBoard:
                     job.result = "Nobody approved it in time."
         if job.result:
             return
-        if self.access.available() and not self.access.allowed(users):
-            job.terminal = "Not started"
-            job.result = "Access changed."
+        if (job.request.inputs or self.access.available()) and not await allowed():
             return
+        if job.request.inputs and job.view.materials:
+            job.download = asyncio.create_task(
+                job.view.materials.download(job.request.inputs)
+            )
+            try:
+                failure = await job.download
+            except MemoryLost:
+                job.lost_memory = True
+                job.terminal = "Not started"
+                job.result = "The original task memory is unavailable."
+                return
+            finally:
+                job.download = None
+            if not needed():
+                return
+            if failure:
+                job.terminal = "Not started"
+                job.result = failure
+                return
+            if not await allowed():
+                return
         await job.execute(
             runner, before_prompt, lambda tool, args: self._request(job, tool, args)
         )

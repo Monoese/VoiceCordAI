@@ -104,6 +104,34 @@ class PiWorkspace:
         except (OSError, ValueError) as exc:
             raise MemoryLost from exc
 
+    def lock_inputs(self) -> int:
+        """Acquire the same lease as prepare(), without starting a session."""
+        if self._root is None:
+            if self._reopen:
+                try:
+                    self._acquire()
+                except (FileNotFoundError, NotADirectoryError) as exc:
+                    raise MemoryLost from exc
+                self._verify()
+            else:
+                self.create()
+        self._check_dirs()
+        assert self._root is not None
+        try:
+            os.mkdir("inputs", 0o700, dir_fd=self._root)
+        except FileExistsError:
+            pass
+        fd = os.open("inputs", _DIR, dir_fd=self._root)
+        info = os.fstat(fd)
+        if (
+            info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or info.st_dev != os.fstat(self._root).st_dev
+        ):
+            os.close(fd)
+            raise PermissionError
+        return fd
+
     def prepare(self) -> tuple[str, ...]:
         storage = ("--session-dir", str(self.session))
         if not self._reopen:
@@ -144,3 +172,70 @@ class PiWorkspace:
             if fd is not None:
                 os.close(fd)
         self._work = self._root = None
+
+
+class PiInputs:
+    """An attempt owns only the names it created. Never reopen them by path."""
+
+    def __init__(self, workspace: PiWorkspace, attempt: str):
+        if not re.fullmatch("[a-f0-9]{32}", attempt):
+            raise ValueError("Invalid attempt")
+        self.workspace = workspace
+        self.path = workspace.root.absolute() / "inputs" / attempt
+        self._parent: int | None = None
+        self._fd: int | None = None
+        self._written: dict[str, os.stat_result] = {}
+
+    def open(self) -> None:
+        self._parent = self.workspace.lock_inputs()
+        os.mkdir(self.path.name, 0o700, dir_fd=self._parent)
+        self._fd = os.open(self.path.name, _DIR, dir_fd=self._parent)
+
+    def write(self, name: str, data: bytes) -> None:
+        assert self._fd is not None
+        if not re.fullmatch(r"[\w][\w.-]{0,119}", name, re.ASCII):
+            raise ValueError("Invalid input name")
+        fd = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=self._fd,
+        )
+        try:
+            self._written[name] = os.fstat(fd)
+            remaining = memoryview(data)
+            while remaining:
+                count = os.write(fd, remaining)
+                if not count:
+                    raise OSError("Short write")
+                remaining = remaining[count:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _same(self, name: str) -> bool:
+        assert self._fd is not None
+        info = os.stat(name, dir_fd=self._fd, follow_symlinks=False)
+        return info.st_nlink == 1 and os.path.samestat(info, self._written[name])
+
+    def verify(self) -> None:
+        assert self._fd is not None and self._parent is not None
+        for path, fd in ((self.path.parent, self._parent), (self.path, self._fd)):
+            if not os.path.samestat(path.lstat(), os.fstat(fd)):
+                raise PermissionError
+
+        if not all(self._same(name) for name in self._written):
+            raise PermissionError
+
+    def close(self, keep: bool) -> None:
+        try:
+            if not keep and self._fd is not None and self._parent is not None:
+                self.verify()
+                for name in self._written:
+                    os.unlink(name, dir_fd=self._fd)
+                os.rmdir(self.path.name, dir_fd=self._parent)
+        finally:
+            for fd in (self._fd, self._parent):
+                if fd is not None:
+                    os.close(fd)
+            self._fd = self._parent = None

@@ -101,7 +101,8 @@ async def test_original_input_and_same_card_across_rounds(s):
         ["hi", "<@99>blue", "OK <@99>", "<@98> <@99> yes", "/help"]
     ):
         await send(s, t, text, 700 + i)
-    await send(s, s.room.text, "<@99> Blue", 709)
+    # Outside the thread a leading mention starts a separate task (test_message_inputs).
+    await send(s, s.room.text, "Blue <@99>", 709)
     await send(s, t, "<@99> Blue", 710, 999999)
     await s.settle()
     assert not job.changes

@@ -23,6 +23,7 @@ First, ask the bot owner to add you in Discord’s `/` menu → `/settings` → 
 | To… | Use |
 | --- | --- |
 | type instead of talking, while a shared call is on | OpenAI Live: `/say` |
+| give Pi a message or files | right-click → Apps → **Give to Pi**, or start with @bot and a request |
 | give Pi a task, change it or continue it without joining voice | `/task`, `/tell`, **Continue** |
 | switch the model, or turn Pi on and off, for everyone | `/set` |
 | change the voice or auto-leave timers | `/settings` in Discord’s `/` menu |

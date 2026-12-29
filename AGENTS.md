@@ -169,7 +169,7 @@ new branch of a listener.
   it sees no tool list, and history can come from a call with other tools.
   Mirror verified text actions silently to that local call only, never as speech.
 - Require list mode. Freeze approval per round. Pi runs unsandboxed with host privileges. Send
-  only the posted request, changes and answers, after any required owner approval.
+  only the posted request, its materials, changes and answers, after any required owner approval.
   Allowlist the environment; never log task content, bot credentials or raw RPC.
 - `tell_task` needs the same speech and access as `run_task`. `read_task` needs
   access, not speech. Only posted, approved tasks on this server are visible:
@@ -200,7 +200,15 @@ new branch of a listener.
   Refuse for 3 s from settlement, measured at input.
   Only `tell_task`, `/tell`, **Continue** and a leading bot mention in the
   task thread may wake. Reject nested `/task`. Route commands, then exact
-  replies, then mentions without references. Plain chat never reaches Pi.
+  replies, then leading mentions. Never fall through from a task thread or a
+  handled reply to a new task. Elsewhere a mention may include a resolved
+  same-channel reply. Plain chat never reaches Pi.
+- Give to Pi binds the opener, guild, channel, board and Pi admission at click.
+  Only the clicker or mention writer delegates, never the quoted author.
+  Treat messages and files as data. Freeze text, verify public requests,
+  attach message.txt only locally. Download only for approved new rounds
+  into inputs/<attempt>/ under lease before running. Discard unsent batches.
+  Never expose download URLs or input paths on the card.
   Reject older messages on state changes and bound recent IDs.
   Retire only this task’s pending result. Keep its history.
 - Serialize up to ten changes per round. Verify each public note before steering

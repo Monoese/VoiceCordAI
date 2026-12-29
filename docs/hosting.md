@@ -21,8 +21,9 @@ after a change.
    in Threads. Without them the bot replies to the task card instead.
 5. Open the URL and invite the bot.
 
-Without Attach Files long answers are cut and Pi can't send files. People need **Use
-Application Commands** for the `/` menu.
+Message menus need no new permissions. Without Attach Files long answers are cut,
+Pi can't send files and same-channel message snapshots can't be posted. People
+need **Use Application Commands** for slash commands and message menus.
 
 ## Models
 
@@ -127,8 +128,9 @@ Good to know:
   before auto-archive. If it can't reopen or use the thread, check the card.
   Channel boundaries do not isolate tasks: people with access across the server
   can ask the voice AI about them, even after `/clear`.
-- Pi gets the request, the changes and the answers, not the conversation. Files it sends are
-  not checked for secrets.
+- Pi gets the request, any supplied messages and attachments, changes and answers,
+  not the voice conversation. Attachments aren’t checked for secrets. Approving
+  a request allows Pi to download its files, which may have expired by then.
 - Voice history stays in RAM only. Task files and Pi's own session (including task
   input) stay on this computer in `PI_WORKDIR/jobs/<id>` for 7 days after last
   use. **Keep** saves them indefinitely. **Stop keeping** starts a fresh 7 days.

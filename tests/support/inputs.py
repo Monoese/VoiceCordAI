@@ -365,12 +365,45 @@ def task_reply(server: Server, target: int, message_id=900):
         webhook_id=None,
         type=discord.MessageType.reply,
         reference=SimpleNamespace(
-            type=discord.MessageReferenceType.default, message_id=target
+            type=discord.MessageReferenceType.default, message_id=target, resolved=None
         ),
         id=message_id,
         content="Use blue",
+        attachments=[],
         reply=AsyncMock(),
     )
+
+
+async def new_mention(server: Server) -> None:
+    from tests.support.task_threads import message
+
+    msg = message(server.room, server.room.text, f"<@{BOT}> Count", 918)
+    await server.event("on_message", msg)
+    assert (await server.session.board.runner.started()).request.text == "Count"
+
+
+async def reply_mention(server: Server) -> None:
+    from tests.support.task_threads import message
+
+    msg = message(server.room, server.room.text, f"<@{BOT}> Count", 919, 701)
+    msg.reference.resolved = None
+    await server.event("on_message", msg)
+    assert msg.reply.called and not server.session.board.jobs()
+
+
+async def give_pi(server: Server) -> None:
+    from tests.support.task_threads import message
+    from tests.support.fake_runner import runner
+
+    target = message(server.room, server.room.text, "Review me", 701, uid=BOB)
+    board = server.session.board
+    board.runner.workspace = runner(Config.PI_WORKDIR).workspace
+    click = task_click(server)
+    await server.cog.give_to_pi(click, target)
+    modal = click.response.send_modal.await_args.args[0]
+    with patch.object(type(modal.text), "value", "Review"):
+        await modal.on_submit(task_click(server, 951))
+    assert (await board.runner.started()).request.text == "Review"
 
 
 async def mention(server: Server) -> None:
@@ -426,6 +459,11 @@ def settings_action(label: str, action: str = "submit"):
 def task_click(server: Server, source=950, uid=ALICE):
     click = Click(server.room.people[uid])
     click.channel = server.room.text
+    click.channel_id = click.channel.id
+    click.guild = server.guild
+    click.response.is_done = lambda: (
+        click.response.defer.called or click.response.send_message.called
+    )
     click.id = source
     click.response.send_modal = AsyncMock()
     return click
@@ -596,7 +634,10 @@ INPUTS: dict[str, Input] = {
     "BoardCard.cancel": Input(press_on_task("Cancel", approval=False)),
     "Continue.keep": Input(continuation("keep")),
     "Continue.resume": Input(continuation("open")),
-    "ContinueModal": Input(continuation("submit")),
+    "TaskModal": Input(continuation("submit")),
+    "TaskModal (Give to Pi)": Input(give_pi),
+    "on_message (new task)": Input(new_mention),
+    "on_message (reply materials)": Input(reply_mention),
     "on_message (finished)": Input(continuation("reply")),
     "/tell (finished)": Input(continuation("tell")),
     "CancelPicker.choose": Input(choose_task),

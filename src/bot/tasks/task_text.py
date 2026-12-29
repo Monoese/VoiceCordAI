@@ -5,6 +5,9 @@ from unicodedata import category
 
 from src.config.config import Config
 
+SIGNED_CDN = re.compile(
+    r"(?i)(?:https?://)?(?:cdn\.discordapp\.com|media\.discordapp\.net)/[^\s?]+\?[^\s]+"
+)
 _KEY = re.compile(
     r"""(?ix)(?<![\w-])(?:
     (?:sk-|gh[pousr]_|github_pat_|AIza|xox[baprs]-|bearer\s+
@@ -39,7 +42,7 @@ def refusal(text: str, *, prompt: bool) -> tuple[str, str] | None:
             "pi_command",
             "Pi may treat the first word as a slash command. Start with a description instead.",
         )
-    return _credentials(text)
+    return credentials(text)
 
 
 def typed_refusal(text: str) -> str | None:
@@ -49,12 +52,17 @@ def typed_refusal(text: str) -> str | None:
         return _HIDDEN
     if len(text.encode()) > 1000:
         return "Please split that message. The limit is 1,000 bytes (about 330 Chinese characters)."
-    if reason := _credentials(text):
+    if reason := credentials(text):
         return reason[1]
     return None
 
 
-def _credentials(text: str) -> tuple[str, str] | None:
+def credentials(text: str) -> tuple[str, str] | None:
+    if SIGNED_CDN.search(text):
+        return (
+            "private_url",
+            "Remove private Discord download links. Use the message itself.",
+        )
     if _KEY.search(text) or any(k in text for k in Config.credential_values()):
         return (
             "credentials",

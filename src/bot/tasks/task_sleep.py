@@ -47,15 +47,20 @@ type Proceed = Callable[[discord.Interaction, str], str]
 type Press = Callable[[int, int, discord.Interaction], Proceed | str]
 
 
-class ContinueModal(discord.ui.Modal, title="Continue publicly"):
-    text = discord.ui.TextInput(
-        label="Sent to Pi and posted in the task channel",
-        style=discord.TextStyle.paragraph,
-        max_length=1900,
-    )
-
-    def __init__(self, label: str, proceed: Proceed):
+class TaskModal(discord.ui.Modal, title="Public task"):
+    def __init__(self, label: str, proceed: Proceed, *, materials: bool = False):
         super().__init__(title=label[:45], timeout=600)
+        self.text = discord.ui.TextInput(
+            label="What should Pi do with it?"
+            if materials
+            else "Sent to Pi and posted in the task channel",
+            placeholder="Message and files go to Pi and stay on the host. Tasks and results are public."
+            if materials
+            else None,
+            style=discord.TextStyle.paragraph,
+            max_length=1900,
+        )
+        self.add_item(self.text)
         self.proceed = proceed
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
@@ -67,7 +72,13 @@ class ContinueModal(discord.ui.Modal, title="Continue publicly"):
     async def on_error(
         self, interaction: discord.Interaction, error: Exception
     ) -> None:
-        log_unexpected(logger, "Task continuation unavailable", exc=error)
+        log_unexpected(logger, "Task form unavailable", exc=error)
+        if not interaction.response.is_done():
+            await interaction.response.send_message(
+                "Check the task card before trying again.",
+                ephemeral=True,
+                delete_after=RECEIPT_S,
+            )
 
 
 class Continue(TaskView):
@@ -109,7 +120,7 @@ class Continue(TaskView):
             )
         else:
             label = task_label(saved.number, saved.round + 1)
-            await interaction.response.send_modal(ContinueModal(label, action))
+            await interaction.response.send_modal(TaskModal(label, action))
 
     @discord.ui.button(label="Keep")
     async def keep(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -329,7 +340,11 @@ class TaskSleep:
         can_continue = False
         size = 0
         try:
-            await job.reap()
+            try:
+                await job.reap()
+            finally:
+                if job.request.inputs:
+                    await disk(job.request.inputs.close, job.prompted)
             if job.card:
                 self.finished[job.card.id] = job.number
                 for note in job.changes:

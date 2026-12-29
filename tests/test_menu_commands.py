@@ -170,7 +170,13 @@ async def test_menu_descriptions_modes_and_only_usable_models():
             spec("openai-live", api_key=lambda: None),
         )
     )
-    menu = {cmd.name: cmd for cmd in bot.tree.get_commands()}
+    menus = bot.tree.get_commands(type=discord.AppCommandType.message)
+    assert {cmd.name for cmd in menus} == {"Give to Pi"}
+    assert all(cmd.guild_only for cmd in menus)
+    menu = {
+        cmd.name: cmd
+        for cmd in bot.tree.get_commands(type=discord.AppCommandType.chat_input)
+    }
     assert menu.keys() == {cmd.name for cmd in bot.commands if not cmd.hidden}
     assert bot.get_command("brain").hidden and "brain" not in menu
     for cmd in menu.values():

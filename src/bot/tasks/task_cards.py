@@ -18,6 +18,8 @@ from src.bot.session.announcements import BACKGROUND, Ticket
 from src.bot.session.display_links import clip_links
 from src.bot.session.notices import RECEIPT_S, discord_length
 from src.bot.tasks.task_buttons import TaskButton, TaskView
+from src.bot.tasks.task_materials import Materials
+from src.bot.tasks.task_text import SIGNED_CDN
 from src.bot.tasks.task_route import TaskRoute
 from src.bot.tasks.task_store import Saved
 from src.config.config import Config
@@ -54,7 +56,7 @@ def scrub(text: str, *, limit: int = 12_000) -> str:
     text = Config.safe_prefix(text, limit)
     for value in sorted(Config.credential_values(), key=len, reverse=True):
         text = text.replace(value, "[redacted]")
-    return _SECRET.sub("[redacted]", text)
+    return _SECRET.sub("[redacted]", SIGNED_CDN.sub("[redacted]", text))
 
 
 def quoted_line(
@@ -285,6 +287,7 @@ class BoardCard(TaskView):
         follow_up: int = 0,
         *,
         job_id: str,
+        materials: Materials | None = None,
     ):
         super().__init__(timeout=None)
         self.number = number
@@ -299,6 +302,9 @@ class BoardCard(TaskView):
         self.fallback: discord.Message | None = None
         self.author = author
         self.request = f"\n```\n{text}\n```"
+        self.materials = materials
+        if materials:
+            self.request += materials.notice(route.channel)
         self.owner_id = owner_id
         self.act = act
         self.message: discord.Message | None = None
@@ -371,6 +377,8 @@ class BoardCard(TaskView):
             mentions.users = [discord.Object(id=self.owner_id)]
         content = self._notice(self.opening())
         route = self.route
+        file = self.materials.upload(route.channel) if self.materials else None
+        upload: dict[str, Any] = {"attachments": [file]} if file else {}
         async with asyncio.timeout(15):
             await route.load()
             if route.card is None:
@@ -380,13 +388,16 @@ class BoardCard(TaskView):
                         view=self,
                         allowed_mentions=discord.AllowedMentions.none(),
                         suppress=True,
+                        **upload,
                     )
                 else:
+                    send_file: dict[str, Any] = {"file": file} if file else {}
                     self.message = await route.channel.send(
                         content,
                         view=self,
                         allowed_mentions=mentions,
                         suppress_embeds=True,
+                        **send_file,
                     )
                 route.initial = f"{self.label} · {self.author or 'voice'}{self.request}"
             else:
@@ -398,17 +409,22 @@ class BoardCard(TaskView):
                 if self.owner_id:
                     record += f"\n<@{self.owner_id}> Review on the task card."
                 await route.record(record, mentions)
-                clear: dict[str, Any] = (
-                    {"attachments": []} if route.card.attachments else {}
-                )
+                if not file and route.card.attachments:
+                    upload["attachments"] = []
                 self.message = await route.card.edit(
                     content=content,
                     view=self,
                     allowed_mentions=discord.AllowedMentions.none(),
                     suppress=True,
-                    **clear,
+                    **upload,
                 )
-        if self.message.content != content:
+        if self.message.content != content or (
+            file
+            and (
+                len(self.message.attachments) != 1
+                or self.message.attachments[0].filename != file.filename
+            )
+        ):
             raise ValueError("Task card changed")
         route.card = self.message
         route.changed(self.message)
