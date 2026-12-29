@@ -26,6 +26,7 @@ class Ticket:
         self.news = news
         self.conversation = conversation
         self.audience = audience
+        self.task_number: int | None = None
         self.result = conversation.task_result_sink(self.say)
 
     def note(self, line: str, *, background: str | None = None) -> None:
@@ -74,15 +75,23 @@ class Announcements:
         self.on_ear_off: Callable[[], None] | None = None
         consent.subscribe(self.ear_off)
 
-    def expect(self, conversation: Conversation) -> Ticket:
+    def expect(
+        self, conversation: Conversation, task_number: int | None = None
+    ) -> Ticket:
         with self._consent.publication_lock:
             ticket = Ticket(self, conversation, self._consent.callers())
+            ticket.task_number = task_number
             self._jobs.add(ticket)
             return ticket
 
     def close(self, ticket: Ticket) -> None:
         # The result still carries its ticket until delivery ends.
         self._jobs.discard(ticket)
+
+    def retire(self, number: int) -> None:
+        for item in tuple(self._items):
+            if item.ticket.task_number == number:
+                self.done(item, "continued")
 
     def _tickets(self) -> set[Ticket]:
         return self._jobs.union(item.ticket for item in self._items)

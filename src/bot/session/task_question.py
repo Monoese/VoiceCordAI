@@ -52,7 +52,7 @@ class AnswerModal(discord.ui.Modal, title="Answer publicly"):
 class Question(discord.ui.View):
     def __init__(
         self,
-        number: int,
+        number: str,
         text: str,
         ticket: Ticket,
         alive: Callable[[], bool],

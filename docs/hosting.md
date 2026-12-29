@@ -103,8 +103,9 @@ somebody is on the access list, everyone on it can turn Pi on.
    `sudo -u voicecord -H env PATH=/usr/local/bin:/usr/bin:/bin pi`
 2. Set `ALLOWED_USER_IDS` or `ALLOWED_ROLE_IDS`.
 3. Recommended: `TASK_APPROVAL=owner`. Then nothing runs until the owner of the Discord
-   application (or of its team) presses **Run**. Only the owner can change a task or answer
-   Pi, and must be on the access list for that. Everyone on the list can cancel.
+   application (or of its team) presses **Run**, also for each follow-up. Only the owner
+   can change a running task or answer Pi, and must be on the access list for that.
+   Everyone on the list can cancel.
 4. Turn it on with `/set local`, or for every start with `DELEGATION_MODE=local`.
 
 Good to know:
@@ -113,8 +114,13 @@ Good to know:
   `TASK_CARD_CHANNEL` chooses another channel of the same server.
 - Pi gets the request, the changes and the answers, not the conversation. Files it sends are
   not checked for secrets.
-- Leaving the call, `/clear` and switching models don't stop a task. **Cancel**, `/cancel` and
-  `/disconnect` do, but can't undo what it already did or stop programs it left running.
+- A finished task keeps its files and Pi conversation on this computer, not a running
+  process. Anyone on the list can ask for up to 20 follow-ups. The bot keeps up to 10
+  finished tasks per server (1 GiB together, oldest out first) until `/clear`, a channel
+  move or session end. Switching models or turning Pi off doesn't delete them. After a
+  crash the first new task removes abandoned folders older than a minute.
+- Leaving the call, `/clear` and switching models don't stop a running task. **Cancel**,
+  `/cancel` and `/disconnect` do, but can't undo what it did or stop programs it left running.
 - The bot leaves an empty voice channel only after running tasks have finished.
 - On `openai-live` the bot says questions and results to those who joined, even if the call has
   ended by then. It connects briefly for that, at your cost and without anybody's microphone.

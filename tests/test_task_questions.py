@@ -48,7 +48,7 @@ async def ask(server, job, text="Which file?"):
 def tool(server, name="read_task", key="one", **args):
     call = ToolCall(key, name, json.dumps(dict(number=1, **args)))
     board = server.session.board
-    return board.submit_tool(call, fresh_speech=True, questions=board.open_questions())
+    return board.submit_tool(call, fresh_speech=True, targets=board.targets())
 
 
 @pytest.mark.parametrize("change", ["tell", "reply"])

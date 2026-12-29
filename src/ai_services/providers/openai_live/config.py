@@ -84,9 +84,9 @@ SEARCH_LINE = "- Web search: look up current facts or anything you are not sure 
 LOCAL_LINE = (
     "- run_task: give a task to Pi, the local agent: use files and programs on the "
     "bot's computer, run code such as Python, or do lengthy work.\n"
-    "- tell_task: pass on what somebody says to a running task: the answer to its "
-    "question, an addition or a correction.\n"
-    "- read_task: look up what Pi is doing or has done."
+    "- tell_task: change a running task, answer its question, or continue a finished "
+    "one with its files and memory.\n"
+    "- read_task: look up what Pi is doing or has done and which tasks can continue."
 )
 DELEGATION_POLICY = (
     "Delegation policy:\n"
@@ -121,6 +121,7 @@ LOCAL_MODE_INSTRUCTIONS = (
     "Acknowledge the reply to a local task briefly and keep chatting. "
     "Pi can't hear this call. Only tell_task reaches it: when somebody answers its "
     "question or has something for it, always delegate, even if the answer is one word. "
+    "Thanks or a comment on a result is not a request. "
     "Never say that it was passed on before the backend confirms it. "
     "People also give Pi tasks in text; you may only get a short note about them. "
     "So when somebody asks about work you don't know of, or wants it changed, "
@@ -154,20 +155,23 @@ SOURCES = (
     "Markdown link with the full address, like [Site](https://…). Never use citation markers there."
 )
 TASK_INSTRUCTIONS = (
-    "Several people also talk to each other. Only do what somebody asked the assistant to do. "
-    "Use run_task for requests to use local files or programs or do lengthy work. "
-    "Write a self-contained request in text, including all necessary details: "
+    "Several people also talk to each other. Only do what somebody asked the assistant "
+    "to do. Use run_task for requests to use local files or programs or do lengthy "
+    "work. Write a self-contained request in text, including all necessary details: "
     "the agent cannot hear the conversation. Call once per task, only on a new "
-    "request. To add to or correct a running task use tell_task, not a new task. "
-    "Use read_task before you answer about details of a task. "
-    "Do not wait for the result. "
-    "When somebody answers a question that a task asked, or tells you to pass something "
-    "on, send it with tell_task at once. Only that reaches the agent. "
-    "The agent is called Pi. People also give it tasks in text that are not in the "
-    "transcript: if you don't know which task somebody means, call read_task without "
-    "a number first, then answer or use tell_task. "
-    "Discord shows Pi's results and questions, and the voice assistant says them, "
-    "without your help. Don't post or repeat them unless somebody asks."
+    "request. To change a running task or continue a finished one with its files and "
+    "memory, use tell_task, not a new task. Everything about the files or work of an "
+    "earlier task goes to that task with tell_task, even just sending a file: a new "
+    "task can't see them. Thanks or a comment is not a request. Use read_task before "
+    "you answer about details of a task. When somebody only asks how a task is going, "
+    "read_task is enough: start nothing. Do not wait for the result. When somebody "
+    "answers a question that a task asked, or tells you to pass something on, send it "
+    "with tell_task at once. Only that reaches the agent. The agent is called Pi. "
+    "People also give it tasks in text that are not in the transcript: if you don't "
+    "know which task somebody means, call read_task without a number first, then "
+    "answer or use tell_task. Discord shows Pi's results and questions, and the voice "
+    "assistant says them, without your help. Don't post or repeat them unless somebody "
+    "asks."
 )
 
 

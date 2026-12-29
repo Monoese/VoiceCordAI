@@ -14,12 +14,12 @@ import pytest_asyncio
 
 from src.ai_services.events import ToolCall
 from src.ai_services.harness import PiLaunch, PiSupervisor
+from src.ai_services.harness.pi_workspace import PiWorkspace
 from src.bot.session import task_board
 from src.bot.session.task_board import TaskBoard
 from src.bot.session.task_cards import BoardCard
 from src.config.config import Config
 from src.core.tasks import (
-    NOT_STARTED,
     OUTCOME_UNKNOWN,
     RESULT_LINE_BYTES,
     TaskResult,
@@ -72,8 +72,16 @@ class Room:
         else:
             assert not allowed_mentions.users
         assert not allowed_mentions.roles and suppress_embeds
+        # The longest requests leave it to `/help`.
+        assert (
+            "Pi keeps files and memory" in content
+            or len(content.encode("utf-16-le")) > 3700
+        )
         msg = SimpleNamespace(
-            id=100 + len(self.cards), channel=self.channel, content=content, view=view
+            id=100 + len(self.cards),
+            channel=self.channel,
+            content=content,
+            view=view,
         )
 
         async def edit(*, content, view, **kwargs):
@@ -92,7 +100,10 @@ class Room:
         if "**Pi · Task" in content:
             check_payload(content, allowed_mentions=allowed_mentions, **kw)
             reply = SimpleNamespace(
+                id=900 + len(self.replies),
                 content=content,
+                view=kw.get("view"),
+                edit=AsyncMock(),
                 jump_url=f"https://discord.com/channels/1/7/{900 + len(self.replies)}",
             )
             self.replies.append(reply)
@@ -116,7 +127,7 @@ class Room:
         return self.board.submit_tool(
             ToolCall(key, name, json.dumps(args)),
             fresh_speech=fresh,
-            questions=self.board.open_questions(),
+            targets=self.board.targets(),
         )
 
     def read(self, number=1):
@@ -816,7 +827,7 @@ async def test_a_result_needs_no_permission_to_attach_files(room, size):
     if size == 10:
         assert "Answer" in room.replies[0].content
         return
-    assert "Answer" in msg.content and msg.view is None
+    assert "Answer" in msg.content and msg.view.children[0].label == "Continue"
     assert "Text cut off" in msg.content and len(msg.content) > 1900
     assert msg.content.count("```") % 2 == 0  # The cut leaves no block open.
     assert len(msg.content.encode("utf-16-le")) <= 4000
@@ -1107,6 +1118,7 @@ async def test_uncertain_work_takes_fresh_speech_after_a_minute(
     if case == "error":
 
         def fail(job):
+            job.prompted = True  # Transport failed after the write.
             job.run = AsyncMock(side_effect=OSError("private"))
 
         room.runner.configure = fail
@@ -1143,10 +1155,8 @@ async def test_unapproved_text_can_be_requested_again(room, approval, action):
 
 
 async def test_pi_never_received_the_prompt(room):
+    room.runner.configure = lambda job: job.abort_sync()
     room.submit()
-    job = await room.runner.started()
-    job.result = TaskResult(job.job_id, "Please retry", NOT_STARTED)
-    job.finish()
     await room.board.wait_settled()
     assert "posting card" in room.submit(call_id="b")
 
@@ -1223,9 +1233,8 @@ async def test_long_result_gets_a_fresh_scrubbed_file_after_an_ambiguous_reply(
     card.reply.assert_awaited_once()
     if fail:
         final = card.edit.await_args.kwargs
-        assert final["view"] is None and final["allowed_mentions"].to_dict() == {
-            "parse": []
-        }
+        assert final["view"].children[0].label == "Continue"
+        assert final["allowed_mentions"].to_dict() == {"parse": []}
         (file,) = final["attachments"]
         assert file is not card.reply.await_args.kwargs["file"]
         assert file.fp.read().decode() == files[0]
@@ -1357,15 +1366,15 @@ async def test_exact_prompt_and_real_process_cleanup(room, tmp_path, case, monke
     runner = PiSupervisor(PiLaunch(command, tmp_path, {}, "vendor/model", 1.5))
     board = TaskBoard(room.deps, runner, owner_id=None)
     entered, release = threading.Event(), threading.Event()
-    create = PiLaunch.create_job_dir
+    create = PiWorkspace.prepare
 
-    def stall(launch, job_id):
+    def stall(workspace):
         entered.set()
         assert release.wait(4)
-        return create(launch, job_id)
+        return create(workspace)
 
     if case == "cancel":
-        monkeypatch.setattr(PiLaunch, "create_job_dir", stall)
+        monkeypatch.setattr(PiWorkspace, "prepare", stall)
     try:
         text = "Count the files\n*literally*"
         board.submit("a", text, fresh_speech=True)
@@ -1382,7 +1391,9 @@ async def test_exact_prompt_and_real_process_cleanup(room, tmp_path, case, monke
             assert ("timed out" if case == "silent" else "好了") in room.replies[
                 0
             ].content
-        assert not runner.jobs and not list((tmp_path / "jobs").iterdir())
+        assert not runner.jobs
+        assert bool(list((tmp_path / "jobs").iterdir())) is (case == "normal")
     finally:
         release.set()
         await board.aclose()
+    assert not list((tmp_path / "jobs").iterdir())

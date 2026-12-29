@@ -3,6 +3,7 @@
 import asyncio
 import io
 import re
+from typing import TYPE_CHECKING
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -23,12 +24,16 @@ from src.bot.session.task_cards import (
     quoted_line,
     report_changes,
     scrub,
+    task_label,
     visible,
 )
 from src.bot.session.task_question import Question
-from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN, RESULT_LINE_BYTES
+from src.core.tasks import MEMORY_LOST, OUTCOME_UNKNOWN, RESULT_LINE_BYTES
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
+
+if TYPE_CHECKING:
+    from src.bot.session.task_sleep import Sleeper
 
 logger = get_logger(__name__)
 _FENCE = re.compile(r"\s*(?:```|~~~)[\w+#.-]*\s*")
@@ -80,8 +85,12 @@ class TaskRecord:
     conversation: Conversation = field(repr=False)
     question: str = field(repr=False)
 
-    def describe(self, *, brief: bool) -> str:
-        head = f"Task {self.number} · {self.state}"
+    follow_up: int
+
+    def describe(self, *, brief: bool, continuable: bool) -> str:
+        head = f"{task_label(self.number, self.follow_up)} · {self.state}"
+        if continuable:
+            head += " · can continue"
         if brief:
             return f"{head}: {_cut(self.request.lstrip().splitlines()[0], 80, 320)}"
         lines = [head, f"Request: {self.request}"]
@@ -105,12 +114,16 @@ class Job:
     key: str = field(repr=False)
     ticket: Ticket = field(repr=False)
     view: BoardCard = field(repr=False)
+    previous: "Sleeper | None" = None
+    token: object = field(default_factory=object)
+    question_epoch: object = field(default_factory=object)
+    completed: bool = False
+    lost_memory: bool = False
     approved: bool = False
     decision: asyncio.Event = field(default_factory=asyncio.Event)
     handle: PiProcess | None = None
     result: str = field(default="", repr=False)
     terminal: str = "Ended"
-    prompted: bool = False
     card: discord.Message | None = None
     changes: list[TaskNote] = field(default_factory=list)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -120,6 +133,18 @@ class Job:
     answered: bool = False
     files: int = 0
     dismissals: list[asyncio.Task[None]] = field(default_factory=list)
+
+    @property
+    def prompted(self) -> bool:
+        return self.handle is not None and self.handle.prompted
+
+    @property
+    def unchanged(self) -> bool:
+        return not self.prompted and not self.lost_memory
+
+    @property
+    def ref(self) -> str:
+        return self.view.label.removeprefix("Task ")
 
     @property
     def alive(self) -> bool:
@@ -149,7 +174,7 @@ class Job:
             ):
                 async with asyncio.timeout(30):
                     await self.card.reply(
-                        f"**Pi · Task {self.number} · File**\n{visible(scrub(caption))[:300]}".rstrip(),
+                        f"**Pi · {self.view.label} · File**\n{visible(scrub(caption))[:300]}".rstrip(),
                         file=file,
                         allowed_mentions=discord.AllowedMentions.none(),
                         suppress_embeds=True,
@@ -179,7 +204,17 @@ class Job:
             self._summary(),
             self.ticket.conversation,
             self.question.text if self.question and self.question.open else "",
+            self.view.follow_up,
         )
+
+    async def reap(self) -> None:
+        try:
+            if self.handle:
+                await self.handle.aclose()
+        finally:
+            self.view.end_progress()
+            await asyncio.gather(*self.dismissals)
+            await self.finish_changes()
 
     async def finish_changes(self) -> None:
         """Finish even the changes that never reached the worker."""
@@ -189,7 +224,7 @@ class Job:
                 note.stage = "unknown" if note.may_have_changed else "late"
                 missed.append(note)
         if missed and self.card:
-            await report_changes(self.card, self.number, missed)
+            await report_changes(self.card, self.ref, missed)
 
     def repeat_line(self) -> str:
         if (
@@ -206,14 +241,14 @@ class Job:
             return
         if not note.allowed():
             note.stage = "denied"
-            await report_changes(self.card, self.number, [note])
+            await report_changes(self.card, self.ref, [note])
             return
         try:
             message = await note.publish(self.card)
         except Exception as exc:
             log_unexpected(logger, "Task note failed", exc=exc)
             note.stage = "not_posted"
-            await report_changes(self.card, self.number, [note])
+            await report_changes(self.card, self.ref, [note])
             return
 
         async def queued() -> None:
@@ -221,7 +256,7 @@ class Job:
             await note.update(message)
 
         try:
-            note.record(self.ticket, self.number, answer=False)
+            note.record(self.ticket, self.ref, answer=False)
             if not await handle.wait_streaming() or self.result:
                 note.stage = "late"
             elif not note.allowed():
@@ -260,9 +295,9 @@ class Job:
                 self.ticket.conversation.note(None)
             return
         self.ticket.note(
-            quoted_line(f"Task {self.number} accepted: ", self.first_line),
+            quoted_line(f"{self.view.label} accepted: ", self.first_line),
             background=quoted_line(
-                f"Somebody gave Pi this task in text: Task {self.number}: ",
+                f"Somebody gave Pi this task in text: {self.view.label}: ",
                 self.first_line,
             )
             if typed
@@ -272,9 +307,9 @@ class Job:
     def result_line(self) -> str:
         """One plain line for history or voice. The card has the full result."""
         if not self.card:
-            return f"Task {self.number} did not start."
+            return f"{self.view.label} did not start."
         answer = _cut(_answer(self._summary()), 400, RESULT_LINE_BYTES)
-        head = f"Result of task {self.number}"
+        head = f"Result of task {self.ref}"
         # The answer comes first when there is no room for all of the request.
         for chars in (80, 30):
             line = f'{head} ("{_cut(self.first_line, chars, 4 * chars)}"): '
@@ -322,8 +357,6 @@ class Job:
             on_progress=self.progress,
             on_request=on_request,
         )
-        # An unexpected runner failure need not mean the prompt was lost.
-        self.prompted = True
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self._send_changes(self.handle))
             result = await self.handle.run()
@@ -331,7 +364,8 @@ class Job:
                 self.view.end_progress()
             if self.question:
                 self.question.close()
-            self.prompted = result.detail != NOT_STARTED
+            self.lost_memory = result.detail == MEMORY_LOST
+            self.completed = not self.result and not result.detail
             if not self.result:
                 if not self.prompted:
                     self.terminal = "Not started"

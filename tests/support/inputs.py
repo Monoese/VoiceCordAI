@@ -443,6 +443,37 @@ def answer(via: str):
     return drive
 
 
+def continuation(via: str):
+    async def drive(server: Server) -> None:
+        card = await server.task()
+        board = server.session.board
+        (await board.runner.started()).finish()
+        await board.wait_settled()
+        server.room.clock.advance(4)
+        result = server.room.tasks[-1]
+        if via == "reply":
+            for target in (card, result):
+                message = task_reply(server, target.id)
+                await server.event("on_message", message)
+                assert "Continue" in message.reply.await_args.args[0]
+            assert not board.jobs()
+            return
+        if via == "tell":
+            await server.command("tell", "1 Use blue")
+        else:
+            click = task_click(server)
+            await click.press(result, "Continue")
+            modal = click.response.send_modal.await_args.args[0]
+            if via == "open":
+                assert "Task 1" in modal.title and "Follow-up 1" in modal.title
+                return
+            with patch.object(type(modal.text), "value", "Use blue"):
+                await modal.on_submit(task_click(server, 951))
+        assert (await board.runner.started()).request.text == "Use blue"
+
+    return drive
+
+
 async def check_change(server: Server) -> None:
     job = await server.session.board.runner.started()
     await wait_until(lambda: job.changes)
@@ -466,7 +497,12 @@ async def tell_task(server: Server) -> None:
     await server.task()
     await fresh_speech(server)
     await server.calls_a_tool("tell_task", number=1, text="Use blue")
-    await check_change(server)
+    if server.manual:
+        # The task wasn't there at the press.
+        window = server.models[-1].sessions[-1]
+        assert "ask the person" in window.tool_outputs[-1][1][0].output
+    else:
+        await check_change(server)
 
 
 async def read_task(server: Server) -> None:
@@ -550,6 +586,10 @@ INPUTS: dict[str, Input] = {
     "BoardCard.run": Input(press_on_task("Run", approval=True)),
     "BoardCard.reject": Input(press_on_task("Reject", approval=True)),
     "BoardCard.cancel": Input(press_on_task("Cancel", approval=False)),
+    "Continue.resume": Input(continuation("open")),
+    "ContinueModal": Input(continuation("submit")),
+    "on_message (finished)": Input(continuation("reply")),
+    "/tell (finished)": Input(continuation("tell")),
     "CancelPicker.choose": Input(choose_task),
     # Voice, the card and the gateway
     "on_voice_state_update (a person)": Input(leave_and_return, **STOPS_ALICE),

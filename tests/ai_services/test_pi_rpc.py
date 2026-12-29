@@ -13,6 +13,7 @@ import pytest
 from src.ai_services.harness import PiLaunch, PiSupervisor, pi_rpc
 from src.ai_services.harness.pi_rpc import _frame
 from src.ai_services.harness.pi_rpc import PiJob
+from src.ai_services.harness.pi_workspace import PiWorkspace
 from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN
 from tests.support.sessions import wait_until
 
@@ -33,8 +34,16 @@ def build(tmp_path, scenario, timeout=10, **handlers):
         "vendor/model",
         timeout,
     )
-    runner = PiSupervisor(launch)
-    req = PiJob("testjob", "do it")
+    # In production the board owns this lease, not the Pi process.
+    workspace = PiWorkspace(tmp_path, "testjob")
+
+    class Owner(PiSupervisor):
+        async def aclose(self):
+            await super().aclose()
+            workspace.delete()
+
+    runner = Owner(launch)
+    req = PiJob(workspace, "do it")
     job = runner.reserve(req, can_send=lambda: True, **handlers)
     return runner, job, req, log
 
@@ -71,7 +80,7 @@ async def test_rpc(tmp_path, scenario, stage, outcome, status, caplog):
             assert result.card_md.startswith("好了。")
             assert result.card_md.endswith("A\u2028B\u2029C")
         await job.aclose()
-        assert not runner.jobs and not (tmp_path / "jobs" / "testjob").exists()
+        assert not runner.jobs and (tmp_path / "jobs" / "testjob").exists()
         check_log(caplog, stage, outcome, status)
         assert "MARKER" not in repr(req) + repr(result)
         if scenario in {"normal", "frames"}:
@@ -197,7 +206,7 @@ async def test_dialog_finishes_before_directory_removal(tmp_path, why):
             await job.aclose()
         await asyncio.wait_for(pending, 2)
         await job.aclose()
-        assert stopped.is_set() and not (tmp_path / "jobs/testjob").exists()
+        assert stopped.is_set() and (tmp_path / "jobs/testjob").exists()
         assert "extension_ui_response" not in log.read_text()
     finally:
         await runner.aclose()
@@ -266,9 +275,12 @@ async def test_file_is_one_bounded_regular_file_in_the_original_directory(
         tmp_path, "settle", on_request=lambda *_: asyncio.Event().wait()
     )
     pending = asyncio.create_task(job.run())
-    folder = tmp_path / "jobs/testjob"
+    folder = tmp_path / "jobs/testjob/work"
     try:
         assert await asyncio.wait_for(job.wait_streaming(), 3)
+        (memory,) = (folder.parent / "session").iterdir()
+        (folder / "memory-link").symlink_to(memory)
+        (folder / "memory-hard").hardlink_to(memory)
         outside = tmp_path / "jobs/outside"
         outside.write_bytes(b"private")
         (folder / "link").symlink_to(outside)
@@ -292,6 +304,11 @@ async def test_file_is_one_bounded_regular_file_in_the_original_directory(
             "hard",
             "fifo",
             "../outside",
+            memory.name,
+            f"../session/{memory.name}",
+            str(memory),
+            "memory-link",
+            "memory-hard",
             str(outside),
             "./link",
             "a\\b",
@@ -360,7 +377,7 @@ async def test_cancel_joins_the_thread_before_closing_the_job_directory(
         await asyncio.sleep(0.85)  # Past even the last process-group signal.
         assert not closing.done()
         assert os.path.samestat(
-            os.fstat(directory[0]), (tmp_path / "jobs/testjob").stat()
+            os.fstat(directory[0]), (tmp_path / "jobs/testjob/work").stat()
         )
         release.set()
         await closing
@@ -442,6 +459,7 @@ async def test_real_pi(tmp_path):
     )
     child = await asyncio.create_subprocess_exec(
         *launch.argv,
+        "--no-session",
         cwd=tmp_path,
         env=launch.env,
         stdin=asyncio.subprocess.PIPE,
@@ -505,7 +523,7 @@ async def test_inherited_pipe_does_not_hold_reaper(tmp_path):
         pid = int(log.read_text().split("pid:")[1].splitlines()[0])
         job.abort_sync()
         await asyncio.wait_for(job.aclose(), 1)
-        assert not runner.jobs and not (tmp_path / "jobs/testjob").exists()
+        assert not runner.jobs and (tmp_path / "jobs/testjob").exists()
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
         assert (await task).detail == OUTCOME_UNKNOWN
@@ -526,6 +544,7 @@ async def test_readonly_job_tree(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "chmod", linux_chmod)
     await job.aclose()
+    await runner.aclose()
     assert not runner.jobs and not (tmp_path / "jobs/testjob").exists()
 
 
@@ -543,7 +562,7 @@ async def test_eof_grace_and_abort_preemption(tmp_path, abort):
         else:
             await asyncio.wait_for(closing, 3)
             assert log.read_text().endswith("EOF\ncleanup finished\n")
-        assert not runner.jobs and not (tmp_path / "jobs/testjob").exists()
+        assert not runner.jobs and (tmp_path / "jobs/testjob").exists()
     finally:
         await runner.aclose()
 

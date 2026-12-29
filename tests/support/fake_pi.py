@@ -10,10 +10,9 @@ import sys
 
 scenario = sys.argv[1]
 trace = Path(sys.argv[2])
-assert sys.argv[3:] == [
+assert sys.argv[3:-4] == [
     "--mode",
     "rpc",
-    "--no-session",
     "--offline",
     "--no-approve",
     "--append-system-prompt",
@@ -21,7 +20,9 @@ assert sys.argv[3:] == [
     "aloud: give the answer itself there, such as the number or finding asked for, not "
     "just that it worked, in one or two short plain sentences. Then give details in "
     "Discord Markdown. Never reveal credentials. Use discord_ask only when you "
-    "really need a decision from the person.",
+    "really need a decision from the person. People may continue this task later "
+    "in the same folder with this conversation. The folder is deleted when the "
+    "voice session ends or earlier. Use discord_send_file for anything they should keep.",
     "-e",
     str(Path(__file__).resolve().parents[2] / "src/ai_services/harness/pi_tools.ts"),
     "--model",
@@ -29,7 +30,20 @@ assert sys.argv[3:] == [
 ]
 
 
-assert Path(sys.argv[11]).is_file()
+assert Path(sys.argv[10]).is_file()
+assert Path.cwd().name == "work"
+task = Path.cwd().parent
+folder = task / "session"
+assert sys.argv[-4:-2] == ["--session-dir", str(folder)]
+session = folder / f"stamp_{task.name}.jsonl"
+waking = sys.argv[-2] == "--session"
+if waking:
+    assert sys.argv[-1] == str(session)
+    history = session.read_text().splitlines()
+else:
+    assert sys.argv[-2:] == ["--session-id", task.name]
+    history = []
+verified = False
 
 
 def record(line):
@@ -84,16 +98,49 @@ for line in sys.stdin.buffer:
     cmd = json.loads(line)
     kind = cmd["type"]
     record(kind)
+    if kind == "get_state":
+        assert waking and not verified
+        if scenario == "state_crash":
+            sys.exit(2)
+        if scenario == "state_eof":
+            break
+        if scenario == "state_failed":
+            emit("response", command=kind, id=cmd["id"], success=False, error="MARKER")
+            continue
+        verified = True
+        emit(
+            "response",
+            command=kind,
+            id=cmd["id"],
+            success=True,
+            data={
+                "sessionId": "other" if scenario == "wrong_id" else task.name,
+                "sessionFile": str(session)
+                + (".other" if scenario == "wrong_file" else ""),
+                "messageCount": 0 if scenario == "empty_state" else len(history),
+            },
+        )
+        continue
     if kind == "prompt" and scenario == "refused":
         emit("response", command=kind, id=cmd["id"], success=False, error="MARKER")
         break
     if kind == "prompt":
-        if scenario.startswith("board_"):
+        assert verified == waking
+        with session.open("a") as out:
+            print(json.dumps(cmd["message"]), file=out)
+        if scenario in {"remember", "wrong_id", "wrong_file", "empty_state"}:
+            if waking:
+                assert json.loads(history[0]) == Path("poem").read_text() == "Sea"
+                record("remembered")
+            else:
+                Path("poem").write_text(cmd["message"])
+            scenario = "normal"
+        elif scenario.startswith("board_"):
             assert cmd["message"] == "Count the files\n*literally*"
             scenario = scenario.removeprefix("board_")
         else:
             assert cmd["message"] == "do it"
-            assert Path.cwd().name == "testjob"
+            assert task.name == "testjob"
         assert Path.cwd().stat().st_mode & 0o777 == 0o700
         assert not any(
             k in os.environ

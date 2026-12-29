@@ -122,6 +122,7 @@ class Conversation:
         self._sequence = count()
         self._open: _OpenLine | None = None
         self._forgotten = False
+        self._on_forget: set[Callable[[Conversation], None]] = set()
         self._tasks: deque[TaskRecord] = deque(maxlen=20)
 
     def __bool__(self) -> bool:
@@ -149,6 +150,9 @@ class Conversation:
     def remember_task(self, record: TaskRecord) -> None:
         with self._lock:
             if not self._forgotten and record.conversation is self:
+                self._tasks = deque(
+                    (r for r in self._tasks if r.number != record.number), maxlen=20
+                )
                 self._tasks.append(record)
 
     def task_result_sink(
@@ -263,6 +267,12 @@ class Conversation:
             else:
                 self._seal()
 
+    def on_forget(self, callback: Callable[[Conversation], None]) -> None:
+        """Session collaborators fence their own state at the same boundary."""
+        with self._lock:
+            if not self._forgotten:
+                self._on_forget.add(callback)
+
     def forget(self) -> None:
         """For good: nothing is written into it any more."""
         with self._lock:
@@ -271,6 +281,9 @@ class Conversation:
             self._positions.clear()
             self._tasks.clear()
             self._open = None
+            callbacks, self._on_forget = self._on_forget, set()
+        for callback in callbacks:
+            callback(self)
 
     # ------------------------------------------------------------------ read
     def begin(self) -> History:

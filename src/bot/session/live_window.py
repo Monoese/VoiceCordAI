@@ -57,6 +57,7 @@ from src.ai_services.interface import (
 )
 from src.ai_services.local_tools import NOT_AVAILABLE
 from src.bot.session.show_text import PendingPosts, TextChannel, outputs
+from src.bot.session.task_sleep import Targets
 from src.bot.session.task_board import TaskBoard
 from src.audio.contracts import (
     CaptureIdentity,
@@ -167,7 +168,7 @@ class _Recording:
 
     owner: WindowOwner
     capture: _CaptureBinding
-    questions: dict[int, int]
+    targets: Targets
     wake_onset: float | None = None
     preroll: deque[bytes] = field(default_factory=deque)
     end: UtteranceEnd | None = None
@@ -467,7 +468,7 @@ class LiveWindowRuntime:
                 )
                 if accepted and began and not rec.owner.manual and self._board:
                     rec.wake_onset = event.observed_at
-                    rec.questions = self._board.open_questions()
+                    rec.targets = self._board.targets(event.observed_at)
 
     # ============================================================ consent
     @staticmethod
@@ -607,8 +608,8 @@ class LiveWindowRuntime:
                     if decision.admission == "handoff":
                         self._request_close("error")
                 else:
-                    questions = self._board.open_questions() if self._board else {}
-                    self._recording = _Recording(owner, capture, questions)
+                    targets = self._board.targets() if self._board else {}
+                    self._recording = _Recording(owner, capture, targets)
             self._dispatch(decision.actions)
         return decision.admission
 
@@ -1160,7 +1161,8 @@ class LiveWindowRuntime:
                 return self._board.submit_tool(
                     call,
                     fresh_speech=speech,
-                    questions=ctx.recording.questions,
+                    targets=ctx.recording.targets,
+                    voice_users=(ctx.owner.user_id,),
                     wake_onset=ctx.recording.wake_onset,
                 ).text
             return NOT_AVAILABLE

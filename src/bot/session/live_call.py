@@ -964,8 +964,8 @@ class LiveCall:
             case _ if conn.closing:
                 pass
             case DelegationStartedEvent():
-                questions = self._board.open_questions() if self._board else {}
-                conn.turns.start(event, self._clock(), questions)
+                targets = self._board.targets() if self._board else {}
+                conn.turns.start(event, self._clock(), targets)
             case DelegationSearchEvent():
                 conn.turns.search(event)
                 self._emit_status()
@@ -1011,7 +1011,8 @@ class LiveCall:
                 self._board.submit_tool(
                     call,
                     fresh_speech=bool(wait and wait.fresh),
-                    questions=wait.questions if wait else {},
+                    targets=wait.targets if wait else {},
+                    voice_users=tuple(self._consent.snapshot.calls),
                 )
                 if allowed and self._board
                 else TaskDecision(NOT_AVAILABLE)

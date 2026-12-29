@@ -391,10 +391,10 @@ class Tasks:
     def __init__(self):
         self.done = {}
 
-    def open_questions(self):
+    def targets(self):
         return {}
 
-    def submit_tool(self, call, *, fresh_speech, questions):
+    def submit_tool(self, call, *, fresh_speech, targets, voice_users):
         if not fresh_speech:
             return TaskDecision("Ask again by voice")
         if call.call_id in self.done:

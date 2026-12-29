@@ -34,12 +34,20 @@ class History:
         self.clicks: list = []
         self.runner = FakeRunner()
 
-    async def task(self, uid):
+    async def task(self, uid, *, resume=False):
         if self.room.inside and self.room.vendor.capabilities.announces_results:
             board = self.room.session.board
             board.runner = self.runner
             key = f"Job {len(self.runner.jobs)}"
-            board.submit(key, key, fresh_speech=True)
+            if board.sleeping() and (resume or self.rng.choice([True, False])):
+                board.tell(
+                    self.rng.choice(board.sleeping()),
+                    key,
+                    by=self.room.people[uid],
+                    source_id=key,
+                )
+            else:
+                board.submit(key, key, fresh_speech=True)
             await self.room.settle()
 
     async def finish(self, uid):
@@ -238,7 +246,9 @@ OPERATIONS = [
 async def run(seed: int, monkeypatch) -> None:
     rng = random.Random(seed)
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset(PEOPLE))
-    room = await Room.open(monkeypatch, rng.choice(["openai-live", "gemini-live"]))
+    continuing = seed % 8 == 0
+    model = "openai-live" if continuing else rng.choice(["openai-live", "gemini-live"])
+    room = await Room.open(monkeypatch, model)
     history, done = History(room, rng), []
 
     async def read():
@@ -246,6 +256,19 @@ async def run(seed: int, monkeypatch) -> None:
 
     room.session.ui_manager.fetch_status_message = read
     try:
+        if continuing:  # Randomize around a real second round, not just attempts.
+            uid = rng.choice(PEOPLE)
+            await history.join(uid)
+            await history.task(uid)
+            first = await history.runner.started()
+            first.finish()
+            await room.session.board.wait_settled()
+            room.clock.advance(4)
+            await history.task(uid, resume=True)
+            second = await history.runner.started()
+            assert second is not first and first.closed
+            assert second.request.workspace is first.request.workspace
+            assert room.session.board.jobs()[0].label == "Task 1 · Follow-up 1"
         for step in range(60):
             name = rng.choice(
                 [

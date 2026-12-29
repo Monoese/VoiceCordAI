@@ -22,14 +22,14 @@ receipts, mistakes and transient notices after 60s; keep work and session ending
 - `src/ai_services/`: provider managers. `registry.py` (`ProviderSpec`) defines
   provider identity and loads a vendor's SDK only when it is usable;
   `providers/window_provider.py` holds how all of them open and shut down;
-  `harness/pi_rpc.py` supervises Pi.
+  `harness/pi_rpc.py` supervises Pi, `pi_workspace.py` its files.
 - `src/bot/session/`: `GuildSession` routes events, owns the action lock and fans
   out revocation. Put behavior in a collaborator: `LiveModeController` owns the
   capture and picks by `capabilities.manual_turns`: `LiveWindowRuntime`
   (`live_window.py`, `live_policy.py`) for one person, `CallDesk` + `LiveCall`
   (`call_desk.py`, `live_call.py`, `call_roster.py`) for a shared call. `runtime.py`
   is what both offer. Also `ProviderSwitcher`, `SessionNotices`,
-  `TaskBoard` / `BoardCard`, `Announcements` (pending lines and audiences),
+  `TaskBoard` / `BoardCard` / `TaskSleep`, `Announcements` (pending lines and audiences),
   `LinkRecovery`, `SessionFence` (fail closed).
 
 ## Five rules for every input
@@ -144,12 +144,23 @@ new branch of a listener.
   visible, including its last 20 finished tasks. Clear also fences unsent voice
   changes. People may still use `/tell` or reply to a task card or change note.
   Recheck their access at the write. In owner mode changes must be typed by the owner.
-- Serialize up to ten changes per task. Verify each public note before steering
+- A round is a Job. Only a complete, reaped round can sleep. Keep its locked
+  workspace (send only from `work/`, never `session/`), not a process or slot.
+  On wake verify the original session file and Pi's state before the prompt.
+  A follow-up reserves synchronously, uses the same number but a new card,
+  approval and limits. Restore the sleeper only on a certain non-send, never
+  with lost memory. Forget and close fence sleepers and unstarted follow-ups;
+  join all deletions. A started round still finishes after clear.
+- Bind `tell_task` to round, running or asleep, and question at delegation,
+  press or latest wake onset. Refuse for 3 s from settlement, measured at input.
+  Only `tell_task`, `/tell` and **Continue** may wake; plain replies never do.
+  Retire only this task’s pending result. Keep its history.
+- Serialize up to ten changes per round. Verify each public note before steering
   Pi once. Only an exact user echo and a matching queued reply mean "read".
 - Pi's two tools use RPC input dialogs. Never await replies or handlers in the
   reader. `/tell` and card replies answer the job’s one open question. Modal,
-  Skip, question replies and `tell_task` target the question at delegation,
-  press or latest wake onset. Wake also refuses changes for 3 s after a question closes.
+  Skip and question replies target exactly that question. Wake also refuses
+  changes for 3 s after a question closes.
   Verify a public note before answering, independently of pending changes.
   Use the result ticket for the question; retire its line when it closes.
   Send only bounded regular files opened by name relative to the job descriptor,

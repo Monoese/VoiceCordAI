@@ -303,6 +303,43 @@ async def request_tool(server, key, name, **args):
 
 @pytest.mark.asyncio
 @both
+@pytest.mark.parametrize("when", ["before", "after", "guard"])
+async def test_wake_can_continue_only_a_task_already_asleep_at_onset(peer, when):
+    async with peer() as server:
+        h = TaskHarness(provider=server.provider())
+        try:
+            assert h.board.submit("task", "Sea", fresh_speech=True)[0]
+            job = await h.runner.started()
+            await h.open(wake=True)
+            if when != "after":
+                job.finish()
+                await h.board.wait_settled()
+                h.clock.advance(4 if when == "before" else 1)
+            await wake_speech(h, 1)
+            if when == "after":
+                job.finish()
+                await h.board.wait_settled()
+            h.clock.advance(4)
+            await begin_answer(server, "next")
+            reply = await request_tool(
+                server, "next", "tell_task", number=1, text="Mountains"
+            )
+            if when == "before":
+                assert "Follow-up 1" in reply
+                assert (
+                    await h.runner.started()
+                ).request.workspace is job.request.workspace
+            else:
+                assert (
+                    "three seconds" if when == "guard" else "ask the person"
+                ) in reply
+                assert len(h.runner.jobs) == 1
+        finally:
+            await h.close()
+
+
+@pytest.mark.asyncio
+@both
 @pytest.mark.parametrize("second", ["answer", "answered_elsewhere", "change"])
 async def test_each_wake_utterance_has_its_own_questions(peer, second):
     async with peer() as server:
@@ -312,7 +349,7 @@ async def test_each_wake_utterance_has_its_own_questions(peer, second):
                 assert h.board.submit("task", "Book dinner", fresh_speech=True)[0]
                 job = await h.runner.started()
                 answer = job.tool(question="How many?")
-                await wait_until(h.board.open_questions)
+                await wait_until(lambda: h.board.targets()[1].question)
             await h.open(wake=True)
             await wake_speech(h, 1)
             await begin_answer(server, "first")
@@ -331,7 +368,7 @@ async def test_each_wake_utterance_has_its_own_questions(peer, second):
             if second != "change":
                 job = await h.runner.started()
                 answer = job.tool(question="How many?")
-                await wait_until(h.board.open_questions)
+                await wait_until(lambda: h.board.targets()[1].question)
             await wake_speech(h, 2)
             if second == "answered_elsewhere":
                 assert h.board.tell(1, "two", by=h.member, source_id=2).accepted
@@ -361,7 +398,7 @@ async def test_wake_refuses_a_recently_closed_answer_even_after_another_onset(pe
             assert h.board.submit("task", "Book dinner", fresh_speech=True)[0]
             job = await h.runner.started()
             answer = job.tool(question="How many?")
-            await wait_until(h.board.open_questions)
+            await wait_until(lambda: h.board.targets()[1].question)
             await h.open(wake=True)
             await wake_speech(h, 1)
             await begin_answer(server, "first")
@@ -406,7 +443,7 @@ async def test_latest_wake_onset_wins_even_without_a_previous_answer(
                 await begin_answer(server, "first")
             h.clock.advance(4)
             answer = job.tool(question="How many?")
-            await wait_until(h.board.open_questions)
+            await wait_until(lambda: h.board.targets()[1].question)
             await wake_speech(h, 2)
             if precursor == "interrupted":
                 if isinstance(server, OpenAIPeer):
@@ -430,6 +467,38 @@ async def test_latest_wake_onset_wins_even_without_a_previous_answer(
                 assert "Answer queued" in reply and await answer == "four"
         finally:
             await h.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["before", "after"])
+async def test_press_targets_the_task_at_press_not_at_release(when):
+    h = TaskHarness()
+    try:
+        assert h.board.submit("first", "Sea", fresh_speech=True)[0]
+        job = await h.runner.started()
+        if when == "after":
+            window = await h.open()
+        job.finish()
+        await h.board.wait_settled()
+        h.clock.advance(4)
+        if when == "before":
+            window = await h.open()
+        assert h.pump.feed(chunk(1))
+        assert h.rt.on_ptt_released(42)
+        h.pump.end(speech=True)
+        await wait_until(lambda: window.ended_after is not None)
+        window.request(
+            FunctionCall("later", "tell_task", {"number": 1, "text": "Mountains"})
+        )
+        await wait_until(lambda: window.responses)
+        reply = window.responses[0][0].output
+        if when == "before":
+            assert "Follow-up 1" in reply
+            assert (await h.runner.started()).request.workspace is job.request.workspace
+        else:
+            assert "task changed" in reply and len(h.runner.jobs) == 1
+    finally:
+        await h.close()
 
 
 @pytest.mark.asyncio
@@ -550,6 +619,20 @@ async def _seed(seed):
         await h.session.handle_consent_reaction(uid, False)
 
     try:
+        if seed % 60 == 0:  # Start some histories with a verified, live follow-up.
+            assert h.board.submit("first", "Sea", fresh_speech=True)[0]
+            first = await h.runner.started()
+            first.finish()
+            await h.board.wait_settled()
+            h.clock.advance(4)
+            window = await h.ask(rng.choice([42, 43]))
+            window.request(
+                FunctionCall("second", "tell_task", {"number": 1, "text": "Mountains"})
+            )
+            second = await h.runner.started()
+            assert second is not first and first.closed
+            assert second.request.workspace is first.request.workspace
+            assert h.board.jobs()[0].label == "Task 1 · Follow-up 1"
         for step in range(50):
             window = h.rt.session if h.rt.state is S.ACTIVE else None
             uid = rng.choice([42, 42, 43])
@@ -571,7 +654,15 @@ async def _seed(seed):
                     h.pump.end(speech=True)
                 case 3 | 4 if window and window.ended_after is not None:
                     text = f"task {seed} {step}"
-                    window.request(FunctionCall(text, "run_task", {"text": text}))
+                    if h.board.sleeping() and rng.choice([True, False]):
+                        number = rng.choice(h.board.sleeping())
+                        window.request(
+                            FunctionCall(
+                                text, "tell_task", {"number": number, "text": text}
+                            )
+                        )
+                    else:
+                        window.request(FunctionCall(text, "run_task", {"text": text}))
                 case 5 | 6 if running:
                     job = rng.choice(running)
                     text = job.request.text

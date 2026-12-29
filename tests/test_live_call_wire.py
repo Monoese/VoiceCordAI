@@ -122,19 +122,15 @@ async def test_openai_that_asks_for_a_tool_at_once_gets_an_answer():
 
 
 async def test_text_and_a_job_in_one_batch_start_together(monkeypatch):
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
-    deps = (await make_session(clock=FakeClock())).deps
     sending, release = asyncio.Event(), asyncio.Event()
 
     async def post(content, **kwargs):
         if "view" not in kwargs:
             sending.set()
             await release.wait()
-        return SimpleNamespace(content=content, edit=AsyncMock())
+        return SimpleNamespace(id=1, content=content, edit=AsyncMock())
 
-    deps.ui.standby_message = SimpleNamespace(channel=SimpleNamespace(send=post))
-    runner = FakeRunner()
-    board = TaskBoard(deps, runner, owner_id=ALICE)
+    board, runner, deps = await local_tasks(monkeypatch, send=post)
     try:
         async with wire(
             OpenAILive,
@@ -358,14 +354,17 @@ async def test_no_retry_for_uncertain_send_or_forbidden_plain_text(
         assert not bot.session.conversation_memory.current.lines
 
 
-async def local_tasks(monkeypatch):
+async def local_tasks(monkeypatch, *, send=None):
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
     deps = (await make_session(clock=FakeClock())).deps
 
     async def post(content, **kwargs):
-        return SimpleNamespace(content=content, edit=AsyncMock())
+        return SimpleNamespace(id=1, content=content, edit=AsyncMock())
 
-    deps.ui.standby_message = SimpleNamespace(channel=SimpleNamespace(send=post))
+    deps.guild.get_member = lambda _: None  # The explicit user IDs suffice.
+    deps.ui.standby_message = SimpleNamespace(
+        channel=SimpleNamespace(send=send or post)
+    )
     runner = FakeRunner()
     board = TaskBoard(deps, runner, owner_id=ALICE)
     return board, runner, deps

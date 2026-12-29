@@ -5,9 +5,7 @@ import json
 import os
 import re
 import secrets
-import shutil
 import signal
-import stat
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -16,10 +14,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
 
+from src.ai_services.harness.pi_workspace import MemoryLost, PiWorkspace
 from src.ai_services.interface import PublishCheck
 from src.ai_services.local_tools import parse_pi_input
 from src.config.config import Config
-from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN, TaskResult
+from src.core.tasks import MEMORY_LOST, NOT_STARTED, OUTCOME_UNKNOWN, TaskResult
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -43,42 +42,6 @@ def _progress(name: object) -> str:
     if name in ("edit", "write"):
         return "Changing files"
     return "Using a tool"
-
-
-def _read_file(directory: int, name: str, limit: int) -> bytes:
-    if name in ("", ".", "..") or "/" in name or "\\" in name or not name.isprintable():
-        raise ValueError("Expected one file name")
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("Not a plain file")
-        if info.st_size > limit:
-            raise OverflowError
-        with os.fdopen(fd, "rb", buffering=0, closefd=False) as file:
-            data = file.read(limit + 1)
-        if len(data) > limit:
-            raise OverflowError
-        return data
-    finally:
-        os.close(fd)
-
-
-def _remove_job(path: Path) -> None:
-    try:
-        shutil.rmtree(path)
-    except PermissionError:
-        # Restore directory access only inside this disposable tree. Never
-        # follow a symlink left behind by a tool into the host filesystem.
-        if path.is_symlink():
-            raise
-        os.chmod(path, 0o700)
-        for root, dirs, _ in os.walk(path):
-            for name in dirs:
-                directory = Path(root, name)
-                if not directory.is_symlink():
-                    os.chmod(directory, 0o700)
-        shutil.rmtree(path)
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +86,6 @@ class PiLaunch:
             *self.command,
             "--mode",
             "rpc",
-            "--no-session",
             "--offline",
             "--no-approve",
             "--append-system-prompt",
@@ -131,7 +93,9 @@ class PiLaunch:
             "aloud: give the answer itself there, such as the number or finding asked for, not "
             "just that it worked, in one or two short plain sentences. Then give details in "
             "Discord Markdown. Never reveal credentials. Use discord_ask only when you "
-            "really need a decision from the person.",
+            "really need a decision from the person. People may continue this task later "
+            "in the same folder with this conversation. The folder is deleted when the "
+            "voice session ends or earlier. Use discord_send_file for anything they should keep.",
             "-e",
             str(Path(__file__).resolve().with_name("pi_tools.ts")),
             *profile,
@@ -139,29 +103,17 @@ class PiLaunch:
             *model,
         )
 
-    def create_job_dir(self, job_id: str) -> Path:
-        if not re.fullmatch("[a-zA-Z0-9_-]{1,64}", job_id):
-            raise ValueError("Invalid job id")
-        jobs = self.workdir / "jobs"
-        jobs.mkdir(mode=0o700, exist_ok=True)
-        if (
-            jobs.is_symlink()
-            or jobs.stat().st_uid != os.getuid()
-            or jobs.stat().st_mode & 0o077
-            or os.path.lexists(jobs / ".env")
-        ):
-            raise PermissionError
-        path = jobs / job_id
-        path.mkdir(mode=0o700)
-        return path
-
 
 @dataclass(frozen=True, slots=True)
 class PiJob:
     """The complete prompt shown for approval."""
 
-    job_id: str
+    workspace: PiWorkspace
     text: str = field(repr=False)
+
+    @property
+    def job_id(self) -> str:
+        return self.workspace.job_id
 
 
 class PiSupervisor:
@@ -169,6 +121,9 @@ class PiSupervisor:
         self.launch = launch
         self.jobs: set[PiProcess] = set()
         self.closed = False
+
+    def workspace(self) -> PiWorkspace:
+        return PiWorkspace(self.launch.workdir, secrets.token_hex(6))
 
     def reserve(
         self,
@@ -274,8 +229,9 @@ class PiProcess:
         self._on_progress = on_progress
         self._dialogs: dict[str, asyncio.Task[None]] = {}
         self._seen: set[str] = set()
-        self._directory: int | None = None
         self._loop = asyncio.get_running_loop()
+        self._state_id = secrets.token_hex(16)
+        self._memory: asyncio.Future[dict | None] = self._loop.create_future()
         self._enqueue = threading.Lock()
         self._aborted = threading.Event()
         self._ready = asyncio.Event()
@@ -298,7 +254,10 @@ class PiProcess:
         self._killer: asyncio.Task[None] | None = None
         self._readers: list[asyncio.Task[None]] = []
         self._child: asyncio.subprocess.Process | None = None
-        self._cwd: Path | None = None
+
+    @property
+    def prompted(self) -> bool:
+        return self._sent
 
     @property
     def ended(self) -> bool:
@@ -313,12 +272,9 @@ class PiProcess:
         return self.streaming
 
     async def _start(self) -> None:
-        self._cwd = await asyncio.to_thread(self.launch.create_job_dir, self.job_id)
+        storage = await asyncio.to_thread(self.request.workspace.prepare)
         if self._aborted.is_set() or not self._can_send():
             return
-        self._directory = os.open(
-            self._cwd, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        )
         # Retain public pipe transports: a detached descendant can keep the
         # other ends open long after the OS has reaped the leader.
         transport, protocol = await self._loop.subprocess_exec(
@@ -326,8 +282,9 @@ class PiProcess:
                 limit=65536, loop=self._loop
             ),
             *self.launch.argv,
+            *storage,
             env=self.launch.env,
-            cwd=self._cwd,
+            cwd=self.request.workspace.work,
             start_new_session=True,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -347,10 +304,10 @@ class PiProcess:
 
     async def read_file(self, name: str, limit: int) -> bytes:
         """A cancelled upload must still finish using the directory before cleanup."""
-        if self.ended or self._directory is None:
+        if self.ended:
             raise FileNotFoundError
         read = asyncio.create_task(
-            asyncio.to_thread(_read_file, self._directory, name, limit)
+            asyncio.to_thread(self.request.workspace.read_file, name, limit)
         )
         try:
             return await asyncio.shield(read)
@@ -417,6 +374,8 @@ class PiProcess:
 
     def _fail_pending(self) -> None:
         self._cancel_dialogs()
+        if not self._memory.done():
+            self._memory.set_result(None)
         if not self._ack.done():
             self._ack.set_result(False)
         if self._steer:
@@ -461,6 +420,25 @@ class PiProcess:
             child.stdin.write(payload)
         async with asyncio.timeout(1):
             await child.stdin.drain()
+
+    async def _check_memory(self) -> None:
+        file = self.request.workspace.file
+        if file is None:
+            return
+        await self._write({"type": "get_state", "id": self._state_id})
+        async with asyncio.timeout(ACK_TIMEOUT_S):
+            reply = await self._memory
+        if not reply or reply.get("success") is not True:
+            raise BrokenPipeError
+        state = reply.get("data")
+        if not (
+            isinstance(state, dict)
+            and state.get("sessionId") == self.job_id
+            and state.get("sessionFile") == str(file)
+            and type(state.get("messageCount")) is int
+            and state["messageCount"] > 0
+        ):
+            raise MemoryLost
 
     async def _prompt(self) -> bool:
         try:
@@ -516,6 +494,12 @@ class PiProcess:
     def _event(self, data: dict) -> None:
         kind = data.get("type")
         if kind == "response":
+            if (
+                data.get("command") == "get_state"
+                and data.get("id") == self._state_id
+                and not self._memory.done()
+            ):
+                self._memory.set_result(data)
             if (
                 self._steer
                 and data.get("command") == "steer"
@@ -594,6 +578,7 @@ class PiProcess:
         try:
             async with asyncio.timeout(self.launch.timeout_s):
                 await asyncio.shield(self._spawn)
+                await self._check_memory()
                 if not self._aborted.is_set() and await self._prompt():
                     await self._done.wait()
                     if (
@@ -609,8 +594,15 @@ class PiProcess:
                         self._outcome = "no_answer" if self._ok else "aborted"
         except asyncio.CancelledError:
             self.abort_sync()
-            await self.aclose()
             raise
+        except MemoryLost:
+            self._outcome = MEMORY_LOST
+            self.abort_sync()
+            return TaskResult(
+                self.job_id,
+                "Pi no longer has this task's memory. Start a new task.",
+                detail=MEMORY_LOST,
+            )
         except TimeoutError:
             self._outcome = "timeout"
             self.abort_sync()
@@ -736,11 +728,6 @@ class PiProcess:
         finally:
             try:
                 await asyncio.gather(*self._dialogs.values(), return_exceptions=True)
-                if self._directory is not None:
-                    os.close(self._directory)
-                    self._directory = None
-                if self._cwd:
-                    await asyncio.to_thread(_remove_job, self._cwd)
             finally:
                 self._release(self)
                 if self._spawn:

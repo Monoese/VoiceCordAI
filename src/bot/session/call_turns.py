@@ -11,6 +11,8 @@ from src.ai_services.events import (
     DelegationStartedEvent,
 )
 
+from src.bot.session.task_sleep import Targets
+
 SPEAK_WITHIN_S = 10.0
 SHOW_AFTER_S = 2.0
 type Progress = Literal["checking", "searching"]
@@ -28,7 +30,7 @@ class Answer:
 class Delegation(NamedTuple):
     since: float
     response_id: str | None
-    questions: dict[int, int]
+    targets: Targets
     speech_ms: int
     written: int
     confirmed: bool
@@ -78,7 +80,7 @@ class CallTurns:
                 self.settle(due, accepted=False)
 
     def start(
-        self, event: DelegationStartedEvent, now: float, questions: dict[int, int]
+        self, event: DelegationStartedEvent, now: float, targets: Targets
     ) -> None:
         if not self.waits:
             self._show_at = now + SHOW_AFTER_S
@@ -86,7 +88,7 @@ class CallTurns:
         self.waits[event.delegation_id] = Delegation(
             now,
             event.response_id,
-            questions,
+            targets,
             self._heard_ms,
             self._written,
             voice or self._accepted > self._spent,

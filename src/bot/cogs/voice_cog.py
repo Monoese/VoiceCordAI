@@ -117,9 +117,11 @@ class CancelPicker(discord.ui.View):
     def __init__(self, session: GuildSession):
         super().__init__(timeout=90)
         self.session = session
+        self.rounds: dict[int, object] = {}
         for job in session.board.jobs():
+            self.rounds[job.number] = job.token
             self.choose.add_option(
-                label=f"Task {job.number} · {job.state}", value=str(job.number)
+                label=f"{job.label} · {job.state}", value=str(job.number)
             )
 
     @discord.ui.select(placeholder="Choose a task to stop")
@@ -127,7 +129,9 @@ class CancelPicker(discord.ui.View):
         self, interaction: discord.Interaction, select: discord.ui.Select
     ) -> None:
         number = int(select.values[0])
-        stopped = self.session.board.cancel(number, interaction.user)
+        stopped = self.session.board.cancel(
+            number, interaction.user, token=self.rounds[number]
+        )
         text = stopping(number) if stopped else TASK_ENDED
         await interaction.response.send_message(
             text, ephemeral=True, delete_after=RECEIPT_S
@@ -1072,11 +1076,13 @@ class VoiceCog(commands.Cog):
 
     @commands.hybrid_command(name="tell")
     @commands.guild_only()
-    @app_commands.describe(number="Task number", text="Public answer or change for Pi")
+    @app_commands.describe(
+        number="Task number", text="Public answer, change or follow-up for Pi"
+    )
     async def tell_command(
         self, ctx: commands.Context, number: int, *, text: str
     ) -> None:
-        """Answer a task’s open question, otherwise change it. Both are public."""
+        """Answer a question, change a task or continue a finished one. All are public."""
         session = self.session_for(ctx)
         if not session:
             await receipt(ctx, NO_TASKS)
@@ -1146,14 +1152,19 @@ class VoiceCog(commands.Cog):
             )
             for job in jobs:
                 if not job.card:
-                    lines.append(f"Task {job.number} · posting…")
+                    lines.append(f"{job.label} · posting…")
                     continue
-                line = f"[Task {job.number}]({job.card})"
+                line = f"[{job.label}]({job.card})"
                 if job.question:
                     line += f" · [Question]({job.question})"
                 elif job.state == "waiting for approval":
                     line += " · awaiting approval"
                 lines.append(line)
+        if sleeping := session.board.sleeping():
+            numbers = ", ".join(map(str, sleeping))
+            lines.append(
+                f"Can continue: {numbers}" + ("" if local else " · turn Pi on first")
+            )
         if local:
             lines.append(
                 f"-# Pi profile: {'custom' if Config.PI_AGENT_DIR else 'default'} · Clean context: {'on' if Config.PI_CLEAN_CONTEXT else 'off'}"
@@ -1221,12 +1232,13 @@ class VoiceCog(commands.Cog):
 
 **Pi** · 启用后可用，任务公开
 会话期间不在语音频道也能用 `/task 安排六人晚餐`。
-点 **Answer publicly** 公开回答。回复任务卡或发 `/tell 3 改成素食`，有待答问题时算回答，否则修改任务。
+任务进行中，回复任务卡或发 `/tell 3 改成素食` 就能修改。有问题时，这算作回答，也可以点 **Answer publicly**。
+任务完成后，点 **Continue**、用 `/tell` 或直接说就能接着做。Pi 还能用之前的文件和对话。只回复消息不会重启任务。
 `/cancel` 停止任务。离开不会停止任务。即使没人说话，OpenAI Live 也可能回来播报。
 
 **影响所有人**
 用 `/set` 切换模型或开关 Pi，`/settings` 查看超时和任务。
-`/clear` 清空对话记忆，不删消息，也不停任务。`/disconnect` 结束会话并停止任务。
+`/clear` 清空对话，已完成的任务不能再继续。消息保留，进行中的任务不受影响。`/disconnect` 结束会话并停止任务。
 
 **同意范围**
 点 {ear}、{mic} 或 **Join** 即同意本次会话中所有人共享对话。切换模型后，{companies} 也能使用之前的内容。退出不抹去历史。
@@ -1242,13 +1254,14 @@ Hands-free: add {ear}, then say “{word}”. Remove {ear} to stop wake listenin
 
 **Pi** · public tasks when enabled
 `/task Plan dinner for six` works outside voice during a session.
-Use **Answer publicly**. A card reply or `/tell 3 Make it vegan` answers the open question, otherwise changes the task.
+While it runs, reply to the card or use `/tell 3 Make it vegan` to change it. An open question takes that as an answer. Or use **Answer publicly**.
+After it finishes, ask aloud, use `/tell` or press **Continue** to keep working with the same files and memory. A reply alone won’t start work.
 `/cancel` stops a task. Leaving doesn’t.
 OpenAI Live may read updates to the room even after silence.
 
 **For everyone**
 `/set` model or Pi on/off · `/settings` timers and tasks
-`/clear` forget conversation, keep posts and tasks
+`/clear` forget conversation and finished tasks, keep posts and running tasks
 `/disconnect` end session and stop tasks""")
         await ctx.send("\n".join(lines), suppress_embeds=True)
 

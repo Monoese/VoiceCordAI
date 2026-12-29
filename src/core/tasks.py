@@ -18,6 +18,7 @@ def parse_delegation_mode(value: str) -> DelegationMode:
 
 # TaskResult.detail: did the request reach the runner? Actions are never repeated
 # automatically, and only a task that did not start may be offered for a retry.
+MEMORY_LOST = "memory_lost"
 NOT_STARTED = "not_started"
 OUTCOME_UNKNOWN = "outcome_unknown"
 

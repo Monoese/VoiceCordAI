@@ -142,6 +142,7 @@ class Room:
         card = MagicMock(
             id=100 + len(self.cards) + len(self.tasks), content=content, view=view
         )
+        card.embeds = [kwargs["embed"]] if kwargs.get("embed") else []
         card.jump_url = f"https://discord.com/channels/1/8/{card.id}"
         card.reply = AsyncMock(side_effect=self.post)
         card.channel = self.text
@@ -151,6 +152,7 @@ class Room:
             card.content = content
             if "view" in _:
                 card.view = _["view"]
+            return card
 
         card.edit = AsyncMock(side_effect=edit)
         card.delete = AsyncMock()

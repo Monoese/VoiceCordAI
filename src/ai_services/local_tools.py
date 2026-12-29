@@ -27,6 +27,7 @@ RUN_LOCAL_TASK = {
     "description": (
         "Ask a local agent to use files or programs or do lengthy work. "
         "Each task must stand on its own: the agent hasn't heard this conversation. "
+        "A new task can't see the files or memory of another one: use tell_task for those. "
         "Put the complete request in text, at most 1,900 characters. It will be public in Discord. "
         "Say in a few words what the tool reports. The result comes later. "
         "Never guess the result or repeat the request."
@@ -45,7 +46,7 @@ READ_TASK = {
     "name": "read_task",
     "description": (
         "Use read_task before you answer about details of a task. "
-        "Omit number to list tasks in this conversation."
+        "Omit number to list tasks in this conversation and see which can continue."
     ),
     "parameters": {
         "type": "object",
@@ -57,10 +58,10 @@ TELL_TASK = {
     "type": "function",
     "name": "tell_task",
     "description": (
-        "To add to or correct a running task use tell_task, not a new task. "
+        "Change a running task or continue a finished one with its files and memory. "
         "If the task has an open question, this answers it instead. Use it only for "
         "a new request to the assistant or an answer to that question, even one word. "
-        "Never forward unrelated conversation. The text will be public in Discord. "
+        "Thanks or a comment is not a request. Never forward unrelated conversation. The text will be public in Discord. "
         "Queued does not mean the agent has read it."
     ),
     "parameters": {

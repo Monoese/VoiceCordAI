@@ -8,7 +8,7 @@ from pytest import MonkeyPatch
 from src.config.config import Config
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.live_window import LiveWindowRuntime
-from src.core.tasks import TaskResult
+from src.core.tasks import NOT_STARTED, TaskResult
 from tests.support.discord_payload import check_payload
 from tests.support.call_only_provider import CallOnlyProvider
 from tests.support.live_harness import (
@@ -29,6 +29,7 @@ class FakeHandle:
         self.request = request
         self.can_send = can_send
         self.streaming = False
+        self.prompted = False
         self.abort = False
         self.closed = False
         self.done = asyncio.Event()
@@ -67,10 +68,13 @@ class FakeHandle:
         await self.start.wait()
         if not self.abort:
             assert self.can_send()
+            self.prompted = True
             self.streaming = True
             self.on_progress("Working")
             self.ready.set()
             await self.done.wait()
+        if not self.prompted:
+            return TaskResult(self.job_id, "Not started", NOT_STARTED)
         return self.result
 
     def finish(self):
@@ -94,7 +98,24 @@ class FakeHandle:
         self.closed = True
 
 
+class FakeWorkspace:
+    job_id = "fake"
+    size = 100
+    deleted = False
+
+    def measure(self):
+        assert not self.deleted
+        return self.size
+
+    def delete(self):
+        assert not self.deleted
+        self.deleted = True
+
+
 class FakeRunner:
+    def workspace(self):
+        return FakeWorkspace()
+
     def __init__(self):
         self.jobs = []
         self.configure = lambda job: None
