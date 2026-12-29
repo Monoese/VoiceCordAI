@@ -119,6 +119,7 @@ class Job:
     user_id: int | None = None
     token: object = field(default_factory=object)
     question_epoch: object = field(default_factory=object)
+    cancel_after: float = 0
     completed: bool = False
     lost_memory: bool = False
     approved: bool = False

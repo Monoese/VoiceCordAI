@@ -129,9 +129,13 @@ def test_the_live_model_is_told_exactly_what_its_backend_can_do(mode, search):
         "- show_text",
         "- leave_call",
         *(["- Web search"] if search else []),
-        *(["- run_task", "- tell_task", "- read_task"] if mode == "local" else []),
+        *(
+            ["- run_task", "- tell_task", "- read_task", "- cancel_task"]
+            if mode == "local"
+            else []
+        ),
     ]
-    assert len(tools) == 2 + search + 3 * (mode == "local")
+    assert len(tools) == 2 + search + 4 * (mode == "local")
     assert "never conclude from them" in told  # A call in another mode came before.
 
 

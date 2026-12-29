@@ -1745,7 +1745,7 @@ class VoiceCog(commands.Cog):
 任务进行中，回复任务卡、修改记录或发 `/tell 3 改成素食` 就能修改。有问题时，这算作回答，也可以直接回复问题或点 **Answer publicly**。
 任务完成后，点 **Continue**、用 `/tell` 或在 OpenAI Live 里直接说就能接着做。Pi 还能用之前的文件和对话。只回复消息不会重启任务。
 语音对话只在内存。任务文件和 Pi 记忆在 bot 电脑上从最后使用起保留 7 天。点 **Keep** 一直保留，**Stop keeping** 后重新计时。
-`/cancel` 选择要停止的任务，`/cancel all` 全部停止。即使没人说话，OpenAI Live 也可能回来播报。
+`/cancel` 或对 OpenAI Live 说“停掉任务 3”，`/cancel all` 全部停止。即使没人说话，OpenAI Live 也可能回来播报。
 
 **影响所有人**
 `/set` 保存本服模型和 Pi 开关。在 `/` 菜单打开 `/settings` 改声音和自动退出。主人在 **Access** 加人、在 **Pi** 设审批。开放语音会关闭 Pi。
@@ -1771,7 +1771,7 @@ In task threads start with @me to change, answer or continue. Chat is ignored. E
 Reply to the card or change note, or use `/tell 3 Make it vegan` to change a task or answer an open question. Or reply to the question or use **Answer publicly**.
 To reuse files and memory, ask OpenAI Live, use `/tell` or press **Continue**. A reply alone won’t restart work.
 Voice history stays in RAM. Task files and Pi memory stay on the bot’s computer for 7 days after use. **Keep** saves indefinitely; **Stop keeping** restarts 7 days.
-`/cancel` stop one · `/cancel all` stop all
+`/cancel` or tell OpenAI Live “stop task 3” · `/cancel all` stop all
 OpenAI Live may announce updates even after silence.
 
 **For everyone**

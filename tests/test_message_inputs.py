@@ -337,6 +337,7 @@ async def test_credential_checks_and_signed_urls(s, location):
         "timeout",
         "partial",
         "cancel",
+        "voice_cancel",
         "off",
         "access",
     ],
@@ -382,7 +383,7 @@ async def test_download_failure_prevents_prompt_and_discards_batch(
 
         monkeypatch.setattr(os, "write", short)
     gate = asyncio.Event()
-    if case in ("cancel", "off", "access", "timeout"):
+    if case in ("cancel", "voice_cancel", "off", "access", "timeout"):
 
         async def wait():
             await gate.wait()
@@ -394,10 +395,16 @@ async def test_download_failure_prevents_prompt_and_discards_batch(
             monkeypatch.setattr(task_materials, "DOWNLOAD_SECONDS", 0.15)
     before = s.board.runner
     msg = await mention(s, target=target, files=extra)
-    if case in ("cancel", "off", "access"):
+    if case in ("cancel", "voice_cancel", "off", "access"):
         await wait_until(lambda: b.read.called)
         if case == "cancel":
             assert s.board.cancel(1, s.room.people[ALICE])
+        elif case == "voice_cancel":
+            await s.room.click(ALICE)
+            s.room.clock.advance(4)
+            await s.room.talk(ALICE, frames=40)
+            await s.calls_a_tool("cancel_task", number=1)
+            assert "Stopping task" in s.room.vendor.sessions[-1].replies[-1]
         elif case == "off":
             s.board.use(None)
             s.board.runner = before

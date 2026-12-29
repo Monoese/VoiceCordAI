@@ -62,7 +62,7 @@ from src.bot.session.conversation_memory import Conversation, ConversationMemory
 from src.bot.session.call_settings import LiveWindowSettings, LiveWindowState
 from src.bot.session.open_errors import classify_open_error, transient_open_error
 from src.bot.session.notices import wake_word_name
-from src.bot.session.show_text import PendingPosts, TextChannel, outputs
+from src.bot.session.show_text import PendingPosts, Replies, TextChannel, outputs
 from src.bot.tasks.task_board import TaskBoard, TaskDecision
 from src.core.consent import ConsentGrant, ConsentRegistry
 from src.config.config import Config
@@ -1206,8 +1206,10 @@ class LiveCall:
         if event.atomic:
             self._interaction(conn)
             atomic = conn.turns.snapshot(now)
+        cancel = any(c.name == "cancel_task" for c in event.calls)
+        conflict = cancel and sum(c.name != "read_task" for c in event.calls) > 1
         leave_result = ""
-        for call in event.calls:
+        for call in () if conflict else event.calls:
             if call.name == "leave_call":
                 proof = (
                     atomic
@@ -1223,6 +1225,12 @@ class LiveCall:
             return
         key = event.delegation_id
         wait = conn.turns.waits.get(key) if key else None
+        if cancel and wait:
+            wait = (
+                conn.turns.unspent(wait)
+                if now - wait.since < self.settings.delegation_max_wait_s
+                else None
+            )
         # A mixed voice cannot tell us which participant made the request.
         users = set(self._consent.snapshot.calls)
         if wait:
@@ -1247,7 +1255,7 @@ class LiveCall:
                 else TaskDecision(NOT_AVAILABLE)
             )
             if decision.spends_speech and wait:
-                conn.turns.spend(wait)
+                conn.turns.spend(wait, exclusive=cancel)
             if call.name == "read_task":
                 lookups += 1
             elif decision.accepted:
@@ -1256,13 +1264,18 @@ class LiveCall:
                 refused += 1
             return decision.text
 
-        replies = conn.posts.prepare(
-            event.calls,
-            self._text_channel if heard else None,
-            conn.conversation,
-            lambda: current() and self._check_listeners(),
-            submit,
-        )
+        replies: Replies
+        if conflict:
+            reason = "Nothing done. Ask which one task to stop, separately from any other action."
+            replies = [(c.call_id, reason) for c in event.calls]
+        else:
+            replies = conn.posts.prepare(
+                event.calls,
+                self._text_channel if heard else None,
+                conn.conversation,
+                lambda: current() and self._check_listeners(),
+                submit,
+            )
         logger.info(
             "Shared call %s tool batch: accepted=%d refused=%d lookups=%d text requests=%d.",
             conn.epoch,

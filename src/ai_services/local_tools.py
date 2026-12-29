@@ -86,7 +86,18 @@ TELL_TASK = {
         "additionalProperties": False,
     },
 }
-LOCAL_TOOLS = (RUN_LOCAL_TASK, READ_TASK, TELL_TASK)
+CANCEL_TASK = {
+    "type": "function",
+    "name": "cancel_task",
+    "description": "Stop one active Pi task, not the call. Ask which task if unclear. Never combine with another action.",
+    "parameters": {
+        "type": "object",
+        "properties": {"number": _NUMBER},
+        "required": ["number"],
+        "additionalProperties": False,
+    },
+}
+LOCAL_TOOLS = (RUN_LOCAL_TASK, READ_TASK, TELL_TASK, CANCEL_TASK)
 OWNER_TASK_RULES = (
     "New tasks and continuations need the bot owner’s approval. Use tell_task only to continue a "
     "finished task, never to change running work or pass on an answer. Only the "
@@ -94,6 +105,7 @@ OWNER_TASK_RULES = (
     "Do not collect spoken answers."
 )
 OWNER_TOOLS = (
+    CANCEL_TASK,
     RUN_LOCAL_TASK,
     READ_TASK,
     {
@@ -180,6 +192,13 @@ def parse_read(raw: str) -> int | None:
     number = _number(data)
     if data:
         raise ValueError("Invalid lookup")
+    return number
+
+
+def parse_cancel(raw: str) -> int:
+    number = parse_read(raw)
+    if number is None:
+        raise ValueError("Missing task number")
     return number
 
 

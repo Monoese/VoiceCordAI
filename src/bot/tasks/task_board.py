@@ -16,6 +16,7 @@ from src.ai_services.harness.pi_workspace import PiInputs, MemoryLost
 from src.ai_services.events import ToolCall
 from src.ai_services.local_tools import (
     NOT_AVAILABLE,
+    parse_cancel,
     parse_read,
     parse_task,
     parse_tell,
@@ -42,6 +43,7 @@ from src.bot.tasks.task_materials import FILES_ONLY, Materials, snapshot
 from src.bot.tasks.task_question import CLOSED, SKIP, Question
 from src.bot.tasks.task_sleep import (
     CHANGED,
+    GUARD_S,
     JUST_SETTLED,
     RUNNING,
     pi_off,
@@ -461,6 +463,26 @@ class TaskBoard:
             if call.name == "read_task":
                 result = self._read(parse_read(call.arguments_json))
                 return TaskDecision(result, accepted=True)
+            if call.name == "cancel_task":
+                if not call.call_id or self._calls.seen(call.call_id):
+                    return TaskDecision("Already requested.")
+                number = parse_cancel(call.arguments_json)
+                if not fresh_speech:
+                    return TaskDecision("Wait for new speech before stopping a task.")
+                target = targets.get(number)
+                if (
+                    not target
+                    or target.sleeping
+                    or self.targets().get(number) != target
+                ):
+                    return TaskDecision(CHANGED)
+                if target.cancel_guard:
+                    return TaskDecision(
+                        "Task just changed. Wait three seconds and ask again."
+                    )
+                if not self._stop(number, target.token):
+                    return TaskDecision("No such active task here.")
+                return TaskDecision(stopping(number), accepted=True, spends_speech=True)
             if call.name == "tell_task":
                 number, text = parse_tell(call.arguments_json)
                 if not fresh_speech:
@@ -911,6 +933,7 @@ class TaskBoard:
             card,
             previous,
             user_id=user_id,
+            cancel_after=self._sleep.clock() + GUARD_S,
         )
         self._sleep.busy.add(workspace.job_id)
         self._jobs[number] = job
@@ -963,13 +986,15 @@ class TaskBoard:
         *,
         token: object | None = None,
     ) -> bool:
+        return self.access.allowed((member.id,)) and self._stop(number, token)
+
+    def _stop(self, number: int, token: object | None) -> bool:
         job = self._jobs.get(number)
         if (
             not job
             or (token is not None and token is not job.token)
             or job.result
             or (job.handle and job.handle.ended)
-            or not self.access.allowed((member.id,))
         ):
             return False
         job.cancel("Earlier actions can’t be undone.")
@@ -1068,6 +1093,7 @@ class TaskBoard:
             question.close()
             if question.message:
                 job.question_epoch = object()
+                job.cancel_after = self._sleep.clock() + GUARD_S
                 job.view.route.changed()
             job.question = None
             job.progress("Working")

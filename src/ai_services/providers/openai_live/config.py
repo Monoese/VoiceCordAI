@@ -95,6 +95,10 @@ RUN_LINE = (
     "- run_task: give a task to Pi, the local agent: use files and programs on the "
     "bot's computer, run code such as Python, or do lengthy work."
 )
+CANCEL_RULE = (
+    "cancel_task: stop one active Pi task only on an explicit request. Ask which task if unclear. "
+    "Never mix with another action or use for dismissal (没你事了): that is leave_call."
+)
 READ_LINE = (
     "- read_task: look up what Pi is doing or has done and which tasks can continue."
 )
@@ -201,6 +205,7 @@ def effective_instructions(settings: OpenAILiveSettings) -> str:
             else "- tell_task: change a running task, answer its question, or continue a finished one with its files and memory."
         )
         tools.append(READ_LINE)
+        tools.append("- " + CANCEL_RULE)
     parts = [
         settings.instructions,
         BACKCHANNEL_POLICY,
@@ -233,6 +238,7 @@ def build_delegation_param(settings: OpenAILiveSettings) -> dict[str, Any]:
         "reasoning": {"effort": settings.backend_reasoning_effort},
     }
     if settings.delegation_mode == "local":
+        responses["instructions"] += "\n" + CANCEL_RULE
         if settings.owner_approval:
             tools.extend(dict(tool) for tool in OWNER_TOOLS)
             responses["instructions"] += (

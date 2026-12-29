@@ -40,6 +40,8 @@ class Target:
     sleeping: bool
     question: int | None = None
     too_soon: bool = False
+    epoch: object | None = None
+    cancel_guard: bool = field(default=False, compare=False)
 
 
 type Targets = dict[int, Target]
@@ -174,7 +176,14 @@ class TaskSleep:
         for job in jobs.values():
             q = job.question
             question = q.message.id if q and q.open and q.message else None
-            targets[job.number] = Target(job.question_epoch, False, question)
+            targets[job.number] = Target(
+                job.token,
+                False,
+                question,
+                epoch=job.question_epoch,
+                cancel_guard=now < job.cancel_after
+                or bool(q and q.message and not q.open),
+            )
         return targets
 
     def button_target(self, number: int, follow_up: int, local: bool) -> Target | str:

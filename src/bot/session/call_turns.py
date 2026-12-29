@@ -55,13 +55,14 @@ class Delegation(NamedTuple):
     written: int
     users: frozenset[int]
     confirmed: bool
-    pending: tuple[Answer, ...]
+    pending: tuple[tuple[int, Answer], ...]
+    typed_n: int
     searching: bool = False
     claim: Evidence = "missing"
 
     @property
     def fresh(self) -> bool:
-        return self.confirmed or any(not due.withdrawn for due in self.pending)
+        return self.confirmed or any(not due.withdrawn for _, due in self.pending)
 
 
 class ReplyMeter:
@@ -208,7 +209,7 @@ class CallTurns:
         for due in tuple(self._pending):
             self.settle(due, accepted=False)
         for key, wait in self.waits.items():
-            self.waits[key] = wait._replace(confirmed=False, pending=())
+            self.waits[key] = wait._replace(confirmed=False, pending=(), typed_n=0)
 
     def start(
         self,
@@ -228,7 +229,10 @@ class CallTurns:
             self._written,
             participants | self.senders(),
             voice or bool(self._confirmed),
-            tuple(due for due, (n, _, _) in self._pending.items() if n > self._spent),
+            tuple(
+                (n, due) for due, (n, _, _) in self._pending.items() if n > self._spent
+            ),
+            max(self._confirmed.values(), default=0),
             claim=self.snapshot(now),
         )
 
@@ -246,12 +250,24 @@ class CallTurns:
             else "checking"
         )
 
-    def spend(self, request: Delegation) -> None:
+    def unspent(self, request: Delegation) -> Delegation:
+        return request._replace(
+            confirmed=request.speech_ms - self._used_ms >= self._threshold_ms
+            or request.typed_n > self._spent,
+            pending=tuple((n, due) for n, due in request.pending if n > self._spent),
+        )
+
+    def spend(self, request: Delegation, *, exclusive: bool = False) -> None:
         self._used_ms = max(self._used_ms, request.speech_ms)
         self._spent = max(self._spent, request.written)
         self._confirmed = {
             uid: n for uid, n in self._confirmed.items() if n > self._spent
         }
+
+        if exclusive:
+            # A stop cannot fund sibling actions, including late continuations.
+            for key, wait in self.waits.items():
+                self.waits[key] = self.unspent(wait)
 
     def finish(self, event: DelegationFinishedEvent) -> None:
         for key, wait in tuple(self.waits.items()):

@@ -141,6 +141,8 @@ def test_owner_policy_reaches_front_backend_and_tool_description(monkeypatch):
     assert "with tell_task at once" not in backend["instructions"]
     assert "put the question to the people" not in front
     assert "spoken answers" in front
+    assert "cancel_task" in front and "cancel_task" in backend["instructions"]
+    assert any(t["name"] == "cancel_task" for t in backend["tools"])
 
 
 @pytest.mark.asyncio
@@ -162,7 +164,7 @@ async def test_local_wire_and_privacy(window, search, caplog):
         [{"type": "web_search"}] if search else []
     )
     assert backend["parallel_tool_calls"]
-    for name in ("run_task", "tell_task", "read_task"):
+    for name in ("run_task", "tell_task", "read_task", "cancel_task"):
         assert name in backend["instructions"] and name in params["instructions"]
     assert "typed message to the assistant" in backend["instructions"]
     assert "self-contained" in backend["instructions"]

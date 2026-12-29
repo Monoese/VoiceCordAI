@@ -560,6 +560,14 @@ async def tell_task(server: Server) -> None:
     await check_change(server)
 
 
+async def voice_cancel(server: Server) -> None:
+    await server.task()
+    server.room.clock.advance(4)
+    await fresh_speech(server)
+    await server.calls_a_tool("cancel_task", number=1)
+    assert "Stopping task" in server.room.vendor.sessions[-1].replies[-1]
+
+
 async def read_task(server: Server) -> None:
     await server.task()
     await server.calls_a_tool("read_task", number=1)
@@ -685,6 +693,7 @@ INPUTS: dict[str, Input] = {
     "show_text": Input(show_text, needs_connection=True),
     "run_task": Input(run_task, needs_connection=True),
     "tell_task": Input(tell_task, needs_connection=True),
+    "cancel_task": Input(voice_cancel, needs_connection=True),
     "read_task": Input(read_task, needs_connection=True),
 }
 

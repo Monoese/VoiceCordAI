@@ -237,7 +237,9 @@ new branch of a listener.
   pick a pause. Never send over a pending or playing answer. For a minute,
   refusing a repeat from the model
   also gives that line, only to the same conversation, unless the task changed.
-- With access, cancel until Pi settles. Jobs outlive calls, withdrawal, lost
+- Voice cancel needs a single write, unspent speech and the exact active round
+  and question at delegation, at least 3 s after admission or question closure.
+  It never wakes a sleeper. With access, cancel until Pi settles. Jobs outlive calls, withdrawal, lost
   links and model or mode changes. Never retry work Pi may have received.
 - Disconnect and guild unavailability gate human input to Pi. Wait up to 60s
   before a write for RESUMED, complete READY or guild availability; recheck
