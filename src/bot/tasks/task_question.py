@@ -7,7 +7,8 @@ from typing import Any
 
 import discord
 
-from src.bot.session.announcements import Announcement, Ticket
+from src.bot.session.announcements import Announcement, Updates
+from src.bot.tasks.task_access import TaskAccess
 from src.bot.session.conversation_memory import Line
 from src.bot.session.notices import RECEIPT_S
 from src.bot.tasks.task_cards import (
@@ -54,7 +55,8 @@ class Question(discord.ui.View):
         self,
         number: str,
         text: str,
-        ticket: Ticket,
+        updates: Updates,
+        access: TaskAccess,
         alive: Callable[[], bool],
         may_answer: Callable[[discord.Member | discord.User], bool],
         submit: Callable[[discord.Interaction, str | None], str],
@@ -62,7 +64,8 @@ class Question(discord.ui.View):
         super().__init__(timeout=None)
         self.number = number
         self.text = visible(scrub(text)).strip()[:1500]
-        self.ticket = ticket
+        self.updates = updates
+        self.access = access
         self.alive = alive
         self.may_answer = may_answer
         self.submit = submit
@@ -84,12 +87,13 @@ class Question(discord.ui.View):
 
     def close(self) -> None:
         self.closed = True
+        self.access.wake()
         self.ready.set()
         self._retire_line()
 
     def _retire_line(self) -> None:
         if self.item:
-            self.ticket.news.done(self.item, "question closed")
+            self.item.ticket.news.done(self.item, "question closed")
             self.item = None
 
     def claim(self, note: TaskNote) -> bool:
@@ -147,12 +151,13 @@ class Question(discord.ui.View):
     async def wait_for_answer(self) -> str | None:
         assert self.message
         line = quoted_line(f"Task {self.number} asks: ", self.text)
-        self.ticket.conversation.note(line)
-        self.item = self.ticket.say(
-            Line("assistant", line),
-            question_prompt=self._prompt,
-            needed=lambda: self.open and self.note is None,
-        )
+        if ticket := self.updates.ticket:
+            ticket.conversation.note(line)
+            self.item = ticket.say(
+                Line("assistant", line),
+                question_prompt=self._prompt,
+                needed=lambda: self.open and self.note is None,
+            )
         while self.open:
             await self.ready.wait()
             if not self.open:
@@ -160,14 +165,14 @@ class Question(discord.ui.View):
             note = self.note
             assert note
             self.ready.clear()
-            if note.allowed():
+            if await self.access.wait(lambda: self.open) and note.allowed():
                 try:
                     await note.publish(self.message)
                 except Exception as exc:
                     log_unexpected(logger, "Task answer post failed", exc=exc)
                 else:
-                    if self.open and note.allowed():
-                        note.record(self.ticket, self.number, answer=True)
+                    if await self.access.wait(lambda: self.open) and note.allowed():
+                        note.record(self.updates.ticket, self.number, answer=True)
                         self.note = None
                         return note.text
             self._retire_line()  # Reopen for answers, not for another announcement.

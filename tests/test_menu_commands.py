@@ -144,6 +144,12 @@ async def test_errors_are_visible_like_success_from_the_first_answer(name):
     menu = Menu(user)
     await menu.invoke(bot, guild, name)
     assert menu.answer
+    if name == "settings":
+        assert "Voice disconnected" in menu.answer and "Pi off" in menu.answer
+        assert "delete_after" not in menu.response.send_message.await_args.kwargs
+        sent = await text_command(bot, guild, user, name)
+        assert sent.await_count == 1 and "delete_after" not in sent.await_args.kwargs
+        return
     if name == "connect":
         menu.response.defer.assert_awaited_once_with(ephemeral=True)
         menu.followup.send.return_value.delete.assert_awaited_once_with(delay=60)

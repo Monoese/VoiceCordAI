@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from src.audio.output import OutputController
-from src.bot.session.guild_session import GuildSession
+from tests.support.sessions import session_with_board
 from src.bot.session.call_settings import LiveWindowState
 from src.bot.state import BotStateEnum
 from src.config.config import Config
@@ -36,7 +36,7 @@ async def test_card_names_only_configured_companies_and_the_task_destination(
         assert "OpenAI" in card and "Google" not in card
         assert "**Pi off**" in card and "Pi can run host commands" in card
         assert "<#123456>" not in card
-        session.ai_coordinator.active_pi_launch = object()
+        session.board.runner = object()
         assert "<#123456>" in session.ui_manager.get_message_content()
         specs["gemini-live"] = spec("gemini-live", api_key=lambda: "offline")
         assert "OpenAI and Google Gemini" in session.ui_manager.get_message_content()
@@ -129,7 +129,7 @@ async def test_initialize_session_permission_preflight_and_create_failure(thread
         return_value=SimpleNamespace(connect=True, speak=True)
     )
     bot = MagicMock(user=SimpleNamespace(id=9999))
-    session = GuildSession(guild=guild, bot=bot, provider_specs={})
+    session = session_with_board(guild=guild, bot=bot, provider_specs={})
     session.ai_coordinator.ensure_ready = AsyncMock(return_value=True)
     ctx = MagicMock(guild=guild, channel=text_channel, author=member, send=AsyncMock())
 

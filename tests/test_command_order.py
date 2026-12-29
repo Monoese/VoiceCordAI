@@ -9,7 +9,6 @@ import pytest_asyncio
 
 from src.bot.cogs.voice_cog import VoiceCog
 from src.config.config import Config
-from src.core.preferences import SessionPreferences
 from tests.support import probe
 from tests.support.commands import Menu, command_bot, text_command
 from tests.support.sessions import wait_until
@@ -170,7 +169,7 @@ async def test_disconnect_while_connect_is_joining_says_what_it_did(server):
 @pytest_asyncio.fixture
 async def room(monkeypatch):
     room = await Room.open(monkeypatch)
-    room.session.ai_coordinator.preferences = SessionPreferences("openai-live")
+    assert not room.session.board.runner
     yield room
     await room.close()
 
@@ -223,7 +222,7 @@ async def test_an_earlier_set_does_not_undo_a_later_one(room):
 
 async def test_task_and_model_changes_share_one_order(room, monkeypatch):
     bot = await command_bot(room.session.ai_coordinator.provider_specs, room.session)
-    room.session.ai_coordinator.preferences = SessionPreferences("openai-live", "local")
+    room.session.board.runner = MagicMock()
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE}))
     menu = SlowMenu(room.people[ALICE])
     earlier = await start(room, bot, menu, "set", tasks="cloud")
@@ -231,7 +230,7 @@ async def test_task_and_model_changes_share_one_order(room, monkeypatch):
     menu.go.set()
     await earlier
     assert model(room) == "gemini-live" and "newer change" in menu.public
-    assert room.session.ai_coordinator.preferences.delegation_mode == "local"
+    assert room.session.ai_coordinator.preferences.delegation_mode == "cloud"
 
 
 @pytest.mark.parametrize("args", ["nonsense", "openai-live nonsense"])

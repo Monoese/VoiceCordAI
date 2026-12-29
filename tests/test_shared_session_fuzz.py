@@ -13,6 +13,7 @@ import pytest
 from src.config.config import Config
 from tests.support.shared_history import PEOPLE, OPERATIONS, History, card_of
 from tests.support.shared_room import Room
+from tests.support.commands import command_bot, text_command
 
 SEEDS = int(os.environ.get("VCAI_FUZZ_SEEDS", "8"))
 START = int(os.environ.get("VCAI_FUZZ_START", "0"))
@@ -55,10 +56,36 @@ async def run(seed: int, monkeypatch) -> None:
                     "break_off",
                     "task",
                     "finish",
+                    "disconnect",
                 ]
             )
+            if continuing and step == 0:
+                name = "disconnect"  # In the middle of a real follow-up.
             done.append(name)
-            await getattr(history, name)(rng.choice(PEOPLE))
+            uid = rng.choice(PEOPLE)
+            if name == "disconnect":
+                await history.settled()
+                board = room.session.board
+                active = [j for j in history.runner.jobs if j.streaming]
+                bot = await command_bot(session=room.session)
+                await text_command(
+                    bot, room.session.guild, room.people[uid], "disconnect"
+                )
+                assert (
+                    room.session.is_closed
+                    and not room.session.consent_registry.snapshot.calls
+                )
+                assert all(not v.connected and not v.violations for v in room.vendors)
+                assert all(j.streaming and not j.abort for j in active)
+                room = history.room = await Room.open(
+                    monkeypatch, rng.choice(["openai-live", "gemini-live"]), rejoin=room
+                )
+                history.lit.clear()
+                room.session.ui_manager.fetch_status_message = read
+                assert room.session.board is board and not room.inside
+                assert all(j.streaming and not j.abort for j in active)
+            else:
+                await getattr(history, name)(uid)
             history.check()
             if step % 15 == 14:
                 await history.settled()

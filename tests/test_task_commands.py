@@ -1,6 +1,5 @@
 import asyncio
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -34,8 +33,8 @@ async def test_set_both_or_tasks_only_and_find_the_same_controls(monkeypatch):
     session = server.session
     user = server.room.people[ALICE]
     coord = session.ai_coordinator
-    coord.preferences = SessionPreferences("gemini-live")
-    coord.preflight = AsyncMock(return_value=object())
+    session.board.use(None)
+    session.board.preflight = AsyncMock(return_value=object())
     card = session.ui_manager.standby_message
     card.jump_url = "https://discord.com/channels/123/456/789"
     try:
@@ -44,7 +43,7 @@ async def test_set_both_or_tasks_only_and_find_the_same_controls(monkeypatch):
             server.bot, server.guild, "set", model="openai-live", tasks="local"
         )
         assert coord.preferences == SessionPreferences("openai-live", "local")
-        coord.preflight.assert_awaited_once()
+        session.board.preflight.assert_awaited_once()
         assert "Pi on" in menu.answer
         menu.response.defer.assert_awaited_once_with(ephemeral=False)
         menu.followup.send.return_value.delete.assert_awaited_once_with(delay=60)
@@ -53,7 +52,9 @@ async def test_set_both_or_tasks_only_and_find_the_same_controls(monkeypatch):
             ("brain", "local", "local"),
             ("set", "openai-live cloud", "cloud"),
         ):
-            coord.preflight.return_value = object() if expected == "local" else None
+            session.board.preflight.return_value = (
+                object() if expected == "local" else None
+            )
             reply = await text_command(server.bot, server.guild, user, name, args)
             assert reply.await_count == 1
             assert coord.preferences == SessionPreferences("openai-live", expected)
@@ -73,8 +74,7 @@ async def test_settings_link_only_posted_work_and_never_export_titles(monkeypatc
     server = await Server.open(monkeypatch)
     room = server.room
     user = room.people[ALICE]
-    coord = server.session.ai_coordinator
-    coord.preferences = SessionPreferences("openai-live", "local")
+    assert server.session.board.runner
     release = asyncio.Event()
 
     async def slow(*args, **kwargs):
@@ -110,11 +110,14 @@ async def test_settings_link_only_posted_work_and_never_export_titles(monkeypatc
         assert "delete_after" not in card.reply.await_args.kwargs
         picker = Menu(user)
         await picker.invoke(server.bot, server.guild, "cancel")
-        (choice,) = (
+        choice, all_option = (
             picker.response.send_message.await_args.kwargs["view"].children[0].options
         )
         assert (
-            not choice.description and "Private" not in choice.label and not job.abort
+            all_option.label == "Stop all (1)"
+            and not choice.description
+            and "Private" not in choice.label
+            and not job.abort
         )
         assert server.session.board.tell(1, "Yes", by=user, source_id=123).accepted
         assert await question == "Yes"
@@ -144,21 +147,28 @@ async def test_repeat_connect_links_to_controls_without_claiming_voice_during_lo
         await server.close()
 
 
-async def test_disconnect_settles_failed_delivery_before_removing_controls():
+async def test_failed_delivery_after_disconnect_still_uses_the_task_channel():
     h = TaskHarness()
     try:
         h.session.ui_manager.cleanup = AsyncMock()
-        assert h.board.submit("a", "A request", by=h.member, fresh_speech=True)[0]
+        assert h.board.submit(
+            "a", "A request", by=h.member, channel=h.channel, fresh_speech=True
+        )[0]
         await h.runner.started()
         card = h.cards[0]
         card.reply.side_effect = card.edit.side_effect = TimeoutError()
 
         order = []
-        h.channel.send = AsyncMock(side_effect=lambda *_: order.append("notice"))
+        h.channel.send = AsyncMock(
+            side_effect=lambda *_, **kwargs: order.append("notice")
+        )
         h.session.ui_manager.cleanup.side_effect = lambda: order.append("cleanup")
         await h.session.cleanup()
+        assert order == ["cleanup"] and not h.runner.jobs[0].abort
+        h.runner.jobs[0].finish()
+        await h.board.wait_settled()
         card.reply.assert_awaited_once()
-        assert order == ["notice", "cleanup"]
+        assert order == ["cleanup", "notice"]
         sent = h.channel.send.await_args
         assert (
             "couldn’t update the card" in sent.args[0]
@@ -197,7 +207,7 @@ async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch
         monkeypatch.setattr(Config, "PI_CLEAN_CONTEXT", True)
         await s.switcher.set_brain(ctx, "local")
         assert coord.preferences.delegation_mode == "local"
-        assert coord.active_pi_launch
+        assert s.board.runner
         assert (
             other.session.ai_coordinator.preferences.delegation_mode
             == Config.DELEGATION_MODE
@@ -206,7 +216,7 @@ async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch
         assert 42 in h.consent.snapshot.grants
         assert "without approval" in s.ui_manager.get_message_content()
         cog = VoiceCog(MagicMock(), PROVIDERS)
-        cog.session_for = lambda ctx: s
+        probe.register_session(cog, s)
         await cog.settings_command.callback(cog, ctx)
         assert (
             "SECRETMARKER" not in ctx.send.await_args.args[0]
@@ -226,7 +236,7 @@ async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch
             delete=AsyncMock(),
             jump_url="https://discord.com/channels/1/7/80",
         )
-        h.runner.launch = coord.active_pi_launch
+        h.runner.launch = s.board.runner.launch
         s.board.runner = h.runner
         assert s.board.submit("job", "Compare", fresh_speech=True)[0]
         job = await h.runner.started()
@@ -236,7 +246,7 @@ async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch
             and "/task" in ctx.send.await_args.args[0]
         )
         assert coord.preferences.provider_name == "gemini-live"
-        assert coord.active_pi_launch and s.board.runner is h.runner
+        assert s.board.runner and s.board.runner is h.runner
         assert "**Pi on**" in s.ui_manager.get_message_content()
         await s.switcher.set_brain(ctx, "local")
         assert "Pi on" in ctx.send.await_args.args[0]
@@ -246,7 +256,7 @@ async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch
             and "spoken" not in ctx.send.await_args.args[0]
         )
         await s.switcher.set_provider(ctx, "openai-live")
-        assert coord.active_pi_launch
+        assert s.board.runner
         await cog.brain_command.callback(cog, ctx)
         assert "Pi on" in ctx.send.await_args.args[0]
         await cog.settings_command.callback(cog, ctx)
@@ -256,9 +266,7 @@ async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch
         )
         assert not job.abort
         await s.switcher.set_brain(ctx, "cloud")
-        assert (
-            not coord.active_pi_launch and coord.preferences.delegation_mode == "cloud"
-        )
+        assert not s.board.runner and coord.preferences.delegation_mode == "cloud"
         assert not job.abort and s.board.running_count == 1
         job.finish()
         await s.board.wait_settled()
@@ -285,7 +293,7 @@ async def test_result_after_switch_is_available_without_a_new_agreement():
         "gemini-live": spec("gemini-live", factory=lambda **kwargs: other),
     }
     s.ai_coordinator.active_ai_service_manager = h.provider
-    s.ai_coordinator.preferences = SessionPreferences("openai-live", "local")
+    assert s.board.runner
     await s.bot_state.set_active_ai_provider_name("openai-live")
     await s.bot_state.set_state(BotStateEnum.STANDBY)
     s.voice_connection.is_connected = lambda: True
@@ -331,7 +339,7 @@ async def test_two_people_can_stop_each_others_tasks(menu, monkeypatch):
         assert len(h.runner.jobs) == 2
         picker = await text_command(bot, h.session.guild, bob, "cancel")
         (select,) = picker.await_args.kwargs["view"].children
-        assert [item.value for item in select.options] == ["1", "2"]
+        assert [item.value for item in select.options] == ["1", "2", "all"]
         assert not any(item.description for item in select.options)
         monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {42})
         denied = await text_command(bot, h.session.guild, bob, "cancel", "1")
@@ -353,7 +361,7 @@ async def test_two_people_can_stop_each_others_tasks(menu, monkeypatch):
             bot, h.session.guild, h.member if menu else bob, "cancel"
         )
         (one,) = response.await_args.kwargs["view"].children
-        assert [item.value for item in one.options] == [str(other)]
+        assert [item.value for item in one.options] == [str(other), "all"]
         assert not h.runner.jobs[other - 1].abort
         monkeypatch.setattr(type(one), "values", [str(other)])
         await one.callback(Click(h.member))
@@ -384,7 +392,7 @@ async def test_setup_uses_only_the_application_or_team_owner(monkeypatch, owner)
 
 
 @pytest.mark.parametrize("rejoin", [True, False])
-async def test_empty_countdown_restarts_when_running_jobs_finish(monkeypatch, rejoin):
+async def test_empty_countdown_ignores_running_tasks(monkeypatch, rejoin):
     h = TaskHarness()
     guild = h.session.guild
     bot = await command_bot(PROVIDERS, h.session)
@@ -400,22 +408,20 @@ async def test_empty_countdown_restarts_when_running_jobs_finish(monkeypatch, re
         await asyncio.sleep(0)  # A job can start during the countdown.
         assert h.board.submit("first", "count", fresh_speech=True)[0]
         job = await h.runner.started()
-        await asyncio.sleep(delay * 1.5)
-        assert not timer.done()
-        finished = time.monotonic()
-        job.finish()
-        await h.board.wait_settled()
         if rejoin:
             h.voice.voice_states[99] = None  # Even without a join event.
         await asyncio.wait_for(timer, 1)
-        assert time.monotonic() >= finished + delay
         assert h.session.is_closed is not rejoin
+        assert not job.abort and job.streaming
+        job.finish()
+        await h.board.wait_settled()
+        assert "Done" in h.cards[-1].content
     finally:
         await h.close()
 
 
 @pytest.mark.parametrize("unload", [True, False])
-async def test_session_end_stops_jobs_before_teardown(unload):
+async def test_only_unload_stops_jobs_before_teardown(unload):
     h = TaskHarness()
     bot = await command_bot(PROVIDERS, h.session)
     try:
@@ -429,15 +435,17 @@ async def test_session_end_stops_jobs_before_teardown(unload):
             await ending
         else:
             response = await text_command(bot, h.session.guild, h.member, "disconnect")
-            assert "Tasks stopped" in response.await_args.args[0]
+            assert "tasks continue" in response.await_args.args[0]
             assert not response.await_args.kwargs.get("delete_after")
+            assert not job.abort and job.streaming
+            await bot.remove_cog("VoiceCog")
         assert job.abort and job.closed
         assert not h.board.jobs() and h.runner.closed
     finally:
         await h.close()
 
 
-async def test_replies_only_to_this_sessions_card_or_notes_once(monkeypatch):
+async def test_replies_only_to_current_guild_cards_or_notes_once(monkeypatch):
     server = await Server.open(monkeypatch)
     try:
         first = await server.task("first")
@@ -494,7 +502,7 @@ async def test_task_outside_voice_names_the_author_only_on_the_card(
     server = await Server.open(monkeypatch)
     try:
         room, session = server.room, server.session
-        session.ai_coordinator.preferences = SessionPreferences("openai-live", "local")
+        assert session.board.runner
         await room.click(BOB)
         await room.leave_voice(ALICE)
         room.people.pop(ALICE)
@@ -561,10 +569,8 @@ async def test_typed_tasks_are_gated_before_pi(monkeypatch, issue):
     server = await Server.open(monkeypatch)
     try:
         session, room = server.session, server.room
-        if issue != "cloud":
-            session.ai_coordinator.preferences = SessionPreferences(
-                "openai-live", "local"
-            )
+        if issue == "cloud":
+            session.board.use(None)
         session.flags.switching_provider = issue == "switch"
         user = room.people[ALICE]
         if issue == "budget":
@@ -601,7 +607,9 @@ async def test_typed_tasks_are_gated_before_pi(monkeypatch, issue):
             assert {"cloud": "/set local", "budget": "Shorten"}[issue] in menu.answer
             if issue == "cloud":
                 assert "tasks" in menu.answer and "Pi on" in menu.answer
-        assert not session.board.runner.jobs and not session.board.jobs()
+        assert (
+            not session.board.runner or not session.board.runner.jobs
+        ) and not session.board.jobs()
     finally:
         await server.close()
 
@@ -610,7 +618,7 @@ async def test_task_rechecks_access_at_the_prompt_write(monkeypatch, tmp_path):
     server = await Server.open(monkeypatch)
     try:
         session = server.session
-        session.ai_coordinator.preferences = SessionPreferences("openai-live", "local")
+        assert session.board.runner
         trace = tmp_path / "trace"
         peer = Path(__file__).with_name("support") / "fake_pi.py"
         command = (sys.executable, str(peer), "board_normal", str(trace))
@@ -638,7 +646,7 @@ async def test_task_replayed_after_a_rejection_is_not_posted_again(monkeypatch):
     server = await Server.open(monkeypatch)
     try:
         session = server.session
-        session.ai_coordinator.preferences = SessionPreferences("openai-live", "local")
+        assert session.board.runner
         monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
         user = server.room.people[ALICE]
         ctx = SimpleNamespace(
@@ -647,6 +655,7 @@ async def test_task_replayed_after_a_rejection_is_not_posted_again(monkeypatch):
             send=AsyncMock(),
             interaction=None,
             message=SimpleNamespace(id=123),
+            channel=server.room.text,
         )
         task = server.cog.task_command.callback
         await task(server.cog, ctx, request="One")

@@ -22,7 +22,7 @@ from src.bot.session import show_text
 from src.bot.session.live_call import CallFailed
 from src.bot.session.call_settings import LiveWindowState as S
 from src.bot.session.show_text import TextChannel
-from src.bot.tasks.task_board import TaskBoard
+from tests.support.sessions import attached_board
 from src.config.config import Config
 from tests.support.fake_runner import FakeRunner
 from tests.support.live_harness import FakeClock
@@ -366,7 +366,7 @@ async def local_tasks(monkeypatch, *, send=None):
         channel=SimpleNamespace(send=send or post)
     )
     runner = FakeRunner()
-    board = TaskBoard(deps, runner, owner_id=ALICE)
+    board = attached_board(deps, runner, owner_id=ALICE)
     return board, runner, deps
 
 
@@ -452,7 +452,11 @@ async def test_task_in_text_reaches_the_model_once_without_speech_or_credit(
 
     async def submit():
         assert board.submit(
-            100, 'Write "verse" token=MARKER', by=member, fresh_speech=True
+            100,
+            'Write "verse" token=MARKER',
+            by=member,
+            channel=deps.ui.standby_message.channel,
+            fresh_speech=True,
         )[0]
         await runner.started()
 

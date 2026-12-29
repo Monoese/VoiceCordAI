@@ -115,7 +115,7 @@ async def test_every_broken_card_keeps_the_privacy_text(local, monkeypatch):
         Config, "ALLOWED_USER_IDS", frozenset({1}) if local else frozenset()
     )
     monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", frozenset())
-    session.ai_coordinator.active_pi_launch = object() if local else None
+    session.board.runner = object() if local else None
 
     async def card():
         async with session.deps.lock:

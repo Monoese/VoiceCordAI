@@ -489,7 +489,12 @@ class Tasks:
     def targets(self):
         return {}
 
-    def submit_tool(self, call, *, fresh_speech, targets, voice_users):
+    admission = object()
+
+    def refresh(self, link, *, keep_audience):
+        assert link is self.h.news
+
+    def submit_tool(self, call, *, fresh_speech, targets, voice_users, link, admission):
         if not fresh_speech:
             return TaskDecision("Ask again by voice")
         if call.call_id in self.done:

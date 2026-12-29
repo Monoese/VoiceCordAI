@@ -57,7 +57,7 @@ class SessionFence:
             runtime.on_disconnect if runtime is not None else lambda: None,
             deps.memory.forget,
             deps.voice.stop_playback,
-            self._board.close_sync,
+            lambda: self._board.detach(deps.news),
         )
 
     def _on_revocation_failed(self, errors: Sequence[Exception]) -> None:

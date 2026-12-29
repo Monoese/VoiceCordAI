@@ -59,12 +59,14 @@ class SessionUIManager:
         spec_lookup: Callable[[], ProviderSpec | None] = lambda: None,
         providers: Callable[[], Iterable[ProviderSpec]] = lambda: (),
         local_tasks_on: Callable[[], bool] = lambda: False,
+        voice_current: Callable[[], bool] = lambda: True,
         typed_input: Callable[[], bool] = lambda: False,
     ):
         self.guild = guild
         self._spec_lookup = spec_lookup
         self._providers = providers
         self._local_tasks_on = local_tasks_on
+        self._voice_current = voice_current
         self._typed_input = typed_input
         self.guild_id = guild.id
         self.bot_state = bot_state
@@ -117,7 +119,7 @@ class SessionUIManager:
             f"{during} Everyone in voice hears replies. I detect “{escape_inline(wake_word_name()[:32])}” locally in calls too, even without {Config.REACTION_GRANT_CONSENT}.\n"
             f"With {Config.REACTION_GRANT_CONSENT} or **Join**, "
             f"you agree to share one conversation with everyone here, {companies or vendor} for this session, even after a switch. "
-            f"Leaving stops your mic. Earlier words and task summaries stay until `{prefix}clear` or session end. Public posts stay.\n"
+            f"Leaving stops your mic. Earlier words stay until `{prefix}clear` or session end. Posts and Pi tasks stay.\n"
         )
         local = self._local_tasks_on()
         running = self.has_work()
@@ -131,15 +133,17 @@ class SessionUIManager:
             destination = (
                 f"in <#{Config.TASK_CARD_CHANNEL}>"
                 if Config.TASK_CARD_CHANNEL
-                else "here"
+                else "here for voice, in the command channel for text"
             )
             lines += (
                 f"**{scope}** · You also agree Pi can run host commands {approval}. "
                 "Anyone’s words can influence tasks. Pi and its services get requests, changes and answers. "
-                f"AI can read tasks. Cards, replies and files are public {destination}."
+                f"Anyone with access here can see server tasks by voice or text. Cards, replies and files are public {destination}."
             )
         else:
             lines += "**Pi off** · You also agree Pi can run host commands if enabled."
+        if not self._voice_current():
+            lines += f" Voice tools not updated. Retry `{prefix}set`."
         if local or running or self.pending_updates():
             if spec and spec.local_tasks:
                 lines += "\nI may return after silence to read questions or results aloud without sending your mic. **Leave** opts you out. Tasks continue;"

@@ -15,6 +15,7 @@ from discord.ext import commands
 import main
 from src.ai_services import registry
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
+from tests.support.sessions import bare_board
 from src.bot.state import BotState
 from src.config.config import (
     Config,
@@ -509,7 +510,9 @@ async def test_coordinator_config_error_names_env_var_without_secret(
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "secret-gem")
     factory = Mock(side_effect=ConfigurationError("API key is missing."))
     coordinator = AIServiceCoordinator(
-        BotState(), specs(spec("openai-live", factory), spec("gemini-live")), 1
+        BotState(),
+        specs(spec("openai-live", factory), spec("gemini-live")),
+        bare_board(1),
     )
     ctx = AsyncMock()
     if initial:
@@ -540,7 +543,7 @@ async def test_live_missing_key_offers_usable_provider(
     monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", provider)
     monkeypatch.setattr(Config, key, None)
     monkeypatch.setattr(Config, providers[alternative].key_env, "dummy")
-    coordinator = AIServiceCoordinator(BotState(), providers, 1)
+    coordinator = AIServiceCoordinator(BotState(), providers, bare_board(1))
     ctx = AsyncMock()
     if initial:
         assert not await coordinator.ensure_ready(ctx)

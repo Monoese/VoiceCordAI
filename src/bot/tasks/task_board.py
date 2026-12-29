@@ -1,10 +1,12 @@
-"""One session's local tasks. All decisions happen synchronously on its loop."""
+"""One guild’s local tasks. All decisions happen synchronously on its loop."""
+
+from __future__ import annotations
 
 import asyncio
-import threading
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from time import monotonic
-from typing import NamedTuple
+from typing import NamedTuple, TYPE_CHECKING
 
 import discord
 
@@ -16,9 +18,11 @@ from src.ai_services.local_tools import (
     parse_task,
     parse_tell,
 )
-from src.bot.session.ai_service_coordinator import PI_UNAVAILABLE
-from src.bot.session.context import SessionDeps, current_access_policy, may_interact
-from src.bot.session.conversation_memory import Conversation
+from src.bot.session.announcements import Announcements, Updates
+from src.bot.session.context import current_access_policy, may_interact
+from src.bot.session.conversation_memory import ConversationMemory
+from src.bot.tasks.task_access import TaskAccess
+from src.exceptions import ConfigurationError
 from src.bot.session.notices import discord_length, escape_inline
 from src.bot.tasks.task_cards import (
     APPROVAL_MINUTES,
@@ -27,7 +31,7 @@ from src.bot.tasks.task_cards import (
     stopping,
     task_channel,
 )
-from src.bot.tasks.task_job import Job, PI_TURNED_OFF
+from src.bot.tasks.task_job import Job, PI_TURNED_OFF, TaskRecord
 from src.bot.tasks.task_question import CLOSED, SKIP, Question
 from src.bot.tasks.task_sleep import (
     CHANGED,
@@ -42,10 +46,16 @@ from src.bot.tasks.task_sleep import (
 )
 from src.bot.tasks.task_text import TOO_LONG, normalize, refusal
 from src.config.config import Config
+from src.core.tasks import DelegationMode
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
+if TYPE_CHECKING:
+    from src.bot.session.session_ui_manager import SessionUIManager
+
 logger = get_logger(__name__)
+PI_UNAVAILABLE = "Pi unavailable. Check access and Pi setup on the host."
+SUPERSEDED = "A newer change replaced this one."
 APPROVAL_SECONDS = APPROVAL_MINUTES * 60
 _JUST_ENDED = "That task just ended; ask again in a minute to repeat it."
 
@@ -74,24 +84,35 @@ class TaskLink(NamedTuple):
 class _Ended(NamedTuple):
     until: float
     number: int
-    conversation: Conversation
+    conversation: object | None
     line: str
 
 
 class TaskBoard:
-    """The session supplies a runner only in local mode. No call owns it."""
+    """Own the runner and records; a voice session is only a listener."""
 
     def __init__(
-        self, deps: SessionDeps, runner: PiSupervisor | None, *, owner_id: int | None
+        self,
+        guild_id: int,
+        lookup: Callable[[int], discord.Guild | None],
+        runner: PiSupervisor | None,
+        *,
+        owner_id: int | None,
+        ready: bool,
+        clock: Callable[[], float] = monotonic,
     ):
         self._loop = asyncio.get_running_loop()
-        self._thread = threading.get_ident()
-        self._deps = deps
+        self.access = TaskAccess(guild_id, lookup, ready)
+        self._news: Announcements | None = None
+        self._memory: ConversationMemory | None = None
+        self._ui: SessionUIManager | None = None
+        self._request_id = object()
+        self.records: dict[int, TaskRecord] = {}
         self.runner = runner
         self._admission = object()
         self._owner_id = owner_id
         self._jobs: dict[int, Job] = {}
-        self._sleep = TaskSleep(deps.news.clock, self._press)
+        self._sleep = TaskSleep(clock, self._press)
         self._next = 1
         self._calls: set[str | int] = set()
         self._questions: dict[
@@ -99,22 +120,96 @@ class TaskBoard:
         ] = {}  # Remember closed targets, never their text.
         self._recent: dict[str, _Ended] = {}
         self._work: set[asyncio.Task[None]] = set()
-        self.idle_since = 0.0
-        self._idle = asyncio.Event()
-        self._idle.set()
+
+    def attach(
+        self, link: Announcements, memory: ConversationMemory, ui: SessionUIManager
+    ) -> None:
+        if self._sleep.closed:
+            return
+        if self._news:
+            self.detach(self._news)
+        self._news, self._memory, self._ui = link, memory, ui
+        self.refresh(link, keep_audience=False)
+
+    def detach(self, link: Announcements) -> None:
+        if self._news is not link:
+            return
+        self._news = self._memory = self._ui = None
+        link.forget()
+        for job in self._jobs.values():
+            job.updates.bind()
+
+    def refresh(self, link: Announcements, *, keep_audience: bool) -> None:
+        if self._news is link:
+            for job in self._jobs.values():
+                job.updates.bind(link, self._memory, keep_audience=keep_audience)
+
+    @property
+    def admission(self) -> object:
+        return self._admission
+
+    @property
+    def mode(self) -> DelegationMode:
+        return "local" if self.runner else "cloud"
+
+    def voice_enabled(self, link: Announcements, admission: object | None) -> bool:
+        return (
+            self._news is link
+            and admission is self._admission
+            and self.runner is not None
+            and not self._sleep.closed
+        )
+
+    @staticmethod
+    async def preflight() -> PiLaunch:
+        Config.validate_local_tasks()
+        try:
+            return await asyncio.to_thread(PiLaunch.from_config)
+        except ConfigurationError as error:
+            logger.warning("Local tasks unavailable: %s", error.message)
+        except Exception as exc:
+            log_unexpected(logger, "Local tasks unavailable", exc=exc)
+        raise ConfigurationError(PI_UNAVAILABLE)
+
+    async def set_mode(
+        self, mode: str, acknowledge: Callable[[], Awaitable[None]] | None
+    ) -> str | None:
+        if mode not in ("local", "cloud"):
+            return "Choose `cloud` (Pi off) or `local` (Pi on)."
+        self._request_id = request = object()
+        if mode == "cloud":
+            self.use(None)
+        if acknowledge:
+            await acknowledge()
+        if self._sleep.closed or request is not self._request_id:
+            return SUPERSEDED
+        if mode == "local":
+            try:
+                launch = await self.preflight()
+            except ConfigurationError:
+                return PI_UNAVAILABLE
+            if self._sleep.closed or request is not self._request_id:
+                return SUPERSEDED
+            self.use(launch)
+        return None
 
     def use(self, launch: PiLaunch | None) -> None:
-        """Commit admission with the provider. Started jobs own their processes."""
+        """Commit admission independently of voice. Started jobs own their processes."""
         if self._sleep.closed:
             return
         if launch is not None:
             if self.runner is None or self.runner.launch != launch:
+                if self.runner is None:
+                    self._admission = object()
                 self.runner = PiSupervisor(launch)
         elif self.runner is not None:
             self.runner = None
             self._admission = object()
             for job in self._jobs.values():
                 job.stop_unstarted()
+            self.access.wake()
+        if self._ui:
+            self._ui.schedule_update()
 
     @property
     def owner_known(self) -> bool:
@@ -140,35 +235,33 @@ class TaskBoard:
     def running_count(self) -> int:
         return sum(j.approved for j in self._jobs.values())
 
-    async def wait_idle(self) -> None:
-        """Pending approvals alone do not keep an empty room open."""
-        await self._idle.wait()
+    def _conversation(self) -> object | None:
+        return self._memory.current.token if self._memory else None
 
     def _results(self, *keys: str) -> str:
         """What the model may have missed. Never from a conversation it was cleared of."""
-        current = self._deps.memory.current
+        current = self._conversation()
         ended = (self._recent[key] for key in keys)
         return "".join(
             f" {e.line}"
             for e in ended
-            if e.conversation is current and e.number not in self._jobs and e.line
+            if current
+            and e.conversation is current
+            and e.number not in self._jobs
+            and e.line
         )
 
     def sleeping(self) -> tuple[int, ...]:
-        return tuple(
-            n
-            for n, t in self._sleep.tasks.items()
-            if not t.record.conversation.forgotten
-        )
+        return tuple(self._sleep.tasks)
 
     def targets(self) -> Targets:
         """Snapshot at delegation, not at tool delivery."""
-        return self._sleep.targets(self._jobs, self._deps.memory.current)
+        return self._sleep.targets(self._jobs)
 
     def _press(
         self, number: int, follow_up: int, interaction: discord.Interaction
     ) -> Proceed | str:
-        if not self._allowed(interaction.user):
+        if not self.access.allowed((interaction.user.id,)):
             return "Not allowed."
         if number in self._jobs:
             return RUNNING
@@ -182,7 +275,14 @@ class TaskBoard:
             if admission is not self._admission:
                 return CHANGED if self.runner else pi_off()
             return self.tell(
-                number, text, by=submission.user, source_id=submission.id, target=target
+                number,
+                text,
+                by=submission.user,
+                source_id=submission.id,
+                target=target,
+                channel=submission.channel
+                if isinstance(submission.channel, discord.abc.Messageable)
+                else None,
             ).text
 
         return proceed
@@ -191,21 +291,19 @@ class TaskBoard:
         self,
         call: ToolCall,
         *,
+        link: Announcements,
+        admission: object | None,
         fresh_speech: bool,
         targets: Targets,
         voice_users: tuple[int, ...] = (),
     ) -> TaskDecision:
-        if (
-            self._sleep.closed
-            or not self.runner
-            or not current_access_policy().is_restricted
+        if not self.voice_enabled(link, admission) or not self.access.allowed(
+            voice_users
         ):
-            self._calls.add(call.call_id)
             return TaskDecision(NOT_AVAILABLE)
-        current = self._deps.memory.current
         try:
             if call.name == "read_task":
-                result = self._read(current, parse_read(call.arguments_json))
+                result = self._read(parse_read(call.arguments_json))
                 return TaskDecision(result, accepted=True)
             if call.name == "tell_task":
                 number, text = parse_tell(call.arguments_json)
@@ -217,7 +315,6 @@ class TaskBoard:
                     text,
                     by=None,
                     source_id=call.call_id,
-                    conversation=current,
                     target=targets.get(number),
                     voice_users=voice_users,
                 )
@@ -234,17 +331,13 @@ class TaskBoard:
         )
         return TaskDecision(reply, accepted=accepted, spends_speech=accepted)
 
-    def _read(self, conversation: Conversation, number: int | None) -> str:
-        records = {record.number: record for record in conversation.tasks}
-        records.update(
-            (n, t.record)
-            for n, t in self._sleep.tasks.items()
-            if t.record.conversation is conversation
-        )
+    def _read(self, number: int | None) -> str:
+        records = self.records.copy()
+        records.update((n, t.record) for n, t in self._sleep.tasks.items())
         records.update(
             (job.number, job.record())
             for job in self._jobs.values()
-            if job.card and job.approved and job.ticket.conversation is conversation
+            if job.card and job.approved
         )
         lines = [
             record.describe(
@@ -285,22 +378,19 @@ class TaskBoard:
             return TaskDecision("That round has ended. Replies don’t start work.")
         return None
 
-    def _allowed(
-        self,
-        by: discord.Member | discord.User | None,
-        voice_users: tuple[int, ...] = (),
+    def _admit(
+        self, by: discord.Member | discord.User | None, users: tuple[int, ...]
     ) -> bool:
-        """Recheck the original participants' access, not who is still in the call."""
-        if self._sleep.closed or not current_access_policy().is_restricted:
-            return False
-        guild = self._deps.guild
-        if by is None:
-            return all(may_interact(guild, uid) for uid in voice_users)
-        return may_interact(guild, by.id)
+        guild = self.access.guild
+        if by is not None and guild:
+            return current_access_policy().is_restricted and may_interact(
+                guild, by.id, by
+            )
+        return self.access.allowed(users)
 
-    def _owner_allows(self, by: discord.Member | discord.User | None) -> bool:
+    def _owner_allows(self, user_id: int | None) -> bool:
         return Config.TASK_APPROVAL != "owner" or (
-            by is not None and by.id == self._owner_id
+            user_id is not None and user_id == self._owner_id
         )
 
     def tell(
@@ -310,7 +400,7 @@ class TaskBoard:
         *,
         by: discord.Member | discord.User | None,
         source_id: str | int,
-        conversation: Conversation | None = None,
+        channel: discord.abc.Messageable | None = None,
         target: Target | None = None,
         voice_users: tuple[int, ...] = (),
         question_id: int | None = None,
@@ -341,12 +431,10 @@ class TaskBoard:
         if not question and not self.runner:
             return TaskDecision(pi_off())
         if sleeper and not self._sleep.closed:
-            if sleeper.ready_at > self._deps.news.clock():
+            if sleeper.ready_at > self._sleep.clock():
                 return TaskDecision(JUST_SETTLED)
-            if sleeper.record.conversation is not self._deps.memory.current:
-                return TaskDecision(CHANGED)
             accepted, reply = self._submit(
-                text, by, previous=sleeper, voice_users=voice_users
+                text, by, previous=sleeper, voice_users=voice_users, channel=channel
             )
             return TaskDecision(
                 reply, accepted=accepted, spends_speech=accepted and by is None
@@ -359,26 +447,20 @@ class TaskBoard:
             or (job.handle and job.handle.ended)
         ):
             return TaskDecision("No such running task here.")
-        if not current_access_policy().is_restricted:
+        user_id = by.id if by else None
+        users = (user_id,) if user_id is not None else voice_users
+        if not self._admit(by, users):
             return TaskDecision("Not allowed.")
-        if by is None:
-            if conversation is None or conversation.forgotten:
-                return TaskDecision("Not allowed.")
-            author = "by voice"
-        else:
-            if not may_interact(self._deps.guild, by.id, by):
-                return TaskDecision("Not allowed.")
-            author = f"from {escape_inline(by.display_name)}"
+        author = f"from {escape_inline(by.display_name)}" if by else "by voice"
 
         def allowed() -> bool:
             return (
                 (question is not None or admission is self._admission)
-                and (conversation is None or not conversation.forgotten)
-                and self._owner_allows(by)
-                and self._allowed(by, voice_users)
+                and self._owner_allows(user_id)
+                and self.access.allowed(users)
             )
 
-        if not self._owner_allows(by):
+        if not self._owner_allows(user_id):
             return TaskDecision("Only the bot owner can answer or change a task here.")
         if not job.approved:
             return TaskDecision(
@@ -406,7 +488,6 @@ class TaskBoard:
         if question:
             if not question.claim(note):
                 return TaskDecision("Someone is already answering that question.")
-
         else:
             job.changes.append(note)
             job.changed.set()
@@ -420,6 +501,7 @@ class TaskBoard:
         *,
         fresh_speech: bool,
         by: discord.Member | discord.User | None = None,
+        channel: discord.abc.Messageable | None = None,
         voice_users: tuple[int, ...] = (),
     ) -> tuple[bool, str]:
         """Return (accepted, reply). Snapshot fresh_speech once per utterance.
@@ -429,7 +511,12 @@ class TaskBoard:
         replay = call_id in self._calls
         self._calls.add(call_id)
         return self._submit(
-            text, by, replay=replay, fresh=fresh_speech, voice_users=voice_users
+            text,
+            by,
+            replay=replay,
+            fresh=fresh_speech,
+            voice_users=voice_users,
+            channel=channel,
         )
 
     def _repeat(
@@ -443,12 +530,9 @@ class TaskBoard:
         key = text.strip()
         for job in self._jobs.values():
             if job.key == key:
-                same = job.ticket.conversation is self._deps.memory.current
                 if job.result:
-                    line = job.repeat_line() if same and by is None else ""
+                    line = job.repeat_line() if by is None else ""
                     return _refuse("just_ended", f"{_JUST_ENDED} {line}".rstrip())
-                if not same:
-                    return _refuse("already_running", "That is already running.")
                 state = "still running" if job.approved else "waiting for approval"
                 return _refuse("already_running", f"{job.view.label} is {state}.")
         now = monotonic()
@@ -471,6 +555,7 @@ class TaskBoard:
         by: discord.Member | discord.User | None,
         *,
         previous: Sleeper | None = None,
+        channel: discord.abc.Messageable | None = None,
         voice_users: tuple[int, ...] = (),
         replay: bool = False,
         fresh: bool = True,
@@ -483,7 +568,9 @@ class TaskBoard:
             or (waiting and not self._owner_id)
         ):
             return _refuse("unavailable", PI_UNAVAILABLE)
-        if by and not may_interact(self._deps.guild, by.id, by):
+        user_id = by.id if by else None
+        users = (user_id,) if user_id is not None else voice_users
+        if not self._admit(by, users):
             return _refuse("access", "Not allowed.")
         text = normalize(text)
         if reason := refusal(text, prompt=True):
@@ -496,7 +583,10 @@ class TaskBoard:
             return _refuse(
                 "limit", f"Task limit reached ({limit}). Cancel one or wait."
             )
-        channel = task_channel(self._deps)
+        guild = self.access.guild
+        if by is None and self._ui and self._ui.standby_message:
+            channel = self._ui.standby_message.channel
+        channel = task_channel(guild, channel) if guild else None
         if not channel:
             return _refuse("no_card_channel", PI_UNAVAILABLE)
         number = previous.record.number if previous else self._next
@@ -511,25 +601,22 @@ class TaskBoard:
         if discord_length(card.opening()) > 2000:
             card.stop()
             return _refuse("too_long", TOO_LONG)
-        conversation = (
-            previous.record.conversation if previous else self._deps.memory.current
-        )
-        if conversation.forgotten:
-            card.stop()
-            return False, CHANGED
-        conversation.on_forget(self._forget)
+        updates = Updates(number)
+        updates.bind(self._news, self._memory)
         job = Job(
             number,
             PiJob(previous.workspace if previous else self.runner.workspace(), text),
             text.strip(),
-            self._deps.news.expect(conversation, number),
+            updates,
+            self.access,
             card,
             previous,
         )
         self._jobs[number] = job
         if previous:
             self._sleep.take(number)
-            self._deps.news.retire(number)
+            if self._news:
+                self._news.retire(number)
         else:
             self._next += 1
         if not waiting:
@@ -538,13 +625,13 @@ class TaskBoard:
         # Only the worker is cancellable. Its done callback is the single path
         # to settlement, even when cancellation prevents the first step.
         def settle(worker: asyncio.Task[None]) -> None:
-            final = self._loop.create_task(self._finalize(job, by))
+            final = self._loop.create_task(self._finalize(job, user_id, channel))
             self._work.add(final)
             final.add_done_callback(self._finished)
             self._finished(worker)
 
         worker = self._loop.create_task(
-            self._run(job, channel, self.runner, by, voice_users, self._admission)
+            self._run(job, channel, self.runner, users, self._admission)
         )
         self._work.add(worker)
         worker.add_done_callback(settle)
@@ -558,7 +645,6 @@ class TaskBoard:
 
     def _approve(self, job: Job) -> None:
         job.approved = True
-        self._idle.clear()
         job.note_accepted()
 
     def cancel(
@@ -574,10 +660,11 @@ class TaskBoard:
             or (token is not None and token is not job.token)
             or job.result
             or (job.handle and job.handle.ended)
-            or not may_interact(self._deps.guild, member.id, member)
+            or not self.access.allowed((member.id,))
         ):
             return False
         job.cancel("Earlier actions can’t be undone.")
+        self.access.wake()
         return True
 
     def _act(self, job: Job, action: str, member: discord.Member | discord.User) -> str:
@@ -606,7 +693,7 @@ class TaskBoard:
             return "Task ended."
         if tool == "discord_send_file":
             return await job.send_file(
-                args["name"], self._deps.guild.filesize_limit, args.get("caption", "")
+                args["name"], self._file_limit(), args.get("caption", "")
             )
         if job.question:
             return "A question is already pending."
@@ -628,9 +715,10 @@ class TaskBoard:
         question = job.question = Question(
             job.ref,
             args["question"],
-            job.ticket,
+            job.updates,
+            self.access,
             lambda: job.alive,
-            lambda by: self._owner_allows(by) and self._allowed(by),
+            lambda by: self._owner_allows(by.id) and self.access.allowed((by.id,)),
             submit,
         )
         timer = asyncio.get_running_loop().call_at(question.deadline, question.close)
@@ -660,15 +748,24 @@ class TaskBoard:
         job: Job,
         channel: discord.abc.Messageable,
         runner: PiSupervisor,
-        by: discord.Member | discord.User | None,
-        voice_users: tuple[int, ...],
+        users: tuple[int, ...],
         admission: object,
     ) -> None:
-        def allowed() -> bool:
+        def needed() -> bool:
             return (
-                admission is self._admission
-                and (not job.previous or not job.ticket.conversation.forgotten)
-            ) and self._allowed(by, voice_users)
+                not job.result
+                and admission is self._admission
+                and not self._sleep.closed
+            )
+
+        async def before_prompt() -> bool:
+            if not await self.access.wait(needed):
+                return False
+            if not self.access.allowed(users):
+                job.terminal = "Not started"
+                job.result = "Access changed."
+                return False
+            return True
 
         if job.result or admission is not self._admission:
             return
@@ -688,16 +785,20 @@ class TaskBoard:
                     job.result = "Nobody approved it in time."
         if job.result:
             return
-        if not allowed():
+        if self.access.available() and not self.access.allowed(users):
             job.terminal = "Not started"
             job.result = "Access changed."
             return
         await job.execute(
-            runner, allowed, lambda tool, args: self._request(job, tool, args)
+            runner, before_prompt, lambda tool, args: self._request(job, tool, args)
         )
 
+    def _file_limit(self) -> int:
+        guild = self.access.guild
+        return guild.filesize_limit if guild else 0
+
     async def _finalize(
-        self, job: Job, by: discord.Member | discord.User | None
+        self, job: Job, user_id: int | None, channel: discord.abc.Messageable
     ) -> None:
         card = job.view
         if not job.result:
@@ -720,33 +821,34 @@ class TaskBoard:
                     if end.number == job.number:
                         self._recent[key] = end._replace(line="")
             if job.card and job.approved and (not job.previous or not job.unchanged):
-                job.ticket.conversation.remember_task(job.record())
+                self.records.pop(job.number, None)
+                self.records[job.number] = job.record()
+                if len(self.records) > 20:
+                    del self.records[next(iter(self.records))]
             if job.prompted:
                 self._recent[job.key] = _Ended(
                     monotonic() + 60,
                     job.number,
-                    job.ticket.conversation,
+                    self._conversation(),
                     job.repeat_line(),
                 )
-            job.ticket.result(job.result_line())
+            if ticket := job.updates.ticket:
+                ticket.result(job.result_line())
         except Exception as exc:
             log_unexpected(logger, "Task result delivery failed", exc=exc)
         finally:
             del self._jobs[job.number]
-            if job.approved and not self.running_count:
-                self.idle_since = monotonic()
-                self._idle.set()
-            self._deps.news.close(job.ticket)
-            if not self.runner and not self._jobs:
-                self._deps.ui.schedule_update()
+            job.updates.bind()
+            if not self.runner and not self._jobs and self._ui:
+                self._ui.schedule_update()
         posted = await card.finish(
             job.first_line,
             job.terminal,
             job.full_result or job.result,
             truncated=job.truncated,
-            file_limit=self._deps.guild.filesize_limit,
+            file_limit=self._file_limit(),
             verified=job.card is not None,
-            author_id=by.id if by else None,
+            author_id=user_id,
             continuation=continuation,
         )
         job.full_result = ""
@@ -761,28 +863,17 @@ class TaskBoard:
                 text = f"Task {job.number} · Not started. {PI_TURNED_OFF}"
             try:
                 async with asyncio.timeout(3):
-                    await self._deps.notices.send_notice(text, keep=True)
+                    await channel.send(
+                        text, allowed_mentions=discord.AllowedMentions.none()
+                    )
             except TimeoutError:
                 logger.warning("Task settlement notice timed out")
 
-    def _forget(self, conversation: Conversation | None) -> None:
-        if threading.get_ident() != self._thread:
-            self._loop.call_soon_threadsafe(self._forget, conversation)
-            return
-        self._sleep.forget(conversation)
-        for job in self._jobs.values():
-            if conversation is None:
-                job.cancel("Stopped: the session ended.")
-            elif (
-                job.previous
-                and job.ticket.conversation is conversation
-                and not job.prompted
-            ):
-                job.cancel("The conversation ended.")
-
     def close_sync(self) -> None:
-        self._sleep.closing.set()
-        self._forget(None)
+        self._sleep.close()
+        self.access.gateway(False)
+        for job in self._jobs.values():
+            job.cancel("Stopped: the bot left or shut down.")
 
     async def wait_settled(self) -> None:
         # Include done workers until their callbacks install their finalizers.

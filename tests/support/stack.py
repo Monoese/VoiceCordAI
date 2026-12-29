@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 
 from src.audio import wakeword
-from src.bot.session.guild_session import GuildSession
+from tests.support.sessions import session_with_board
 from src.bot.session.call_settings import LiveWindowState
 from src.config.config import Config
 from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
@@ -264,7 +264,7 @@ class Stack:
         bot = MagicMock()
         bot.user = SimpleNamespace(id=9999)
         settings = model.settings()
-        self.session = GuildSession(
+        self.session = session_with_board(
             self.guild,
             bot,
             {model.name: spec(model.name, settings=settings)},
@@ -382,6 +382,8 @@ async def stack(model_class, trigger, monkeypatch, **config):
     monkeypatch.setattr(wakeword, "WakeWordModel", HearsTheVoice)
     async with model_class.Server() as server:
         bot = Stack(model_class(server), trigger)
+        if Config.DELEGATION_MODE == "local":
+            bot.session.board.use(await bot.session.board.preflight())
         player = asyncio.create_task(bot.player())
         try:
             assert await bot.session.initialize_session(bot.ctx)
@@ -390,3 +392,4 @@ async def stack(model_class, trigger, monkeypatch, **config):
         finally:
             player.cancel()
             await bot.session.cleanup()
+            await bot.session.board.aclose()

@@ -173,6 +173,7 @@ class CallDesk:
             on_notice=self._on_notice,
             on_capture_lost=on_capture_lost,
             board=board,
+            admission=deps.coordinator.manager_admission,
             text_channel=text_channel,
         )
 

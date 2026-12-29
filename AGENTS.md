@@ -26,8 +26,10 @@ minutes of connected time with people, and delete it on last exit.
   out revocation. Put behavior in a collaborator: `LiveModeController` owns the
   capture. `CallDesk` + `LiveCall` run the call (`call_desk.py`, `live_call.py`,
   `call_roster.py`, `call_settings.py`). Also `ProviderSwitcher`, `SessionNotices`,
-  `TaskBoard` / `BoardCard` / `TaskSleep`, `Announcements` (pending lines and audiences),
+  `Announcements` (pending lines and audiences),
   `LinkRecovery`, `SessionFence` (fail closed).
+- `src/bot/tasks/`: one `TaskBoard` per guild owned by `VoiceCog`, with
+  `BoardCard`, `TaskSleep` and `TaskAccess`. A voice session is an optional listener.
 
 ## Rules for every input
 
@@ -131,7 +133,9 @@ new branch of a listener.
 
 - Local mode enables text tasks on every model. `ProviderSpec.local_tasks`
   means voice support; only a connection with Pi tools may use them.
-  Commit `board.use` synchronously with promotion and gating the old call.
+  Only explicit tasks settings change admission. Cloud closes immediately; local
+  commits after preflight. Discard stale provider candidates. Failed voice
+  updates do not roll back text. Bind tools and mirrors to link and admission.
   Off invalidates unopened prompts, changes and Continue forms, not started
   tasks or public answers to their questions.
 - `/task` goes straight to the board in local mode, even outside voice.
@@ -141,7 +145,7 @@ new branch of a listener.
   card without mentions. Never resend a possibly delivered reply. Carry
   result truncation through every fallback; keep only a bounded summary
   for the model and sleepers.
-- One `TaskBoard` per session. Answer tools immediately. Shared `CallTurns`
+- Answer tools immediately. Shared `CallTurns`
   checks fresh speech once per delegation since last acceptance, even without
   a pause. Playback starts settle answers in order; a refusal drops only its own.
   When speech overlaps commentary, allow for the speaker’s own answer first.
@@ -152,17 +156,16 @@ new branch of a listener.
   only the posted request, changes and answers, after any required owner approval.
   Allowlist the environment; never log task content, bot credentials or raw RPC.
 - `tell_task` needs the same speech and access as `run_task`. `read_task` needs
-  access, not speech. Only posted, approved tasks of this conversation are
-  visible, including its last 20 finished tasks. Clear also fences unsent voice
-  changes. People may still use `/tell` or reply to a task card or change note.
+  access, not speech. Only posted, approved tasks on this server are visible:
+  active, continuable and the last 20 finished. Clear keeps accepted changes. People may still use `/tell` or reply to a task card or change note.
   Recheck their access at the write. In owner mode changes must be typed by the owner.
 - A round is a Job. Only a complete, reaped round can sleep. Keep its locked
   workspace (send only from `work/`, never `session/`), not a process or slot.
   On wake verify the original session file and Pi's state before the prompt.
   A follow-up reserves synchronously, uses the same number but a new card,
   approval and limits. Restore the sleeper only on a certain non-send, never
-  with lost memory. Forget and close fence sleepers and unstarted follow-ups;
-  join all deletions. A started round still finishes after clear.
+  with lost memory. Only board close fences sleepers and unstarted follow-ups;
+  join all deletions. Voice teardown never closes the board.
 - Bind `tell_task` to round, running or asleep, and question at delegation.
   Refuse for 3 s from settlement, measured at input.
   Only `tell_task`, `/tell` and **Continue** may wake; plain replies never do.
@@ -178,18 +181,23 @@ new branch of a listener.
   Use the result ticket for the question; retire its line when it closes.
   Send only bounded regular files opened by name relative to the job descriptor,
   without following links. Join all reads and dialogs before removing the directory.
-- Bind `task_result_sink()` at admission. Only verified cards get acceptance
+- Bind `task_result_sink()` for each unsettled round at admission, voice attach
+  and clear. Never replay earlier events. Only verified cards get acceptance
   notes and request labels on scrubbed first paragraphs. Keep up to eight
   lines for 120 s. Join or the wake word adds a listener; silence and lost links
   do not remove them. Leave, `/hangup` or losing the exact ear a listener depends
-  on opts them out. Clear, moving and disconnect forget all tickets.
+  on opts them out. Drop pending lines on clear, move or detach; only clear
+  preserves the audience for future events.
   Only `openai-live` can announce, once, after gateway verification. Let the model
   pick a pause. Never send over a pending or playing answer. For a minute,
   refusing a repeat from the model
   also gives that line, only to the same conversation, unless the task changed.
 - With access, cancel until Pi settles. Jobs outlive calls, withdrawal, lost
   links and model or mode changes. Never retry work Pi may have received.
-- Fence the board at session end and join `board.aclose()` in owned cleanup.
+- Disconnect and guild unavailability gate human input to Pi. Wait up to 60s
+  before a write for RESUMED, complete READY or guild availability; recheck
+  permissions from bot.get_guild without yielding before writing. Fence boards
+  on removal, absence at READY or unload; own and join `board.aclose()`.
   Use `board.wait_settled()` in tests, not the session's short-work queue.
 
 ## Engineering boundaries

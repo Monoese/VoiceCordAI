@@ -21,8 +21,7 @@ assert sys.argv[3:-4] == [
     "just that it worked, in one or two short plain sentences. Then give details in "
     "Discord Markdown. Never reveal credentials. Use discord_ask only when you "
     "really need a decision from the person. People may continue this task later "
-    "in the same folder with this conversation. The folder is deleted when the "
-    "voice session ends or earlier. Use discord_send_file for anything they should keep.",
+    "in the same folder with this conversation. Storage is temporary. Use discord_send_file for anything they should keep.",
     "-e",
     str(Path(__file__).resolve().parents[2] / "src/ai_services/harness/pi_tools.ts"),
     "--model",

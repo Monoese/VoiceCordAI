@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import discord
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -78,10 +79,10 @@ class Room:
 
     @classmethod
     async def open(
-        cls, monkeypatch, name="openai-live", *, owner=None, tasks=False
+        cls, monkeypatch, name="openai-live", *, owner=None, tasks=False, rejoin=None
     ) -> Room:
         room = cls()
-        room.clock = FakeClock()
+        room.clock = rejoin.clock if rejoin else FakeClock()
         monkeypatch.setattr(Config, "LIVE_READY_CUE", True)
         monkeypatch.setattr(live_controller, "CallMixer", HandDrivenMixer)
         monkeypatch.setattr(live_controller, "WakeWordPool", HandDrivenWakePool)
@@ -93,7 +94,10 @@ class Room:
         )
         room.vendors = []
         room.session = session = await make_session(
-            MagicMock(), task_owner_id=owner, clock=room.clock
+            MagicMock(),
+            task_owner_id=owner,
+            clock=room.clock,
+            board=rejoin.session.board if rejoin else None,
         )
         coord = session.ai_coordinator
         for model in MODELS:
@@ -120,7 +124,9 @@ class Room:
             return room.cue_plays
 
         output.overlay_cue = overlay_cue
-        room.text = MagicMock(id=8, parent_id=None)
+        room.text = MagicMock(
+            spec=discord.TextChannel, id=8, parent_id=None, guild=session.guild
+        )
         room.cards = []
         room.tasks = []
         room.text.send = AsyncMock(side_effect=room.post)
@@ -128,7 +134,7 @@ class Room:
         coord.active_ai_service_manager = room.vendor_of(name)
         if tasks:
             monkeypatch.setattr(task_board, "PiSupervisor", FakeRunner)
-            coord.active_pi_launch = MagicMock()
+            session.board.runner = FakeRunner(MagicMock())
         room.seq = 0
         room.lit = {EAR: set()}  # The reactions on the card.
         room.discord = asyncio.Event()  # Cleared: it takes our answers late.
@@ -327,6 +333,7 @@ class Room:
             vendor.may_open.set()
             vendor.may_close.set()
         await self.session.cleanup()
+        await self.session.board.aclose()
         for vendor in self.vendors:
             assert not vendor.violations and not vendor.connected
         assert not self.session.consent_registry.snapshot.calls

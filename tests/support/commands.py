@@ -23,7 +23,7 @@ async def command_bot(providers=None, session=None):
     bot.dispatch = MagicMock()
     cog = VoiceCog(bot, providers or {})
     if session:
-        probe.cog_sessions(cog)[session.guild.id] = session
+        probe.register_session(cog, session)
     await bot.add_cog(cog)
     return bot
 
@@ -31,7 +31,13 @@ async def command_bot(providers=None, session=None):
 async def text_command(bot, guild, user, name, args=""):
     ctx = commands.Context(
         bot=bot,
-        message=MagicMock(guild=guild, author=user),
+        message=MagicMock(
+            guild=guild,
+            author=user,
+            channel=guild.get_channel_or_thread(8)
+            if hasattr(guild, "get_channel_or_thread")
+            else MagicMock(),
+        ),
         prefix="!",
         command=bot.get_command(name),
         invoked_with=name,
@@ -69,6 +75,10 @@ class Menu(Click):
             self.response.autocomplete = AsyncMock()
             for option in args:
                 option["focused"] = option["name"] == focused
+        if channel is None and hasattr(guild, "get_channel_or_thread"):
+            channel = guild.get_channel_or_thread(8)
+        if channel is not None:
+            channel.guild = guild
         interaction = MagicMock(
             spec=discord.Interaction,
             client=bot,

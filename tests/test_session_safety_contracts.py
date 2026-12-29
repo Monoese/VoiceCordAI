@@ -592,11 +592,14 @@ async def test_disconnect_does_not_wait_behind_slow_set_provider_staging():
     )
     started, release = asyncio.Event(), asyncio.Event()
 
-    async def preflight(_preferences):
+    prepare = session.ai_coordinator.prepare_candidate_provider
+
+    async def stage(*args):
         started.set()
         await release.wait()
+        return await prepare(*args)
 
-    session.ai_coordinator.preflight = preflight
+    session.ai_coordinator.prepare_candidate_provider = stage
     ctx = MagicMock()
     ctx.guild.id = 1
     ctx.send = AsyncMock()

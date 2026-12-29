@@ -11,6 +11,7 @@ from src.ai_services.providers.gemini_live.config import (
 )
 from src.ai_services.providers.openai_live.config import OPENAI_LIVE_CAPABILITIES
 from src.bot.session.guild_session import GuildSession
+from tests.support.sessions import session_with_board
 from src.bot.session.call_settings import LiveWindowState
 from src.config.config import Config
 from tests.support.live_harness import LIVE_CAPS, FakeProvider
@@ -78,7 +79,7 @@ def session_on_fakes(guild, bot, *names) -> GuildSession:
 
         return spec(name, factory=factory, api_key=lambda: "offline")
 
-    session = GuildSession(
+    session = session_with_board(
         guild=guild,
         bot=bot,
         provider_specs={name: fake(name) for name in names},

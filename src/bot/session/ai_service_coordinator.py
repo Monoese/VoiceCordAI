@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import secrets
 from collections.abc import Mapping
@@ -13,9 +12,8 @@ from src.ai_services.interface import LiveProvider
 from src.ai_services.registry import (
     ProviderSpec,
     usable_provider_names,
-    default_preferences,
 )
-from src.ai_services.harness import PiLaunch
+from src.bot.tasks.task_board import TaskBoard
 from src.core.preferences import SessionPreferences
 from src.bot.session.notices import receipt
 from src.bot.state import BotState, BotStateEnum
@@ -27,7 +25,7 @@ from src.utils.safe_log import log_unexpected
 logger = get_logger(__name__)
 
 
-PI_UNAVAILABLE = "Pi unavailable. Check access and Pi setup on the host."
+VOICE_UNCHANGED = "Pi setting applied to text. Voice not updated; retry `/set`."
 
 
 def model_line(spec: ProviderSpec, preferences: SessionPreferences) -> str:
@@ -47,14 +45,25 @@ class AIServiceCoordinator:
         self,
         bot_state: BotState,
         provider_specs: Mapping[str, ProviderSpec],
-        guild_id: int,
+        board: TaskBoard,
     ):
         self.bot_state = bot_state
         self.provider_specs = provider_specs
-        self.guild_id = guild_id
-        self.preferences = SessionPreferences(bot_state.active_ai_provider_name)
-        self.active_pi_launch: PiLaunch | None = None
+        self.guild_id = board.access.guild_id
+        self.board = board
+        self.manager_admission = board.admission
         self.active_ai_service_manager: LiveProvider | None = None
+
+    @property
+    def preferences(self) -> SessionPreferences:
+        return SessionPreferences(
+            self.bot_state.active_ai_provider_name,
+            self.board.mode,
+        )
+
+    @property
+    def voice_current(self) -> bool:
+        return self.manager_admission is self.board.admission
 
     async def dispose_manager(
         self,
@@ -87,7 +96,6 @@ class AIServiceCoordinator:
         """Shuts down the current AI provider, including its open windows."""
         manager = self.active_ai_service_manager
         self.active_ai_service_manager = None
-        self.active_pi_launch = None
         if manager is not None:
             provider_name = self.bot_state.active_ai_provider_name
             logger.info(
@@ -117,16 +125,12 @@ class AIServiceCoordinator:
 
     def promote_candidate_provider(
         self,
-        provider_name: str,
         candidate: LiveProvider,
-        preferences: SessionPreferences | None = None,
-        launch: PiLaunch | None = None,
     ) -> LiveProvider | None:
         """Publish a ready candidate without doing network I/O under the session lock."""
         old = self.active_ai_service_manager
         self.active_ai_service_manager = candidate
-        self.preferences = preferences or SessionPreferences(provider_name)
-        self.active_pi_launch = launch
+        self.manager_admission = self.board.admission
         return old
 
     def _config_error_text(
@@ -165,6 +169,7 @@ class AIServiceCoordinator:
         initial: bool = False,
     ) -> None:
         reference = secrets.token_hex(4)
+        prefix = "" if initial or self.voice_current else VOICE_UNCHANGED + " "
         if isinstance(exc, ConfigurationError):
             logger.error(
                 "AI configuration failed guild=%s provider=%s ref=%s: %s",
@@ -174,7 +179,7 @@ class AIServiceCoordinator:
                 type(exc).__name__,
             )
             problem = self._config_error_text(provider_name, exc, initial)
-            await receipt(ctx, f"{problem} (ref `{reference}`)")
+            await receipt(ctx, f"{prefix}{problem} (ref `{reference}`)")
             return
         # Provider exceptions may contain credentials or user content.
         logger.error(
@@ -185,7 +190,7 @@ class AIServiceCoordinator:
             type(exc).__name__,
         )
         problem = f"AI configuration failed for `{provider_name}`."
-        await receipt(ctx, f"{problem} Reference {reference}.")
+        await receipt(ctx, f"{prefix}{problem} Reference {reference}.")
 
     async def _create_and_set_manager(
         self, provider_name: str, ctx: commands.Context
@@ -193,12 +198,10 @@ class AIServiceCoordinator:
         """Creates and sets the AI service manager instance."""
         try:
             spec = self.provider_specs[provider_name]
-            preferences = default_preferences(spec)
+            preferences = SessionPreferences(provider_name, self.board.mode)
             spec.validate(preferences)
-            launch = await self.preflight(preferences)
             manager_instance = spec.create(preferences)
-            self.preferences = preferences
-            self.active_pi_launch = launch
+            self.manager_admission = self.board.admission
             self.active_ai_service_manager = manager_instance
             await self.bot_state.set_active_ai_provider_name(provider_name)
             logger.info(
@@ -214,20 +217,6 @@ class AIServiceCoordinator:
             self.active_ai_service_manager = None
             return False
 
-    @staticmethod
-    async def preflight(preferences: SessionPreferences) -> PiLaunch | None:
-        if preferences.delegation_mode == "local":
-            Config.validate_local_tasks()
-            try:
-                return await asyncio.to_thread(PiLaunch.from_config)
-            except ConfigurationError as error:
-                # Fixed text that names the setting. Discord gets only the advice.
-                logger.warning("Local tasks unavailable: %s", error.message)
-            except Exception as exc:
-                log_unexpected(logger, "Local tasks unavailable", exc=exc)
-            raise ConfigurationError(PI_UNAVAILABLE)
-        return None
-
     async def prepare_candidate_provider(
         self,
         provider_name: str,
@@ -236,13 +225,18 @@ class AIServiceCoordinator:
         preferences: SessionPreferences | None = None,
     ) -> LiveProvider | None:
         """Build a candidate without disturbing the active provider."""
-        preferences = preferences or SessionPreferences(provider_name)
+        preferences = preferences or SessionPreferences(provider_name, self.board.mode)
         if not is_voice_connected:
-            await receipt(ctx, "Connect to voice before switching providers.")
+            await receipt(
+                ctx,
+                "Connect to voice before switching providers."
+                if self.voice_current
+                else VOICE_UNCHANGED,
+            )
             return None
         if (
             self.bot_state.active_ai_provider_name == provider_name
-            and preferences.delegation_mode == self.preferences.delegation_mode
+            and self.voice_current
             and self.active_ai_service_manager is not None
             and self.bot_state.current_state != BotStateEnum.CONNECTION_ERROR
         ):

@@ -10,13 +10,12 @@ from discord.voice_state import ConnectionFlowState
 
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
-from src.bot.session.guild_session import GuildSession
+from tests.support.sessions import session_with_board
 from src.bot.session.call_settings import LiveWindowState
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState
 from src.config.config import Config
-from src.core.preferences import SessionPreferences
 from tests.support.ingress import write
 from tests.support.live_harness import FakeOutput, FakeProvider
 from tests.support.live_sessions import live_session, open_call
@@ -98,12 +97,11 @@ async def test_failed_initialization_rolls_back(failure):
         ),
         SessionUIManager=MagicMock(return_value=MagicMock(spec=SessionUIManager)),
     ):
-        session = GuildSession(ctx.guild, cog.bot, {})
+        session = session_with_board(ctx.guild, cog.bot, {})
     session.ai_coordinator.active_ai_service_manager = FakeProvider(
         session.consent_registry
     )
-    session.ai_coordinator.active_pi_launch = None
-    session.ai_coordinator.preferences = SessionPreferences("openai-live")
+    assert not session.board.runner
     session.voice_connection.audio_playback_manager = FakeOutput()
 
     async def connect(*args, **kwargs):

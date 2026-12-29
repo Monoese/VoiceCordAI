@@ -50,7 +50,9 @@ model explicitly: who is heard and how the call is billed have changed.
   in the server may. Pi needs at least one of them.
 - **Taking access away** removes that person from the AI call as soon as the bot
   receives the change. 👂 keeps listening locally but can't rejoin without access.
-  Started tasks continue; new prompts and changes need access when sent.
+  Started tasks continue. Prompts, changes and answers need access when sent.
+  If Discord disconnects or the server is unavailable, they wait up to 60 seconds
+  for a fresh membership check, within the usual time limits.
 - **Memory:** one conversation per session, only in the bot's memory. When it is full the
   oldest lines go. Pi's questions and short results are part of it. What the AI companies
   keep is up to their terms; the bot asks for no stored sessions where they offer the choice.
@@ -113,17 +115,18 @@ somebody is on the access list, everyone on it can turn Pi on.
 Good to know:
 
 - Requests, changes, questions, answers, files and results are public in the card's channel.
-  `TASK_CARD_CHANNEL` chooses another channel of the same server.
+  Channel boundaries do not isolate tasks: people with access across the server
+  can ask the voice AI about them, even after `/clear`.
 - Pi gets the request, the changes and the answers, not the conversation. Files it sends are
   not checked for secrets.
 - A finished task keeps its files and Pi conversation on this computer, not a running
   process. Anyone on the list can ask for up to 20 follow-ups. The bot keeps up to 10
-  finished tasks per server (1 GiB together, oldest out first) until `/clear`, a channel
-  move or session end. Switching models or turning Pi off doesn't delete them. After a
-  crash the first new task removes abandoned folders older than a minute.
-- Leaving the call, `/clear` and switching models don't stop a running task. **Cancel**,
-  `/cancel` and `/disconnect` do, but can't undo what it did or stop programs it left running.
-- The bot leaves an empty voice channel only after running tasks have finished.
+  finished tasks per server (1 GiB together, oldest out first). Removing the bot
+  from the server or stopping it ends running tasks and drops these workspaces.
+  Cancelled, failed and timed-out rounds don't keep files for follow-ups. After
+  a crash the first new task removes abandoned folders older than a minute.
+- Leaving voice, changing models, a Discord reconnect and `/clear` do not stop
+  tasks. Stopping a task cannot undo actions or stop programs Pi left running.
 - On `openai-live` the bot says questions and results to those who joined, even if the call has
   ended by then. It connects briefly for that, at your cost and without anybody's microphone.
   Everyone in the channel can hear it. **Leave** or `/hangup` opts only you out.

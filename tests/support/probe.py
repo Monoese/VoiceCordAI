@@ -26,7 +26,7 @@ def bot_state(session: GuildSession) -> BotState:
 
 
 def action_lock(session: GuildSession) -> asyncio.Lock:
-    return session._action_lock
+    return session.deps.lock
 
 
 def live_runtime(session: GuildSession):
@@ -49,6 +49,11 @@ def word_was_found(pool: WakeWordPool, user_id: int) -> bool:
 
 async def invoke_menu(bot, interaction):
     await bot.tree._call(interaction)
+
+
+def register_session(cog: VoiceCog, session: GuildSession) -> None:
+    cog_sessions(cog)[session.guild.id] = session
+    cog._boards[session.guild.id] = session.board
 
 
 def cog_sessions(cog: VoiceCog) -> dict[int, GuildSession]:

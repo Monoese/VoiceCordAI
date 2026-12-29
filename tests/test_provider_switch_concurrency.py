@@ -60,11 +60,14 @@ def hold_staging(session) -> tuple[asyncio.Event, asyncio.Event]:
     """Park the next `/set` off-lock, before its candidate exists."""
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def preflight(_preferences):
+    prepare = session.ai_coordinator.prepare_candidate_provider
+
+    async def stage(*args):
         entered.set()
         await release.wait()
+        return await prepare(*args)
 
-    session.ai_coordinator.preflight = preflight
+    session.ai_coordinator.prepare_candidate_provider = stage
     return entered, release
 
 

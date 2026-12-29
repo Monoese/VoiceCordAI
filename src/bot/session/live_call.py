@@ -286,6 +286,7 @@ class LiveCall:
         on_voice_leave: Callable[[int, CloseReason], object] | None = None,
         on_sound: Callable[[Participant | Literal["end", "fail"]], None] | None = None,
         board: TaskBoard | None = None,
+        admission: object | None = None,
         text_channel: TextChannel | None = None,
     ) -> None:
         self.provider = provider
@@ -314,6 +315,9 @@ class LiveCall:
         self._first_attempted = False
         self._on_capture_lost = on_capture_lost  # Gets the reader's epoch.
         self._board = board
+        self._admission = (
+            admission if admission is not None else board.admission if board else None
+        )
         self._text_channel = text_channel
         self._visit: _Visit | None = None
         news.on_ear_off = self._check_visit
@@ -1204,6 +1208,8 @@ class LiveCall:
             decision = (
                 self._board.submit_tool(
                     call,
+                    link=self._news,
+                    admission=self._admission,
                     fresh_speech=bool(wait and wait.fresh),
                     targets=wait.targets if wait else {},
                     voice_users=tuple(users),
@@ -1343,7 +1349,7 @@ class LiveCall:
                 and conversation is self._memory.current
                 and self.provider.capabilities.pi_tools
                 and self._board is not None
-                and self._board.runner is not None
+                and self._board.voice_enabled(self._news, self._admission)
             )
 
         async def send() -> None:
@@ -1460,7 +1466,9 @@ class LiveCall:
                             bool(
                                 self.provider.capabilities.pi_tools
                                 and self._board
-                                and self._board.runner
+                                and self._board.voice_enabled(
+                                    self._news, self._admission
+                                )
                             )
                         )
                     sent = await session.announce(text, can_publish=before_write)
@@ -1509,6 +1517,7 @@ class LiveCall:
             capture.mixer.forget_sync(target_rate=rate)
             self._anybody_speaks = False
         self.provider = provider
+        self._admission = self._board.admission if self._board else None
 
     def provider_ready(self) -> None:
         """The old provider is disposed. The closing connection still owns its slot."""
@@ -1523,6 +1532,8 @@ class LiveCall:
         """
         self._news.forget()
         known = self._memory.forget()
+        if self._board:
+            self._board.refresh(self._news, keep_audience=True)
         in_call = bool(self._roster)
         if self._capture is not None:
             self._capture.mixer.forget_sync()
@@ -1549,6 +1560,8 @@ class LiveCall:
         self._news.forget()
         self._memory.forget()
         self._everybody_leaves(reason)
+        if self._board and reason == "channel_moved":
+            self._board.refresh(self._news, keep_audience=False)
         self._close(reason, quarantine=True)
         self.detach_capture()
 

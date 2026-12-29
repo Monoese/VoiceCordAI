@@ -20,6 +20,7 @@ from discord.ext import commands
 import main
 from src.ai_services.interface import LiveProvider
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
+from tests.support.sessions import bare_board
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState
 from src.config.config import Config
@@ -83,7 +84,7 @@ def test_log_unexpected_logs_type_and_ref_without_text_or_traceback(caplog):
 async def test_dispose_manager_failure_logs_type_only(caplog):
     manager = MagicMock(spec=LiveProvider)
     manager.aclose = AsyncMock(side_effect=RuntimeError(MARKER))
-    coord = AIServiceCoordinator(BotState(), {}, guild_id=1)
+    coord = AIServiceCoordinator(BotState(), {}, bare_board(1))
     with caplog.at_level(
         logging.DEBUG, logger="src.bot.session.ai_service_coordinator"
     ):

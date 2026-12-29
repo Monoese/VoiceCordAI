@@ -17,6 +17,7 @@ from discord.ext import commands
 from src.ai_services.registry import PROVIDERS
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.guild_session import GuildSession
+from tests.support.sessions import session_with_board
 from src.config.config import Config
 from src.exceptions import StateTransitionError
 from tests.support import probe
@@ -31,7 +32,7 @@ def session_mock():
     mock.voice_ok = mock.is_closed = False
     mock.end_notice = None
     mock.notices = MagicMock()
-    mock.board = MagicMock(running_count=0, idle_since=0, wait_idle=AsyncMock())
+    mock.board = MagicMock(running_count=0)
     mock.board.jobs.return_value = ()
     mock.voice_connection = MagicMock()
     return mock
@@ -40,10 +41,12 @@ def session_mock():
 def _in_session(mode, provider="openai-live"):
     session = session_mock()
     session.ai_coordinator = MagicMock(active_spec=PROVIDERS[provider])
-    session.ai_coordinator.preferences.delegation_mode = mode
+    session.board.runner = MagicMock() if mode == "local" else None
+    session.guild.id = 789
+    session.board.sleeping.return_value = ()
     session.live = MagicMock()
     cog = VoiceCog(MagicMock(), PROVIDERS)
-    probe.cog_sessions(cog)[789] = session
+    probe.register_session(cog, session)
     ctx = AsyncMock(guild=SimpleNamespace(id=789), author=SimpleNamespace(id=1))
     return cog, session, ctx
 
@@ -59,7 +62,10 @@ async def test_brain_shows_or_switches_where_tasks_run():
 
     probe.cog_sessions(cog).clear()
     await cog.brain_command.callback(cog, ctx)
-    assert "connect` first" in ctx.send.await_args.args[0]
+    assert (
+        "Pi off" in ctx.send.await_args.args[0]
+        and "Voice disconnected" in ctx.send.await_args.args[0]
+    )
 
 
 @pytest.mark.asyncio
@@ -147,7 +153,7 @@ async def test_teardown_waits_for_initial_acquisition(stage, unload):
     guild.voice_client = None
     client.disconnect = AsyncMock()
     cog = VoiceCog(MagicMock(), {})
-    session = GuildSession(guild, cog.bot, {})
+    session = session_with_board(guild, cog.bot, {})
     ctx = SimpleNamespace(guild=guild, author=member, channel=text, send=AsyncMock())
     session.notices.check_permissions = AsyncMock(return_value=True)
     session.ai_coordinator.ensure_ready = AsyncMock(return_value=True)
@@ -299,7 +305,8 @@ class TestVoiceCogSessionManagement:
         return guild
 
     @patch("src.bot.cogs.voice_cog.GuildSession")
-    def test_get_or_create_session_creates_new(
+    @pytest.mark.asyncio
+    async def test_get_or_create_session_creates_new(
         self, mock_guild_session_class, voice_cog, mock_guild
     ):
         """Test that _get_or_create_session creates a new session when none exists."""
@@ -315,7 +322,7 @@ class TestVoiceCogSessionManagement:
             guild=mock_guild,
             bot=voice_cog.bot,
             provider_specs=voice_cog.provider_specs,
-            task_owner_id=12345,
+            board=voice_cog.board_for(mock_guild.id),
         )
 
 

@@ -335,6 +335,8 @@ class LiveModeController:
         if self.desk is None:
             self._deps.news.forget()
         known, ended = (memory.forget(), False) if runtime is None else runtime.forget()
+        if runtime is None:
+            self._board.refresh(self._deps.news, keep_audience=True)
         if not (known or ended):
             await receipt(ctx, "Nothing to forget.")
             return

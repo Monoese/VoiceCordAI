@@ -12,7 +12,7 @@ from src.ai_services.registry import (
     validate_selected_provider,
 )
 from src.ai_services.harness import PiLaunch
-from src.bot.session.ai_service_coordinator import AIServiceCoordinator
+from src.bot.tasks.task_board import TaskBoard
 from src.config import config
 from src.config.config import Config, parse_int_range_env
 from src.core.tasks import DELEGATION_MODES
@@ -135,16 +135,15 @@ async def test_local_requires_an_access_list(monkeypatch):
     with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
         resolve_preferences(OPENAI_LIVE, prefs, None)
     with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
-        await AIServiceCoordinator.preflight(prefs)
+        await TaskBoard.preflight()
 
 
 @pytest.mark.asyncio
 async def test_the_log_names_the_pi_setting_and_discord_does_not(monkeypatch, caplog):
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({1}))
     monkeypatch.setattr(Config, "PI_COMMAND", "no-such-program")
-    prefs = SessionPreferences(OPENAI_LIVE.name, "local")
     with pytest.raises(ConfigurationError) as raised:
-        await AIServiceCoordinator.preflight(prefs)
+        await TaskBoard.preflight()
     assert "PI_COMMAND" in caplog.text and "PI_COMMAND" not in raised.value.message
 
 

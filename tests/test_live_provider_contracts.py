@@ -19,7 +19,8 @@ from src.ai_services.interface import (
 )
 from src.audio.contracts import OutputPort
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
-from src.bot.session.guild_session import GuildSession
+from tests.support.sessions import bare_board
+from tests.support.sessions import session_with_board
 from src.bot.state import BotState, BotStateEnum
 from src.exceptions import ConfigurationError
 from tests.support.providers import openai_live_settings, spec
@@ -107,7 +108,7 @@ async def test_coordinator_supports_non_persistent_live_provider():
                 "openai-live", factory, openai_live_settings(model="gpt-live-1.1")
             )
         },
-        guild_id=123,
+        board=bare_board(123),
     )
     ctx = MagicMock()
     ctx.send = AsyncMock()
@@ -116,7 +117,7 @@ async def test_coordinator_supports_non_persistent_live_provider():
     assert isinstance(candidate, FakeLiveProvider)
     assert candidate.validated is True
 
-    old = coord.promote_candidate_provider("openai-live", candidate)
+    old = coord.promote_candidate_provider(candidate)
     await coord.dispose_manager(old)
     assert state.active_ai_provider_name == "openai-live"
 
@@ -144,7 +145,7 @@ async def test_coordinator_live_provider_validation_failure_cleans_up():
     coord = AIServiceCoordinator(
         bot_state=state,
         provider_specs={"openai-live": spec("openai-live", factory=bad_factory)},
-        guild_id=123,
+        board=bare_board(123),
     )
     ctx = MagicMock()
     ctx.send = AsyncMock()
@@ -166,7 +167,7 @@ async def test_guild_session_set_provider_promotes_live_provider():
     def live_factory(service_config):
         return FakeLiveProvider(service_config)
 
-    session = GuildSession(
+    session = session_with_board(
         guild=guild,
         bot=bot,
         provider_specs={"openai-live": spec("openai-live", factory=live_factory)},

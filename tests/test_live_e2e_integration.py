@@ -14,7 +14,7 @@ from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
 from src.ai_services.providers.openai_live.config import OpenAILiveSettings
 from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
 from src.bot.cogs.voice_cog import VoiceCog
-from src.bot.session.guild_session import GuildSession
+from tests.support.sessions import session_with_board
 from src.bot.session.call_settings import LiveWindowState
 from src.bot.state import BotStateEnum
 from src.config.config import Config
@@ -191,7 +191,7 @@ async def test_cross_vendor_live_switch_keeps_consent_and_the_conversation(
             instructions="",
             base_url=gemini_server.base_url,
         )
-        session = GuildSession(
+        session = session_with_board(
             guild=guild,
             bot=bot,
             provider_specs={
@@ -309,7 +309,7 @@ async def test_degraded_live_vendor_switch_keeps_consent(
             enable_google_search=True,
             base_url=gemini_server.base_url,
         )
-        session = GuildSession(
+        session = session_with_board(
             guild=guild,
             bot=bot,
             provider_specs={

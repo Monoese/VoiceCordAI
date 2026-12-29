@@ -6,12 +6,46 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from src.bot.session.guild_session import GuildSession
+from src.bot.tasks.task_board import TaskBoard
 from src.bot.state import BotStateEnum
 from tests.support.live_harness import FakeOutput, FakeProvider
 
 
+def bare_board(guild_id):
+    return TaskBoard(guild_id, lambda _: None, None, owner_id=None, ready=False)
+
+
+def session_with_board(
+    guild, bot, provider_specs, *, task_owner_id=None, clock=time.monotonic
+):
+    guild.unavailable = False
+    bot.get_guild = MagicMock(return_value=guild)
+    board = TaskBoard(
+        guild.id,
+        lambda gid: bot.get_guild(gid),
+        None,
+        owner_id=task_owner_id,
+        ready=True,
+        clock=clock,
+    )
+    return GuildSession(guild, bot, provider_specs, board=board, clock=clock)
+
+
+def attached_board(deps, runner, *, owner_id):
+    board = TaskBoard(
+        deps.guild.id,
+        deps.bot.get_guild,
+        runner,
+        owner_id=owner_id,
+        ready=True,
+        clock=deps.news.clock,
+    )
+    board.attach(deps.news, deps.memory, deps.ui)
+    return board
+
+
 async def make_session(
-    provider=None, *, task_owner_id=None, clock=time.monotonic
+    provider=None, *, task_owner_id=None, clock=time.monotonic, board=None
 ) -> GuildSession:
     """A connected session in STANDBY whose capture has not been started."""
     guild = SimpleNamespace(
@@ -20,8 +54,12 @@ async def make_session(
         voice_client=None,
         me=SimpleNamespace(voice=SimpleNamespace(mute=False)),
     )
-    session = GuildSession(
-        guild, MagicMock(), {}, task_owner_id=task_owner_id, clock=clock
+    session = (
+        GuildSession(board.access.guild, MagicMock(), {}, board=board, clock=clock)
+        if board
+        else session_with_board(
+            guild, MagicMock(), {}, task_owner_id=task_owner_id, clock=clock
+        )
     )
     session.origin_channel_id = 7
     session.voice_connection.is_connected = MagicMock(return_value=True)

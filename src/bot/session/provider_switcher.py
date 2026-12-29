@@ -8,11 +8,11 @@ from collections.abc import Awaitable, Callable
 from discord.ext import commands
 
 from src.ai_services.interface import LiveProvider
-from src.bot.tasks.task_board import TaskBoard
+from src.bot.tasks.task_board import PI_UNAVAILABLE, SUPERSEDED, TaskBoard
 from src.bot.session.context import SessionDeps, SessionFlags
 from src.bot.session.live_controller import LiveModeController
 from src.bot.session.notices import RECONNECTING, reader_notice, receipt
-from src.bot.session.ai_service_coordinator import PI_UNAVAILABLE, model_line
+from src.bot.session.ai_service_coordinator import VOICE_UNCHANGED, model_line
 from src.config.config import Config
 from src.ai_services.registry import (
     resolve_preferences,
@@ -79,7 +79,6 @@ class ProviderSwitcher:
             return False
         if self._flags.closed:
             return False
-        self._board.use(self._deps.coordinator.active_pi_launch)
         self._deps.restore_detectors()
         return True
 
@@ -123,12 +122,20 @@ class ProviderSwitcher:
                 text = PI_UNAVAILABLE
             await receipt(ctx, text)
             return
-        if self._busy:
+        if self._busy and mode is None:
             await receipt(ctx, IN_PROGRESS)
             return
         self._newest_request = request = object()
         voice_epoch = self._flags.voice_epoch
-        if acknowledge is not None:
+        admission = self._board.admission
+        if mode is not None:
+            if error := await self._board.set_mode(
+                preferences.delegation_mode, acknowledge
+            ):
+                await receipt(ctx, error)
+                return
+            admission = self._board.admission
+        elif acknowledge is not None:
             await acknowledge()
 
         ticket = object()
@@ -137,13 +144,20 @@ class ProviderSwitcher:
         async with self._deps.lock:
             if self._flags.closed or self._flags.control_lost:
                 return
-            if self._newest_request is not request:
-                refused = "A newer change replaced this one."
+            if (
+                self._newest_request is not request
+                or admission is not self._board.admission
+            ):
+                refused = SUPERSEDED if coord.voice_current else VOICE_UNCHANGED
             elif self._busy:
-                refused = IN_PROGRESS
+                refused = IN_PROGRESS if coord.voice_current else VOICE_UNCHANGED
             elif voice_epoch != self._flags.voice_epoch:
-                refused = self._cancelled(
-                    "the session changed meanwhile", provider_name, mode
+                refused = (
+                    self._cancelled(
+                        "the session changed meanwhile", provider_name, mode
+                    )
+                    if coord.voice_current
+                    else VOICE_UNCHANGED
                 )
             else:
                 voice_connected = (
@@ -154,11 +168,6 @@ class ProviderSwitcher:
             await receipt(ctx, refused)
             return
         try:
-            try:
-                launch = await coord.preflight(preferences)
-            except ConfigurationError:
-                await receipt(ctx, PI_UNAVAILABLE)
-                return
             candidate = await coord.prepare_candidate_provider(
                 provider_name,
                 ctx,
@@ -174,17 +183,18 @@ class ProviderSwitcher:
                 async with self._deps.lock:
                     if self._flags.closed or self._flags.control_lost:
                         return
-                    if not self._flags.voice_ok or not self._deps.voice.is_connected():
+                    if admission is not self._board.admission:
+                        cancel_reason = "the Pi setting changed"
+                    elif (
+                        not self._flags.voice_ok or not self._deps.voice.is_connected()
+                    ):
                         cancel_reason = "the voice connection dropped"
                     elif voice_epoch != self._flags.voice_epoch:
                         cancel_reason = "the session changed meanwhile"
                     else:
                         in_call = bool(self._deps.consent.snapshot.calls)
                         self._flags.switching_provider = True
-                        dispose = coord.promote_candidate_provider(
-                            provider_name, candidate, preferences, launch
-                        )
-                        self._board.use(launch)
+                        dispose = coord.promote_candidate_provider(candidate)
                         continued = self._live.change_provider(candidate)
                         promoted = True
                         await self._deps.bot_state.set_active_ai_provider_name(
@@ -216,13 +226,20 @@ class ProviderSwitcher:
                 )
                 if cancel_reason is not None and not self._flags.closed:
                     await receipt(
-                        ctx, self._cancelled(cancel_reason, provider_name, mode)
+                        ctx,
+                        self._cancelled(cancel_reason, provider_name, mode)
+                        if coord.voice_current
+                        else VOICE_UNCHANGED,
                     )
                 return
             result = await asyncio.shield(handoff)
             if result is None or self._flags.closed or self._flags.control_lost:
                 return
-            text = model_line(spec, preferences)
+            text = (
+                model_line(spec, coord.preferences)
+                if coord.voice_current
+                else VOICE_UNCHANGED
+            )
             if not result:
                 text += " " + reader_notice()
             elif continued and self._deps.consent.snapshot.calls:

@@ -4,7 +4,7 @@ import asyncio
 import io
 import re
 from typing import TYPE_CHECKING
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import closing
 from dataclasses import dataclass, field
 
@@ -16,8 +16,8 @@ from src.ai_services.harness.pi_rpc import (
     PiSupervisor,
     RequestHandler,
 )
-from src.bot.session.announcements import Ticket
-from src.bot.session.conversation_memory import Conversation
+from src.bot.session.announcements import Updates
+from src.bot.tasks.task_access import TaskAccess
 from src.bot.tasks.task_cards import (
     BoardCard,
     TaskNote,
@@ -83,7 +83,6 @@ class TaskRecord:
     request: str = field(repr=False)
     changes: tuple[tuple[str, str], ...] = field(repr=False)
     result: str = field(repr=False)
-    conversation: Conversation = field(repr=False)
     question: str = field(repr=False)
 
     follow_up: int
@@ -113,7 +112,8 @@ class Job:
     number: int
     request: PiJob
     key: str = field(repr=False)
-    ticket: Ticket = field(repr=False)
+    updates: Updates = field(repr=False)
+    access: TaskAccess = field(repr=False)
     view: BoardCard = field(repr=False)
     previous: "Sleeper | None" = None
     token: object = field(default_factory=object)
@@ -204,7 +204,6 @@ class Job:
                 for note in self.changes
             ),
             self._summary(),
-            self.ticket.conversation,
             self.question.text if self.question and self.question.open else "",
             self.view.follow_up,
         )
@@ -241,7 +240,7 @@ class Job:
         assert self.card
         if handle.ended:
             return
-        if not note.allowed():
+        if not await self.access.wait(lambda: not handle.ended) or not note.allowed():
             note.stage = "denied"
             await report_changes(self.card, self.ref, [note])
             return
@@ -258,10 +257,13 @@ class Job:
             await note.update(message)
 
         try:
-            note.record(self.ticket, self.ref, answer=False)
+            note.record(self.updates.ticket, self.ref, answer=False)
             if not await handle.wait_streaming() or self.result:
                 note.stage = "late"
-            elif not note.allowed():
+            elif (
+                not await self.access.wait(lambda: handle.streaming)
+                or not note.allowed()
+            ):
                 note.stage = "denied"
             else:
                 note.stage = "writing"
@@ -291,12 +293,15 @@ class Job:
         return line if len(line) <= 80 else line[:79] + "…"
 
     def note_accepted(self) -> None:
+        ticket = self.updates.ticket
+        if not ticket:
+            return
         typed = self.view.author is not None
         if not self.card:
             if not typed:
-                self.ticket.conversation.note(None)
+                ticket.conversation.note(None)
             return
-        self.ticket.note(
+        ticket.note(
             quoted_line(f"{self.view.label} accepted: ", self.first_line),
             background=quoted_line(
                 f"Somebody gave Pi this task in text: {self.view.label}: ",
@@ -353,22 +358,20 @@ class Job:
     async def execute(
         self,
         runner: PiSupervisor,
-        allowed: Callable[[], bool],
+        before_prompt: Callable[[], Awaitable[bool]],
         on_request: RequestHandler,
     ) -> None:
-        def can_send() -> bool:
-            # Once started, changes require their own author's access.
-            return not self.result and (self.prompted or allowed())
-
         self.handle = runner.reserve(
             self.request,
-            can_send=can_send,
+            can_send=lambda: not self.result,
+            before_prompt=before_prompt,
             on_progress=self.progress,
             on_request=on_request,
         )
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self._send_changes(self.handle))
             result = await self.handle.run()
+            self.access.wake()
             if not self.result:
                 self.view.end_progress()
             if self.question:

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.bot.session.guild_session import GuildSession
+from tests.support.sessions import session_with_board
 from tests.support.providers import spec, specs
 
 
@@ -18,7 +18,7 @@ async def test_set_provider_unknown_name_lists_every_valid_provider():
         spec("gemini-live", factory=MagicMock()),
     )
     guild = SimpleNamespace(id=1, voice_client=None)
-    session = GuildSession(guild, MagicMock(), factories)
+    session = session_with_board(guild, MagicMock(), factories)
     ctx = SimpleNamespace(send=AsyncMock())
     try:
         await session.set_provider(ctx, "nope")
@@ -37,7 +37,7 @@ async def test_set_provider_unknown_name_lists_every_valid_provider():
 @pytest.mark.asyncio
 async def test_initialize_session_stops_before_voice_connect_when_ai_fails():
     guild = SimpleNamespace(id=2, voice_client=None, me=None)
-    session = GuildSession(guild, MagicMock(), {})
+    session = session_with_board(guild, MagicMock(), {})
     session.ai_coordinator.ensure_ready = AsyncMock(return_value=False)
     session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
     voice_channel = SimpleNamespace(id=99)

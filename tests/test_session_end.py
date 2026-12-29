@@ -1,4 +1,4 @@
-"""However a session ends, everything stops at once: before a lock, a notice or an ack."""
+"""Session end stops voice before a lock, notice or ack. Guild tasks survive."""
 
 import asyncio
 from types import SimpleNamespace
@@ -10,7 +10,7 @@ from src.audio.contracts import PlaybackStreamHandle
 from src.audio.output import OutputController
 from src.bot.cogs import voice_cog
 from src.bot.cogs.voice_cog import VoiceCog
-from src.bot.session.guild_session import GuildSession
+from tests.support.sessions import session_with_board
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.config.config import Config
 from src.exceptions import StateTransitionError
@@ -29,7 +29,7 @@ OWNER = SimpleNamespace(id=99, roles=[])
 
 
 @pytest.mark.parametrize("end", ["fence_control_lost", "fence_cleanup"])
-async def test_a_waiting_task_cannot_start_once_the_session_ends(end, monkeypatch):
+async def test_a_waiting_task_can_start_after_the_session_ends(end, monkeypatch):
     monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({OWNER.id}))
     session = await make_session(task_owner_id=OWNER.id)
@@ -51,10 +51,12 @@ async def test_a_waiting_task_cannot_start_once_the_session_ends(end, monkeypatc
     getattr(session, end)()
     click = Click(OWNER)
     await click.press(cards[0], "Run")
-    assert click.answer == "This task has ended."
-    await board.wait_settled()
-    assert not runner.jobs
+    assert click.answer == "Approved."
     await session.cleanup()
+    job = await runner.started()
+    assert not job.abort
+    await board.aclose()
+    assert job.abort and job.closed
 
 
 @pytest.mark.parametrize("end", ["fence_control_lost", "fence_cleanup"])
@@ -194,7 +196,7 @@ async def test_a_connect_that_loses_its_session_says_why(cause):
     bot = MagicMock()
     bot.user.id = 99
     cog = VoiceCog(bot, {})
-    session = GuildSession(guild, bot, {})
+    session = session_with_board(guild, bot, {})
     session.notices.check_permissions = AsyncMock(return_value=True)
     session.ai_coordinator.ensure_ready = AsyncMock(return_value=True)
     session.voice_connection.connect_to_channel = AsyncMock(return_value=True)

@@ -24,7 +24,6 @@ from src.ai_services.harness.pi_workspace import PiWorkspace
 from src.bot.cogs.voice_cog import CancelPicker
 from src.bot.tasks import task_board, task_sleep
 from src.config.config import Config
-from src.core.preferences import SessionPreferences
 from src.core.tasks import OUTCOME_UNKNOWN, TaskResult
 from tests.support.commands import text_command
 from tests.support.fake_runner import FakeRunner
@@ -44,17 +43,31 @@ async def server(monkeypatch):
 
 
 def tell(s, key=101, *, number=1, text="Mountains"):
-    return s.session.board.tell(number, text, by=s.room.people[BOB], source_id=key)
+    return s.session.board.tell(
+        number, text, by=s.room.people[BOB], source_id=key, channel=s.room.text
+    )
 
 
 def voice(s, targets, key="voice", *, fresh=True):
     call = ToolCall(key, "tell_task", json.dumps({"number": 1, "text": "Mountains"}))
-    return s.session.board.submit_tool(call, targets=targets, fresh_speech=fresh)
+    return s.session.board.submit_tool(
+        call,
+        link=s.session.deps.news,
+        admission=s.session.board.admission,
+        targets=targets,
+        fresh_speech=fresh,
+    )
 
 
 def read(s):
     call = ToolCall("look", "read_task", '{"number":1}')
-    return s.session.board.submit_tool(call, targets={}, fresh_speech=False).text
+    return s.session.board.submit_tool(
+        call,
+        link=s.session.deps.news,
+        admission=s.session.board.admission,
+        targets={},
+        fresh_speech=False,
+    ).text
 
 
 async def finish(s, *, wait=3):
@@ -135,7 +148,7 @@ async def test_continue_uses_one_new_slot_card_and_result_per_round(
         and not board.running_count
         and not s.session.ui_manager.has_work()
     )
-    await asyncio.wait_for(board.wait_idle(), 1)
+    await asyncio.wait_for(board.wait_settled(), 1)
     assert not board.cancel(1, s.room.people[ALICE])
     assert "can continue" in read(s) and "Sea" in read(s)
     settings = await text_command(s.bot, s.guild, s.room.people[ALICE], "settings")
@@ -275,7 +288,7 @@ async def test_voice_follow_up_needs_new_owner_approval_and_a_verified_card(
 
 @pytest.mark.parametrize("when", ["before", "posted", "approved", "running"])
 @pytest.mark.parametrize("ending", ["clear", "close", "content", "move"])
-async def test_forgetting_fences_both_sides_of_the_wake(
+async def test_only_board_close_fences_both_sides_of_the_wake(
     server, monkeypatch, when, ending
 ):
     s = server
@@ -304,15 +317,26 @@ async def test_forgetting_fences_both_sides_of_the_wake(
         s.room.call.on_channel_moved()
     else:
         board.close_sync()
+    if ending != "close":
+        assert not workspace.deleted
+        if when == "before":
+            assert voice(s, snapshot).accepted
+        elif when == "posted":
+            await task_click(s).press(approval, "Run")
+        job = await board.runner.started()
+        assert not job.abort
+        job.finish()
+        await board.wait_settled()
+        assert not workspace.deleted and board.sleeping() == (1,)
+        assert "Follow-up 1 · Result" in s.room.tasks[-1].content
+        return
     assert not board.sleeping() and not voice(s, snapshot).accepted
     if when == "running":
-        assert job.abort == (ending == "close")
+        assert job.abort
         job.finish()
     await asyncio.wait_for(board.wait_settled(), 2)
     assert workspace.deleted and not result.view
     assert len(board.runner.jobs) == (2 if when == "running" else 1)
-    if when == "running" and ending != "close":
-        assert "Follow-up 1 · Result" in s.room.tasks[-1].content
 
 
 @pytest.mark.parametrize("first", ["evict", "wake"])
@@ -364,16 +388,14 @@ async def test_mode_switch_keeps_a_sleeper_but_never_starts_pi_in_cloud(server):
     s = server
     board = s.session.board
     old = await sleep(s)
-    coord = s.session.ai_coordinator
-    coord.preferences = SessionPreferences("openai-live", "local")
-    coord.preflight = AsyncMock(return_value=None)
+    assert board.runner
     await s.command("set", "gemini-live cloud")
     assert not board.runner
     assert "/set local" in tell(s).text
     click = task_click(s)
     await click.press(s.room.tasks[-1], "Continue")
     assert "/set local" in click.answer and not old.deleted
-    coord.preflight.return_value = object()
+    board.preflight = AsyncMock(return_value=object())
     await s.command("set", "openai-live local")
     assert tell(s, 102).accepted and await finish(s) is old
 
@@ -469,16 +491,17 @@ async def test_voice_writes_recheck_every_original_participant(
         )
 
 
-async def test_cancel_picker_cannot_stop_a_later_round(server):
+@pytest.mark.parametrize("selection", ["1", "all"])
+async def test_cancel_picker_cannot_stop_a_later_round(server, selection):
     s = server
     board = s.session.board
     await s.task()
-    picker = CancelPicker(s.session)
+    picker = CancelPicker(s.session.board)
     await finish(s)
     assert tell(s).accepted
     job = await board.runner.started()
     click = task_click(s)
-    with patch.object(type(picker.choose), "values", ["1"]):
+    with patch.object(type(picker.choose), "values", [selection]):
         await picker.choose.callback(click)
     assert not job.abort and "Stopping" not in click.answer
 
@@ -646,8 +669,8 @@ async def test_pi_must_reopen_the_same_file_with_messages_before_the_prompt(
             "Mountains",
         ]
         s.session.conversation_memory.forget()
-        assert not board.sleeping()
-        await board.wait_settled()
+        assert board.sleeping() == (1,) and root.exists()
+        await board.aclose()
         assert not root.exists()
 
 
@@ -695,7 +718,7 @@ async def test_workspace_has_one_owner_on_each_exit(
 
 
 @pytest.mark.parametrize("ending", ["clear", "move", "content", "disconnect"])
-async def test_forget_during_measurement_cannot_restore_files(
+async def test_only_board_close_during_measurement_prevents_sleep(
     server, tmp_path, monkeypatch, ending
 ):
     s = server
@@ -727,8 +750,9 @@ async def test_forget_during_measurement_cannot_restore_files(
     finally:
         release.set()
     await board.wait_settled()
-    assert not board.sleeping() and not list((tmp_path / "jobs").iterdir())
-    assert "好了" in s.room.tasks[-1].content and not s.room.tasks[-1].view
+    kept = ending != "disconnect"
+    assert bool(board.sleeping()) == bool(list((tmp_path / "jobs").iterdir())) == kept
+    assert "好了" in s.room.tasks[-1].content and bool(s.room.tasks[-1].view) == kept
 
 
 @pytest.mark.parametrize(
@@ -818,9 +842,7 @@ async def test_cancelling_worker_during_reap_keeps_files_until_peer_exits(
     assert board.sleeping() == (1,)
 
 
-async def test_off_loop_forget_fences_before_cleanup_and_close_joins_it(
-    server, tmp_path
-):
+async def test_off_loop_forget_keeps_a_sleeper_until_board_close(server, tmp_path):
     s = server
     root = await on_disk(s, tmp_path)
     board = s.session.board
@@ -830,7 +852,7 @@ async def test_off_loop_forget_fences_before_cleanup_and_close_joins_it(
     thread.start()
     thread.join(timeout=2)
     assert conversation.forgotten and not thread.is_alive()
-    assert not board.sleeping() and not tell(s).accepted
+    assert board.sleeping() == (1,) and tell(s).accepted
     await board.aclose()
     assert not root.exists()
 
@@ -848,12 +870,14 @@ async def test_slow_retirement_edit_cannot_hold_session_end(server, tmp_path):
     result = s.room.tasks[-1]
     result.edit.side_effect = stall
     try:
-        await asyncio.wait_for(board.aclose(), 1)
-        assert not root.exists() and result.view.is_finished()
+        closing = asyncio.create_task(board.aclose())
         await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(s.session.cleanup(), 1)
+        assert result.view.is_finished() and not closing.done()
     finally:
         release.set()
-    assert result.edit.await_count == 1
+    await closing
+    assert not root.exists() and result.edit.await_count == 1
 
 
 async def test_cancelled_close_still_joins_deletion(server, tmp_path, monkeypatch):

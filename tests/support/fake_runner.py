@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from pytest import MonkeyPatch
 
-from src.bot.session.guild_session import GuildSession
+from tests.support.sessions import session_with_board
 from src.config.config import Config
 from src.core.tasks import NOT_STARTED, TaskResult
 from tests.support.discord_payload import check_payload
@@ -15,7 +15,8 @@ from tests.support.sessions import make_guild_and_channel, wait_until
 
 
 class FakeHandle:
-    def __init__(self, request, can_send, on_request, on_progress):
+    def __init__(self, request, can_send, on_request, on_progress, before_prompt):
+        self.before_prompt = before_prompt
         self.on_request = on_request
         self.on_progress = on_progress
         self.requests = []
@@ -60,7 +61,7 @@ class FakeHandle:
     async def run(self):
         self.spawned.set()
         await self.start.wait()
-        if not self.abort:
+        if not self.abort and await self.before_prompt():
             assert self.can_send()
             self.prompted = True
             self.streaming = True
@@ -68,6 +69,7 @@ class FakeHandle:
             self.ready.set()
             await self.done.wait()
         if not self.prompted:
+            self.finish()
             return TaskResult(self.job_id, "Not started", NOT_STARTED)
         return self.result
 
@@ -116,8 +118,8 @@ class FakeRunner:
         self.configure = lambda job: None
         self.closed = False
 
-    def reserve(self, request, *, can_send, on_request, on_progress):
-        job = FakeHandle(request, can_send, on_request, on_progress)
+    def reserve(self, request, *, can_send, on_request, on_progress, before_prompt):
+        job = FakeHandle(request, can_send, on_request, on_progress, before_prompt)
         assert can_send()
         self.configure(job)
         self.jobs.append(job)
@@ -141,7 +143,7 @@ class TaskHarness:
         self.voice.voice_states[43] = None
         self.member.roles = []
         self.clock = FakeClock()
-        self.session = s = GuildSession(guild, MagicMock(), {}, clock=self.clock)
+        self.session = s = session_with_board(guild, MagicMock(), {}, clock=self.clock)
         s.origin_channel_id = self.voice.id
         self.consent = s.consent_registry
         s.voice_connection.current_channel = lambda: self.voice

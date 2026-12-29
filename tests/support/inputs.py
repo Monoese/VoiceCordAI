@@ -30,7 +30,6 @@ from src.ai_services.events import (
 from src.audio.wakeword import WakeWordPool
 from src.bot.cogs.voice_cog import CancelPicker
 from src.config.config import Config
-from src.core.preferences import SessionPreferences
 from tests.support.commands import command_bot, text_command
 from tests.support.fake_runner import FakeRunner
 from tests.support.sessions import Click, wait_until
@@ -60,8 +59,10 @@ class Server:
         monkeypatch.setattr(VoiceBot, "user", SimpleNamespace(id=BOT))
         server.guild = session.guild  # What discord.py has in its cache.
         monkeypatch.setattr(VoiceBot, "get_guild", lambda _self, _id: server.guild)
+        session.bot.get_guild = lambda _id: server.guild
         server.bot = await command_bot(session=session)
         server.cog = server.bot.get_cog("VoiceCog")
+        await server.cog.on_ready()
         return server
 
     async def fetch_card(self, _id):
@@ -188,15 +189,12 @@ async def set_model(server: Server) -> None:
 
 
 async def set_brain(server: Server, via: str = "brain") -> None:
-    coordinator = server.session.ai_coordinator
-    name = coordinator.preferences.provider_name
-    coordinator.preferences = SessionPreferences(name, "local")
     await server.command(via, "cloud")
 
 
-async def cancel_task(server: Server) -> None:
+async def cancel_task(server: Server, number="1") -> None:
     await server.task()
-    await server.command("cancel", "1")
+    await server.command("cancel", number)
     await wait_until(lambda: not server.session.board.jobs())
 
 
@@ -291,14 +289,16 @@ def press_on_task(label: str, *, approval: bool):
     return drive
 
 
-async def choose_task(server: Server) -> None:
+async def choose_task(server: Server, number="2") -> None:
     await server.task()
     await server.task("Compare the folders")
-    picker = CancelPicker(server.session)
+    picker = CancelPicker(server.session.board)
     (menu,) = picker.children
-    with patch.object(type(menu), "values", ["2"]):
+    with patch.object(type(menu), "values", [number]):
         await menu.callback(Click(server.room.people[ALICE]))
-    await wait_until(lambda: len(server.session.board.jobs()) == 1)
+    await wait_until(
+        lambda: len(server.session.board.jobs()) == (0 if number == "all" else 1)
+    )
 
 
 async def alexa(server: Server) -> None:
@@ -339,8 +339,6 @@ async def show_text(server: Server) -> None:
 
 
 async def task(server: Server) -> None:
-    coord = server.session.ai_coordinator
-    coord.preferences = SessionPreferences(coord.preferences.provider_name, "local")
     await server.command("task", "Count files")
     job = await server.session.board.runner.started()
     assert job.request.text == "Count files"
@@ -380,6 +378,7 @@ async def reply(server: Server) -> None:
 
 def task_click(server: Server, source=950, uid=ALICE):
     click = Click(server.room.people[uid])
+    click.channel = server.room.text
     click.id = source
     click.response.send_modal = AsyncMock()
     return click
@@ -503,6 +502,7 @@ INPUTS: dict[str, Input] = {
     "/clear": Input(command("clear"), audience=NOBODY, **KEEPS_THE_CALL),
     "/hangup": Input(command("hangup"), audience=ONLY_BOB, **STOPS_ALICE),
     "/cancel": Input(cancel_task),
+    "/cancel (all)": Input(lambda s: cancel_task(s, "all")),
     "/task": Input(task),
     "/say": Input(say, needs_connection=True),
     "/tell": Input(tell),
@@ -537,6 +537,7 @@ INPUTS: dict[str, Input] = {
     "on_message (finished)": Input(continuation("reply")),
     "/tell (finished)": Input(continuation("tell")),
     "CancelPicker.choose": Input(choose_task),
+    "CancelPicker.choose (all)": Input(lambda s: choose_task(s, "all")),
     # Voice, the card and the gateway
     "on_member_update": Input(lose_access("on_member_update"), **STOPS_ALICE),
     "on_member_remove": Input(lose_access("on_member_remove"), **STOPS_ALICE),
@@ -545,6 +546,7 @@ INPUTS: dict[str, Input] = {
     "on_voice_state_update (the bot is away)": Input(bot_loses_voice, **STOPS_ALL),
     "on_voice_state_update (the bot is moved)": Input(bot_is_moved, **ENDS),
     "on_guild_remove": Input(channel_gone("on_guild_remove"), **ENDS),
+    "on_guild_available": Input(lambda s: s.event("on_guild_available", s.guild)),
     "on_guild_unavailable": Input(channel_gone("on_guild_unavailable"), **ENDS),
     "on_guild_channel_delete": Input(channel_gone("on_guild_channel_delete"), **ENDS),
     "on_raw_thread_delete": Input(channel_gone("on_raw_thread_delete"), **ENDS),

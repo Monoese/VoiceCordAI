@@ -1,4 +1,4 @@
-"""One session's tasks. No voice connection or provider is needed."""
+"""One guild’s tasks. No voice connection or provider is needed."""
 
 import asyncio
 import json
@@ -16,7 +16,7 @@ from src.ai_services.events import ToolCall
 from src.ai_services.harness import PiLaunch, PiSupervisor
 from src.ai_services.harness.pi_workspace import PiWorkspace
 from src.bot.tasks import task_board
-from src.bot.tasks.task_board import TaskBoard
+from tests.support.sessions import attached_board
 from src.bot.tasks.task_cards import BoardCard, scrub
 from src.config.config import Config
 from src.core.tasks import (
@@ -59,7 +59,7 @@ class Room:
         self.members = {42: FRIEND, 99: OWNER}
         deps.guild.get_member = self.members.get
         self.runner = FakeRunner()
-        self.board = TaskBoard(deps, self.runner, owner_id=OWNER.id)
+        self.board = attached_board(deps, self.runner, owner_id=OWNER.id)
 
     async def post(self, content, *, view, allowed_mentions, suppress_embeds):
         check_payload(content, view=view, allowed_mentions=allowed_mentions)
@@ -126,6 +126,8 @@ class Room:
     def tool(self, name="read_task", *, fresh=False, key="tool", **args):
         return self.board.submit_tool(
             ToolCall(key, name, json.dumps(args)),
+            link=self.deps.news,
+            admission=self.board.admission,
             fresh_speech=fresh,
             targets=self.board.targets(),
         )
@@ -328,17 +330,17 @@ async def test_stop_during_note_post_fences_the_write(room, stop, monkeypatch):
         job.finish()
         assert "No such" in room.tell(source=2)
         await asyncio.sleep(0)
-        assert not room.deps.memory.current.tasks
+        assert not room.board.records
     gate.set()
     await wait_until(lambda: room.notes and room.notes[0].edit.called)
-    assert not job.changes
-    assert ("Not sent" if stop in ("access", "clear") else "Too late") in room.notes[
-        0
-    ].content
+    assert bool(job.changes) == (stop == "clear")
+    assert (
+        "Pi read" if stop == "clear" else "Not sent" if stop == "access" else "Too late"
+    ) in room.notes[0].content
     job.finish()
     await asyncio.wait_for(room.board.wait_settled(), 1)
     if stop == "clear":
-        assert not room.deps.memory.current.lines
+        assert room.deps.memory.current.lines and "Change" in room.read()
     elif stop not in ("access", "close"):
         assert "Too late" in room.read()
 
@@ -424,26 +426,24 @@ async def test_working_card_keeps_a_maximum_request_with_a_large_number(room, nu
     card.stop()
 
 
-async def test_clear_purges_records_not_running_tasks_or_typed_changes(room):
+async def test_clear_keeps_records_and_accepts_changes_from_the_new_conversation(room):
     room.submit("First")
     (await room.runner.started()).finish()
     await room.board.wait_settled()
     room.submit("Second", "b")
     job = await room.runner.started()
     old = room.deps.memory.current
-    assert old.tasks
+    assert room.board.records
     room.deps.memory.forget()
-    assert not old.tasks
-    assert room.submit("Second", "c") == "That is already running."
-    assert "No such" in room.read(1) and "No such" in room.read(2)
-    assert not room.tool("tell_task", number=2, text="Again", fresh=True).accepted
+    assert not old.lines
+    assert "still running" in room.submit("Second", "c")
+    assert "First" in room.read(1) and "Second" in room.read(2)
+    assert room.tool("tell_task", number=2, text="Again", fresh=True).accepted
     assert "queued" in room.tell(number=2)
-    await wait_until(lambda: job.changes)
+    await wait_until(lambda: len(job.changes) == 2)
     job.finish()
     await room.board.wait_settled()
-    assert len(job.changes) == 1
-    assert not room.deps.memory.current.lines and not room.deps.memory.current.tasks
-    assert "No such" in room.read(2)
+    assert room.deps.memory.current.lines and "Done" in room.read(2)
 
 
 async def test_lookup_is_bounded_scrubbed_and_takes_no_speech(room):
@@ -497,7 +497,7 @@ async def test_task_number_is_a_positive_integer(room, number):
 
 async def test_supplied_supervisor_is_unchanged_for_an_equal_launch(room, tmp_path):
     runner = PiSupervisor(PiLaunch(("unused",), tmp_path, {}))
-    board = TaskBoard(room.deps, runner, owner_id=OWNER.id)
+    board = attached_board(room.deps, runner, owner_id=OWNER.id)
     try:
         board.use(PiLaunch(("unused",), tmp_path, {}))
         assert board.runner is runner
@@ -510,7 +510,7 @@ async def test_off_before_publication_explains_why_the_task_did_not_start(room):
     room.board.use(None)
     await room.board.wait_settled()
     assert not room.runner.jobs and not room.cards
-    assert "Pi was turned off" in room.deps.notices.send_notice.call_args.args[0]
+    assert "Pi was turned off" in room.channel.send.call_args.args[0]
 
 
 @pytest.mark.parametrize("stage", ["publish", "spawn", "change"])
@@ -555,19 +555,20 @@ async def test_off_then_on_blocks_old_writes(room, stage, tmp_path):
             )
 
 
-async def test_initialize_capture_connects_pi_then_cloud_stops_new_admissions(
+async def test_initialize_capture_does_not_overwrite_the_guild_mode(
     tmp_path, monkeypatch
 ):
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({42}))
     session = await make_session()
     room = Room(session.deps)
-    coord = session.ai_coordinator
     trace = tmp_path / "trace"
-    coord.active_pi_launch = PiLaunch(
-        (sys.executable, str(FAKE_PI), "board_normal", str(trace)),
-        tmp_path,
-        {},
-        "vendor/model",
+    session.board.use(
+        PiLaunch(
+            (sys.executable, str(FAKE_PI), "board_normal", str(trace)),
+            tmp_path,
+            {},
+            "vendor/model",
+        )
     )
     try:
         assert await session.switcher.initialize_capture(None)
@@ -577,7 +578,7 @@ async def test_initialize_capture_connects_pi_then_cloud_stops_new_admissions(
         await session.board.wait_settled()
         assert "好了" in room.replies[0].content
         await session.live.teardown_live_mode()
-        coord.active_pi_launch = None
+        session.board.use(None)
         assert await session.switcher.initialize_capture(None)
         assert (
             "unavailable"
@@ -586,6 +587,7 @@ async def test_initialize_capture_connects_pi_then_cloud_stops_new_admissions(
         assert len(room.cards) == 1
     finally:
         await session.cleanup()
+        await session.board.aclose()
 
 
 async def test_open_role_only_posts_before_running_and_reports_once(room):
@@ -629,7 +631,7 @@ async def test_unavailable_never_opens(room, problem, monkeypatch):
         monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", frozenset())
     runner = None if problem == "runner" else room.runner
     owner = None if problem == "owner" else OWNER.id
-    board = TaskBoard(room.deps, runner, owner_id=owner)
+    board = attached_board(room.deps, runner, owner_id=owner)
     accepted, reply = board.submit("a", "go", fresh_speech=True)
     assert not accepted and "unavailable" in reply
     await board.aclose()
@@ -679,8 +681,10 @@ async def test_post_failure_is_final(room, failure, caplog):
     ]
     assert "private error" not in caplog.text
     if failure != "altered":
-        await wait_until(lambda: room.deps.notices.send_notice.called)
-        assert "no card" in room.deps.notices.send_notice.call_args.args[0]
+        assert (
+            room.channel.send.await_count == 2
+            and "no card" in room.channel.send.call_args.args[0]
+        )
     room.channel.send.side_effect = room.post
     assert "posting card" in room.submit(call_id="b")
 
@@ -704,7 +708,6 @@ async def test_one_decision_before_discord_answers(room, approval, first, second
     )
     assert not room.deps.memory.current.lines
     assert room.board.running_count == 0
-    await room.board.wait_idle()
     assert not room.runner.jobs
     a, b = Click(OWNER), Click(OWNER)
     gate = asyncio.Event()
@@ -747,7 +750,7 @@ async def test_longest_request_fits_with_the_owner_and_history_notice(room, appr
     await Click(OWNER).press(msg, "Reject")
 
 
-async def test_acceptance_is_scrubbed_and_cannot_follow_a_clear(room, approval):
+async def test_acceptance_is_scrubbed_and_follows_a_clear(room, approval):
     assert "approval" in room.submit("Notes token=private")
     msg = await room.card()
     await Click(OWNER).press(msg, "Run")
@@ -757,7 +760,7 @@ async def test_acceptance_is_scrubbed_and_cannot_follow_a_clear(room, approval):
     msg = await room.card(1)
     room.deps.memory.forget()
     await Click(OWNER).press(msg, "Run")
-    assert not room.deps.memory.current.lines
+    assert "Also write this" in room.deps.memory.current.lines[-1].text
 
 
 async def test_only_owner_can_decide(room, approval):
@@ -820,7 +823,7 @@ async def test_cancel_during_start_obeys_access_and_waits_for_reaping(room, via)
     await wait_until(job.closing.is_set)
     assert room.board.running_count == 1
     job.close_allowed.set()
-    await room.board.wait_idle()
+    await room.board.wait_settled()
     assert job.closed and room.board.running_count == 0
     await room.board.wait_settled()
     assert "Cancelled" in msg.content
@@ -985,7 +988,9 @@ async def test_typed_result_pings_once_even_if_discord_loses_confirmation(
     room, outcome
 ):
     text = "Private request"
-    assert room.board.submit("typed", text, fresh_speech=True, by=FRIEND)[0]
+    assert room.board.submit(
+        "typed", text, fresh_speech=True, by=FRIEND, channel=room.channel
+    )[0]
     job = await room.runner.started()
     card = await room.card()
     original = card.view
@@ -1037,9 +1042,11 @@ async def test_max_request_and_approval_ping_are_separate_from_completion(
     room, approval, action
 ):
     owner = 10**19
-    room.board = TaskBoard(room.deps, room.runner, owner_id=owner)
+    room.board = attached_board(room.deps, room.runner, owner_id=owner)
     text = "🐙" * 950
-    assert room.board.submit("typed", text, fresh_speech=True, by=FRIEND)[0]
+    assert room.board.submit(
+        "typed", text, fresh_speech=True, by=FRIEND, channel=room.channel
+    )[0]
     card = await room.card()
     assert (
         text in card.content
@@ -1068,9 +1075,11 @@ async def test_result_survives_a_failed_card_edit(room):
     await room.board.wait_settled()
     assert msg.reply.await_count == len(room.replies) == 1
     assert room.results == ['Result of task 1 ("Count the files"): Done']
-    await wait_until(lambda: room.deps.notices.send_notice.called)
-    assert "Task 1" in room.deps.notices.send_notice.call_args.args[0]
-    assert room.deps.notices.send_notice.call_args.kwargs["keep"]
+    assert (
+        room.channel.send.await_count == 2
+        and "Task 1" in room.channel.send.call_args.args[0]
+    )
+    assert not room.channel.send.call_args.kwargs.get("delete_after")
 
 
 async def test_approval_edit_failure_cannot_stop_pi(room, approval):
@@ -1098,7 +1107,7 @@ async def test_first_job_finishing_does_not_signal_an_empty_room(room):
     first = await room.runner.started()
     room.submit("Other", "b")
     await wait_until(lambda: len(room.runner.jobs) == 2)
-    idle = asyncio.create_task(room.board.wait_idle())
+    idle = asyncio.create_task(room.board.wait_settled())
     first.finish()
     await wait_until(lambda: first.closed)
     assert not idle.done() and room.board.running_count == 1
@@ -1107,7 +1116,7 @@ async def test_first_job_finishing_does_not_signal_an_empty_room(room):
     assert room.board.running_count == 0
 
 
-async def test_disconnect_fences_pending_starting_and_running(room, approval):
+async def test_board_close_fences_pending_starting_and_running(room, approval):
     for key in "abc":
         room.submit(key, key)
     pending = await room.card(2)
@@ -1127,10 +1136,12 @@ async def test_disconnect_fences_pending_starting_and_running(room, approval):
     assert len(room.runner.jobs) == 2 and starting.closed and running.closed
     assert all(msg.view.children[0].label == "View result" for msg in room.cards)
     assert len(room.results) == 3 and room.runner.closed
-    assert all("Stopped: the session ended." in msg.content for msg in room.replies)
+    assert all(
+        "Stopped: the bot left or shut down." in msg.content for msg in room.replies
+    )
 
 
-async def test_disconnect_during_post_cannot_launch(room):
+async def test_board_close_during_post_cannot_launch(room):
     gate = asyncio.Event()
 
     async def post(*args, **kwargs):
@@ -1160,7 +1171,7 @@ async def test_repeats_across_calls_and_fresh_input(room, approval, monkeypatch)
     now += 70
     assert "still running" in room.submit("Count the files", "e")
     first.finish()
-    await room.board.wait_idle()
+    await wait_until(lambda: room.board.running_count == 0)
     now += 59
     assert "just ended" in room.submit("Count the files", "f")
     now += 2
@@ -1254,7 +1265,7 @@ async def test_jobs_and_cancel_use_the_number_on_the_card(room, approval):
         and room.board.jobs()[1].state == "working"
     )
     assert room.board.cancel(2, FRIEND)
-    await room.board.wait_idle()
+    await wait_until(lambda: room.board.running_count == 0)
     assert job.closed and not room.board.cancel(2, FRIEND)
     assert [j.number for j in room.board.jobs()] == [1]
 
@@ -1291,7 +1302,7 @@ async def test_rpc_result_on_discord_has_an_honest_character_count(
             and f"First {len(sent):,} characters attached" in result
         )
     assert room.board.sleeping() == (1,)
-    assert len(room.deps.memory.current.tasks[0].result) <= 6000
+    assert len(room.board.records[1].result) <= 6000
     assert len(room.results[0].encode()) <= RESULT_LINE_BYTES
 
 
@@ -1448,7 +1459,7 @@ async def test_lone_surrogate_in_rpc_result_cannot_strand_idle(room, tmp_path):
     )
     room.submit("Count the files\n*literally*")
     await room.board.wait_settled()
-    await asyncio.wait_for(room.board.wait_idle(), 1)
+    assert not room.board.running_count
     assert "ok�" in room.replies[0].content and "ok�" in room.read()
 
 
@@ -1482,7 +1493,7 @@ async def test_close_joins_the_worker_during_a_real_steer(room, tmp_path):
     trace = tmp_path / "trace"
     command = (sys.executable, str(FAKE_PI), "board_steer_abort", str(trace))
     runner = PiSupervisor(PiLaunch(command, tmp_path, {}, "vendor/model", 10))
-    board = TaskBoard(room.deps, runner, owner_id=None)
+    board = attached_board(room.deps, runner, owner_id=None)
     try:
         board.submit("a", "Count the files\n*literally*", fresh_speech=True)
         await room.card()
@@ -1496,7 +1507,7 @@ async def test_close_joins_the_worker_during_a_real_steer(room, tmp_path):
         assert not runner.jobs
         assert trace.read_text().splitlines().count("steer") == 1
         assert "Delivery unknown" in room.notes[0].content
-        (record,) = room.deps.memory.current.tasks
+        (record,) = board.records.values()
         assert "Too late" in record.changes[1][1]
     finally:
         await board.aclose()
@@ -1512,7 +1523,7 @@ async def test_exact_prompt_and_real_process_cleanup(room, tmp_path, case, monke
         str(trace),
     )
     runner = PiSupervisor(PiLaunch(command, tmp_path, {}, "vendor/model", 1.5))
-    board = TaskBoard(room.deps, runner, owner_id=None)
+    board = attached_board(room.deps, runner, owner_id=None)
     entered, release = threading.Event(), threading.Event()
     create = PiWorkspace.prepare
 

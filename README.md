@@ -21,17 +21,19 @@ Pi is an optional [coding agent](docs/hosting.md#pi) on the computer that runs t
 | To… | Use |
 | --- | --- |
 | type instead of talking, while a shared call is on | OpenAI Live: `/say` |
-| give Pi a task, change it or continue it later in the session | `/task`, `/tell`, **Continue** |
+| give Pi a task, change it or continue it without joining voice | `/task`, `/tell`, **Continue** |
 | switch the model, or turn Pi on and off, for everyone | `/set` |
 | leave the call yourself | **Leave** or `/hangup` |
 | make the bot forget the conversation | `/clear` |
-| end everything, for everyone | `/disconnect` |
+| leave voice for everyone, keeping tasks | `/disconnect` |
+| stop one or all Pi tasks | `/cancel` |
 
 `/help` has the rest, `/help zh` in Chinese. All commands are in Discord's `/` menu
 and also work as chat messages.
 
 Both `openai-live` (the default) and `gemini-live` share one call.
-Both support Pi by text. Only `openai-live` can give Pi tasks by voice.
+Pi works by text even before `/connect`. Only `openai-live` also takes voice tasks.
+Tasks are shared across the server with everyone who has access.
 
 ## What to know before you join
 

@@ -21,16 +21,13 @@ from __future__ import annotations
 import threading
 import time
 from bisect import bisect_left
-from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from itertools import count
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from src.ai_services.events import ContinuityMessage as Line, History, WindowCloseResult
 
-if TYPE_CHECKING:
-    from src.bot.tasks.task_job import TaskRecord
 
 MAX_CONTINUITY_MESSAGES = 128
 """Hard cap on replayed messages, comfortably under ``SessionConfigParam.input`` limits."""
@@ -122,8 +119,7 @@ class Conversation:
         self._sequence = count()
         self._open: _OpenLine | None = None
         self._forgotten = False
-        self._on_forget: set[Callable[[Conversation], None]] = set()
-        self._tasks: deque[TaskRecord] = deque(maxlen=20)
+        self.token = object()
 
     def __bool__(self) -> bool:
         with self._lock:
@@ -142,19 +138,6 @@ class Conversation:
             return tuple(lines)
 
     # ----------------------------------------------------------------- write
-    @property
-    def tasks(self) -> tuple[TaskRecord, ...]:
-        with self._lock:
-            return tuple(self._tasks)
-
-    def remember_task(self, record: TaskRecord) -> None:
-        with self._lock:
-            if not self._forgotten and record.conversation is self:
-                self._tasks = deque(
-                    (r for r in self._tasks if r.number != record.number), maxlen=20
-                )
-                self._tasks.append(record)
-
     def task_result_sink(
         self, on_line: Callable[[Line], object] | None = None
     ) -> Callable[[str], None]:
@@ -267,23 +250,13 @@ class Conversation:
             else:
                 self._seal()
 
-    def on_forget(self, callback: Callable[[Conversation], None]) -> None:
-        """Session collaborators fence their own state at the same boundary."""
-        with self._lock:
-            if not self._forgotten:
-                self._on_forget.add(callback)
-
     def forget(self) -> None:
         """For good: nothing is written into it any more."""
         with self._lock:
             self._forgotten = True
             self._lines.clear()
             self._positions.clear()
-            self._tasks.clear()
             self._open = None
-            callbacks, self._on_forget = self._on_forget, set()
-        for callback in callbacks:
-            callback(self)
 
     # ------------------------------------------------------------------ read
     def begin(self) -> History:

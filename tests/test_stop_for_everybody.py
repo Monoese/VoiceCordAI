@@ -5,7 +5,6 @@ import asyncio
 import pytest
 import pytest_asyncio
 
-from src.core.preferences import SessionPreferences
 from tests.support.sessions import wait_until
 from tests.support.shared_call import ALICE, BOB
 from tests.support.shared_room import Room
@@ -68,8 +67,7 @@ def set_provider(room):
 
 
 def set_brain(room):
-    preferences = SessionPreferences("openai-live", "local")
-    room.session.ai_coordinator.preferences = preferences
+    room.session.board.runner = object()
     return room.session.switcher.set_brain(room.ctx, "cloud")
 
 

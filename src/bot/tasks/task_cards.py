@@ -14,7 +14,6 @@ import discord
 
 from src.ai_services.harness.pi_rpc import Delivery
 from src.bot.session.announcements import BACKGROUND, Ticket
-from src.bot.session.context import SessionDeps
 from src.bot.session.display_links import clip_links
 from src.bot.session.notices import RECEIPT_S, discord_length
 from src.config.config import Config
@@ -26,9 +25,7 @@ logger = get_logger(__name__)
 APPROVAL_MINUTES = 15
 EDIT_INTERVAL_S = 5.0
 _RESULT_NOTICE = "-# Voice AI may read this task."
-_RETENTION = (
-    "Pi keeps files and memory on the bot’s computer until /clear or session end."
-)
+_RETENTION = "Pi keeps files and memory temporarily on the host, even after /clear."
 NO_CONTINUE = "-# This round can’t be continued."
 
 
@@ -126,17 +123,11 @@ def stopping(number: int) -> str:
     return f"Stopping task {number}. This won’t undo earlier actions."
 
 
-def task_channel(deps: SessionDeps):
-    status = deps.ui.standby_message
-    if not status:
-        return None
+def task_channel(guild: discord.Guild, source: discord.abc.Messageable | None):
     if Config.TASK_CARD_CHANNEL is None:
-        return status.channel
-    channel = deps.guild.get_channel_or_thread(Config.TASK_CARD_CHANNEL)
-    if (
-        isinstance(channel, discord.abc.Messageable)
-        and channel.guild.id == deps.guild.id
-    ):
+        return source
+    channel = guild.get_channel_or_thread(Config.TASK_CARD_CHANNEL)
+    if isinstance(channel, discord.abc.Messageable) and channel.guild.id == guild.id:
         return channel
     return None
 
@@ -149,7 +140,7 @@ _STATUS = {
     "pending": "Sending…",
     "writing": "Sending…",
     "queued": "Queued for Pi’s next step.",
-    "denied": "Not sent: access or conversation ended.",
+    "denied": "Not sent: access, connection or Pi changed.",
     "not_posted": "Not sent: could not post the note.",
     "read": "Pi read this.",
     "late": "Too late: the task had already ended.",
@@ -175,7 +166,9 @@ class TaskNote:
     def may_have_changed(self) -> bool:
         return self.stage in ("writing", "queued", "read", "unknown")
 
-    def record(self, ticket: Ticket, task: str, *, answer: bool) -> None:
+    def record(self, ticket: Ticket | None, task: str, *, answer: bool) -> None:
+        if ticket is None:
+            return
         assert self.message_id is not None
         if self.source == "skip":
             line = f"Question for task {task} skipped."

@@ -6,7 +6,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from src.bot.session.conversation_memory import Conversation, Line
+from src.bot.session.conversation_memory import Conversation, ConversationMemory, Line
 from src.core.consent import ConsentGrant, ConsentRegistry
 from src.utils.logger import get_logger
 
@@ -14,6 +14,40 @@ logger = get_logger(__name__)
 KEEP_S = 120.0
 LIMIT = 8
 BACKGROUND = "Background, not a request. "
+
+
+class Updates:
+    """One round. Only future events follow it to a new voice session."""
+
+    def __init__(self, number: int) -> None:
+        self.number = number
+        self.memory: ConversationMemory | None = None
+        self._ticket: Ticket | None = None
+
+    @property
+    def ticket(self) -> Ticket | None:
+        ticket = self._ticket
+        # A provider can also discard a conversation on content rejection.
+        if ticket and self.memory and ticket.conversation.forgotten:
+            self.bind(ticket.news, self.memory, keep_audience=True)
+        return self._ticket
+
+    def bind(
+        self,
+        news: Announcements | None = None,
+        memory: ConversationMemory | None = None,
+        *,
+        keep_audience: bool = False,
+    ) -> None:
+        old = self._ticket
+        if old:
+            old.news.close(old)
+        self.memory = memory
+        self._ticket = (
+            news.expect(memory.current, self.number) if news and memory else None
+        )
+        if keep_audience and old and self._ticket:
+            self._ticket.audience = old.audience.copy()
 
 
 class Ticket:

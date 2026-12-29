@@ -31,7 +31,6 @@ from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
 from src.core.consent import ConsentRegistry
-from src.core.preferences import SessionPreferences
 from src.core.tasks import RESULT_LINE_BYTES, TaskResult
 from src.exceptions import AIConnectionError
 from tests.support.commands import Menu, command_bot, text_command
@@ -59,15 +58,7 @@ async def local(room, monkeypatch, request):
     session = room.session
     room.clock.now = time.monotonic()
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
-    monkeypatch.setattr(
-        session.ai_coordinator,
-        "preflight",
-        AsyncMock(
-            side_effect=lambda prefs: (
-                object() if prefs.delegation_mode == "local" else None
-            )
-        ),
-    )
+    monkeypatch.setattr(session.board, "preflight", AsyncMock(return_value=object()))
     monkeypatch.setattr(task_board, "PiSupervisor", FakeRunner)
     old = room.cards[-1]
     await room.ear(ALICE)
@@ -667,7 +658,7 @@ async def test_a_late_result_still_waits_for_an_answer_and_playback(room, local)
     assert len(call.announcements) == 1 and "Done" in call.announcements[0]
 
 
-async def test_result_after_clear_reaches_only_the_card(room, local):
+async def test_result_after_clear_reaches_the_new_conversation_and_card(room, local):
     first, job = local
     await room.command(ALICE, room.session.live.clear_history)
     job.finish()
@@ -675,8 +666,12 @@ async def test_result_after_clear_reaches_only_the_card(room, local):
     await room.let(18)
     second = room.vendor.sessions[-1]
     assert "Done" in room.tasks[-1].content
-    assert first is not second and not first.announcements and not second.announcements
-    assert not room.session.conversation_memory.current.lines
+    assert (
+        first is not second
+        and not first.announcements
+        and len(second.announcements) == 1
+    )
+    assert "Done" in room.session.conversation_memory.current.lines[-1].text
 
 
 async def test_replacement_knows_the_task_started_without_saying_it(room, local):
@@ -792,12 +787,21 @@ async def test_stop_fences_even_a_pending_visit(room, waiting, stop, when):
     vendor.may_open.set()
     await _finish(room, job)
     await room.session.wait_quiescent()
+    renewed = stop == "clear" and when == "working"
+    if renewed:
+        await room.let(1)
+        await room.let(1)
+        assert not vendor.sessions[-1].voices
     await room.let(60)
     assert not vendor.connected and len(vendor.sessions) == 1 + (
-        when in ("sending", "playing")
+        when in ("sending", "playing") or renewed
     )
-    assert sum(len(s.announcements) for s in vendor.sessions) == (when == "playing")
-    assert bool(room.session.conversation_memory.current.lines) == (stop != "clear")
+    assert sum(len(s.announcements) for s in vendor.sessions) == (
+        when == "playing" or renewed
+    )
+    assert bool(room.session.conversation_memory.current.lines) == (
+        stop != "clear" or renewed
+    )
     assert "Done" in room.tasks[-1].content
 
 
@@ -2220,7 +2224,7 @@ async def test_a_change_at_the_same_rate_sends_buffered_speech(room):
     await room.settle()
     await room.talk(ALICE)
     session = room.session
-    session.ai_coordinator.preferences = SessionPreferences("openai-live", "local")
+    session.board.runner = FakeRunner()
     await session.switcher.set_brain(room.ctx, "cloud")
     await room.let(1)
     assert room.vendor.sessions[-1].voices == {ALICE}

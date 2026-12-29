@@ -40,7 +40,7 @@ RECONNECTING = "Reconnecting everyone. Wait for 🟢."
 
 def reader_notice() -> str:
     prefix = Config.COMMAND_PREFIX
-    return f"I can’t receive audio. Restart with `{prefix}disconnect` then `{prefix}connect`. This stops tasks."
+    return f"I can’t receive audio. Restart with `{prefix}disconnect` then `{prefix}connect`. Pi tasks continue."
 
 
 async def receipt(ctx: commands.Context, text: str) -> None:

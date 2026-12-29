@@ -9,6 +9,7 @@ from discord.ext import voice_recv
 
 from src.ai_services.interface import LiveProvider
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
+from tests.support.sessions import bare_board
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState
 
@@ -72,7 +73,7 @@ async def test_connect_failure_is_redacted(voice, caplog):
 
 
 async def test_shutdown_detaches_the_provider_even_if_closing_it_fails(caplog):
-    coord = AIServiceCoordinator(BotState(), {}, 1)
+    coord = AIServiceCoordinator(BotState(), {}, bare_board(1))
     provider = MagicMock(spec=LiveProvider)
     provider.aclose = AsyncMock(side_effect=ValueError(MARKER))
     coord.active_ai_service_manager = provider

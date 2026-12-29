@@ -20,7 +20,6 @@ from src.ai_services.events import (
 from src.ai_services.harness import PiLaunch, PiSupervisor
 from src.bot.tasks import task_cards, task_question
 from src.config.config import Config
-from src.core.preferences import SessionPreferences
 from tests.support.commands import Menu
 from tests.support.inputs import ALICE, BOB, Server, task_click, task_reply
 from tests.support.sessions import wait_until
@@ -48,7 +47,13 @@ async def ask(server, job, text="Which file?"):
 def tool(server, name="read_task", key="one", **args):
     call = ToolCall(key, name, json.dumps(dict(number=1, **args)))
     board = server.session.board
-    return board.submit_tool(call, fresh_speech=True, targets=board.targets())
+    return board.submit_tool(
+        call,
+        link=server.session.deps.news,
+        admission=board.admission,
+        fresh_speech=True,
+        targets=board.targets(),
+    )
 
 
 @pytest.mark.parametrize("restored", [False, True])
@@ -80,7 +85,7 @@ async def test_gemini_local_allows_text_but_no_forged_pi_tools(server, monkeypat
     from src.ai_services.local_tools import NOT_AVAILABLE
 
     s = server.session
-    monkeypatch.setattr(s.ai_coordinator, "preflight", AsyncMock(return_value=object()))
+    monkeypatch.setattr(s.board, "preflight", AsyncMock(return_value=object()))
     await s.set_provider(server.room.ctx, "gemini-live", "local")
     await server.command("task", "Compare")
     job = await s.board.runner.started()
@@ -437,7 +442,7 @@ async def test_private_task_request_needs_a_public_card_before_voice(
     server, monkeypatch, rejected
 ):
     session, room = server.session, server.room
-    session.ai_coordinator.preferences = SessionPreferences("openai-live", "local")
+    assert session.board.runner
     await room.click(BOB)
     await room.leave_voice(ALICE)
     if rejected:
@@ -452,7 +457,7 @@ async def test_private_task_request_needs_a_public_card_before_voice(
         await task_click(server).press(room.tasks[0], "Reject")
     await session.board.wait_settled()
     talk = session.conversation_memory.current
-    assert not session.board.runner.jobs and not talk.tasks
+    assert not session.board.runner.jobs and not session.board.records
     await room.let(6)
     expected = (
         'Result of task 1 ("Review April figures"): Rejected. The owner declined.'
@@ -649,6 +654,11 @@ async def test_unverified_or_revoked_answer_reopens_the_same_question(
         monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
     release.set()
     await server.settle()
+    if failure == "clear":
+        assert await pending == "MARKER" and question.view is None
+        assert "MARKER" not in caplog.text and not job.changes
+        assert "MARKER" in server.session.conversation_memory.current.lines[-1].text
+        return
     assert not pending.done() and question.view.open
     assert not any(call.notes for call in server.room.vendor.sessions)
     assert (
@@ -660,9 +670,6 @@ async def test_unverified_or_revoked_answer_reopens_the_same_question(
     assert board.tell(1, "Green", by=server.room.people[BOB], source_id=4).accepted
     assert await pending == "Green"
     assert "MARKER" not in caplog.text and not job.changes
-    if failure == "clear":
-        assert "No such" in tool(server).text
-        assert not server.session.conversation_memory.current.lines
 
 
 @pytest.mark.parametrize("why", ["cancel", "close", "settle", "deadline"])

@@ -1,7 +1,6 @@
 """A board's idle workspaces, with no process, deadline or slot."""
 
 import asyncio
-import threading
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any
@@ -9,7 +8,6 @@ from typing import Any
 import discord
 
 from src.ai_services.harness.pi_workspace import MemoryLost, PiWorkspace
-from src.bot.session.conversation_memory import Conversation
 from src.bot.session.notices import RECEIPT_S
 from src.bot.tasks.task_cards import NO_CONTINUE, task_label
 from src.bot.tasks.task_job import Job, TaskRecord
@@ -126,42 +124,28 @@ class TaskSleep:
         self.press = press
         self.tasks: dict[int, Sleeper] = {}
         self.finished: dict[int, int] = {}  # Message IDs only. Never wake from a reply.
-        self.closing = threading.Event()
+        self.closed = False
         self._work: set[asyncio.Task[None]] = set()
-        self._updates: set[asyncio.Task[None]] = set()
 
-    @property
-    def closed(self) -> bool:
-        return self.closing.is_set()
-
-    def targets(self, jobs: dict[int, Job], current: Conversation) -> Targets:
+    def targets(self, jobs: dict[int, Job]) -> Targets:
         now = self.clock()
-        targets = {
-            number: task.target(now)
-            for number, task in self.tasks.items()
-            if task.record.conversation is current
-        }
+        targets = {number: task.target(now) for number, task in self.tasks.items()}
         for job in jobs.values():
-            if job.ticket.conversation is current:
-                q = job.question
-                question = q.message.id if q and q.open and q.message else None
-                targets[job.number] = Target(job.question_epoch, False, question)
+            q = job.question
+            question = q.message.id if q and q.open and q.message else None
+            targets[job.number] = Target(job.question_epoch, False, question)
         return targets
 
     def button_target(self, number: int, follow_up: int, local: bool) -> Target | str:
         task = self.tasks.get(number)
-        if (
-            not task
-            or task.record.conversation.forgotten
-            or task.record.follow_up != follow_up
-        ):
+        if not task or task.record.follow_up != follow_up:
             return CHANGED
         if not local:
             return pi_off()
         target = task.target(self.clock())
         return JUST_SETTLED if target.too_soon else target
 
-    def _own(self, work: Coroutine[Any, Any, None], *, update: bool = False) -> None:
+    def _own(self, work: Coroutine[Any, Any, None]) -> None:
         async def run() -> None:
             try:
                 await work
@@ -169,21 +153,18 @@ class TaskSleep:
                 log_unexpected(logger, "Task retirement failed", exc=exc)
 
         task = asyncio.create_task(run())
-        owned = self._updates if update else self._work
-        owned.add(task)
-        task.add_done_callback(owned.discard)
+        self._work.add(task)
+        task.add_done_callback(self._work.discard)
 
     async def join(self) -> None:
-        # A slow Discord edit must never hold up session teardown.
-        work = self._work if self.closed else self._work | self._updates
-        if pending := [task for task in work if not task.done()]:
+        if pending := [task for task in self._work if not task.done()]:
             await asyncio.shield(asyncio.gather(*pending))
 
     def _retire(self, view: Continue) -> None:
         if not view.is_finished():
             view.stop()
             if view.message:
-                self._own(view.dismiss(), update=True)
+                self._own(view.dismiss())
 
     def posted(self, job: Job, view: Continue | None) -> None:
         card = job.view
@@ -191,8 +172,8 @@ class TaskSleep:
             self.finished[card.reply.id] = job.number
         if view:
             view.message = card.reply or card.fallback
-            if view.is_finished():  # Clear or eviction during Discord's write.
-                self._own(view.dismiss(), update=True)
+            if view.is_finished():  # Close or eviction during Discord's write.
+                self._own(view.dismiss())
 
     def _drop(self, number: int) -> None:
         old = self.tasks[number]
@@ -200,10 +181,10 @@ class TaskSleep:
         del self.tasks[number]
         self._retire(old.view)
 
-    def forget(self, conversation: Conversation | None = None) -> None:
-        for number, task in tuple(self.tasks.items()):
-            if conversation is None or task.record.conversation is conversation:
-                self._drop(number)
+    def close(self) -> None:
+        self.closed = True
+        for number in tuple(self.tasks):
+            self._drop(number)
 
     def take(self, number: int) -> None:
         del self.tasks[number]
@@ -227,8 +208,7 @@ class TaskSleep:
             await job.reap()
             if job.card:
                 self.finished[job.card.id] = job.number
-            conversation = job.ticket.conversation
-            if self.closed or conversation.forgotten:
+            if self.closed:
                 return None
             if previous and job.unchanged:
                 previous.token = object()
@@ -238,7 +218,7 @@ class TaskSleep:
             if not job.completed or job.view.follow_up >= MAX_FOLLOW_UPS:
                 return None
             size = await asyncio.to_thread(workspace.measure)
-            if self.closed or conversation.forgotten or size > MAX_BYTES:
+            if self.closed or size > MAX_BYTES:
                 return None
             view = Continue(job.number, job.view.follow_up, self.press)
             self._keep(Sleeper(workspace, size, job.record(), view, self.clock()))

@@ -100,8 +100,7 @@ class PiLaunch:
             "just that it worked, in one or two short plain sentences. Then give details in "
             "Discord Markdown. Never reveal credentials. Use discord_ask only when you "
             "really need a decision from the person. People may continue this task later "
-            "in the same folder with this conversation. The folder is deleted when the "
-            "voice session ends or earlier. Use discord_send_file for anything they should keep.",
+            "in the same folder with this conversation. Storage is temporary. Use discord_send_file for anything they should keep.",
             "-e",
             str(Path(__file__).resolve().with_name("pi_tools.ts")),
             *profile,
@@ -136,13 +135,20 @@ class PiSupervisor:
         request: PiJob,
         *,
         can_send: PublishCheck,
+        before_prompt: Callable[[], Awaitable[bool]] | None = None,
         on_request: RequestHandler | None = None,
         on_progress: Callable[[str], None] | None = None,
     ) -> "PiProcess":
         if self.closed or any(j.job_id == request.job_id for j in self.jobs):
             raise RuntimeError("Job unavailable")
         job = PiProcess(
-            self.launch, request, can_send, self.jobs.discard, on_request, on_progress
+            self.launch,
+            request,
+            can_send,
+            self.jobs.discard,
+            on_request,
+            on_progress,
+            before_prompt,
         )
         self.jobs.add(job)
         return job
@@ -225,12 +231,14 @@ class PiProcess:
         release: Callable[["PiProcess"], None],
         on_request: RequestHandler | None,
         on_progress: Callable[[str], None] | None,
+        before_prompt: Callable[[], Awaitable[bool]] | None,
     ):
         self.job_id = req.job_id
         self.request = req
         self.launch = launch
         self._release = release
         self._can_send = can_send
+        self._before_prompt = before_prompt
         self._on_request = on_request
         self._on_progress = on_progress
         self._dialogs: dict[str, asyncio.Task[None]] = {}
@@ -447,6 +455,8 @@ class PiProcess:
             raise MemoryLost
 
     async def _prompt(self) -> bool:
+        if self._before_prompt and not await self._before_prompt():
+            return False
         try:
             await self._write(
                 {"type": "prompt", "id": self._prompt_id, "message": self.request.text}

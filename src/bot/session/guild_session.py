@@ -42,11 +42,12 @@ class GuildSession:
         bot: commands.Bot,
         provider_specs: Mapping[str, ProviderSpec],
         *,
-        task_owner_id: int | None = None,
+        board: TaskBoard,
         clock: Callable[[], float] = time.monotonic,
     ):
         self.guild = guild
         self.bot = bot
+        self.board = board
         self._action_lock = asyncio.Lock()
         self.flags = context.SessionFlags()
         self.task_registry = context.TaskRegistry()
@@ -66,7 +67,8 @@ class GuildSession:
             self.guild,
             self.bot_state,
             spec_lookup=lambda: self.ai_coordinator.active_spec,
-            local_tasks_on=lambda: self.ai_coordinator.active_pi_launch is not None,
+            local_tasks_on=lambda: board.runner is not None,
+            voice_current=lambda: self.ai_coordinator.voice_current,
             typed_input=lambda: bool(
                 (manager := self.ai_coordinator.active_ai_service_manager)
                 and manager.capabilities.typed_input
@@ -87,7 +89,7 @@ class GuildSession:
         self.ai_coordinator = AIServiceCoordinator(
             bot_state=self.bot_state,
             provider_specs=provider_specs,
-            guild_id=self.guild.id,
+            board=board,
         )
         self.deps = context.SessionDeps(
             guild=guild,
@@ -107,7 +109,7 @@ class GuildSession:
             ensure_detector=self._ensure_detector,
             on_ui_control_lost=self._on_ui_control_lost,
         )
-        self.board = TaskBoard(self.deps, None, owner_id=task_owner_id)
+        board.attach(self.deps.news, self.deps.memory, self.ui_manager)
         self.ui_manager.has_work = lambda: bool(self.board.jobs())
         self.ui_manager.pending_updates = lambda: self.deps.news.pending
         self.deps.news.on_empty = self.ui_manager.schedule_update
@@ -207,7 +209,6 @@ class GuildSession:
                 await asyncio.gather(*tasks, return_exceptions=True)
             for teardown in (
                 self.live.teardown_live_mode,
-                self.board.aclose,
                 self.ui_manager.cleanup,
                 self.ai_coordinator.shutdown,
                 self.voice_connection.disconnect,

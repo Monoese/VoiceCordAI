@@ -58,7 +58,7 @@ READ_TASK = {
     "name": "read_task",
     "description": (
         "Use read_task before you answer about details of a task. "
-        "Omit number to list tasks in this conversation and see which can continue."
+        "Omit number to list tasks on this server and see which can continue."
     ),
     "parameters": {
         "type": "object",

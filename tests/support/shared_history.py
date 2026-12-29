@@ -37,6 +37,7 @@ class History:
                     key,
                     by=self.room.people[uid],
                     source_id=key,
+                    channel=self.room.text,
                 )
             else:
                 board.submit(key, key, fresh_speech=True)

@@ -1,15 +1,7 @@
-"""
-Voice Cog module for managing per-guild voice interaction sessions.
-
-This module provides the VoiceCog class, which acts as a stateless manager for
-GuildSession objects. It is responsible for receiving user commands and events,
-and routing them to the appropriate session for handling. This design allows the
-bot to support concurrent voice sessions across multiple guilds.
-"""
+"""One task board and at most one voice session per guild."""
 
 import asyncio
 import logging
-import time
 import weakref
 from collections.abc import Mapping
 from contextlib import suppress
@@ -24,6 +16,8 @@ from src.ai_services.registry import ProviderSpec, removed_provider_hint
 from src.bot.session.call_card import duration
 from src.bot.session.provider_switcher import IN_PROGRESS
 from src.bot.tasks.task_cards import stopping
+from src.bot.tasks.task_board import TaskBoard
+from src.ai_services.harness import PiLaunch
 from src.bot.tasks.task_sleep import pi_off
 from src.bot.session.context import current_access_policy
 from src.bot.session.guild_session import GuildSession
@@ -31,7 +25,7 @@ from src.bot.session.notices import RECEIPT_S, receipt, wake_word_name
 from src.config.config import Config
 from src.core.access import Action
 from src.core.tasks import DELEGATION_MODES
-from src.exceptions import StateTransitionError
+from src.exceptions import ConfigurationError, StateTransitionError
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -54,9 +48,7 @@ def _connect_first() -> str:
 
 
 def _ending(reason: str) -> str:
-    return (
-        f"Session ended: {reason}. Use `{Config.COMMAND_PREFIX}connect` to start again."
-    )
+    return f"Session ended: {reason}. Pi tasks continue. Use `{Config.COMMAND_PREFIX}connect` to start again."
 
 
 def _connected(session: GuildSession, *, already: bool = False) -> str:
@@ -109,17 +101,29 @@ class MenuContext(commands.Context):
         return await interaction.original_response()
 
 
+def _stop_all(
+    board: TaskBoard, member: discord.Member | discord.User, rounds: dict[int, object]
+) -> str:
+    count = sum(board.cancel(n, member, token=token) for n, token in rounds.items())
+    return (
+        f"Stopping {count} task(s). Earlier actions can’t be undone."
+        if count
+        else TASK_ENDED
+    )
+
+
 class CancelPicker(discord.ui.View):
-    def __init__(self, session: GuildSession):
+    def __init__(self, board: TaskBoard):
         super().__init__(timeout=90)
         self.message: discord.Message | None = None
-        self.session = session
+        self.board = board
         self.rounds: dict[int, object] = {}
-        for job in session.board.jobs():
+        for job in board.jobs():
             self.rounds[job.number] = job.token
             self.choose.add_option(
                 label=f"{job.label} · {job.state}", value=str(job.number)
             )
+        self.choose.add_option(label=f"Stop all ({len(self.rounds)})", value="all")
 
     async def on_timeout(self) -> None:
         if self.message:
@@ -134,11 +138,14 @@ class CancelPicker(discord.ui.View):
     async def choose(
         self, interaction: discord.Interaction, select: discord.ui.Select
     ) -> None:
-        number = int(select.values[0])
-        stopped = self.session.board.cancel(
-            number, interaction.user, token=self.rounds[number]
-        )
-        text = stopping(number) if stopped else TASK_ENDED
+        if select.values[0] == "all":
+            text = _stop_all(self.board, interaction.user, self.rounds)
+        else:
+            number = int(select.values[0])
+            stopped = self.board.cancel(
+                number, interaction.user, token=self.rounds[number]
+            )
+            text = stopping(number) if stopped else TASK_ENDED
         await interaction.response.send_message(
             text, ephemeral=True, delete_after=RECEIPT_S
         )
@@ -154,12 +161,7 @@ class CancelPicker(discord.ui.View):
 
 class VoiceCog(commands.Cog):
     """
-    A stateless Discord Cog that manages GuildSessions for voice interactions.
-
-    This cog acts as a dispatcher, receiving user commands and Discord events,
-    and routing them to the appropriate GuildSession instance. It maintains a
-    dictionary of active sessions, keyed by guild ID, ensuring that each guild's
-    state is completely isolated.
+    Route task commands to the server's board even when nobody is in voice.
 
     Session teardown that is not driven by a command (auto-leave, voice-kick
     grace, guild removal, status message deletion) runs as a detached,
@@ -184,6 +186,10 @@ class VoiceCog(commands.Cog):
         self.bot = bot
         self.provider_specs = provider_specs
         self.task_owner_id: int | None = None
+        self._boards: dict[int, TaskBoard] = {}
+        self._gateway_ready = False
+        self._closing = False
+        self._default_launch: PiLaunch | None = None
         self.voice_preflight_error = voice_preflight_error
         self._sessions: dict[int, GuildSession] = {}
         # Weak values: a lock held by `async with` is strongly referenced by the
@@ -197,6 +203,39 @@ class VoiceCog(commands.Cog):
         self._disconnect_timers: dict[int, asyncio.Task] = {}
         self._cleanup_tasks: set[asyncio.Task] = set()
         logger.info("VoiceCog initialized.")
+
+    async def cog_load(self) -> None:
+        if Config.DELEGATION_MODE == "local":
+            try:
+                self._default_launch = await TaskBoard.preflight()
+            except ConfigurationError:
+                logger.warning(
+                    "Pi unavailable at startup. Try /set local after fixing the host setup."
+                )
+
+    def board_for(self, guild_id: int) -> TaskBoard:
+        if self._closing:
+            raise commands.CheckFailure()
+        if guild_id not in self._boards:
+            board = TaskBoard(
+                guild_id,
+                self.bot.get_guild,
+                None,
+                owner_id=self.task_owner_id,
+                ready=self._gateway_ready,
+            )
+            board.use(self._default_launch)
+            self._boards[guild_id] = board
+        return self._boards[guild_id]
+
+    def _remove_board(self, guild_id: int) -> asyncio.Task | None:
+        if board := self._boards.pop(guild_id, None):
+            board.close_sync()
+            task = asyncio.create_task(board.aclose())
+            self._cleanup_tasks.add(task)
+            task.add_done_callback(self._cleanup_tasks.discard)
+            return task
+        return None
 
     def _session_lock(self, guild_id: int) -> asyncio.Lock:
         """Return the guild's session lock, creating it on a miss."""
@@ -221,7 +260,7 @@ class VoiceCog(commands.Cog):
                 guild=guild,
                 bot=self.bot,
                 provider_specs=self.provider_specs,
-                task_owner_id=self.task_owner_id,
+                board=self.board_for(guild.id),
             )
             session.on_session_lost = lambda reason, gid=guild.id, s=session: (
                 self._request_end(
@@ -241,15 +280,24 @@ class VoiceCog(commands.Cog):
         logger.info("Unloading VoiceCog, cleaning up %s sessions.", len(self._sessions))
         for guild_id in set(self._empty_channel_timers) | set(self._disconnect_timers):
             self._cancel_timers(guild_id)
+        self._closing = True
         self._connecting.clear()
+        for guild_id in tuple(self._boards):
+            self._remove_board(guild_id)
         # Fence every guild before yielding. The same guild lock as /connect
         # protects final cleanup from a late voice join or status send.
         for guild_id, session in tuple(self._sessions.items()):
             self._request_end(guild_id, session, "cog unload")
         # A finished task stays in the set until its callback runs. Awaiting only
         # those would never let the loop run it.
+        cancelled = False
         while tasks := [t for t in self._cleanup_tasks if not t.done()]:
-            await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
+            try:
+                await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
         logger.info("All active sessions cleaned up.")
 
     # --- Session teardown helpers ---
@@ -592,6 +640,7 @@ class VoiceCog(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         """The bot was removed from a guild: drop its session immediately."""
+        cleanup = self._remove_board(guild.id)
         self._connecting.pop(guild.id, None)
         if (session := self._sessions.get(guild.id)) is not None:
             session.fence_cleanup()  # A connection attempt may hold the lock.
@@ -601,6 +650,8 @@ class VoiceCog(commands.Cog):
                 await self._end_session(guild.id, session, "removed from guild")
             else:
                 self._cancel_timers(guild.id)
+        if cleanup:
+            await asyncio.shield(cleanup)
 
     # --- Control-plane loss ---
 
@@ -634,7 +685,14 @@ class VoiceCog(commands.Cog):
         )
 
     @commands.Cog.listener()
+    async def on_guild_available(self, guild: discord.Guild) -> None:
+        if board := self._boards.get(guild.id):
+            board.access.gateway(self._gateway_ready)
+
+    @commands.Cog.listener()
     async def on_guild_unavailable(self, guild: discord.Guild) -> None:
+        if board := self._boards.get(guild.id):
+            board.access.gateway(False)
         self._connecting.pop(guild.id, None)
         await self._control_plane_lost(guild.id, "guild unavailable")
 
@@ -679,34 +737,19 @@ class VoiceCog(commands.Cog):
     async def _leave_if_still_alone(
         self, guild: discord.Guild, session: GuildSession
     ) -> None:
-        since = time.monotonic()
         try:
-            while True:
-                await session.board.wait_idle()
-                deadline = (
-                    max(since, session.board.idle_since)
-                    + Config.EMPTY_CHANNEL_TIMEOUT_SECONDS
-                )
-                await asyncio.sleep(max(0, deadline - time.monotonic()))
-                async with self._session_lock(guild.id):
-                    if (
-                        self._empty_channel_timers.get(guild.id)
-                        is not asyncio.current_task()
-                        or self._sessions.get(guild.id) is not session
-                        or not self._bot_is_alone(guild)
-                    ):
-                        return
-                    if (
-                        session.board.running_count
-                        or time.monotonic()
-                        < session.board.idle_since
-                        + Config.EMPTY_CHANNEL_TIMEOUT_SECONDS
-                    ):
-                        continue
-                    del self._empty_channel_timers[guild.id]
-                    logger.info("Leaving empty voice channel in guild %s.", guild.id)
-                    await self._end_session(guild.id, session, "voice channel empty")
+            await asyncio.sleep(Config.EMPTY_CHANNEL_TIMEOUT_SECONDS)
+            async with self._session_lock(guild.id):
+                if (
+                    self._empty_channel_timers.get(guild.id)
+                    is not asyncio.current_task()
+                    or self._sessions.get(guild.id) is not session
+                    or not self._bot_is_alone(guild)
+                ):
                     return
+                del self._empty_channel_timers[guild.id]
+                logger.info("Leaving empty voice channel in guild %s.", guild.id)
+                await self._end_session(guild.id, session, "voice channel empty")
         finally:
             if self._empty_channel_timers.get(guild.id) is asyncio.current_task():
                 del self._empty_channel_timers[guild.id]
@@ -781,10 +824,10 @@ class VoiceCog(commands.Cog):
             )
         ):
             return
-        session = self._sessions.get(message.guild.id)
-        if not session or session.guild is not message.guild or session.is_closed:
+        board = self._boards.get(message.guild.id)
+        if not board or board.access.guild is not message.guild:
             return
-        reply = session.board.reply_to(reference.message_id, message)
+        reply = board.reply_to(reference.message_id, message)
         if not reply or reply.accepted:
             return
         try:
@@ -893,22 +936,34 @@ class VoiceCog(commands.Cog):
                 _ending("Discord reset the connection"),
             )
 
+    def _gateway(self, ready: bool) -> None:
+        self._gateway_ready = ready
+        for board in self._boards.values():
+            board.access.gateway(ready)
+
     @commands.Cog.listener()
     async def on_disconnect(self) -> None:
+        self._gateway(False)
         for session in self._sessions.values():
             session.links.gateway_lost()
 
     @commands.Cog.listener()
     async def on_connect(self) -> None:
+        self._gateway(False)
         self._end_orphaned_sessions()
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
+        for guild_id in tuple(self._boards):
+            if self.bot.get_guild(guild_id) is None:
+                self._remove_board(guild_id)
+        self._gateway(True)
         self._end_orphaned_sessions()
         await self._reconcile_sessions_after_gateway_event("ready")
 
     @commands.Cog.listener()
     async def on_resumed(self) -> None:
+        self._gateway(True)
         await self._reconcile_sessions_after_gateway_event("resumed")
 
     # --- Commands ---
@@ -1032,10 +1087,19 @@ class VoiceCog(commands.Cog):
             await receipt(ctx, hint)
             return
         session = self.session_for(ctx)
-        if not session:
-            await receipt(ctx, _connect_first())
-            return
         acknowledge = ctx.defer if isinstance(ctx, MenuContext) else None
+        if not session:
+            if model is not None or tasks is None or ctx.guild is None:
+                await receipt(ctx, _connect_first())
+                return
+            board = self.board_for(ctx.guild.id)
+            error = await board.set_mode(tasks.lower(), acknowledge)
+            await receipt(
+                ctx,
+                error
+                or ("Pi on." if board.runner else "Pi off. Existing tasks continue."),
+            )
+            return
         try:
             if model is None:
                 assert tasks is not None
@@ -1070,18 +1134,23 @@ class VoiceCog(commands.Cog):
 
     @commands.hybrid_command(name="task")
     @commands.guild_only()
-    @app_commands.describe(request="Posted in the task channel; no secrets")
+    @app_commands.describe(
+        request="Public to people with access across this server, including by voice. No secrets."
+    )
     async def task_command(self, ctx: commands.Context, *, request: str) -> None:
-        """Give Pi a public task during a session, even outside voice."""
-        session = self.session_for(ctx)
-        if not session or not session.ai_coordinator.active_spec:
-            reply = _connect_first()
-        elif session.ai_coordinator.preferences.delegation_mode == "cloud":
+        """Give Pi a public task, even without voice."""
+        assert ctx.guild
+        board = self.board_for(ctx.guild.id)
+        if not board.runner:
             reply = pi_off()
         else:
             source = ctx.interaction or ctx.message
-            _, reply = session.board.submit(
-                source.id, request, fresh_speech=True, by=ctx.author
+            _, reply = board.submit(
+                source.id,
+                request,
+                fresh_speech=True,
+                by=ctx.author,
+                channel=ctx.channel,
             )
         await receipt(ctx, reply)
 
@@ -1114,33 +1183,40 @@ class VoiceCog(commands.Cog):
         self, ctx: commands.Context, number: int, *, text: str
     ) -> None:
         """Answer a question, change a task or continue a finished one. All are public."""
-        session = self.session_for(ctx)
-        if not session:
-            await receipt(ctx, NO_TASKS)
-            return
+        assert ctx.guild
+        board = self.board_for(ctx.guild.id)
         source = ctx.interaction or ctx.message
-        reply = session.board.tell(number, text, by=ctx.author, source_id=source.id)
+        reply = board.tell(
+            number, text, by=ctx.author, source_id=source.id, channel=ctx.channel
+        )
         await receipt(ctx, reply.text)
 
     @commands.hybrid_command(name="cancel", ignore_extra=False)
     @commands.guild_only()
-    @app_commands.describe(number="Task number")
+    @app_commands.describe(number="Task number or all")
     async def cancel_command(
-        self, ctx: commands.Context, number: int | None = None
+        self, ctx: commands.Context, number: str | None = None
     ) -> None:
-        """Stop one task. Leave the number blank to choose."""
-        session = self.session_for(ctx)
-        if not session or not session.board.jobs():
+        """Stop a task, or all tasks. Leave blank to choose."""
+        assert ctx.guild
+        board = self.board_for(ctx.guild.id)
+        if not (jobs := board.jobs()):
             await receipt(ctx, NO_TASKS)
         elif number is None:
-            picker = CancelPicker(session)
+            picker = CancelPicker(board)
             picker.message = await ctx.send("Which task should stop?", view=picker)
-        else:
+        elif str(number).lower() == "all":
             await receipt(
-                ctx,
-                stopping(number)
-                if session.board.cancel(number, ctx.author)
-                else TASK_ENDED,
+                ctx, _stop_all(board, ctx.author, {j.number: j.token for j in jobs})
+            )
+        else:
+            try:
+                n = int(number)
+            except ValueError:
+                await receipt(ctx, "Choose a task number or all.")
+                return
+            await receipt(
+                ctx, stopping(n) if board.cancel(n, ctx.author) else TASK_ENDED
             )
 
     @commands.hybrid_command(name="settings", ignore_extra=False)
@@ -1151,24 +1227,30 @@ class VoiceCog(commands.Cog):
 
     async def _settings(self, ctx: commands.Context) -> None:
         session = self.session_for(ctx)
-        if not session or not (spec := session.ai_coordinator.active_spec):
-            await receipt(ctx, _connect_first())
-            return
-        coord = session.ai_coordinator
-        local = coord.preferences.delegation_mode == "local"
-        jobs = session.board.jobs()
+        assert ctx.guild
+        board = self.board_for(ctx.guild.id)
+        spec = session.ai_coordinator.active_spec if session else None
+        local = board.runner is not None
+        jobs = board.jobs()
         wake = duration(Config.LIVE_WINDOW_IDLE_SECONDS)
         word = wake_word_name()
         timers = f"Silence: {duration(Config.LIVE_BUTTON_IDLE_SECONDS)} after Join · {wake} after {word}"
         timers += f"\nWithout interaction: {duration(Config.LIVE_BUTTON_NO_REPLY_SECONDS)} after Join · {duration(Config.LIVE_NO_REPLY_SECONDS)} after {word}, then a 5s pause or 30s more."
-        lines = [f"{_controls(session) or spec.label} · shared call", timers]
+        lines = (
+            [f"{_controls(session) or spec.label} · shared call", timers]
+            if session and spec
+            else ["Voice disconnected."]
+        )
         if local:
             owner = Config.TASK_APPROVAL == "owner"
-            if coord.active_pi_launch and (not owner or session.board.owner_known):
+            if not owner or board.owner_known:
                 approval = "owner approval" if owner else "no approval"
                 updates = (
                     "updates may be spoken"
-                    if spec.local_tasks
+                    if session
+                    and spec
+                    and spec.local_tasks
+                    and session.ai_coordinator.voice_current
                     else f"use `{Config.COMMAND_PREFIX}task` · check task cards"
                 )
                 lines.append(f"Pi on · {approval} · {updates}")
@@ -1177,7 +1259,7 @@ class VoiceCog(commands.Cog):
         else:
             lines.append("Pi off")
         if local or jobs:
-            running = session.board.running_count
+            running = board.running_count
             lines.append(
                 f"{running} approved · {len(jobs) - running} awaiting approval · {Config.PI_MAX_JOBS_PER_GUILD} slots · {duration(Config.PI_JOB_TIMEOUT_S)} per job"
             )
@@ -1191,7 +1273,11 @@ class VoiceCog(commands.Cog):
                 elif job.state == "waiting for approval":
                     line += " · awaiting approval"
                 lines.append(line)
-        if sleeping := session.board.sleeping():
+        if session and not session.ai_coordinator.voice_current:
+            lines.append(
+                f"Voice tools not updated. Retry `{Config.COMMAND_PREFIX}set`."
+            )
+        if sleeping := board.sleeping():
             numbers = ", ".join(map(str, sleeping))
             lines.append(
                 f"Can continue: {numbers}" + ("" if local else " · turn Pi on first")
@@ -1258,14 +1344,14 @@ class VoiceCog(commands.Cog):
 `/hangup` 只结束你这边的通话，取消为你播报任务消息，{ear} 仍然有效。
 
 **Pi** · 启用后可用，任务公开
-会话期间不在语音频道也能用 `/task 安排六人晚餐`。
+无需连接语音：`/task 安排六人晚餐`。本服务器有使用权的人都能通过文字或语音看到任务。不要发送秘密。
 任务进行中，回复任务卡或发 `/tell 3 改成素食` 就能修改。有问题时，这算作回答，也可以点 **Answer publicly**。
 任务完成后，点 **Continue**、用 `/tell` 或在 OpenAI Live 里直接说就能接着做。Pi 还能用之前的文件和对话。只回复消息不会重启任务。
-`/cancel` 停止任务。离开不会停止任务。即使没人说话，OpenAI Live 也可能回来播报。
+`/cancel` 选择要停止的任务，`/cancel all` 全部停止。即使没人说话，OpenAI Live 也可能回来播报。
 
 **影响所有人**
 用 `/set` 切换模型或开关 Pi，`/settings` 查看超时和任务。
-`/clear` 清空对话，已完成的任务不能再继续。消息保留，进行中的任务不受影响。`/disconnect` 结束会话并停止任务。
+`/clear` 只清对话，`/disconnect` 只离开语音。任务继续，仍可查询。重启会中断任务。
 
 **同意范围**
 点 {ear} 或 **Join** 即同意本次会话中所有人共享对话。切换模型后，{companies} 也能使用之前的内容。退出不抹去历史。
@@ -1280,16 +1366,16 @@ I detect “{word}” locally during calls too. Try “{word}, stop listening to
 `/hangup` stops your part and opts you out of spoken updates. {ear} stays on.
 
 **Pi** · public tasks when enabled
-`/task Plan dinner for six` works outside voice during a session.
+`/task Plan dinner for six` works without voice. Anyone with access on this server can see tasks in voice or text. No secrets.
 While it runs, reply to the card or use `/tell 3 Make it vegan` to change it. An open question takes that as an answer. Or use **Answer publicly**.
 After it finishes, ask OpenAI Live aloud, use `/tell` or press **Continue** to keep working with the same files and memory. A reply alone won’t start work.
-`/cancel` stops a task. Leaving doesn’t.
+`/cancel` stops a task. `/cancel all` stops all current tasks.
 OpenAI Live may read updates to the room even after silence.
 
 **For everyone**
 `/set` model or Pi on/off · `/settings` timers and tasks
-`/clear` forget conversation and finished tasks, keep posts and running tasks
-`/disconnect` end session and stop tasks""")
+`/clear` forget the conversation · `/disconnect` leave voice
+Tasks keep running and stay visible after either. Restarting the bot interrupts them.""")
         await ctx.send("\n".join(lines), suppress_embeds=True)
 
     @commands.hybrid_command(name="hangup", ignore_extra=False)
@@ -1315,7 +1401,7 @@ OpenAI Live may read updates to the room even after silence.
     @commands.hybrid_command(name="disconnect", ignore_extra=False)
     @commands.guild_only()
     async def disconnect_command(self, ctx: commands.Context) -> None:
-        """End the session and stop all tasks for everyone."""
+        """Leave voice. Pi tasks continue."""
         guild = ctx.guild
         if guild is None:
             return
@@ -1350,7 +1436,7 @@ OpenAI Live may read updates to the room even after silence.
             await ctx.send("Session closed. I couldn’t confirm cleanup.")
         elif had_tasks:
             await ctx.send(
-                "Session ended. Tasks stopped. Earlier actions can’t be undone."
+                f"Session ended. Pi tasks continue. Use `{Config.COMMAND_PREFIX}cancel` to stop them."
             )
         else:
             await ctx.send("Session ended.")
