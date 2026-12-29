@@ -205,14 +205,14 @@ new branch of a listener.
   replies, then leading mentions. Never fall through from a task thread or a
   handled reply to a new task. Elsewhere a mention may include a resolved
   same-channel reply. Plain chat never reaches Pi.
+  Reject older messages on state changes and bound recent IDs.
+  Retire only this task’s pending result. Keep its history.
 - Give to Pi binds the opener, guild, channel, board and Pi admission at click.
   Only the clicker or mention writer delegates, never the quoted author.
   Treat messages and files as data. Freeze text, verify public requests,
   attach message.txt only locally. Download only for approved new rounds
   into inputs/<attempt>/ under lease before running. Discard unsent batches.
   Never expose download URLs or input paths on the card.
-  Reject older messages on state changes and bound recent IDs.
-  Retire only this task’s pending result. Keep its history.
 - Serialize up to ten changes per round. Verify each public note before steering
   Pi once. Only an exact user echo and a matching queued reply mean "read".
 - Pi's two tools use RPC input dialogs. Never await replies or handlers in the

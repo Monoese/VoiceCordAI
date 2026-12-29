@@ -609,7 +609,10 @@ async def test_give_ai_file_only_link_only_name_and_model(s):
     assert not target.attachments[0].read.called
     target.attachments = []
     target.content = "x" * 998
-    assert "1,000 bytes" in (await give(s, target, name="Give to AI")).answer
+    refusal = (await give(s, target, name="Give to AI")).answer
+    assert (
+        "1,000 bytes" in refusal and "Give to Pi" in refusal and "split" not in refusal
+    )
     target.content = "text"
     target.author.display_name = "sk-" + "a" * 24
     assert "key" in (await give(s, target, name="Give to AI")).answer
@@ -624,6 +627,56 @@ async def test_give_ai_file_only_link_only_name_and_model(s):
     s.room.vendor.capabilities = MODELS["gemini-live"]
     assert "doesn’t support typed" in (await give(s, target, name="Give to AI")).answer
     assert len(call.messages) == 1
+
+
+async def test_forwarded_message_in_call_and_mention(s):
+    await s.room.click(ALICE)
+    target = source(s, "")
+    original = source(s, "Original")
+    original.embeds = [
+        discord.Embed(description="Model").add_field(name="Count", value="Six")
+    ]
+    original.attachments = [attachment()]
+    target.message_snapshots = [original]
+    assert "Sent" in (await give(s, target, name="Give to AI")).answer
+    sent = s.room.vendor.sessions[-1].messages[-1]
+    assert not original.attachments[0].read.called
+    assert (
+        "10 files"
+        in (
+            await mention(s, target=target, files=[attachment()] * 10)
+        ).reply.await_args.args[0]
+    )
+    await mention(s, target=target, mid=912)
+    job = await s.board.runner.started()
+    (batch,) = (job.request.workspace.root / "inputs").iterdir()
+    assert (batch / "budget.txt").read_bytes() == b"abc"
+    for text in (sent, (batch / "message.txt").read_text()):
+        assert all(
+            v in text.lower()
+            for v in ("forwarded", "unknown", "original", "model", "count", "six")
+        )
+
+
+async def test_no_readable_material_or_hidden_credential(s):
+    target = source(s, "")
+    for menu in ("Give to Pi", "Give to AI"):
+        click = await give(s, target, name=menu)
+        assert "nothing" in click.answer.lower() and "files" not in click.answer
+        assert not click.response.send_modal.called
+    original = source(s, "")
+    target.message_snapshots = [original]
+    original.attachments = [attachment()]
+    assert "files" in (await give(s, target, name="Give to AI")).answer
+    assert (await give(s, target)).response.send_modal.called
+    secret = "sk-" + "a" * 25
+    for embed in (
+        discord.Embed(description=secret),
+        discord.Embed().add_field(name="x", value=secret),
+    ):
+        original.embeds = [embed]
+        assert "key" in (await give(s, target)).answer
+        assert not original.attachments[0].read.called
 
 
 async def test_both_message_actions_fit_help_with_controls(s, monkeypatch):

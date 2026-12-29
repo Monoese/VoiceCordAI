@@ -55,6 +55,7 @@ def message(room, channel, content, mid, target=None, uid=None):
         content=content,
         jump_url=f"https://discord.com/channels/1/{channel.id}/{mid}",
         embeds=[],
+        message_snapshots=[],
         attachments=[],
         webhook_id=None,
         type=discord.MessageType.reply if target else discord.MessageType.default,

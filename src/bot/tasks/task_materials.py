@@ -99,6 +99,36 @@ class Materials:
         return None
 
 
+UNREADABLE = "There’s nothing I can read in that message."
+
+
+def _embeds(part: discord.Message | discord.MessageSnapshot) -> list[list[str]]:
+    rows = []
+    for e in part.embeds:
+        fields = (v for f in e.fields for v in (f.name, f.value))
+        values = [
+            v for v in (e.title, e.url, e.description, *fields) if v and v.strip()
+        ]
+        if values:
+            rows.append(values)
+    return rows
+
+
+def call_text(message: discord.Message) -> tuple[str, bool]:
+    chunks = []
+    files = False
+    for part in (message, *message.message_snapshots):
+        files |= bool(part.attachments)
+        lines = [part.content]
+        for row in _embeds(part):
+            lines.extend(v for v in row if v not in part.content)
+        if body := "\n".join(lines).strip():
+            chunks.append(
+                body if part is message else f"Forwarded (author unknown): {body}"
+            )
+    return "\n".join(chunks), files
+
+
 def snapshot(
     target: discord.Message, extra: discord.Message | None = None
 ) -> Materials | str:
@@ -111,39 +141,42 @@ def snapshot(
     for message in (target, extra):
         if message is None:
             continue
-        names = []
-        for attachment in message.attachments:
-            if reason := credentials(attachment.filename):
-                return reason[1]
-            name = _name(attachment.filename, taken)
-            total += attachment.size
-            if (
-                len(files) >= 10
-                or not 0 <= attachment.size <= MAX_BYTES
-                or total > TOTAL_BYTES
-            ):
-                return f"Can’t add `{name}`. {_LIMIT}"
-            files.append((name, attachment))
-            names.append(dict(name=name, id=attachment.id, bytes=attachment.size))
         links.append(message.jump_url)
-        embeds = [(e.title, e.url) for e in message.embeds if e.title or e.url]
-        for value in (
-            message.author.display_name,
-            message.content,
-            *(v for row in embeds for v in row if v),
-        ):
-            if reason := credentials(value):
-                return reason[1]
-        records.append(
-            dict(
-                author=message.author.display_name,
-                author_id=message.author.id,
-                created=message.created_at.isoformat(),
-                link=message.jump_url,
-                text=message.content,
-                embeds=embeds,
-                files=names,
+        if reason := credentials(message.author.display_name):
+            return reason[1]
+        for part in (message, *message.message_snapshots):
+            forwarded = part is not message
+            names = []
+            for attachment in part.attachments:
+                if reason := credentials(attachment.filename):
+                    return reason[1]
+                name = _name(attachment.filename, taken)
+                total += attachment.size
+                if (
+                    len(files) >= 10
+                    or not 0 <= attachment.size <= MAX_BYTES
+                    or total > TOTAL_BYTES
+                ):
+                    return f"Can’t add `{name}`. {_LIMIT}"
+                files.append((name, attachment))
+                names.append(dict(name=name, id=attachment.id, bytes=attachment.size))
+            embeds = _embeds(part)
+            for value in (part.content, *(v for row in embeds for v in row)):
+                if reason := credentials(value):
+                    return reason[1]
+            records.append(
+                dict(
+                    forwarded=forwarded,
+                    author="unknown" if forwarded else message.author.display_name,
+                    author_id=None if forwarded else message.author.id,
+                    created=part.created_at.isoformat(),
+                    link=message.jump_url,
+                    text=part.content,
+                    embeds=embeds,
+                    files=names,
+                )
             )
-        )
+        if not files and not any(r["text"].strip() or r["embeds"] for r in records):
+            return UNREADABLE
     data = json.dumps(records, ensure_ascii=False, indent=2).encode()
     return Materials(target.channel.id, data, tuple(links), tuple(files))

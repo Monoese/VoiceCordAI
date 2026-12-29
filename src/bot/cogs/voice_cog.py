@@ -25,7 +25,11 @@ from src.bot.tasks.task_retention import Expiry
 from src.bot.tasks.task_buttons import TaskButton, expired
 from src.ai_services.harness import PiLaunch
 from src.bot.tasks.task_sleep import TaskModal
-from src.bot.tasks.task_materials import snapshot as message_snapshot
+from src.bot.tasks.task_materials import (
+    UNREADABLE,
+    call_text,
+    snapshot as message_snapshot,
+)
 from src.bot.settings import DENIED, GuildConfig, load
 from src.bot.settings_ui import Panel, notification, summary
 from src.bot.session.guild_session import GuildSession
@@ -340,21 +344,20 @@ class VoiceCog(commands.Cog):
     ) -> None:
         if not self._message_board(interaction, message):
             return await _private(interaction, DENIED)
-        content = message.content
-        for embed in message.embeds:
-            if (
-                embed.type in ("link", "article", "rich")
-                and embed.url
-                and embed.url.startswith(("https://", "http://"))
-                and embed.url not in content
-            ):
-                content = f"{content}\n{embed.url}".lstrip()
-        if not content.strip():
+        content, files = call_text(message)
+        if not content:
             return await _private(
-                interaction, "AI in the call can’t open files. Use Give to Pi."
+                interaction,
+                "AI in the call can’t open files. Use Give to Pi."
+                if files
+                else UNREADABLE,
             )
         author = json.dumps(message.author.display_name, ensure_ascii=False)
         text = f"Message from {author}: {content}"
+        if len(text.encode()) > 1000:
+            return await _private(
+                interaction, "Over the 1,000 bytes allowed in a call. Use Give to Pi."
+            )
 
         async def acknowledge() -> None:
             await interaction.response.defer(ephemeral=True, thinking=True)
