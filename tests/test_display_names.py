@@ -1,15 +1,36 @@
 """Names stay raw until notices or the Discord card are rendered."""
 
+import warnings
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import pytest
 
 from src.bot.session.live_policy import BusyNotice, LiveWindowState
 from src.bot.session.live_window import LiveHealthNotice, LiveWindowStatus
-from src.bot.session.notices import escape_inline, member_display_name
+from src.bot.session.notices import escape_markdown, escape_inline, member_display_name
 from tests.support import probe
 from tests.support.sessions import make_session
+
+
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+def test_inline_markdown_matches_discord():
+    samples = [
+        "_\\~|*` **bold** ||spoiler||",
+        "## title\n- list\n  - nested\n> quote\n>>> block",
+        "[name](https://a_b.example/p*q) https://a_b.example/",
+        "@everyone\r\n<@123> - [](#two)\n# three",
+    ]
+    for raw in samples:
+        flat = raw.replace("\r", " ").replace("\n", " ")
+        flat = discord.utils.escape_mentions(flat).replace("<@123>", "<@\u200b123>")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            multiline = discord.utils.escape_markdown(raw, ignore_links=False)
+            expected = discord.utils.escape_markdown(flat, ignore_links=False)
+        assert escape_markdown(raw) == multiline
+        assert escape_inline(raw) == expected
 
 
 def test_name_fallbacks():

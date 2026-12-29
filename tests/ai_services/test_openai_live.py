@@ -442,8 +442,8 @@ async def test_fresh_audio_transcript_usage_and_concurrent_close(window):
 async def test_log_shows_which_opening_step_was_slow(window, slow, caplog):
     server = window.server
     gate = getattr(server, f"allow_{slow}")
-    gate.clear()
-    asyncio.get_running_loop().call_later(0.2, gate.set)
+    # Delay only the selected step; connection setup can itself take time.
+    gate.wait = lambda: asyncio.sleep(0.2)
     with caplog.at_level("INFO"):
         await window.open()
     connect_ms, start_ms = (

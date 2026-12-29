@@ -68,8 +68,18 @@ def _single_line(text: str) -> str:
     return re.sub(r"<@(?=[!&]?\d+>)", "<@\u200b", text)
 
 
+# discord.py 2.7.1's ignore_links=False, without positional re.sub count/flags.
+_MARKDOWN = re.compile(
+    r"[_\\~|*`]|^>(?:>>)?\s|\[.+\]\(.+\)|^#{1,3}|^\s*-", re.MULTILINE
+)
+
+
+def escape_markdown(text: str) -> str:
+    return _MARKDOWN.sub(r"\\\g<0>", text)
+
+
 def escape_inline(text: str) -> str:
-    return discord.utils.escape_markdown(_single_line(text), ignore_links=False)
+    return escape_markdown(_single_line(text))
 
 
 def discord_length(text: str) -> int:

@@ -218,7 +218,7 @@ uv sync  # Once, with the development tools.
 uv run --no-sync ruff check --no-cache .
 uv run --no-sync ruff format --check --no-cache .
 uv run --no-sync pyright
-uv run --no-sync pytest -p no:cacheprovider -q  # Faster: groups of files in parallel
+uv run --no-sync pytest -p no:cacheprovider -q -n auto --dist worksteal
 uv lock --check
 PYTHON_DOTENV_DISABLED=1 PYTHONDONTWRITEBYTECODE=1 DISCORD_TOKEN=test uv run --no-sync python -c "import main"
 ```
