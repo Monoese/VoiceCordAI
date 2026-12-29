@@ -17,6 +17,7 @@ from openai.types.live import SessionConfigParam
 from websockets.exceptions import ConnectionClosed
 
 from src.ai_services.events import (
+    ReplyAudio,
     AttemptCancelSignal,
     CloseReason,
     ControlEventSink,
@@ -489,6 +490,7 @@ class OpenAILiveWindowSession:
                             len(pcm),
                         )
                     self._output.enqueue(handle, pcm)
+                    self._events(ReplyAudio(*self._epochs, handle, pcm))
                     return
             case "session.input_transcript.delta" | "session.output_transcript.delta":
                 delta = getattr(event, "delta", None)

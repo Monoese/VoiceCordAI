@@ -69,15 +69,32 @@ def test_only_real_speech_restarts_the_time(roster, chunks, counts):
     assert time.until(31) == ([] if counts else [ALICE])
 
 
-def test_no_time_passes_while_somebody_speaks_or_the_call_waits(roster):
+@pytest.mark.parametrize(("way", "limit"), [("word", 90), ("button", 1800)])
+def test_even_continuous_side_chat_ends_but_neither_clock_runs_during_answers(
+    roster, way, limit
+):
+    time = Time(roster)
+    roster.join(ALICE, "Alice", way, 0)
+    for sec in range(1, limit):
+        speak(roster, sec, 5, ALICE)
+        assert time.until(sec) == []
+    assert time.until(limit + 100, paused=True) == []
+    assert time.until(limit + 101) == []
+    assert time.until(limit + 102) == [ALICE]
+
+
+def test_question_at_59_seconds_gets_a_pause_but_not_beyond_the_hard_limit(roster):
     time = Time(roster)
     roster.join(ALICE, "Alice", "word", 0)
     speak(roster, 0, 5, ALICE)
-    assert time.until(100) == []  # Still speaking.
-    speak(roster, 100, 1)
-    assert time.until(200, paused=True) == []
-    # The first second after a wait is not counted: it may have ended just now.
-    assert time.until(230) == [] and time.until(231) == [ALICE]
+    assert time.until(59) == []
+    speak(roster, 59, 1)
+    assert time.until(63.9) == []
+    assert time.until(64) == [ALICE]
+    speak(roster, 64, 5, ALICE)
+    assert time.until(89.9) == []
+    speak(roster, 89.9, 1)
+    assert time.until(90) == [ALICE]
 
 
 def test_nobody_pays_for_the_time_before_they_joined_or_spoke(roster):

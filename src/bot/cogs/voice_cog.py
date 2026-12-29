@@ -1160,6 +1160,7 @@ class VoiceCog(commands.Cog):
         wake = duration(Config.LIVE_WINDOW_IDLE_SECONDS)
         word = wake_word_name()
         timers = f"Silence: {duration(Config.LIVE_BUTTON_IDLE_SECONDS)} after Join · {wake} after {word}"
+        timers += f"\nWithout interaction: {duration(Config.LIVE_BUTTON_NO_REPLY_SECONDS)} after Join · {duration(Config.LIVE_NO_REPLY_SECONDS)} after {word}, then a 5s pause or 30s more."
         lines = [f"{_controls(session) or spec.label} · shared call", timers]
         if local:
             owner = Config.TASK_APPROVAL == "owner"

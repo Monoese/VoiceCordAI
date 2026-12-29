@@ -127,6 +127,20 @@ class Session:
         self.events(WindowClosedEvent(self.window_epoch, self.socket_epoch, result))
         return result
 
+    def audio(self, ms, *, silent=False, token=1):
+        from src.ai_services.events import ReplyAudio
+        from src.audio.contracts import PlaybackStreamHandle
+
+        pcm = (b"\0\0" if silent else b"\0\x10") * (24 * ms)
+        self.events(
+            ReplyAudio(
+                self.window_epoch,
+                1,
+                PlaybackStreamHandle("test", token, (24000, 1)),
+                pcm,
+            )
+        )
+
     def request(self, key, *tasks, batch=None):
         ids = self.window_epoch, self.socket_epoch
         if not batch:

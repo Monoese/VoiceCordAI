@@ -9,8 +9,11 @@ from dataclasses import dataclass, field
 from typing import Literal, NamedTuple
 
 
+from src.audio.contracts import PlaybackStreamHandle
+
 CloseReason = Literal[
     "idle",
+    "no_reply",
     "user_hangup",
     "cleared",
     "member_left",
@@ -146,6 +149,14 @@ class WindowStartedEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class ReplyAudio:
+    window_epoch: int
+    socket_epoch: int
+    handle: PlaybackStreamHandle
+    pcm: bytes = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
 class TranscriptDeltaEvent:
     window_epoch: int
     socket_epoch: int
@@ -246,6 +257,7 @@ ControlEvent = (
     | DelegationSearchEvent
     | DelegationFinishedEvent
     | ToolBatchRequestedEvent
+    | ReplyAudio
     | UsageUpdatedEvent
     | WindowClosingEvent
     | WindowClosedEvent

@@ -30,7 +30,8 @@ from src.ai_services.events import CloseReason
 from src.bot.session.live_call import (
     CallFailed,
     CallNotice,
-    CallQuiet,
+    CostReminder,
+    Participant,
     CallStatus,
     CallTrouble,
     LiveCall,
@@ -149,9 +150,8 @@ class CallDesk:
         self._since: int | None = None
         self._since_epoch = 0  # Which connection that was.
         self._last = ""
-        self._reconnecting = False
-        self._heard = False
         self._end_pending = False
+        self._cost_message: discord.Message | None = None
         channel = deps.voice.current_channel()
         self.call = LiveCall(
             guild_id=deps.guild.id,
@@ -167,6 +167,7 @@ class CallDesk:
             is_member_present=lambda uid: in_voice_channel(deps.voice, uid),
             link_ok=self._link_ok,
             on_status_change=self._on_status,
+            on_sound=self._sound,
             on_notice=self._on_notice,
             on_capture_lost=on_capture_lost,
             board=board,
@@ -282,7 +283,6 @@ class CallDesk:
         """The cue means: I hear you now. So it comes only when that is true."""
         name = member_display_name(self._deps.guild, user_id)
         outcome = self.call.join(user_id, name, WakeWord(grant_token, after_seq))
-        permit = self._permit(user_id)
 
         def answer(done: asyncio.Future[Outcome]) -> None:
             if done.cancelled():
@@ -291,14 +291,20 @@ class CallDesk:
                 self._deps.notices.ignored(user_id, "word", "voice")
             elif done.result() == "ending":
                 self._deps.notices.ignored(user_id, "word", "ending")
-            elif done.result() in ("joined", "again") and not self._reconnecting:
-                still = self._permit(user_id) is permit and self.call.hears(user_id)
-                if still and not self._flags.deafened and not self._cue():
-                    self._deps.notices.spawn_notice(
-                        f"{escape_inline(name)}, you can speak now."
-                    )
 
         outcome.add_done_callback(answer)
+
+    def _sound(self, cue: Participant | Literal["end", "fail"]) -> None:
+        if cue == "end":
+            self._end_pending = True
+            if self._flags.voice_ok and self._deps.voice.is_connected():
+                self.voice_restored()
+        elif cue == "fail":
+            self._cue("live_fail")
+        elif not self._flags.deafened and not self._cue() and cue.way == "word":
+            self._deps.notices.spawn_notice(
+                f"{escape_inline(cue.name)}, you can speak now."
+            )
 
     def _cue(self, sound: str = "live_start") -> bool:
         """False if it should have played, and did not."""
@@ -328,8 +334,7 @@ class CallDesk:
         await receipt(ctx, reply)
 
     def end_for_switch(self) -> None:
-        if self.call.hangup("handoff"):
-            self._interrupted()
+        self.call.hangup("handoff")
 
     async def answer_hangup(
         self, ctx: commands.Context, left: bool, opted_out: bool
@@ -338,28 +343,15 @@ class CallDesk:
         await receipt(ctx, stop_text(self._deps, ctx.author.id, left, opted_out))
 
     # ---------------------------------------------------------------- news
-    def _interrupted(self) -> None:
-        """One end sound per stretch of connected speech, even if recovery fails."""
-        if self._heard:
-            self._heard = False
-            self._end_pending = True
-            if self._flags.voice_ok and self._deps.voice.is_connected():
-                self.voice_restored()
-
     def voice_restored(self) -> None:
         if self._end_pending:
             self._end_pending = False
             self._cue("live_end")
 
     def _on_status(self, status: CallStatus) -> None:
-        if status.reconnecting:
-            self._interrupted()
-        connected = any(p.connected for p in status.people)
-        if connected or not status.people:
-            self._heard = connected
-        if self._reconnecting and not self._flags.deafened and connected:
-            self._cue()
-        self._reconnecting = status.reconnecting
+        if self._cost_message is not None and self.call.reminder is None:
+            self._deps.tasks.spawn(self._delete_cost(self._cost_message))
+            self._cost_message = None
         new = status.window_epoch != self._since_epoch
         if status.state is LiveWindowState.ACTIVE and new:
             if status.people:
@@ -374,13 +366,17 @@ class CallDesk:
     def _on_notice(self, notice: CallNotice) -> None:
         notices, spec = self._deps.notices, self._deps.coordinator.active_spec
         match notice:
+            case PersonLeft(person, "no_reply") if person.way == "button":
+                limit = duration(Config.LIVE_BUTTON_NO_REPLY_SECONDS)
+                notices.spawn_notice(
+                    f"{escape_inline(person.name)}: you left after {limit} without interaction. **{JOIN}** to return."
+                )
             case PersonLeft(person, "idle") if person.way == "button":
                 limit = duration(Config.LIVE_BUTTON_IDLE_SECONDS)
                 notices.spawn_notice(
                     f"{escape_inline(person.name)}: you left the call after {limit} of silence. **{JOIN}** to return."
                 )
             case PersonLeft(_, "voice_lost"):
-                self._interrupted()
                 self._last = "ended when the connection to Discord dropped"
                 self._show(self.call.status)
             case PersonLeft():
@@ -415,14 +411,45 @@ class CallDesk:
             case CallFailed(category, tries=tries):
                 cause = _ENDED.get(category)
                 self._ended(cause or call_error(category, spec), tries)
-            case CallQuiet(seconds):
-                notices.spawn_notice(
-                    f"Still connected to {vendor_name(spec)} after {duration(seconds)} of silence. This can cost money. **{LEAVE}** if you’re done."
-                )
+            case CostReminder():
+                self._deps.tasks.spawn(self._cost(notice, vendor_name(spec)))
             case CallTrouble(code):
                 notices.spawn_notice(
                     f"Call continues, but {call_error(code, spec)}. {ASK_AGAIN}"
                 )
+
+    async def _delete_cost(self, message: discord.Message) -> None:
+        with suppress(Exception):
+            await message.delete()
+
+    async def _cost(self, notice: CostReminder, vendor: str) -> None:
+        def current() -> bool:
+            return (
+                self.call.reminder is notice
+                and not self._flags.closed
+                and not self._flags.control_lost
+            )
+
+        card = self._deps.ui.standby_message
+        if not current() or card is None:
+            return
+        old, self._cost_message = self._cost_message, None
+        if old:
+            await self._delete_cost(old)
+        if not current():
+            return
+        try:
+            sent = await card.channel.send(
+                f"Connected for {duration(notice.seconds)} total. {vendor} costs money even in silence. **{LEAVE}** if you’re done.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except Exception as exc:
+            log_unexpected(logger, "Could not send call cost reminder", exc=exc)
+            return
+        if current():
+            self._cost_message = sent
+        else:
+            await self._delete_cost(sent)
 
     def _ended(self, cause: str, tries: int) -> None:
         after = f" after {tries} tries" if tries > 1 else ""
@@ -432,7 +459,6 @@ class CallDesk:
         )
 
     def _broke_off(self, what: str, more: str) -> None:
-        self._interrupted()
         self._last = what
         self._show(self.call.status)
         self._deps.notices.spawn_notice(what + more)

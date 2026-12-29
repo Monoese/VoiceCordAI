@@ -279,6 +279,7 @@ class Config:
 
     # --- Audio Cue Paths ---
     AUDIO_CUE_LIVE_START: Path = BASE_DIR / "assets/audio_cues/live_start.wav"
+    AUDIO_CUE_LIVE_FAIL: Path = BASE_DIR / "assets/audio_cues/live_fail.wav"
     AUDIO_CUE_LIVE_END: Path = BASE_DIR / "assets/audio_cues/live_end.wav"
 
     # --- Audio Processing Settings ---
@@ -332,6 +333,12 @@ class Config:
     )
     LIVE_BUTTON_IDLE_SECONDS: float = parse_positive_float_env(
         "LIVE_BUTTON_IDLE_SECONDS", "900", max_value=7200.0
+    )
+    LIVE_NO_REPLY_SECONDS: float = parse_positive_float_env(
+        "LIVE_NO_REPLY_SECONDS", "60", max_value=300.0
+    )
+    LIVE_BUTTON_NO_REPLY_SECONDS: float = parse_positive_float_env(
+        "LIVE_BUTTON_NO_REPLY_SECONDS", "1800", max_value=7200.0
     )
     LIVE_DELEGATION_MAX_WAIT_S: float = parse_positive_float_env(
         "LIVE_DELEGATION_MAX_WAIT_S", "120", max_value=600.0

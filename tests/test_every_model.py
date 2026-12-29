@@ -136,6 +136,22 @@ async def test_a_pending_post_ends_with_its_call(model, trigger, end, monkeypatc
         )
 
 
+async def test_admission_and_last_exit_each_sound_once(model, trigger, monkeypatch):
+    async with stack(model, trigger, monkeypatch, LIVE_READY_CUE=True) as bot:
+        sounds = []
+        monkeypatch.setattr(
+            bot.session.voice_connection.audio_playback_manager,
+            "overlay_cue",
+            lambda name: sounds.append(name) or True,
+        )
+        await bot.open()
+        await wait_until(lambda: sounds)
+        await bot.click("Join")
+        await bot.click("Leave")
+        await wait_until(lambda: bot.standby)
+        assert sounds == ["live_start", "live_end"]
+
+
 async def test_an_answer_is_heard_and_the_call_ends_by_itself(
     model, trigger, monkeypatch
 ):

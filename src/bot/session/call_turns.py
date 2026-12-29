@@ -5,7 +5,10 @@ from dataclasses import dataclass
 from math import ceil, inf
 from typing import Literal, NamedTuple
 
+from src.audio.output import AUDIBLE_HOLD_S, AUDIBLE_PEAK, pcm_peak
+from src.bot.session.call_roster import Person, CallRoster
 from src.ai_services.events import (
+    ReplyAudio,
     DelegationFinishedEvent,
     DelegationSearchEvent,
     DelegationStartedEvent,
@@ -43,6 +46,52 @@ class Delegation(NamedTuple):
         return self.confirmed or any(not due.withdrawn for due in self.pending)
 
 
+class ReplyMeter:
+    """One output handle may stream silence between many different answers."""
+
+    def __init__(self) -> None:
+        self._token: int | None = None
+        self._last = -inf
+        self._gap = inf
+        self._voiced = 0
+        self._candidates: tuple[Person, ...] = ()
+        self._tail = b""
+
+    def receive(
+        self, event: ReplyAudio, now: float, roster: CallRoster, *, commentary: bool
+    ) -> bool:
+        handle = event.handle
+        rate, channels = handle.response_format
+        if handle.token != self._token or now - self._last >= AUDIBLE_HOLD_S:
+            self._token = handle.token
+            self._gap = inf
+            self._tail = b""
+        self._last = now
+        size = rate // 50 * channels * 2
+        pcm = self._tail + event.pcm
+        self._tail = pcm[len(pcm) // size * size :]
+        started = False
+        for pos in range(0, len(pcm) - size + 1, size):
+            if pcm_peak(pcm[pos : pos + size]) < AUDIBLE_PEAK:
+                self._gap += 0.02
+                continue
+            if self._gap >= AUDIBLE_HOLD_S:
+                started = True
+                self._voiced = 0
+                self._candidates = roster.recent()
+            self._gap = 0
+            if commentary:
+                self._candidates = ()
+            self._voiced += 20
+            if self._voiced == 400:
+                # Person objects are unique to a stay, never reused after a stop.
+                for p in self._candidates:
+                    if roster.get(p.user_id) is p:
+                        p.alone_s, p.alone_at = 0, now
+                self._candidates = ()
+        return started
+
+
 class CallTurns:
     def __init__(self, min_speech_s: float):
         self._threshold_ms = max(1, ceil(min_speech_s * 1000))
@@ -55,6 +104,17 @@ class CallTurns:
         self._show_at = inf
         self._owed: deque[Answer] = deque()
         self._playing = False
+        self._playing_update = False
+        self._late_update = False
+        self.reply = ReplyMeter()
+
+    @property
+    def commentary(self) -> bool:
+        return (
+            self._playing_update
+            or self._late_update
+            or any(a.voice_ms is not None for a in self._owed)
+        )
 
     def heard(self, ms: int) -> None:
         self._heard_ms += ms
@@ -193,11 +253,14 @@ class CallTurns:
                 first.ambiguous = True
                 first.deadline = max(first.deadline, now + SPEAK_WITHIN_S)
         while self._owed and self._owed[0].deadline <= now:
-            self._owed.popleft()
+            if self._owed.popleft().voice_ms is not None:
+                self._late_update = True
         if playing == self._playing:
             return
         self._playing = playing
+        self._playing_update = playing and self.commentary
         if playing:
+            self._late_update = False
             if not self._owed:
                 return
             first = self._owed[0]

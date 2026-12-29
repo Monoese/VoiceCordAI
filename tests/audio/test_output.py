@@ -803,7 +803,12 @@ def test_overlay_cue_requires_cached_cue(guild, vc, loop):
 
 
 @pytest.mark.parametrize(
-    "path", [Config.AUDIO_CUE_LIVE_START, Config.AUDIO_CUE_LIVE_END]
+    "path",
+    [
+        Config.AUDIO_CUE_LIVE_START,
+        Config.AUDIO_CUE_LIVE_END,
+        Config.AUDIO_CUE_LIVE_FAIL,
+    ],
 )
 def test_bundled_live_cues_are_short_pcm(path):
     with wave.open(str(path), "rb") as wav:

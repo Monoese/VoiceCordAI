@@ -21,9 +21,17 @@ class Person:
     name: str
     way: Way
     counted_at: float  # Silence is counted up to here.
+    alone_at: float
+    alone_s: float = 0.0
+    spoke: bool = False
     connected: bool = False  # They were told that they are in.
     quiet_s: float = 0.0
     speaking_s: float = 0.0  # Without a break until now.
+
+    def restart(self, now: float) -> None:
+        self.alone_at = self.counted_at = now
+        self.alone_s = self.quiet_s = 0.0
+        self.spoke = False
 
 
 class CallRoster:
@@ -34,9 +42,19 @@ class CallRoster:
     """
 
     def __init__(
-        self, *, word_idle_s: float, button_idle_s: float, min_speech_s: float
+        self,
+        *,
+        word_idle_s: float,
+        button_idle_s: float,
+        min_speech_s: float,
+        no_reply_s: float = 60,
+        button_no_reply_s: float = 1800,
     ):
         self._idle_s: dict[Way, float] = {"word": word_idle_s, "button": button_idle_s}
+        self._alone: dict[Way, float] = {
+            "word": no_reply_s,
+            "button": button_no_reply_s,
+        }
         self._min_speech_s = min_speech_s
         self._people: dict[int, Person] = {}
         self._was_paused = True
@@ -65,9 +83,10 @@ class CallRoster:
         if not self._people:
             self.quiet_s, self._quiet_at = 0.0, now
         if person is None:
-            self._people[user_id] = Person(user_id, name, way, now)
+            self._people[user_id] = Person(user_id, name, way, now, now)
             return True
-        person.name, person.quiet_s, person.counted_at = name, 0.0, now
+        person.name = name
+        person.restart(now)
         if way == "button":
             person.way = way
         return False
@@ -86,6 +105,7 @@ class CallRoster:
             else:
                 person.speaking_s = 0.0
             if self._really_speaks(person):
+                person.spoke = True
                 person.quiet_s, person.counted_at = 0.0, now
                 self.quiet_s, self._quiet_at = 0.0, now
 
@@ -93,6 +113,10 @@ class CallRoster:
         """What they are saying right now does not count."""
         for person in self._people.values():
             person.speaking_s = 0.0
+            person.spoke = False
+
+    def recent(self) -> tuple[Person, ...]:
+        return tuple(p for p in self if p.spoke and p.quiet_s <= 10)
 
     def _really_speaks(self, person: Person) -> bool:
         return person.speaking_s >= self._min_speech_s - 1e-9
@@ -104,7 +128,7 @@ class CallRoster:
     def tick(self, now: float, *, paused: bool) -> tuple[Person, ...]:
         """Count the silence since the last tick. Returns whose time is up.
 
-        Nobody is out while a sound of theirs may still turn out to be speech.
+        Only a hard limit can cut off somebody mid-word.
         """
         counts = not (paused or self._was_paused)
         self._was_paused = paused
@@ -115,10 +139,21 @@ class CallRoster:
             if counts and not self._really_speaks(person):
                 person.quiet_s += self._step(person.counted_at, now)
             person.counted_at = now
+            if counts:
+                person.alone_s += self._step(person.alone_at, now)
+            person.alone_at = now
         if paused:
             return ()
-        return tuple(
-            person
-            for person in self._people.values()
-            if person.quiet_s >= self._idle_s[person.way] and not person.speaking_s
-        )
+        return tuple(person for person in self._people.values() if self.expired(person))
+
+    def expired(self, p: Person) -> Literal["no_reply", "idle"] | None:
+        if not p.speaking_s and p.quiet_s >= self._idle_s[p.way]:
+            return "idle"
+        limit = self._alone[p.way]
+        if p.alone_s >= limit and (
+            p.way == "button"
+            or p.alone_s >= limit + 30
+            or (p.quiet_s >= 5 and not p.speaking_s)
+        ):
+            return "no_reply"
+        return None

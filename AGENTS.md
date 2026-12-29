@@ -8,7 +8,8 @@ The same commands and access checks serve Discord's `/` menu and text messages
 (`COMMAND_PREFIX`, default `/`). Only the hidden text alias `brain` is extra.
 Register once at login. Menu set, clear and disconnect are public from defer on;
 access refusals, other menu commands and buttons are private. Expire only bot
-receipts, mistakes and transient notices after 60s; keep work and session endings.
+receipts, mistakes and transient notices after 60s; keep work and session endings. Replace the cost reminder every 15
+minutes of connected time with people, and delete it on last exit.
 
 ## Where things live
 
@@ -90,7 +91,12 @@ new branch of a listener.
   speech then; withdraw unconfirmed credit without undoing accepted jobs.
   Only a confirmed, still current send enters history in write order and
   restarts that person's timer. Never retry.
-- No local call duration cap. Bound silence, unanswered questions and pending
+- No local call duration cap. Per person, pause silence and no-interaction time
+  together while disconnected or awaiting / playing answers. Even continuous
+  side conversation hits the no-interaction hard limit. Only recent real
+  speakers get credit for delegation or 400 ms of audible reply, never updates.
+  Sound first admission, initial failure and last departure, not repeat wakes.
+  Bound silence, unanswered questions and pending
   delegations; tell people when the vendor ends a turn at its limit.
   `/hangup` works without access.
 - Never reduce or discard playback because someone speaks. Keep the 2 s

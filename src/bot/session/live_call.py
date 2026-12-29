@@ -24,6 +24,7 @@ from src.ai_services.events import (
     CloseReason,
     History,
     ControlEvent,
+    ReplyAudio,
     DelegationFinishedEvent,
     DelegationSearchEvent,
     DelegationStartedEvent,
@@ -70,7 +71,7 @@ from src.utils.safe_log import log_unexpected, safe_code
 logger = get_logger(__name__)
 
 CHUNK_MS = 40
-QUIET_HINT_S = 600.0
+COST_INTERVAL_S = 900
 TROUBLE_AFTER_S = 1.0  # An error that ends the call does so sooner than this.
 BLAME_WITHIN_S = 10.0  # A later end has another cause.
 RETRY_DELAYS_S = (1.0, 2.0, 4.0)
@@ -157,10 +158,9 @@ class ToolFailed(NamedTuple):
     """A request may never have reached the board."""
 
 
-class CallQuiet(NamedTuple):
-    """Nobody has said anything for a while, and the connection still costs money."""
-
-    seconds: float
+@dataclass(frozen=True, slots=True, eq=False)
+class CostReminder:
+    seconds: int
 
 
 class CallTrouble(NamedTuple):
@@ -170,7 +170,7 @@ class CallTrouble(NamedTuple):
 
 
 type CallNotice = (
-    PersonLeft | CallFailed | CallQuiet | CallTrouble | SpeechLost | ToolFailed
+    PersonLeft | CallFailed | CostReminder | CallTrouble | SpeechLost | ToolFailed
 )
 
 
@@ -279,6 +279,7 @@ class LiveCall:
         on_status_change: Callable[[CallStatus], None] | None = None,
         on_notice: Callable[[CallNotice], None] | None = None,
         on_capture_lost: Callable[[int], None] | None = None,
+        on_sound: Callable[[Participant | Literal["end", "fail"]], None] | None = None,
         board: TaskBoard | None = None,
         text_channel: TextChannel | None = None,
     ) -> None:
@@ -301,6 +302,8 @@ class LiveCall:
         self._ticker: asyncio.Task[None] | None = None
         self._on_status_change = on_status_change
         self._on_notice = on_notice
+        self._on_sound = on_sound
+        self._ever_active = False
         self._on_capture_lost = on_capture_lost  # Gets the reader's epoch.
         self._board = board
         self._text_channel = text_channel
@@ -312,6 +315,8 @@ class LiveCall:
         self._roster = CallRoster(
             word_idle_s=self.settings.idle_timeout_s,
             button_idle_s=self.settings.button_idle_s,
+            no_reply_s=self.settings.no_reply_s,
+            button_no_reply_s=self.settings.button_no_reply_s,
             min_speech_s=self.settings.min_speech_s,
         )
         self._capture: _Capture | None = None
@@ -328,7 +333,9 @@ class LiveCall:
         self._tries = 0
         self._epoch = 0
         self._anybody_speaks = False
-        self._quiet_told = False
+        self._connected_s = 0.0
+        self._billing_since: float | None = None
+        self.reminder: CostReminder | None = None
         self._tasks: set[asyncio.Task[Any]] = set()
         self._notices: deque[CallNotice] = deque()
         self._publishing = False
@@ -589,11 +596,29 @@ class LiveCall:
                 self.stop_user(uid, "error")
         return bool(self._roster)
 
-    def _confirm_joins(self) -> None:
+    def _confirm_joins(self, *, new_connection: bool = False) -> None:
         """Tell whoever waits that they are in, once they really are."""
+        if self._roster and self._billing_since is None:
+            self._billing_since = self._clock()
+        reconnecting = new_connection and self._ever_active
+        if self._roster:
+            self._ever_active = True
+        if reconnecting:
+            self._loop.call_soon(self._ready, tuple(self._roster), self._conn)
         for person in self._roster:
+            if not person.connected and not reconnecting:
+                self._loop.call_soon(self._ready, (person,), self._conn)
             person.connected = True
             self._resolve(person.user_id)
+
+    def _ready(self, people: tuple[Person, ...], conn: _Connection | None) -> None:
+        if self._conn is conn:
+            for person in people:
+                if self._roster.get(person.user_id) is person and self.hears(
+                    person.user_id
+                ):
+                    self._tell(self._on_sound, _participant(person, True))
+                    break
 
     def _resolve(self, user_id: int, outcome: Outcome | None = None) -> None:
         """Answer everybody who waits for this person. None: it worked."""
@@ -643,10 +668,12 @@ class LiveCall:
         if conn is not None and conn.session is not None:
             conn.session.drop_voice_sync(token)
         if not self._roster:
-            self._quiet_told = False
+            self._ever_active = False
+            self.reminder = None
             self._tries, self._retry_at = 0, None
             self._forget_speech()
             self._close(reason)
+            self._connected_s = 0
             if self._capture is not None:
                 self._capture.mixer.set_running(False)
         self._resolve(user_id, "left" if reason in _ON_PURPOSE else "failed")
@@ -775,7 +802,7 @@ class LiveCall:
         conn.opening_notes.clear()
         self._lost_speech = False
         logger.info("Shared call %s active, kept_chunks=%d.", conn.epoch, kept)
-        self._confirm_joins()
+        self._confirm_joins(new_connection=True)
         self._emit_status()
 
     async def _open(self, conn: _Connection) -> None:
@@ -843,6 +870,10 @@ class LiveCall:
 
         On one that closes already, `quarantine` still makes it the hard way.
         """
+        if self._billing_since is not None:
+            self._loop.call_soon(self._tell, self._on_sound, "end")
+            self._connected_s += self._clock() - self._billing_since
+            self._billing_since = None
         self._output.flush()
         conn = self._conn
         if conn is None or (conn.closing and (conn.quarantine or not quarantine)):
@@ -927,6 +958,8 @@ class LiveCall:
         if self._visit:
             self._end_visit("error")
             return
+        if self._roster and not self._ever_active:
+            self._loop.call_soon(self._tell, self._on_sound, "fail")
         tries = self._tries
         self._everybody_leaves("error")
         self._notify(failure._replace(tries=tries))
@@ -980,7 +1013,14 @@ class LiveCall:
                 )
             case _ if conn.closing:
                 pass
+            case ReplyAudio():
+                conn.turns.reply.receive(
+                    event, self._clock(), self._roster, commentary=conn.turns.commentary
+                )
             case DelegationStartedEvent():
+                if not conn.turns.commentary:
+                    for person in self._roster.recent():
+                        person.alone_s, person.alone_at = 0, self._clock()
                 targets = self._board.targets() if self._board else {}
                 conn.turns.start(
                     event,
@@ -1129,7 +1169,7 @@ class LiveCall:
                 return
             conn.conversation.typed(text, position)
             if person := self._roster.get(user_id):
-                person.quiet_s, person.counted_at = 0.0, self._clock()
+                person.restart(self._clock())
 
         if acknowledge:
             await acknowledge()
@@ -1436,7 +1476,10 @@ class LiveCall:
             or speaking
         )
         for person in self._roster.tick(now, paused=paused):
-            self.stop_user(person.user_id, "idle")
+            reason = self._roster.expired(person)
+            assert reason is not None
+            logger.info("Shared call: timeout reason=%s way=%s.", reason, person.way)
+            self.stop_user(person.user_id, reason)
         if (
             conn
             and conn.state is LiveWindowState.ACTIVE
@@ -1451,13 +1494,12 @@ class LiveCall:
             self._visit_tick(self._visit, now, speaking)
         if conn and not paused and conn.writing is None and not conn.closing:
             self._announce(conn)
-        if (
-            self._roster
-            and not self._quiet_told
-            and self._roster.quiet_s >= QUIET_HINT_S
-        ):
-            self._quiet_told = True
-            self._notify(CallQuiet(QUIET_HINT_S))
+        if self._billing_since is not None:
+            seconds = self._connected_s + now - self._billing_since
+            elapsed = int(seconds // COST_INTERVAL_S) * COST_INTERVAL_S
+            if elapsed and (not self.reminder or self.reminder.seconds < elapsed):
+                self.reminder = CostReminder(elapsed)
+                self._notify(self.reminder)
         self._emit_status()
 
     def _note_trouble(self, conn: _Connection, now: float) -> None:

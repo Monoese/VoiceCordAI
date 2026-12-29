@@ -95,7 +95,7 @@ _MAX_READ_ATTEMPTS = 3
 SourceNotify = Callable[[str, int], None]
 
 
-def _pcm_peak(pcm: bytes) -> int:
+def pcm_peak(pcm: bytes) -> int:
     samples = np.frombuffer(pcm, dtype="<i2", count=len(pcm) // 2)
     # abs() would overflow on -32768.
     return max(int(samples.max()), -int(samples.min())) if len(samples) else 0
@@ -897,7 +897,7 @@ class OutputController:
     def enqueue(self, handle: PlaybackStreamHandle, pcm: bytes) -> None:
         if self._closed or not pcm or not self._is_active(handle):
             return
-        peak = _pcm_peak(pcm)
+        peak = pcm_peak(pcm)
         quiet = peak < AUDIBLE_PEAK
         if not self._source.enqueue(handle.token, pcm, quiet=quiet):
             return
@@ -983,6 +983,7 @@ class OutputController:
         path = {
             "live_start": Config.AUDIO_CUE_LIVE_START,
             "live_end": Config.AUDIO_CUE_LIVE_END,
+            "live_fail": Config.AUDIO_CUE_LIVE_FAIL,
         }.get(cue_name)
         return path if path is not None and path.exists() else None
 

@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 
-from src.bot.session.live_call import CallFailed, CallQuiet, WakeWord
+from src.bot.session.live_call import CallFailed, CostReminder, WakeWord
 from src.bot.session.call_settings import LiveWindowState as S
 from src.bot.session.task_board import TaskDecision
 from src.ai_services.events import (
@@ -1094,7 +1094,7 @@ async def test_whatever_happens_the_call_stays_consistent(seed):
                 case 12 if h.vendor.connected and rng.random() < 0.3:
                     next(iter(h.vendor.connected)).hang_up()
                 case 13:
-                    await h.let(rng.choice((1, 10)))
+                    await h.let(rng.choice((1, 10, 61, 91, 1801)))
                 case 14 if rng.random() < 0.2:
                     h.call.on_voice_lost()
                     h.attach()
@@ -1123,4 +1123,93 @@ async def test_speaking_again_does_not_restart_the_cost_reminder():
         await h.talk(ALICE)
         await h.let(605)
         assert h.people == {ALICE}
-        assert [n for n in h.notices if isinstance(n, CallQuiet)] == [CallQuiet(600)]
+        assert [n.seconds for n in h.notices if isinstance(n, CostReminder)] == [900]
+
+
+@pytest.mark.parametrize("reply", ["silent", "brief", "voice", "delegate"])
+async def test_only_an_answer_to_real_recent_speech_buys_time(reply):
+    async with call(no_reply_s=12) as h:
+        session = await h.joined(ALICE, BOB, way="word")
+        await h.let(8)
+        await h.talk(ALICE)
+        if reply == "delegate":
+            session.request("one")
+            session.answered("one")
+        else:
+            session.audio(380 if reply == "brief" else 400, silent=reply == "silent")
+        await h.let(6)
+        assert h.people == ({ALICE} if reply in ("voice", "delegate") else set())
+        assert h.notices[-1].reason == "no_reply"
+
+
+async def test_same_stream_multiple_answers_and_mid_answer_pause():
+    async with call(no_reply_s=13) as h:
+        session = await h.joined(ALICE, way="word")
+        for i in range(3):
+            await h.let(6)
+            await h.talk(ALICE)
+            session.audio(400)
+            if i == 1:
+                await h.joined(BOB, way="word")
+                session.audio(800, silent=True)
+                session.audio(400)
+            await h.let(5)
+            assert ALICE in h.people
+        assert h.people == {ALICE}
+
+
+async def test_commentary_and_its_delegation_pause_but_do_not_buy_time():
+    async with call(no_reply_s=12) as h:
+        session = await h.joined(ALICE, way="word")
+        await h.let(5)
+        await h.talk(ALICE)
+        await h.let(3)
+        ticket = h.news.expect(h.memory.current)
+        ticket.result("Ready")
+        await h.let(1)
+        assert session.announcements
+        session.audio(400)
+        h.output.state = "playing"
+        h.call.tick()
+        session.request("update")
+        h.output.state = "idle"
+        await h.let(30)
+        assert h.people == {ALICE}
+        session.answered("update")
+        await h.let(6)
+        assert not h.people and h.notices[-1].reason == "no_reply"
+
+
+async def test_cost_clock_excludes_initial_wait_and_reconnect():
+    async with call() as h:
+        h.vendor.may_open.clear()
+        joining = h.join(ALICE)
+        await h.let(500)
+        h.vendor.may_open.set()
+        await joining
+        await h.let(600)
+        h.session.hang_up("disconnect")
+        await h.settle()
+        h.vendor.may_open.clear()
+        await h.let(400)
+        h.vendor.may_open.set()
+        await h.settle()
+        await h.join(ALICE)
+        await h.let(299)
+        assert not h.call.reminder
+        await h.let(1)
+        assert h.call.reminder and h.call.reminder.seconds == 900
+
+
+async def test_first_sound_freezes_speakers():
+    async with call(no_reply_s=13) as h:
+        session = await h.joined(ALICE, BOB, way="word")
+        await h.let(7)
+        await h.talk(ALICE)
+        session.audio(200)
+        h.speak(BOB, frames=16)
+        await h.settle()
+        session.audio(200)
+        await h.talk()
+        await h.let(7)
+        assert h.people == {ALICE}

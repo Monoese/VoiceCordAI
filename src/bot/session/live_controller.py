@@ -227,7 +227,7 @@ class LiveModeController:
         if self._flags.closed:
             return False
         self._deps.voice.audio_playback_manager.start()
-        for cue in ("live_start", "live_end"):
+        for cue in ("live_start", "live_end", "live_fail"):
             self._deps.voice.audio_playback_manager.prewarm_cue(cue)
         self.desk = CallDesk(
             self._deps,

@@ -15,6 +15,7 @@ from google import genai
 from google.genai.interactions import APIWebSocketError, InteractionWebSocketConnection
 
 from src.ai_services.events import (
+    ReplyAudio,
     AttemptCancelSignal,
     CloseReason,
     ControlEventSink,
@@ -459,6 +460,7 @@ class GeminiLiveWindowSession:
                 return
         self._log_first_audio(self._started_at, len(pcm))
         self._output.enqueue(handle, pcm)
+        self._events(ReplyAudio(*self._epochs, handle, pcm))
 
     def _log_first_audio(self, since: float | None, size: int) -> None:
         if self._first_audio_recv:
