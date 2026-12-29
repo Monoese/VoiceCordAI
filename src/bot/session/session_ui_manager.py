@@ -114,7 +114,7 @@ class SessionUIManager:
         during = f"Only mics in the call go to {vendor}, mixed together."
         prefix = Config.COMMAND_PREFIX
         lines = (
-            f"{during} Everyone in voice hears replies. Wake detection is local.\n"
+            f"{during} Everyone in voice hears replies. I detect “{escape_inline(wake_word_name()[:32])}” locally in calls too, even without {Config.REACTION_GRANT_CONSENT}.\n"
             f"With {Config.REACTION_GRANT_CONSENT} or **Join**, "
             f"you agree to share one conversation with everyone here, {companies or vendor} for this session, even after a switch. "
             f"Leaving stops your mic. Earlier words and task summaries stay until `{prefix}clear` or session end. Public posts stay.\n"
@@ -184,7 +184,7 @@ class SessionUIManager:
             silence = duration(Config.LIVE_WINDOW_IDLE_SECONDS)
             top = status_lines(self.call_card or CallCard(), model)
             top += f"\n{how_to_lines(self._typed_input())}\n{wake} You’re out after {silence} of silence."
-        top += f"\nRemove {ear} to stop “{word}” and calls started that way. "
+        top += f"\nRemove {ear} to stop hands-free joining and calls started that way. "
         top += "If you pressed **Join**, use **Leave**."
         top += f"\n{ear} Enabled for: "
         bottom = (

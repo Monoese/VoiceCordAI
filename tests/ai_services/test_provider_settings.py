@@ -6,7 +6,7 @@ import dataclasses
 
 import pytest
 
-from src.ai_services.local_tools import SHOW_TEXT
+from src.ai_services.local_tools import SHOW_TEXT, LEAVE_CALL
 from src.ai_services.providers.gemini_live.config import (
     GeminiLiveSettings,
     build_create_params,
@@ -122,16 +122,17 @@ def test_the_live_model_is_told_exactly_what_its_backend_can_do(mode, search):
     assert told.startswith("Be brief.\n\n")
     assert [line.split(":")[0] for line in told.splitlines() if line[:2] == "- "] == [
         "- show_text",
+        "- leave_call",
         *(["- Web search"] if search else []),
         *(["- run_task", "- tell_task", "- read_task"] if mode == "local" else []),
     ]
-    assert len(tools) == 1 + search + 3 * (mode == "local")
+    assert len(tools) == 2 + search + 3 * (mode == "local")
     assert "never conclude from them" in told  # A call in another mode came before.
 
 
 def test_gemini_does_not_offer_local_tools():
     config = GeminiLiveSettings.from_config(SessionPreferences("gemini-live", "local"))
-    assert build_create_params(config, ())["tools"] == [SHOW_TEXT]
+    assert build_create_params(config, ())["tools"] == [SHOW_TEXT, LEAVE_CALL]
 
 
 def test_delegation_and_create_params_take_settings():
@@ -140,14 +141,15 @@ def test_delegation_and_create_params_take_settings():
     )
     assert delegation["responses"]["tools"] == [
         SHOW_TEXT,
+        LEAVE_CALL,
         LOOKUP_TOOL,
         {"type": "web_search"},
     ]
     no_search = build_delegation_param(
         dataclasses.replace(OPENAI_LIVE_BASE, enable_web_search=False)
     )
-    assert no_search["responses"]["tools"] == [SHOW_TEXT]
+    assert no_search["responses"]["tools"] == [SHOW_TEXT, LEAVE_CALL]
     params = build_create_params(GEMINI_LIVE_BASE, ())
     assert params["model"] == "gemini-live-duplex-1"
     assert params["system_instruction"] == "Be brief."
-    assert params["tools"] == [{"type": "google_search"}, SHOW_TEXT]
+    assert params["tools"] == [{"type": "google_search"}, SHOW_TEXT, LEAVE_CALL]

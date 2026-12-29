@@ -12,6 +12,7 @@ from src.audio.capture_clock import (
 )
 from src.audio.contracts import CallChunk, CaptureIdentity
 from src.audio.ingress import VoiceIngress
+from src.audio.output import AUDIBLE_PEAK, pcm_peak
 from src.config.config import bytes_for_ms
 from src.core.consent import ConsentGrant
 
@@ -143,6 +144,7 @@ class CallMixer(CaptureClock):
             first, self._half = self._half, None
             voices: list[tuple[int, bytes]] = []
             speaking: set[int] = set()
+            spoken_at: list[tuple[int, float]] = []
             for lane in self._lanes.values():
                 halves = first.get(lane), now.get(lane)
                 token = lane.identity.grant_token
@@ -151,6 +153,19 @@ class CallMixer(CaptureClock):
                     voices.append((token, pcm))
                 if any(half and half.speaking for half in halves):
                     speaking.add(token)
+                    for frame in halves:
+                        if (
+                            frame
+                            and frame.speaking
+                            and not frame.silent
+                            and pcm_peak(frame.pcm) >= AUDIBLE_PEAK
+                        ):
+                            spoken_at.append((token, frame.at))
             self.chunks.push(
-                CallChunk(tuple(voices), 2 * len(self._silence), frozenset(speaking))
+                CallChunk(
+                    tuple(voices),
+                    2 * len(self._silence),
+                    frozenset(speaking),
+                    tuple(spoken_at),
+                )
             )

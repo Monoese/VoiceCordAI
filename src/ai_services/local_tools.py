@@ -3,6 +3,18 @@
 import json
 import re
 
+LEAVE_CALL = {
+    "type": "function",
+    "name": "leave_call",
+    "description": "Only when someone addresses the AI to dismiss it or stop listening to them. Never for friends talking to each other. Do not claim anyone left before confirmation.",
+    "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": False,
+    },
+}
+
 SHOW_TEXT = {
     "type": "function",
     "name": "show_text",

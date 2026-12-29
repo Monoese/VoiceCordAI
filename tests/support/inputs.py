@@ -306,6 +306,22 @@ async def alexa(server: Server) -> None:
     await server.room.say_alexa(ALICE)
 
 
+async def call_word(server: Server) -> None:
+    await server.room.click(ALICE)
+    await server.room.say_alexa(ALICE)
+    assert ALICE in server.inside
+
+
+async def leave_call(server: Server) -> None:
+    session = server.room.vendor.sessions[-1]
+    session.request("earlier")
+    session.answered("earlier")
+    await call_word(server)
+    await server.room.talk(ALICE, frames=32)
+    await server.calls_a_tool("leave_call")
+    assert ALICE not in server.inside
+
+
 async def detector_failed(server: Server) -> None:
     await server.reaction("on_raw_reaction_add", EAR)
     pool = server.session.live.wake_pool
@@ -542,6 +558,10 @@ INPUTS: dict[str, Input] = {
     "on_resumed": Input(lambda server: server.event("on_resumed")),
     # From the detector's thread
     "WakeWordPool.on_detected": Input(alexa, joins=True),
+    "WakeWordPool.on_detected (call)": Input(call_word, joins=True),
+    "leave_call": Input(
+        leave_call, needs_connection=True, audience=ONLY_BOB, **STOPS_ALICE
+    ),
     "WakeWordPool.on_detector_failed": Input(detector_failed, words=ONLY_BOB),
     # What the model asks for
     "show_text": Input(show_text, needs_connection=True),

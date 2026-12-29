@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import json
 import threading
 import time
 from collections import deque
@@ -56,10 +57,11 @@ from src.audio.contracts import (
 )
 from src.bot.session.announcements import Announcement, Announcements
 from src.bot.session.call_roster import CallRoster, Person, Way
-from src.bot.session.call_turns import Answer, CallTurns, Progress
+from src.bot.session.call_turns import Answer, CallTurns, Progress, Claim, Evidence
 from src.bot.session.conversation_memory import Conversation, ConversationMemory
 from src.bot.session.call_settings import LiveWindowSettings, LiveWindowState
-from src.bot.session.open_errors import classify_open_error
+from src.bot.session.open_errors import classify_open_error, transient_open_error
+from src.bot.session.notices import wake_word_name
 from src.bot.session.show_text import PendingPosts, TextChannel, outputs
 from src.bot.session.task_board import TaskBoard, TaskDecision
 from src.core.consent import ConsentGrant, ConsentRegistry
@@ -127,6 +129,7 @@ class WakeWord(NamedTuple):
 
     ear_token: int  # Their 👂: the permit ends with it.
     after_seq: int | None = None  # What they said after this counts too.
+    arrival_at: float | None = None
 
 
 class Participant(NamedTuple):
@@ -279,6 +282,8 @@ class LiveCall:
         on_status_change: Callable[[CallStatus], None] | None = None,
         on_notice: Callable[[CallNotice], None] | None = None,
         on_capture_lost: Callable[[int], None] | None = None,
+        on_join: Callable[[int], None] | None = None,
+        on_voice_leave: Callable[[int, CloseReason], object] | None = None,
         on_sound: Callable[[Participant | Literal["end", "fail"]], None] | None = None,
         board: TaskBoard | None = None,
         text_channel: TextChannel | None = None,
@@ -303,7 +308,10 @@ class LiveCall:
         self._on_status_change = on_status_change
         self._on_notice = on_notice
         self._on_sound = on_sound
+        self._on_join = on_join
+        self._on_voice_leave = on_voice_leave or self.stop_user
         self._ever_active = False
+        self._first_attempted = False
         self._on_capture_lost = on_capture_lost  # Gets the reader's epoch.
         self._board = board
         self._text_channel = text_channel
@@ -447,6 +455,8 @@ class LiveCall:
             # The VAD goes on for a while after a click. Sound must be there too.
             sounding = {permits[token] for token, _ in chunk.voices}
             self._roster.heard(speaking & sounding, CHUNK_MS / 1000, now)
+            if conn and not conn.closing:
+                conn.turns.evidence(chunk.spoken_at)
             if conn is not None and conn.state is LiveWindowState.ACTIVE:
                 sent = self._send(conn, chunk)
             else:
@@ -530,6 +540,7 @@ class LiveCall:
             way: Way = "word" if word else "button"
             self._roster.join(user_id, name, way, self._clock())
             self._news.joined(user_id, word.ear_token if word else None)
+            self._tell(self._on_join, user_id)
             # Adopt only after the lane and permit are both ours. An unsent
             # item stays queued; an in-flight write still owns its claim.
             visit, self._visit = self._visit, None
@@ -541,10 +552,24 @@ class LiveCall:
         success = "again" if person is not None and person.connected else "joined"
         self._waiting.setdefault(user_id, []).append(_Waiter(outcome, success))
         self._ensure_connection()
+        if word:
+            self.wake_in_call(user_id, permit.token, word.arrival_at)
         if self.state is LiveWindowState.ACTIVE and self._check_listeners():
             self._confirm_joins()
         self._emit_status()
         return outcome
+
+    def wake_in_call(self, uid: int, token: int, arrival_at: float | None) -> None:
+        """A call-only detection cannot grant an ear, join or splice pre-roll."""
+        permit = self._consent.snapshot.calls.get(uid)
+        person = self._roster.get(uid)
+        if not permit or permit.token != token or not person:
+            return
+        now = self._clock()
+        person.restart(now)
+        conn = self._conn
+        if conn and not conn.closing and arrival_at is not None:
+            conn.turns.wake(uid, token, now, arrival_at)
 
     def _answer(self, outcome: Outcome) -> asyncio.Future[Outcome]:
         future: asyncio.Future[Outcome] = self._loop.create_future()
@@ -669,6 +694,7 @@ class LiveCall:
             conn.session.drop_voice_sync(token)
         if not self._roster:
             self._ever_active = False
+            self._first_attempted = False
             self.reminder = None
             self._tries, self._retry_at = 0, None
             self._forget_speech()
@@ -733,7 +759,7 @@ class LiveCall:
             )
         return self._check_listeners()
 
-    def _ensure_connection(self) -> None:
+    def _ensure_connection(self, *, repeat_for: frozenset[int] = frozenset()) -> None:
         """The last one closes completely first."""
         if (
             self._changing_provider
@@ -752,12 +778,23 @@ class LiveCall:
         )
         if self._visit:
             self._visit.conn = conn
-        self._spawn(self._open(conn), "call-open")
+        if self._capture and self._first_attempted:
+            # A detector result from the previous socket (or the gap) may
+            # never identify a speaker on the new one.
+            for person in self._roster:
+                self._capture.mixer.ingress.forget_wake(person.user_id)
+        self._spawn(self._open(conn, repeat_for), "call-open")
 
-    async def _open_session(self, conn: _Connection) -> None:
+    async def _open_session(
+        self, conn: _Connection, repeat_for: frozenset[int]
+    ) -> None:
         if not self._can_connect(conn):
             self._gone(conn)
             return
+        if repeat_for and not any(
+            i.grant_token in repeat_for for i in self._identities.values()
+        ):
+            raise AIConnectionError("Original call permits ended")
         session = await self.provider.open_window(
             window_epoch=conn.epoch,
             history=conn.history,
@@ -805,17 +842,37 @@ class LiveCall:
         self._confirm_joins(new_connection=True)
         self._emit_status()
 
-    async def _open(self, conn: _Connection) -> None:
-        # This is still the last attempt's cleanup, not part of the next timeout.
-        if isinstance(self.provider, PendingCreates):
-            await self.provider.wait_for_pending_creates(conn.signal)
+    async def _open(self, conn: _Connection, repeat_for: frozenset[int]) -> None:
+        # Automatic first retries have already waited and verified cleanup.
+        if not repeat_for and isinstance(self.provider, PendingCreates):
+            try:
+                async with asyncio.timeout(min(5, self.settings.close_timeout_s)):
+                    await self.provider.wait_for_pending_creates(conn.signal)
+            except Exception:
+                if not conn.closing:
+                    self._fail(CallFailed("timeout", False))
+                self._gone(conn)
+                return
         if not self._can_connect(conn):
             self._gone(conn)
             return
         if self._retry_at is not None:
             self._tries += 1
             self._retry_at = None
-        opening = self._loop.create_task(self._open_session(conn))
+        first = (
+            bool(self._roster)
+            and not self._first_attempted
+            and not self._tries
+            and not self._ever_active
+        )
+        if self._roster:
+            self._first_attempted = True
+        original = (
+            frozenset(i.grant_token for i in self._identities.values())
+            if first
+            else frozenset()
+        )
+        opening = self._loop.create_task(self._open_session(conn, repeat_for))
         try:
             await self._wait_for(opening, conn, self.settings.open_timeout_s)
         except asyncio.CancelledError:
@@ -829,8 +886,32 @@ class LiveCall:
             log_unexpected(logger, "Shared call %s failed", conn.epoch, exc=exc)
             self._fail(CallFailed("error", True))
             return
+        retry = False
+        if (
+            first
+            and not conn.closing
+            and not conn.failure
+            and transient_open_error(exc)
+        ):
+            retry = True
+            if isinstance(self.provider, PendingCreates):
+                try:
+                    async with asyncio.timeout(min(5, self.settings.close_timeout_s)):
+                        retry = await self.provider.wait_for_pending_creates(
+                            conn.signal
+                        )
+                except Exception:
+                    retry = False
+            retry = (
+                retry
+                and self._can_connect(conn)
+                and any(i.grant_token in original for i in self._identities.values())
+            )
         asked = conn.closing or self._visit is not None
         self._gone(conn)
+        if retry and not asked:
+            self._ensure_connection(repeat_for=original)
+            return
         if not asked:
             category = conn.failure or classify_open_error(exc)
             logger.warning(
@@ -970,8 +1051,10 @@ class LiveCall:
             self._loop.call_soon_threadsafe(self._on_event, conn, event)
             return
         session = conn.session
-        if self._conn is not conn or (
-            session is not None and event.socket_epoch != session.socket_epoch
+        if (
+            event.window_epoch != conn.epoch
+            or self._conn is not conn
+            or (session is not None and event.socket_epoch != session.socket_epoch)
         ):
             return
         match event:
@@ -1014,13 +1097,12 @@ class LiveCall:
             case _ if conn.closing:
                 pass
             case ReplyAudio():
-                conn.turns.reply.receive(
+                if conn.turns.reply.receive(
                     event, self._clock(), self._roster, commentary=conn.turns.commentary
-                )
+                ):
+                    conn.turns.wakes.clear()
             case DelegationStartedEvent():
-                if not conn.turns.commentary:
-                    for person in self._roster.recent():
-                        person.alone_s, person.alone_at = 0, self._clock()
+                self._interaction(conn)
                 targets = self._board.targets() if self._board else {}
                 conn.turns.start(
                     event,
@@ -1042,6 +1124,32 @@ class LiveCall:
             case _:
                 pass
 
+    def _interaction(self, conn: _Connection) -> None:
+        if not conn.turns.commentary:
+            for person in self._roster.recent():
+                person.alone_s, person.alone_at = 0, self._clock()
+
+    def _leave(self, conn: _Connection, call: ToolCall, proof: Evidence) -> str:
+        try:
+            valid = json.loads(call.arguments_json) == {}
+        except (TypeError, ValueError, RecursionError):
+            valid = False
+        if not call.call_id or call.call_id in conn.turns.leave_ids or not valid:
+            proof = "missing"
+        conn.turns.leave_ids.add(call.call_id)
+        if isinstance(proof, Claim):
+            uid = proof.user_id
+            permit = self._consent.snapshot.calls.get(uid)
+            person = self._roster.get(uid)
+            if permit and permit.token == proof.token and person:
+                self._on_voice_leave(uid, "user_hangup")
+                logger.info("Voice leave: success delay_s=%.2f", proof.delay_s)
+                name = json.dumps(person.name, ensure_ascii=False)
+                return f"Participant {name} left. Confirm by name in one sentence."
+            proof = "expired"
+        logger.info("Voice leave: %s", proof)
+        return f"Could not identify the speaker. Ask them to say “{wake_word_name()}, 没你事了” or press Leave."
+
     def _tools(
         self,
         conn: _Connection,
@@ -1058,6 +1166,25 @@ class LiveCall:
                 and session.socket_epoch == event.socket_epoch
             )
 
+        if not current():
+            return
+        now = self._clock()
+        atomic: Evidence = "missing"
+        if event.atomic:
+            self._interaction(conn)
+            atomic = conn.turns.snapshot(now)
+        leave_result = ""
+        for call in event.calls:
+            if call.name == "leave_call":
+                proof = (
+                    atomic
+                    if event.atomic
+                    else conn.turns.take_claim(
+                        event.delegation_id, now, self.settings.delegation_max_wait_s
+                    )
+                )
+                leave_result = self._leave(conn, call, proof)
+                break
         heard = self._check_listeners()
         if not current():
             return
@@ -1072,6 +1199,8 @@ class LiveCall:
 
         def submit(call: ToolCall) -> str:
             nonlocal accepted, refused, lookups
+            if call.name == "leave_call":
+                return leave_result
             decision = (
                 self._board.submit_tool(
                     call,
@@ -1105,7 +1234,7 @@ class LiveCall:
             accepted,
             refused,
             lookups,
-            len(replies) - accepted - refused - lookups,
+            sum(c.name == "show_text" for c in event.calls),
         )
 
         async def respond() -> None:
@@ -1512,6 +1641,10 @@ class LiveCall:
                 self._notify(CallTrouble(code))
 
     # ============================================================= plumbing
+    def track_cost_notice(self, work: Coroutine[Any, Any, None]) -> None:
+        """Unlike transient notices, final deletion must survive session fencing."""
+        self._spawn(work, "call-cost")
+
     def _spawn(self, coro: Coroutine[Any, Any, None], name: str) -> None:
         self._track(self._loop.create_task(coro, name=f"{name}-{self._call.guild_id}"))
 

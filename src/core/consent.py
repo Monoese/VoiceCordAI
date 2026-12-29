@@ -26,6 +26,10 @@ class ConsentSnapshot:
     grants: Mapping[int, ConsentGrant]
     calls: Mapping[int, ConsentGrant]
 
+    def scanner(self, user_id: int) -> ConsentGrant | None:
+        """One wake detector per person. An ear outlives a call."""
+        return self.grants.get(user_id) or self.calls.get(user_id)
+
     def get(self, user_id: int, source: Source = "wake_word") -> ConsentGrant | None:
         if source == "wake_word":
             return self.grants.get(user_id)

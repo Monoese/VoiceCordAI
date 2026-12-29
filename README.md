@@ -16,7 +16,7 @@ Pi is an optional [coding agent](docs/hosting.md#pi) on the computer that runs t
 1. Join a voice channel and send `/connect` in a text channel. The bot posts a card.
 2. Read the card, then press **Join** and talk. Press **Leave** to stop.
 3. Or hands-free: add 👂 to the card once, say “Alexa” and wait for the tone. Remove 👂
-   to switch that off.
+   to stop hands-free joining. If you used **Join**, press **Leave**.
 
 | To… | Use |
 | --- | --- |
@@ -36,7 +36,8 @@ Both support Pi by text. Only `openai-live` can give Pi tasks by voice.
 ## What to know before you join
 
 - Being in the voice channel sends nothing to an AI. Only people who pressed **Join**
-  or said “Alexa” are heard. The bot listens for “Alexa” on its own computer.
+  or said “Alexa” are heard. The bot detects “Alexa” locally when you have 👂
+  or are in the call, including after **Join** without 👂.
 - 👂 or **Join** is your agreement for the session. It covers every AI company the
   card names, and Pi if somebody turns it on.
 - Everyone shares one conversation. Leaving stops your microphone, but what you said stays

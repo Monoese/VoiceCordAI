@@ -168,6 +168,8 @@ class CallDesk:
             link_ok=self._link_ok,
             on_status_change=self._on_status,
             on_sound=self._sound,
+            on_join=deps.ensure_detector,
+            on_voice_leave=stop_user,
             on_notice=self._on_notice,
             on_capture_lost=on_capture_lost,
             board=board,
@@ -279,10 +281,18 @@ class CallDesk:
             return "You’re not connected. Check the card for the reason."
         return why("join", "voice")
 
-    def said_wake_word(self, user_id: int, grant_token: int, after_seq: int) -> None:
+    def said_wake_word(
+        self,
+        user_id: int,
+        grant_token: int,
+        after_seq: int,
+        arrival_at: float | None = None,
+    ) -> None:
         """The cue means: I hear you now. So it comes only when that is true."""
         name = member_display_name(self._deps.guild, user_id)
-        outcome = self.call.join(user_id, name, WakeWord(grant_token, after_seq))
+        outcome = self.call.join(
+            user_id, name, WakeWord(grant_token, after_seq, arrival_at)
+        )
 
         def answer(done: asyncio.Future[Outcome]) -> None:
             if done.cancelled():
@@ -350,7 +360,7 @@ class CallDesk:
 
     def _on_status(self, status: CallStatus) -> None:
         if self._cost_message is not None and self.call.reminder is None:
-            self._deps.tasks.spawn(self._delete_cost(self._cost_message))
+            self.call.track_cost_notice(self._delete_cost(self._cost_message))
             self._cost_message = None
         new = status.window_epoch != self._since_epoch
         if status.state is LiveWindowState.ACTIVE and new:
@@ -412,7 +422,7 @@ class CallDesk:
                 cause = _ENDED.get(category)
                 self._ended(cause or call_error(category, spec), tries)
             case CostReminder():
-                self._deps.tasks.spawn(self._cost(notice, vendor_name(spec)))
+                self.call.track_cost_notice(self._cost(notice, vendor_name(spec)))
             case CallTrouble(code):
                 notices.spawn_notice(
                     f"Call continues, but {call_error(code, spec)}. {ASK_AGAIN}"
@@ -420,7 +430,8 @@ class CallDesk:
 
     async def _delete_cost(self, message: discord.Message) -> None:
         with suppress(Exception):
-            await message.delete()
+            async with asyncio.timeout(5):
+                await message.delete()
 
     async def _cost(self, notice: CostReminder, vendor: str) -> None:
         def current() -> bool:
@@ -439,10 +450,11 @@ class CallDesk:
         if not current():
             return
         try:
-            sent = await card.channel.send(
-                f"Connected for {duration(notice.seconds)} total. {vendor} costs money even in silence. **{LEAVE}** if you’re done.",
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            async with asyncio.timeout(5):
+                sent = await card.channel.send(
+                    f"Connected for {duration(notice.seconds)} total. {vendor} costs money even in silence. **{LEAVE}** if you’re done.",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
         except Exception as exc:
             log_unexpected(logger, "Could not send call cost reminder", exc=exc)
             return

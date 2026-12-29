@@ -22,6 +22,7 @@ class FakeLiveWSServer:
         self.connections: list[ServerConnection] = []
         self.echo_store: bool | Literal["requested"] | None = "requested"
         self.final_seconds = 7.25
+        self.fail_upgrade: int | None = None
         self.upgrade_requested = asyncio.Event()
         self.start_received = asyncio.Event()
         self.close_received = asyncio.Event()
@@ -55,6 +56,8 @@ class FakeLiveWSServer:
         self.headers.append(dict(request.headers.raw_items()))
         self.upgrade_requested.set()
         await self.allow_upgrade.wait()
+        if self.fail_upgrade:
+            return conn.respond(self.fail_upgrade, "Denied")
         if url.path != "/v1/live/sessions":
             return conn.respond(404, "Unknown Live endpoint")
         return None

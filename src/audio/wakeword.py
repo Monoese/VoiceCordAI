@@ -52,7 +52,7 @@ class WakeWordPool:
     def __init__(
         self,
         ingress: VoiceIngress,
-        on_detected: Callable[[int, int, int], None],
+        on_detected: Callable[[int, int, int, float], None],
         *,
         loop: asyncio.AbstractEventLoop | None = None,
         on_detector_failed: Callable[[int, int], None] | None = None,
@@ -74,11 +74,13 @@ class WakeWordPool:
 
     def add_user(self, user_id: int, grant_token: int) -> bool:
         with self._lock:
-            grant = self.ingress.registry.snapshot.grants.get(user_id)
+            grant = self.ingress.registry.snapshot.scanner(user_id)
             if self._closed or grant is None or grant.token != grant_token:
                 return False
-            if user_id in self._users:
-                return True
+            if old := self._users.get(user_id):
+                if old.grant is grant:
+                    return True
+                self.remove_user(user_id)
             self._users[user_id] = _Detector(self.ingress.add_scan(grant))
             self.ingress.scan_ready.set()
             return True
@@ -95,6 +97,10 @@ class WakeWordPool:
         detector = self._users.get(grant.user_id)
         if detector and detector.grant is grant:
             self.remove_user(grant.user_id)
+        if grant.source == "wake_word" and (
+            permit := self.ingress.registry.snapshot.calls.get(grant.user_id)
+        ):
+            self.add_user(grant.user_id, permit.token)
 
     def remove_user(self, user_id: int) -> None:
         with self._lock:
@@ -183,7 +189,11 @@ class WakeWordPool:
                             return
 
     def _current(self, detector: _Detector) -> bool:
-        return self._users.get(detector.grant.user_id) is detector
+        grant = detector.grant
+        return (
+            self._users.get(grant.user_id) is detector
+            and self.ingress.registry.snapshot.scanner(grant.user_id) is grant
+        )
 
     def _step(self, detector: _Detector) -> None:
         with self._lock:
@@ -240,13 +250,11 @@ class WakeWordPool:
             if serial <= detector.queue.invalid_through:
                 return
             grant = detector.grant
+            self._on_detected(grant.user_id, grant.token, serial, arrival_at)
         logger.info(
-            "Wake word detected for user=%s serial=%d lag_ms=%d.",
-            grant.user_id,
-            serial,
+            "Wake word detected lag_ms=%d.",
             (time.monotonic() - arrival_at) * 1000,  # Since its last packet arrived.
         )
-        self._on_detected(grant.user_id, grant.token, serial)
 
     def _process(
         self,
@@ -272,6 +280,10 @@ class WakeWordPool:
         samples = np.frombuffer(bytes(detector.window), dtype="<i2")
         detector.window.clear()
         assert detector.model is not None  # Loaded by _step on this worker.
+        # Loading/resampling may have raced a withdrawal or source swap.
+        with self._lock:
+            if not self._current(detector) or serial <= detector.queue.invalid_through:
+                return frame, False
         hit = detector.model.score(samples) > Config.WAKE_WORD_THRESHOLD
         if hit:
             self._reset(detector)

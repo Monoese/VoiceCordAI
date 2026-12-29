@@ -93,6 +93,99 @@ async def test_who_cannot_be_heard_does_not_join(why):
         assert not h.people and not h.vendor.sessions and not h.vendor.opening
 
 
+@pytest.mark.parametrize(
+    ("error", "retry"),
+    [
+        (TimeoutError(), True),
+        (ConnectionResetError(), True),
+        (OSError(), False),
+        (AIConnectionError("no", code="insufficient_quota"), False),
+        (ValueError(), False),
+    ],
+)
+async def test_initial_retry_only_on_clear_transport_failure_preserves_reconnects(
+    error, retry
+):
+    async with call() as h:
+        opening = h.vendor.open_window
+        attempts = []
+
+        async def fail_once(**kw):
+            attempts.append(kw["window_epoch"])
+            if len(attempts) == 1:
+                raise error
+            return await opening(**kw)
+
+        h.vendor.open_window = fail_once
+        joining = h.join(ALICE)
+        await h.call.wait_idle()
+        assert attempts == ([1, 2] if retry else [1])
+        if not retry:
+            assert joining.result() == "failed"
+            return
+        assert joining.result() == "joined" and not h.notices
+        for delay in (1, 2, 4):
+            h.session.hang_up("disconnect")
+            await h.let(delay)
+            assert h.call.hears(ALICE)
+        assert len(attempts) == 5
+
+
+@pytest.mark.parametrize("remaining", [False, True])
+async def test_initial_retry_requires_an_original_permit_after_cleanup(remaining):
+    async with call() as h:
+        opened = h.vendor.open_window
+        attempts = []
+
+        async def fail_once(**kw):
+            attempts.append(kw["window_epoch"])
+            if len(attempts) == 1:
+                raise TimeoutError
+            return await opened(**kw)
+
+        gate = asyncio.Event()
+
+        async def cleanup(signal):
+            if attempts:
+                await gate.wait()
+            return True
+
+        h.vendor.open_window = fail_once
+        h.vendor.wait_for_pending_creates = cleanup
+        first = h.join(ALICE)
+        if remaining:
+            h.join(BOB)
+        await h.settle()
+        assert attempts == [1] and not first.done()
+        later = h.join(CAROL)
+        h.call.stop_user(ALICE)
+        h.join(ALICE)
+        gate.set()
+        await h.call.wait_idle()
+        assert first.result() == "left"
+        assert later.result() == ("joined" if remaining else "failed")
+        assert attempts == ([1, 2] if remaining else [1])
+
+
+async def test_an_unconfirmed_create_does_not_keep_callers_waiting_or_retry():
+    async with call(close_timeout_s=0.05) as h:
+        pending = asyncio.Event()
+
+        async def cleanup(signal):
+            if h.call.status.window_epoch == 1 and pending.is_set():
+                await asyncio.Event().wait()
+            return True
+
+        async def timeout(**kw):
+            pending.set()
+            raise TimeoutError
+
+        h.vendor.open_window = timeout
+        h.vendor.wait_for_pending_creates = cleanup
+        assert await asyncio.wait_for(h.join(ALICE), 1) == "failed"
+        assert h.call.status.window_epoch == 1 and not h.people
+
+
 async def test_a_call_that_cannot_open_lets_everybody_know():
     async with call() as h:
         h.vendor.may_open.clear()
@@ -102,6 +195,8 @@ async def test_a_call_that_cannot_open_lets_everybody_know():
         h.vendor.may_open.set()
         await h.settle()
         assert [o.result() for o in outcomes] == ["failed", "failed"]
+        await h.call.wait_idle()
+        assert h.call.status.window_epoch == 2
         assert h.notices == [CallFailed("timeout", False)]
         assert h.call.state is S.STANDBY and not h.people
         h.vendor.error = None
@@ -1199,6 +1294,27 @@ async def test_cost_clock_excludes_initial_wait_and_reconnect():
         assert not h.call.reminder
         await h.let(1)
         assert h.call.reminder and h.call.reminder.seconds == 900
+
+
+async def test_no_reply_only_counts_the_typists_own_confirmed_message():
+    async with call(button_no_reply_s=10) as h:
+        await h.joined(ALICE, BOB)
+        await h.let(8)
+        assert "Sent to" in await h.call.say(ALICE, "Question")
+        await h.let(11)
+        assert h.people == {ALICE, BOB}
+        await h.let(3)
+        assert h.people == {ALICE} and h.notices[-1].reason == "no_reply"
+
+
+async def test_old_speech_and_fresh_join_are_not_evidence_of_a_reply():
+    async with call(no_reply_s=18) as h:
+        session = await h.joined(ALICE, BOB, way="word")
+        await h.talk(ALICE)
+        await h.let(12)
+        session.audio(400)
+        await h.let(7)
+        assert not h.people and all(note.reason == "no_reply" for note in h.notices)
 
 
 async def test_first_sound_freezes_speakers():

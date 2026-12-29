@@ -8,7 +8,7 @@ from src.ai_services.group_prompt import (
     GEMINI_QUIET,
     with_group_rules,
 )
-from src.ai_services.local_tools import SHOW_TEXT
+from src.ai_services.local_tools import SHOW_TEXT, LEAVE_CALL
 from src.config.config import Config
 from src.core.preferences import SessionPreferences
 from src.exceptions import ConfigurationError
@@ -70,7 +70,7 @@ class GeminiLiveSettings:
 
 def build_gemini_live_tools(settings: GeminiLiveSettings) -> list[dict[str, Any]]:
     tools = [{"type": "google_search"}] if settings.enable_google_search else []
-    return [*tools, dict(SHOW_TEXT)]
+    return [*tools, dict(SHOW_TEXT), dict(LEAVE_CALL)]
 
 
 def format_silent_history(messages: History) -> str:

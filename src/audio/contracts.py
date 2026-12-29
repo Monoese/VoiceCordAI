@@ -62,9 +62,17 @@ class CallChunk:
     size: int  # Bytes of one voice, and of the mix.
     speaking: frozenset[int] = frozenset()  # Tokens, by the local VAD.
 
+    # Each real 20 ms packet with both audible PCM and VAD, in playout order.
+    spoken_at: tuple[tuple[int, float], ...] = ()
+
     def without(self, token: int) -> CallChunk:
         kept = tuple(voice for voice in self.voices if voice[0] != token)
-        return replace(self, voices=kept, speaking=self.speaking - {token})
+        return replace(
+            self,
+            voices=kept,
+            speaking=self.speaking - {token},
+            spoken_at=tuple(p for p in self.spoken_at if p[0] != token),
+        )
 
 
 @dataclass(slots=True)

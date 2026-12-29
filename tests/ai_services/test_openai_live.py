@@ -30,7 +30,12 @@ from src.ai_services.events import (
     WindowStartedEvent,
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession
-from src.ai_services.local_tools import LOCAL_TOOLS, RUN_LOCAL_TASK, SHOW_TEXT
+from src.ai_services.local_tools import (
+    LOCAL_TOOLS,
+    RUN_LOCAL_TASK,
+    SHOW_TEXT,
+    LEAVE_CALL,
+)
 from src.ai_services.providers.openai_live.config import (
     BACKEND,
     SOURCES,
@@ -65,7 +70,7 @@ DELEGATION = {
     "type": "responses",
     "responses": {
         "model": "gpt-6-luna",
-        "tools": [SHOW_TEXT, {"type": "web_search"}],
+        "tools": [SHOW_TEXT, LEAVE_CALL, {"type": "web_search"}],
         "instructions": BACKEND
         + SOURCES
         + "\nA typed message to the assistant is a request like a spoken one.",
@@ -153,7 +158,7 @@ async def test_local_wire_and_privacy(window, search, caplog):
     assert params["store"] is False
     assert params["delegation"]["type"] == "responses"
     backend = params["delegation"]["responses"]
-    assert backend["tools"] == [SHOW_TEXT, *LOCAL_TOOLS] + (
+    assert backend["tools"] == [SHOW_TEXT, LEAVE_CALL, *LOCAL_TOOLS] + (
         [{"type": "web_search"}] if search else []
     )
     assert backend["parallel_tool_calls"]
@@ -840,7 +845,7 @@ async def test_without_search_only_responses_can_request_tools(window):
     server = window.server
     delegation = server.frames[0]["session"]["delegation"]
     assert delegation["type"] == "responses"
-    assert delegation["responses"]["tools"] == [SHOW_TEXT]
+    assert delegation["responses"]["tools"] == [SHOW_TEXT, LEAVE_CALL]
     await server.delegate("d", "question", 200)
     await window.wait_for(WindowHealthEvent)
     await session.close("idle")

@@ -79,7 +79,8 @@ class SessionDeps:
     on_ui_control_lost: Callable[[], None]
 
     def restore_detectors(self) -> None:
-        for user_id in self.bot_state.get_consented_user_ids():
+        snap = self.consent.snapshot
+        for user_id in snap.grants.keys() | snap.calls.keys():
             self.ensure_detector(user_id)
 
 

@@ -1535,6 +1535,35 @@ async def test_a_call_that_cannot_open_says_why_and_takes_nobody_in(room):
     assert "Last call" not in room.card
 
 
+@pytest.mark.parametrize("success", [True, False])
+async def test_no_intermediate_failure_on_initial_retry(room, success):
+    opening = room.vendor.open_window
+    retry = asyncio.Event()
+    go = asyncio.Event()
+    attempts = []
+
+    async def start(**kw):
+        attempts.append(kw["window_epoch"])
+        if len(attempts) == 1:
+            raise ConnectionRefusedError
+        retry.set()
+        await go.wait()
+        if not success:
+            raise TimeoutError
+        return await opening(**kw)
+
+    room.vendor.open_window = start
+    click = await room.click(ALICE)
+    await wait_until(retry.is_set)
+    assert not room.cues and not room.told and not click.task.done()
+    go.set()
+    await click.task
+    await room.settle()
+    assert room.cues == (["live_start"] if success else ["live_fail"])
+    assert len(room.told) == int(not success)
+    assert attempts == [1, 2]
+
+
 async def test_a_refusal_to_open_is_named(room):
     room.vendor.error = AIConnectionError("rejected", code="insufficient_quota")
     await room.click(ALICE)
@@ -1640,6 +1669,191 @@ async def test_no_sound_for_somebody_who_leaves_in_the_same_moment(room):
     assert room.call.stop_user(ALICE)  # Before the loop comes to the answer.
     await room.settle()
     assert room.cues == ["live_start", "live_end"]
+
+
+def leave_request(session, key="bye", *, args="{}", siblings=()):
+    calls = (*siblings, ToolCall("leave-" + str(key), "leave_call", args))
+    session.events(
+        ToolBatchRequestedEvent(
+            session.window_epoch, session.socket_epoch, "batch", key, key, calls
+        )
+    )
+
+
+async def test_join_uses_one_scanner_and_keeps_its_own_timer_and_permit(room):
+    await room.click(ALICE)
+    pool = room.session.live.wake_pool
+    permit = room.session.consent_registry.snapshot.calls[ALICE]
+    old = pool.scans[ALICE]
+    assert old.grant is permit
+    await room.ear(ALICE)
+    assert pool.scans[ALICE].grant.source == "wake_word"
+    await room.session.handle_reactions_cleared(None)
+    assert pool.scans[ALICE].grant is permit and pool.scans[ALICE] is not old
+    await room.let(890)
+    await room.say_alexa(ALICE)
+    await room.talk(frames=10)
+    await room.let(100)
+    assert room.inside == {ALICE} and room.cues == ["live_start"]
+    assert not room.session.consent_registry.snapshot.grants
+    assert room.call.status.people[0].way == "button"
+    await room.click(ALICE, "Leave")
+    assert not pool.has_user(ALICE)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "other",
+        "both",
+        "expired",
+        "answered",
+        "delegated",
+        "rejoin",
+        "late",
+        "finished",
+        "disconnect",
+        "args",
+        "no_key",
+        "too_short",
+        "role",
+    ],
+)
+async def test_voice_leave_requires_one_fresh_speaker_and_one_matching_delegation(
+    room, case, monkeypatch
+):
+    await room.click(ALICE)
+    await room.click(BOB)
+    session = room.vendor.sessions[-1]
+    await room.say_alexa(ALICE)
+    if case == "both":
+        await room.say_alexa(BOB)
+    await room.talk(
+        BOB if case == "other" else ALICE, frames=4 if case == "too_short" else 24
+    )
+    if case == "expired":
+        await room.let(8)
+    if case == "answered":
+        session.audio(10)
+    if case == "delegated":
+        session.request("other")
+    session.request("bye")
+    if case == "rejoin":
+        await room.click(ALICE, "Leave")
+        await room.click(ALICE)
+    if case == "late":
+        await room.let(121)
+    if case == "finished":
+        session.answered("bye")
+    if case == "disconnect":
+        session.hang_up("disconnect")
+        await room.let(1)
+    if case == "role":
+        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+    if case == "ok":
+        await room.let(9)  # Eight seconds constrain the snapshot, not its use.
+    leave_request(
+        session,
+        None if case == "no_key" else "bye",
+        args='{"target":1}' if case == "args" else "{}",
+    )
+    left = case in ("ok", "role")
+    assert room.inside == ({BOB} if left else {ALICE, BOB})
+    await room.settle()
+    if left:
+        assert "Alice" in session.replies[-1] and room.cues == ["live_start"] * 2
+        await room.click(BOB, "Leave")
+        assert room.cues[-1] == "live_end"
+    elif case != "disconnect":
+        assert "Leave" in session.replies[-1]
+
+
+async def test_last_voice_leave_preempts_every_sibling_and_opts_out(room, local):
+    session, job = local
+    before = tuple(room.tasks)
+    ticket = room.session.deps.news.expect(room.session.conversation_memory.current)
+    await room.say_alexa(ALICE)
+    await room.talk(ALICE, frames=24)
+    session.request("bye")
+    leave_request(
+        session,
+        siblings=(
+            ToolCall("task", "run_task", '{"text":"Work"}'),
+            ToolCall("post", "show_text", '{"title":"A","text":"B"}'),
+        ),
+    )
+    assert not room.inside and not ticket.audience
+    await room.settle()
+    assert tuple(room.tasks) == before and len(room.session.board.jobs()) == 1
+    assert not job.abort and room.cues == ["live_start", "live_end"]
+
+
+@pytest.mark.parametrize("stop", ["leave", "switch", "drop", "clear"])
+async def test_a_delayed_detection_cannot_name_a_speaker_on_a_new_connection(
+    room, stop
+):
+    await room.click(ALICE)
+    await room.click(BOB)
+    recognized = await room.said_alexa(ALICE)
+    if stop == "leave":
+        await room.click(ALICE, "Leave")
+        await room.click(ALICE)
+    elif stop == "switch":
+        await room.command(ALICE, lambda c: room.session.set_provider(c, "gemini-live"))
+    elif stop == "drop":
+        room.vendor.sessions[-1].hang_up("disconnect")
+        await room.let(1)
+    else:
+        room.call.forget()
+    await room.settle()
+    await recognized()
+    await room.talk(ALICE, frames=30)
+    session = room.vendor.sessions[-1]
+    session.request("bye")
+    leave_request(session)
+    await room.settle()
+    assert "Leave" in session.replies[-1] and room.inside == {ALICE, BOB}
+
+
+async def test_even_a_new_wake_cannot_be_spent_by_a_duplicate_tool(room):
+    await room.click(ALICE)
+    await room.click(BOB)
+    session = room.vendor.sessions[-1]
+    for uid in (ALICE, BOB):
+        await room.say_alexa(uid)
+        await room.talk(uid, frames=24)
+        key = str(uid)
+        session.events(
+            ToolBatchRequestedEvent(
+                session.window_epoch,
+                1,
+                key,
+                None,
+                None,
+                (ToolCall("same", "leave_call", "{}"),),
+                atomic=True,
+            )
+        )
+        await room.settle()
+        assert room.inside == {BOB}
+    assert "Alice" in session.replies[0] and "Leave" in session.replies[-1]
+
+
+async def test_call_only_detector_ends_with_the_permit_not_the_reaction(room):
+    await room.click(ALICE)
+    live = room.session.live
+    permit = live.wake_pool.scans[ALICE].grant
+    await room.ear(ALICE)
+    await room.talk(ALICE)
+    await room.ear(ALICE, False)
+    assert live.wake_pool.scans[ALICE].grant is permit
+    await room.talk(ALICE)
+    assert room.vendor.sessions[-1].voices == {ALICE}
+    await room.click(ALICE, "Leave")
+    assert not live.wake_pool.has_user(ALICE)
+    await room.talk(ALICE)
+    assert not room.inside
 
 
 async def test_an_old_wake_word_calls_nobody(room):
@@ -2437,6 +2651,45 @@ async def test_cost_reminders_span_clear_and_replace_each_other_until_last_exit(
     await room.click(ALICE, "Leave")
     await room.settle()
     room.tasks[1].delete.assert_awaited_once()
+
+
+async def test_cost_clock_survives_provider_change_and_deletion_failure(room):
+    await room.click(ALICE)
+    await room.let(600)
+    await room.click(ALICE)
+    await room.command(ALICE, lambda ctx: room.session.set_provider(ctx, "gemini-live"))
+    await room.settle()
+    await room.let(300)
+    (hint,) = room.tasks
+    assert "Google" in hint.content and "15 min" in hint.content
+    hint.delete.side_effect = OSError
+    await room.click(ALICE, "Leave")
+    await room.settle()
+    await room.click(BOB)
+    hint.delete.assert_awaited_once()
+    assert room.inside == {BOB}
+
+
+async def test_cleanup_owns_the_last_reminder_deletion(room):
+    await room.click(ALICE)
+    await room.let(600)
+    await room.click(ALICE)
+    await room.let(300)
+    (hint,) = room.tasks
+    release = asyncio.Event()
+    deleted = asyncio.Event()
+
+    async def slow():
+        await release.wait()
+        deleted.set()
+
+    hint.delete.side_effect = slow
+    ending = room.session.start_cleanup()
+    await room.settle()
+    release.set()
+    await ending
+    assert deleted.is_set()
+    hint.delete.assert_awaited_once()
 
 
 async def test_late_cost_reminder_does_not_survive_another_call(room):

@@ -110,8 +110,8 @@ class TaskWindowSession(LiveWindowSession, Protocol):
 class PendingCreates(Protocol):
     """A timed-out opening may still produce a billable connection."""
 
-    async def wait_for_pending_creates(self, signal: AttemptCancelSignal) -> None:
-        """Before a shared call opens again, wait for cleanup or cancellation."""
+    async def wait_for_pending_creates(self, signal: AttemptCancelSignal) -> bool:
+        """Wait for cleanup or cancellation. True only after confirmed cleanup."""
         ...
 
 

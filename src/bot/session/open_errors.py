@@ -1,8 +1,11 @@
 """Why a connection did not open, in words that are safe to show and log."""
 
+import errno
 from typing import Literal
 
-from src.exceptions import ConfigurationError
+from websockets.exceptions import ConnectionClosed
+
+from src.exceptions import AIConnectionError, ConfigurationError
 
 type OpenErrorCategory = Literal[
     "config", "timeout", "auth", "not_found", "rate_limited", "connection"
@@ -48,6 +51,42 @@ def _status_codes(exc: BaseException) -> set[int]:
         if isinstance(value, int) and not isinstance(value, bool):
             codes.add(value)
     return codes
+
+
+def transient_open_error(exc: BaseException) -> bool:
+    """Allowlist only; in particular, TLS and malformed handshakes aren't drops."""
+    if classify_open_error(exc) in {"config", "auth", "not_found", "rate_limited"}:
+        return False
+    if isinstance(exc, ConnectionClosed):
+        return exc.rcvd is None and exc.sent is None
+    codes = _status_codes(exc)
+    if any(400 <= code < 500 for code in codes):
+        return False
+    if isinstance(exc, AIConnectionError):
+        if exc.code:
+            return False
+        if exc.transient:
+            return True
+    if codes:
+        return all(500 <= code < 600 for code in codes)
+
+    if isinstance(exc, OSError):
+        return isinstance(
+            exc,
+            (
+                TimeoutError,
+                ConnectionResetError,
+                ConnectionRefusedError,
+                ConnectionAbortedError,
+                BrokenPipeError,
+            ),
+        ) or exc.errno in {
+            errno.ENETUNREACH,
+            errno.ENETDOWN,
+            errno.EHOSTUNREACH,
+            errno.ETIMEDOUT,
+        }
+    return False
 
 
 def classify_open_error(exc: BaseException) -> OpenErrorCategory:

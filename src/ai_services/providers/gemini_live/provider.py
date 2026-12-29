@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import Any
 
 from google import genai
+from google.genai.interactions import APIWebSocketError
 from google.genai.types import HttpOptionsDict
 
 from src.ai_services.providers.window_provider import (
@@ -27,7 +28,7 @@ from .config import (
     GeminiLiveSettings,
     build_create_params,
 )
-from .session import GeminiLiveWindowSession
+from .session import GeminiLiveWindowSession, cancellation_confirmed
 
 logger = get_logger(__name__)
 
@@ -41,6 +42,7 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
         self._config = service_config
         self._client: genai.Client | None = None
         self._reapers: set[asyncio.Task[None]] = set()
+        self._cleanup_ok = True
 
     @property
     def capabilities(self) -> ProviderCapabilities:
@@ -72,6 +74,7 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
         on_ready_check: Callable[[], bool] | None = None,
     ) -> GeminiLiveWindowSession:
         self.validate_ready()
+        self._cleanup_ok = True
         if self._suppressed:
             raise AIConnectionError("Gemini Live provider shut down")
         if self._client is None:
@@ -98,9 +101,9 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
             cancel_signal,
         )
 
-    async def wait_for_pending_creates(self, signal: AttemptCancelSignal) -> None:
+    async def wait_for_pending_creates(self, signal: AttemptCancelSignal) -> bool:
         if not self._reapers:
-            return
+            return self._cleanup_ok
         # Leaving cancels the wait, never the cleanup of the previous interaction.
         stop = asyncio.create_task(signal.wait())
         try:
@@ -111,6 +114,7 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
         finally:
             stop.cancel()
             await asyncio.gather(stop, return_exceptions=True)
+        return self._cleanup_ok and not signal.cancelled
 
     async def _cancel_opened(
         self, session: GeminiLiveWindowSession, signal: AttemptCancelSignal
@@ -143,9 +147,17 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
                 if not signal.cancelled:
                     params = build_create_params(self._config, history)
                     await session.start(params, timeout, signal)
-        except Exception:
+        except Exception as exc:
             if not signal.cancelled:
-                await session.discard_attempt()
+                if not await session.discard_attempt():
+                    raise AIConnectionError("Gemini Live cleanup unconfirmed") from None
+                if isinstance(exc, APIWebSocketError):
+                    if exc.server_code or exc.close_code not in (None, 1006):
+                        raise AIConnectionError(
+                            "Gemini Live connection refused"
+                        ) from None
+                    if exc.http_status is None and exc.close_code == 1006:
+                        raise ConnectionResetError from None
                 raise
 
         if not signal.cancelled and ready is not None:
@@ -165,6 +177,7 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
     ) -> None:
         """Cancel any server-side interaction whose create() completes after timeout/abort."""
         client = self._client
+        self._cleanup_ok = False
         if client is None:
             return
 
@@ -178,10 +191,11 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
             if not interaction_id:
                 return
             try:
-                async with asyncio.timeout(cancel_timeout):
-                    await client.aio.interactions.cancel(
+                async with asyncio.timeout(min(5, cancel_timeout)):
+                    result = await client.aio.interactions.cancel(
                         interaction_id, api_version=self._config.api_version
                     )
+                self._cleanup_ok = cancellation_confirmed(result, interaction_id)
             except Exception as exc:
                 logger.warning(
                     "Gemini Live reaper cancel failed for interaction=%s (%s).",

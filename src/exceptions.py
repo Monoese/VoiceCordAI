@@ -26,6 +26,9 @@ class AIConnectionError(VoiceCordAIError):
     """
 
     status_code: int | None = None
+    transient: bool = (
+        False  # Explicit adapter evidence, not a default for connection failures.
+    )
 
     def __init__(self, message: str, *, code: str | None = None):
         super().__init__(message)

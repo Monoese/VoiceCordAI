@@ -26,6 +26,7 @@ from src.audio.processing import (
 from src.audio.wakeword import WakeWordPool
 from src.config.config import Config
 from src.core.consent import ConsentRegistry
+from tests.support.sessions import wait_until
 from tests.support.ingress import (
     BlockingModel,
     drain,
@@ -290,7 +291,8 @@ async def test_wake_worker_scores_full_windows_and_splices_the_prefix_once(
         assert pool.detector_count() == 1 and pool.has_user(1)
         for seq in range(1, 5):
             write(sink, seq)
-        uid, token, serial = await asyncio.wait_for(hits.get(), 3)
+        uid, token, serial, at = await asyncio.wait_for(hits.get(), 3)
+        assert at >= grant.granted_at
         assert (uid, token, serial) == (
             1,
             grant.token,
@@ -355,7 +357,7 @@ async def test_overload_drops_stale_prediction_and_resets_features(monkeypatch):
         assert sink._scans[1].dropped > 0
         model.resume.set()
         hit = await asyncio.wait_for(hits.get(), 3)
-        assert hit[-1] == 20 and hits.empty()
+        assert hit[2] == 20 and hits.empty()
         assert model.reset.call_count >= 2
         assert model.reset.called
         history = pool.preroll(1, grant.token, after_seq=0)
@@ -363,6 +365,46 @@ async def test_overload_drops_stale_prediction_and_resets_features(monkeypatch):
         sink.registry.revoke_all_sync()
         assert pool.detector_count() == 0
         assert not pool.preroll(1, grant.token, after_seq=0)
+    finally:
+        model.resume.set()
+        sink.cleanup()
+        await asyncio.to_thread(pool.join, 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch", ["call", "ear"])
+async def test_retired_call_scanner_cannot_report_after_regrant_or_roundtrip(
+    monkeypatch, sink, switch
+):
+    model = BlockingModel(1)
+    monkeypatch.setattr(wakeword, "WakeWordModel", lambda _: model)
+    callback = Mock()
+    pool = WakeWordPool(sink, callback)
+    grant = sink.registry.join_call(1)
+    try:
+        assert pool.add_user(1, grant.token)
+        for seq in range(1, 5):
+            write(sink, seq)
+        assert await asyncio.to_thread(model.entered.wait, 3)
+        old = time.monotonic()
+        if switch == "ear":
+            ear = sink.registry.grant(1)
+            assert pool.add_user(1, ear.token)
+            sink.registry.revoke_sync(1)
+        else:
+            sink.registry.leave_call_sync(1)
+            assert not pool.has_user(1)
+            grant = sink.registry.join_call(1)
+        assert pool.add_user(1, grant.token)
+        for seq in range(5, 9):
+            write(sink, seq, at=old)
+        model.resume.set()
+        for seq in range(9, 13):
+            write(sink, seq)
+        await wait_until(lambda: callback.called)
+        assert callback.call_count == 1 and callback.call_args.args[2] == 4
+        assert callback.call_args.args[3] > old
+        assert len(model.samples) == 2
     finally:
         model.resume.set()
         sink.cleanup()

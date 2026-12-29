@@ -947,26 +947,49 @@ async def test_gemini_drops_while_the_writer_is_waiting(monkeypatch, caplog, kin
         assert len(server.connections) == 2
 
 
-@pytest.mark.parametrize("leave", [False, True])
-async def test_a_late_create_is_retired_before_another_one_starts(leave):
+@pytest.mark.parametrize(
+    "case", ["retry", "leave", "cancel_failed", "unconfirmed", "rejoin", "clear"]
+)
+async def test_a_late_create_is_retired_before_another_one_starts(case):
     async with wire(GeminiLive, start_s=0.3, open_timeout_s=0.5) as (h, server):
         server.allow_create.clear()
-        assert await h.join(ALICE) == "failed"
-        assert len(server.creates) == 1
-        joining = h.join(BOB)
-        await asyncio.sleep(0.55)  # Longer than both opening deadlines.
+        joining = h.join(ALICE)
+        await server.wait_for_create()
+        await asyncio.sleep(0.55)
         assert not joining.done() and len(server.creates) == 1
-        if leave:
-            h.call.stop_user(BOB)
+        if case in ("leave", "rejoin"):
+            h.call.stop_user(ALICE)
             await asyncio.wait_for(h.call.wait_idle(), 0.3)
             assert await joining == "left"
+            if case == "rejoin":
+                joining = h.join(ALICE)
+                await h.settle()
+                assert not joining.done() and len(server.creates) == 1
+        if case == "clear":
+            h.call.forget()
+        if case == "cancel_failed":
+            server.fail_cancel = True
+        if case == "unconfirmed":
+            server.cancel_status = "in_progress"
         server.allow_create.set()
         assert await server.wait_for_cancel(1) == "int_1"
-        if leave:
+        if case == "leave":
             assert len(server.creates) == 1
+        elif case in ("cancel_failed", "unconfirmed"):
+            assert await joining == "failed" and len(server.creates) == 1
         else:
             assert await joining == "joined"
             assert len(server.creates) == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "attempts"), [(503, 2), (400, 1), (429, 1), (409, 1)]
+)
+async def test_gemini_create_retries_only_a_server_failure(status, attempts):
+    async with wire(GeminiLive) as (h, server):
+        server.fail_create_status = status
+        assert await h.join(ALICE) == "failed"
+        assert len(server.creates) == attempts
 
 
 @pytest.mark.parametrize("quiet", [True, False])
@@ -1065,6 +1088,33 @@ async def test_gemini_refuses_the_websocket_upgrade(monkeypatch, status, advice)
         await bot.session.wait_quiescent()
         (notice,) = bot.notices
         assert f"Google Gemini {advice}" in notice
+
+
+@BOTH
+async def test_initial_socket_timeout_gets_only_one_retry_after_retirement(model):
+    async with wire(model, start_s=0.4) as (h, server):
+        gate = server.allow_started if model is OpenAILive else server.allow_connected
+        gate.clear()
+        joining = h.join(ALICE)
+        await wait_until(lambda: len(server.connections) == 2)
+        if model is GeminiLive:
+            assert server.cancels == ["int_1"]
+        else:
+            assert server.connections[0].state.name == "CLOSED"
+        gate.set()
+        assert await joining == "joined" and not h.notices
+
+
+@pytest.mark.parametrize(
+    ("status", "attempts"), [(503, 2), (401, 1), (403, 1), (429, 1), (422, 1)]
+)
+async def test_openai_socket_upgrade_retry_is_limited_to_server_errors(
+    status, attempts
+):
+    async with wire(OpenAILive) as (h, server):
+        server.fail_upgrade = status
+        assert await h.join(ALICE) == "failed"
+        assert len(server.paths) == attempts and not server.connections
 
 
 async def test_openai_says_why_it_refuses_to_start():

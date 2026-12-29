@@ -6,6 +6,30 @@ from src.ai_services.events import DelegationStartedEvent
 from src.bot.session.call_turns import CallTurns
 
 
+def test_claim_ignores_tail_late_mixed_audio_and_other_peoples_packets():
+    turns = CallTurns(0.2)
+    turns.wake(3, 42, 0, 100)
+    turns.evidence(
+        tuple((42, i) for i in range(110)) + tuple((99, i) for i in range(150))
+    )
+    assert turns.snapshot(1) == "missing"  # Nine eligible packets, one short.
+    turns.wake(3, 42, 2, 100)
+    turns.evidence(tuple((42, i) for i in range(111)))
+    assert turns.snapshot(10) == (3, 42, 8)
+    assert turns.snapshot(10) == "missing"
+
+
+def test_a_wake_is_only_for_its_own_delegation_once():
+    turns = CallTurns(0.2)
+    turns.wake(1, 7, 0, 20)
+    turns.evidence(tuple((7, i) for i in range(21, 31)))
+    start(turns, "one")
+    start(turns, "two")
+    assert turns.take_claim("two", 1, 5) == "missing"
+    assert turns.take_claim("one", 1, 5) == (1, 7, 0)
+    assert turns.take_claim("one", 1, 5) == "missing"
+
+
 def test_playback_start_settles_only_the_oldest_answer():
     turns = CallTurns(0.2)
     first = turns.announce(0, quiet=True)

@@ -5,6 +5,7 @@ import random
 from types import SimpleNamespace
 
 
+from src.ai_services.events import ToolBatchRequestedEvent, ToolCall
 from src.bot.session.call_settings import LiveWindowState
 from src.config.config import Config
 from tests.support.fake_runner import FakeRunner
@@ -66,11 +67,41 @@ class History:
     async def word(self, uid):
         await self.room.say_alexa(uid)
 
+    async def call_word(self, uid):
+        if (
+            uid in self.room.inside
+            and uid not in self.room.session.consent_registry.snapshot.grants
+        ):
+            await self.word(uid)
+            assert uid not in self.room.session.consent_registry.snapshot.grants
+
+    async def leave_call(self, uid):
+        if not self.room.call.hears(uid):
+            return
+        before = self.room.inside
+        await self.word(uid)
+        await self.room.talk(uid, frames=24)
+        session = self.room.vendor.sessions[-1]
+        key = str(self.room.seq)
+        session.request(key)
+        session.events(
+            ToolBatchRequestedEvent(
+                session.window_epoch,
+                session.socket_epoch,
+                key,
+                key,
+                key,
+                (ToolCall(key, "leave_call", "{}"),),
+            )
+        )
+        await self.room.settle()
+        assert self.room.inside in (before, before - {uid})
+
     async def talk(self, uid):
         await self.room.talk(*self.rng.sample(PEOPLE, self.rng.randint(1, 3)))
 
     async def wait(self, uid):
-        await self.room.let(self.rng.choice([1, 5, 31, 125]))
+        await self.room.let(self.rng.choice([1, 5, 31, 61, 91, 125, 1801]))
 
     async def hangup(self, uid):
         await self.room.command(uid, self.room.session.live.hangup_live_window)
@@ -205,6 +236,7 @@ class History:
         mixer = room.session.live.mixer
         for uid in room.inside:
             assert mixer is not None and mixer.hears(uid, snap.calls[uid].token)
+            assert room.session.live.wake_pool.scans[uid].grant is snap.scanner(uid)
 
     async def settled(self) -> None:
         """Given time and a vendor that answers, nothing hangs."""

@@ -1253,7 +1253,8 @@ class VoiceCog(commands.Cog):
             lines.append(f"""**语音**
 进入语音频道，发 `/connect`，先读控制卡。
 多人通话：点 **Join** 加入，**Leave** 退出。OpenAI Live 通话中可用 `/say 内容` 打字，大家都能听到回答。
-先点 {ear}，再说“{word}”。取消 {ear} 会关闭本地唤醒，并退出靠唤醒加入的通话，不影响 **Join**。
+先点 {ear}，再说“{word}”。取消 {ear} 会停止免手动加入并退出靠唤醒加入的通话，不影响 **Join**。
+通话中本机也识别“{word}”。说“{word}，没你事了”可请求退出；没认出来就按 **Leave**。
 `/hangup` 只结束你这边的通话，取消为你播报任务消息，{ear} 仍然有效。
 
 **Pi** · 启用后可用，任务公开
@@ -1274,7 +1275,8 @@ class VoiceCog(commands.Cog):
             lines.append(f"""**Talk**
 Join voice → `/connect` → read the card.
 Shared: **Join** · **Leave** · `/say text` while muted (OpenAI Live).
-Hands-free: add {ear}, then say “{word}”. Remove {ear} to stop wake listening.
+Hands-free: add {ear}, then say “{word}”. Remove {ear} to stop hands-free joining.
+I detect “{word}” locally during calls too. Try “{word}, stop listening to me.” If unsure, press **Leave**.
 `/hangup` stops your part and opts you out of spoken updates. {ear} stays on.
 
 **Pi** · public tasks when enabled

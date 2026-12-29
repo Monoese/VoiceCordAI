@@ -610,7 +610,7 @@ class OpenAILiveWindowSession:
     ) -> WindowCloseResult:
         return await asyncio.shield(self._request_close(reason, quarantine=quarantine))
 
-    async def discard_transport(self) -> None:
+    async def discard_transport(self) -> bool:
         if self._conn is not None:
             try:
                 await self._conn.close()
@@ -618,6 +618,7 @@ class OpenAILiveWindowSession:
                 self._error = type(exc).__name__
             finally:
                 self._conn = None
+        return self._error is None
 
     async def _settle(self, reason: CloseReason) -> WindowCloseResult:
         if self._writer is not None:

@@ -60,9 +60,9 @@ async def _run_fuzz_seed(seed, monkeypatch):
                     )
         pool = room.session.live.wake_pool
         if pool:
-            assert (
-                pool.scans.keys()
-                <= room.session.consent_registry.snapshot.grants.keys()
+            snap = room.session.consent_registry.snapshot
+            assert all(
+                snap.scanner(uid) is scan.grant for uid, scan in pool.scans.items()
             )
 
     async def release():

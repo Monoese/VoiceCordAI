@@ -74,11 +74,18 @@ new branch of a listener.
   voice handshake.
 - Shared call: a person is in it exactly as long as the ledger holds their "call"
   permit, which "Alexa" binds to 👂 and Join does not.
+  Wake scanning is local, on 👂 when present, otherwise the exact call permit.
+  A source change replaces the detector, never the mic. Check queue identity,
+  serial and packet arrival: call → 👂 → call can reuse the same permit.
+  A call-only hit resets both timers and records evidence; it cannot open a mic.
   Say or sound "joined" only once their voice reaches a connected call.
   Buttons act on the call that exists when pressed. Answers say how it is when
   sent. Everybody leaves for themselves, also without access. Never two connections.
   Without people, only a visit to announce a result or question can connect. It sends silence,
   never retries or renews, and ends by itself unless somebody joins.
+  On the first open only, retry a definite transient failure once after
+  confirmed cleanup with at least one original permit. No retry for an
+  ambiguous create or an overdue watchdog. This is not a reconnect.
   A vendor drop keeps people, history and bounded unsent speech. Only `LiveCall` replaces the connection, at most three tries until
   30 s of stable service. `/clear` forgets history and speech, not the retry
   count. Renew near a known expiry after 3 s of quiet, or just before it if not.
@@ -109,6 +116,11 @@ new branch of a listener.
   before disposal; never open on the new provider before disposal finishes.
   With healthy capture replace only the connection. Keep people, retry budget
   and history, never PCM at a different rate. Otherwise end the call synchronously.
+- Both models can `leave_call` without Pi or access. Consume wakes at audible
+  reply start or delegation start (atomic function event for Gemini). Require
+  one caller in eight seconds, enough actual voiced packets after their wake,
+  and the same call permit and connection at execution. Only the matching
+  live delegation may spend that claim, once. Stop before sibling tools.
 - All models can `show_text` in the status channel. A pending post survives an
   individual departure while others remain, not the connection ending.
   Acknowledge only after Discord accepts; keep a scrubbed preview in history.

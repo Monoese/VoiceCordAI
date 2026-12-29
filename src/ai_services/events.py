@@ -217,6 +217,7 @@ class ToolBatchRequestedEvent:
     delegation_id: str | None
     response_id: str | None
     calls: tuple[ToolCall, ...]
+    atomic: bool = False  # No separate delegation start: snapshot at this event.
 
 
 @dataclass(frozen=True, slots=True)

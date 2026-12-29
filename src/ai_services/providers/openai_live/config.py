@@ -14,6 +14,7 @@ from src.ai_services.local_tools import (
     OWNER_TASK_RULES,
     OWNER_TOOLS,
     SHOW_TEXT,
+    LEAVE_CALL,
 )
 from src.config.config import Config
 from src.core.tasks import DelegationMode
@@ -183,7 +184,10 @@ TASK_INSTRUCTIONS = (
 
 def effective_instructions(settings: OpenAILiveSettings) -> str:
     local = settings.delegation_mode == "local"
-    tools = [SHOW_TEXT_LINE]
+    tools = [
+        SHOW_TEXT_LINE,
+        "- leave_call: delegate immediately when someone dismisses you directly, never for talk between friends. Do not say they left before the backend confirms.",
+    ]
     if settings.enable_web_search:
         tools.append(SEARCH_LINE)
     if local:
@@ -211,7 +215,11 @@ def effective_instructions(settings: OpenAILiveSettings) -> str:
 
 
 def build_delegation_param(settings: OpenAILiveSettings) -> dict[str, Any]:
-    tools = [dict(SHOW_TEXT), *(dict(tool) for tool in settings.tools)]
+    tools = [
+        dict(SHOW_TEXT),
+        dict(LEAVE_CALL),
+        *(dict(tool) for tool in settings.tools),
+    ]
     responses: dict[str, Any] = {
         "model": settings.backend_model,
         "instructions": BACKEND

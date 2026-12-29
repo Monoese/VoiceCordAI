@@ -5,7 +5,8 @@ import os
 from collections.abc import Callable
 from typing import Any, cast
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, APIConnectionError, APITimeoutError
+from websockets.exceptions import ConnectionClosed
 from openai.types.websocket_connection_options import WebSocketConnectionOptions
 
 from src.ai_services.providers.window_provider import (
@@ -158,13 +159,25 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
                         websocket_connection_options=options,
                     )
                     await session.start(manager, params, signal)
-        except Exception:
+        except Exception as exc:
             if session.session_id is not None:
                 # A remote session exists even if activation failed. Settle it.
                 await session.close("error", quarantine=True)
                 raise
-            await session.discard_transport()
+            try:
+                async with asyncio.timeout(min(5, self._config.close_timeout_s)):
+                    closed = await session.discard_transport()
+            except TimeoutError:
+                closed = False
+            if not closed:
+                raise AIConnectionError("OpenAI Live cleanup unconfirmed") from None
             if not signal.cancelled:
+                if isinstance(exc, APITimeoutError):
+                    raise TimeoutError from None
+                if isinstance(exc, APIConnectionError) and isinstance(
+                    exc.__cause__, (OSError, ConnectionClosed)
+                ):
+                    raise exc.__cause__ from None
                 raise
 
         if not signal.cancelled and ready is not None:

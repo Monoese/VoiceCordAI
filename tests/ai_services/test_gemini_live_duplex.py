@@ -30,7 +30,7 @@ from src.ai_services.events import (
     WindowStartedEvent,
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession
-from src.ai_services.local_tools import NO_RESULT, SHOW_TEXT
+from src.ai_services.local_tools import NO_RESULT, SHOW_TEXT, LEAVE_CALL
 from src.ai_services.providers.gemini_live import session as duplex_session
 from src.ai_services.providers.gemini_live.config import (
     build_create_params,
@@ -177,9 +177,14 @@ async def test_config_and_readiness(window):
     assert provider.processing_audio_format == (16000, 1)
     assert provider.response_audio_format == (24000, 1)
     provider.validate_ready()
-    assert build_gemini_live_tools(config) == [{"type": "google_search"}, SHOW_TEXT]
+    assert build_gemini_live_tools(config) == [
+        {"type": "google_search"},
+        SHOW_TEXT,
+        LEAVE_CALL,
+    ]
     assert build_gemini_live_tools(replace(config, enable_google_search=False)) == [
-        SHOW_TEXT
+        SHOW_TEXT,
+        LEAVE_CALL,
     ]
     for key in ("model", "api_key"):
         with pytest.raises(ConfigurationError):
@@ -200,7 +205,7 @@ async def test_duplex(window):
         {
             "model": "gemini-live-duplex-1",
             "store": False,
-            "tools": [{"type": "google_search"}, SHOW_TEXT],
+            "tools": [{"type": "google_search"}, SHOW_TEXT, LEAVE_CALL],
             "system_instruction": "Be helpful",
             "generation_config": {
                 "audio_config": {
@@ -549,7 +554,13 @@ async def test_function_health_and_expiry(window, caplog):
     ]:
         await server.send(event)
     assert await window.wait_for(ToolBatchRequestedEvent) == ToolBatchRequestedEvent(
-        45, 1, "c", None, None, (ToolCall("c", "weather", '{"city": "Tokyo"}'),)
+        45,
+        1,
+        "c",
+        None,
+        None,
+        (ToolCall("c", "weather", '{"city": "Tokyo"}'),),
+        atomic=True,
     )
     outputs = (ToolOutput("c", "sunny"),)
     assert not await session.submit_tool_outputs(
@@ -634,8 +645,9 @@ async def test_missing_acknowledgement_aborts_billed_interaction(window):
         await window.open()
     assert [frame["event_type"] for frame in window.server.frames] == [
         "interaction.connect",
-        "interaction.cancel",
+        "interaction.disconnect",
     ]
+    assert window.server.cancels == ["int_1"]
     assert window.server.connections[0].closed
 
 

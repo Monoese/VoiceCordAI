@@ -37,11 +37,17 @@ class HandDrivenWakePool:
         scan = self.scans.get(grant.user_id)
         if scan is not None and scan.grant is grant:
             self.remove_user(grant.user_id)
+        if grant.source == "wake_word" and (
+            permit := self.ingress.registry.snapshot.calls.get(grant.user_id)
+        ):
+            self.add_user(grant.user_id, permit.token)
 
     def add_user(self, user_id: int, token: int) -> bool:
-        grant = self.ingress.registry.snapshot.grants.get(user_id)
+        grant = self.ingress.registry.snapshot.scanner(user_id)
         if grant is None or grant.token != token:
             return False
+        if user_id in self.scans and self.scans[user_id].grant is not grant:
+            self.remove_user(user_id)
         if user_id not in self.scans:
             self.scans[user_id] = self.ingress.add_scan(grant)
         return True
@@ -58,7 +64,7 @@ class HandDrivenWakePool:
         grant = scan.grant
         current = self.scans.get(grant.user_id) is scan
         if current and serial > scan.invalid_through:
-            heard(grant.user_id, grant.token, serial)
+            heard(grant.user_id, grant.token, serial, scan.last_at)
 
     def close(self) -> None:
         self.ingress.registry.unsubscribe(self._revoke)
@@ -251,7 +257,7 @@ class Room:
         if pool is not None and pool.has_user(uid):
             scan = pool.scans[uid]
             grant = scan.grant
-            live.on_wake_detected(uid, grant.token, scan.serial)
+            live.on_wake_detected(uid, grant.token, scan.serial, scan.last_at)
         self._remember()
         await self.settle()
 

@@ -30,6 +30,23 @@ class Answer:
     ambiguous: bool = False
 
 
+@dataclass(slots=True)
+class Wake:
+    token: int
+    when: float
+    last_packet: float
+    speech_ms: int = 0
+
+
+class Claim(NamedTuple):
+    user_id: int
+    token: int
+    delay_s: float
+
+
+type Evidence = Claim | Literal["ambiguous", "expired", "missing"]
+
+
 class Delegation(NamedTuple):
     since: float
     response_id: str | None
@@ -40,6 +57,7 @@ class Delegation(NamedTuple):
     confirmed: bool
     pending: tuple[Answer, ...]
     searching: bool = False
+    claim: Evidence = "missing"
 
     @property
     def fresh(self) -> bool:
@@ -55,7 +73,6 @@ class ReplyMeter:
         self._gap = inf
         self._voiced = 0
         self._candidates: tuple[Person, ...] = ()
-        self._tail = b""
 
     def receive(
         self, event: ReplyAudio, now: float, roster: CallRoster, *, commentary: bool
@@ -65,15 +82,17 @@ class ReplyMeter:
         if handle.token != self._token or now - self._last >= AUDIBLE_HOLD_S:
             self._token = handle.token
             self._gap = inf
-            self._tail = b""
         self._last = now
         size = rate // 50 * channels * 2
-        pcm = self._tail + event.pcm
-        self._tail = pcm[len(pcm) // size * size :]
+        pcm = event.pcm
         started = False
-        for pos in range(0, len(pcm) - size + 1, size):
-            if pcm_peak(pcm[pos : pos + size]) < AUDIBLE_PEAK:
-                self._gap += 0.02
+        # A short first delta already consumes a wake, even if a tool
+        # arrives before the next delta completes 20 ms.
+        for pos in range(0, len(pcm), size):
+            frame = pcm[pos : pos + size]
+            samples = len(frame) // (2 * channels)
+            if pcm_peak(frame) < AUDIBLE_PEAK:
+                self._gap += samples / rate
                 continue
             if self._gap >= AUDIBLE_HOLD_S:
                 started = True
@@ -82,8 +101,8 @@ class ReplyMeter:
             self._gap = 0
             if commentary:
                 self._candidates = ()
-            self._voiced += 20
-            if self._voiced == 400:
+            self._voiced += samples
+            if self._candidates and self._voiced * 1000 >= 400 * rate:
                 # Person objects are unique to a stay, never reused after a stop.
                 for p in self._candidates:
                     if roster.get(p.user_id) is p:
@@ -107,6 +126,39 @@ class CallTurns:
         self._playing_update = False
         self._late_update = False
         self.reply = ReplyMeter()
+        self.wakes: dict[int, Wake] = {}
+        self.leave_ids: set[str] = set()
+
+    def wake(self, uid: int, token: int, now: float, last_packet: float) -> None:
+        self.wakes = {u: w for u, w in self.wakes.items() if now - w.when <= 8}
+        self.wakes[uid] = Wake(token, now, last_packet)
+
+    def evidence(self, packets: tuple[tuple[int, float], ...]) -> None:
+        if not self.wakes:
+            return
+        by_token = {w.token: w for w in self.wakes.values()}
+        for token, at in packets:
+            if (w := by_token.get(token)) and at > w.last_packet:
+                w.speech_ms += 20
+                w.last_packet = at
+
+    def snapshot(self, now: float) -> Evidence:
+        wakes, self.wakes = self.wakes, {}
+        recent = [(uid, w) for uid, w in wakes.items() if now - w.when <= 8]
+        if len(recent) > 1:
+            return "ambiguous"
+        if not recent:
+            return "expired" if wakes else "missing"
+        uid, w = recent[0]
+        if w.speech_ms < self._threshold_ms:
+            return "missing"
+        return Claim(uid, w.token, now - w.when)
+
+    def take_claim(self, key: str | None, now: float, limit: float) -> Evidence:
+        if not key or not (wait := self.waits.get(key)):
+            return "missing"
+        self.waits[key] = wait._replace(claim="missing")
+        return "expired" if now - wait.since >= limit else wait.claim
 
     @property
     def commentary(self) -> bool:
@@ -177,6 +229,7 @@ class CallTurns:
             participants | self.senders(),
             voice or bool(self._confirmed),
             tuple(due for due, (n, _, _) in self._pending.items() if n > self._spent),
+            claim=self.snapshot(now),
         )
 
     def search(self, event: DelegationSearchEvent) -> None:
@@ -273,6 +326,7 @@ class CallTurns:
                 self._owed.popleft()
                 if first.voice_ms is not None and self._owed:
                     # A /say crossed the commentary. Either could have played.
+                    self._late_update = True
                     self._owed[0].deadline = inf
         else:
             # A write during old playback gets its full wait once that ends.

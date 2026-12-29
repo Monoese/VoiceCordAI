@@ -186,7 +186,7 @@ class VoiceIngress(voice_recv.AudioSink):
         with self.routing_lock:
             if (
                 self.closed
-                or self.registry.snapshot.grants.get(grant.user_id) is not grant
+                or self.registry.snapshot.scanner(grant.user_id) is not grant
             ):
                 raise ValueError("Inactive wake grant")
             if grant.user_id in self._scans:
@@ -314,7 +314,7 @@ class VoiceIngress(voice_recv.AudioSink):
             send_scan = (
                 scan is not None
                 and at >= scan.started_at
-                and snap.grants.get(uid) is scan.grant
+                and snap.scanner(uid) is scan.grant
             )
             if not (send_owner or send_scan):
                 return

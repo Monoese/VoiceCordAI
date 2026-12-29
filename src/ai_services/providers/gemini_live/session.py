@@ -54,6 +54,13 @@ def _field(obj: Any, name: str) -> Any:
     return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
 
 
+def cancellation_confirmed(result: Any, identifier: str) -> bool:
+    return _field(result, "id") == identifier and _field(result, "status") in (
+        "cancelled",
+        "canceled",
+    )
+
+
 class GeminiLiveWindowSession:
     response_audio_format = GEMINI_LIVE_CAPABILITIES.output_format
 
@@ -140,9 +147,16 @@ class GeminiLiveWindowSession:
             failure = AIConnectionError(
                 f"Gemini Live create failed ({type(exc).__name__})"
             )
-            for name in ("status_code", "code"):
+            for name in ("status_code", "http_status", "code"):
                 if type(status := getattr(exc, name, None)) is int:
                     failure.status_code = status
+                    if 400 <= status < 500:
+                        break
+            # A lost POST response could hide a paid interaction with no ID.
+            # Only a definite refusal or failure before connection is safe.
+            failure.transient = isinstance(exc, ConnectionRefusedError) or isinstance(
+                exc.__cause__, ConnectionRefusedError
+            )
             raise failure from None
         if interaction is None:
             return
@@ -355,7 +369,9 @@ class GeminiLiveWindowSession:
             return
         self._calls[event.call_id] = event.name
         self._wait_for_result(event.call_id)
-        arguments = json.dumps(event.arguments or {}, ensure_ascii=False)
+        arguments = json.dumps(
+            {} if event.arguments is None else event.arguments, ensure_ascii=False
+        )
         self._events(
             ToolBatchRequestedEvent(
                 *self._epochs,
@@ -363,6 +379,7 @@ class GeminiLiveWindowSession:
                 None,
                 None,
                 (ToolCall(event.call_id, event.name, arguments),),
+                atomic=True,
             )
         )
 
@@ -630,9 +647,25 @@ class GeminiLiveWindowSession:
             self._error = self._error or type(exc).__name__
         self._conn = None
 
-    async def discard_attempt(self) -> None:
-        await self._abort()
-        await self._exit_transport()
+    async def discard_attempt(self) -> bool:
+        """The WS cancel write alone cannot confirm retirement before a retry."""
+
+        async def cancel() -> bool:
+            if not self.session_id:
+                return True  # Orphaned POSTs have their own reaper.
+            result = await self._interactions.cancel(
+                self.session_id, api_version=self._api_version
+            )
+            return cancellation_confirmed(result, self.session_id)
+
+        try:
+            async with asyncio.timeout(min(5, self._close_timeout)):
+                retired, _ = await asyncio.gather(
+                    cancel(), self._exit_transport(), return_exceptions=True
+                )
+                return retired is True and self._error is None
+        except TimeoutError:
+            return False
 
     async def _settle(self, reason: CloseReason) -> WindowCloseResult:
         for timer in self._call_timers.values():

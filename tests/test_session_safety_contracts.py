@@ -397,7 +397,8 @@ async def test_the_card_explains_every_model_in_plain_words(name, monkeypatch):
     assert f"mics in the call go to {model.vendor_label}" in card
     assert "share one conversation" in card
     assert "Pi can run host commands" in card
-    # The wake word needs the consent reaction, so that is named first.
+    assert "locally in calls too, even without" in card
+    # Starting a new call by word still needs the reaction.
     assert card.index(Config.REACTION_GRANT_CONSENT) < card.index("say “")
     assert "Join" in card and "Leave" in card
 

@@ -1,13 +1,14 @@
 """Every model, opened both ways, from Discord's voice packets to the loudspeaker."""
 
 import asyncio
+import threading
 import time
 from unittest.mock import AsyncMock
 
 import discord
 import pytest
 
-from src.ai_services.local_tools import SHOW_TEXT
+from src.ai_services.local_tools import SHOW_TEXT, LEAVE_CALL
 from src.bot.session import link_recovery, show_text
 from tests.support.live_sessions import Card
 from tests.support.sessions import wait_until
@@ -17,6 +18,7 @@ from tests.support.stack import (
     USER,
     VOICE,
     GeminiLive,
+    HearsTheVoice,
     stack,
 )
 
@@ -48,6 +50,7 @@ async def test_speak_after_showing_the_details(model, trigger, monkeypatch):
             instructions = params["instructions"]
             params = params["delegation"]["responses"]
             assert "show_text" in params["instructions"]
+        assert LEAVE_CALL in params["tools"]
         assert SHOW_TEXT in params["tools"] and "run_task" not in str(params["tools"])
         assert "show_text" in instructions and "After the tool confirms" in instructions
         assert "Otherwise, keep listening." in instructions
@@ -134,6 +137,37 @@ async def test_a_pending_post_ends_with_its_call(model, trigger, end, monkeypatc
             "private" in line.text
             for line in bot.session.conversation_memory.current.lines
         )
+
+
+async def test_voice_leave_uses_the_same_call_without_pi(model, trigger, monkeypatch):
+    hit = threading.Event()
+
+    def once(self, samples):
+        if hit.is_set():
+            return 0
+        hit.set()
+        return 1
+
+    monkeypatch.setattr(HearsTheVoice, "score", once)
+    async with stack(model, trigger, monkeypatch, DELEGATION_MODE="cloud") as bot:
+        await bot.open()
+        await bot.frames(*(VOICE * 6))
+        await wait_until(lambda: bot.model.sounds >= 10)
+        assert hit.is_set()
+        if model is GeminiLive:
+            await bot.model.server.send(
+                {
+                    "event_type": "function_call",
+                    "call_id": "bye",
+                    "name": "leave_call",
+                    "arguments": {},
+                }
+            )
+        else:
+            await bot.model.server.parallel_tools("leave_call", [{}])
+        await wait_until(lambda: bot.standby)
+        assert not bot.session.consent_registry.snapshot.calls
+        assert bot.session.live.wake_pool.has_user(USER) == (trigger == "wake")
 
 
 async def test_admission_and_last_exit_each_sound_once(model, trigger, monkeypatch):

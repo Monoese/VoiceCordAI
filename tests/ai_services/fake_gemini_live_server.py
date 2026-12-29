@@ -32,6 +32,8 @@ class FakeGeminiLiveServer:
     def __init__(self) -> None:
         self.creates: list[dict[str, Any]] = []
         self.cancels: list[str] = []
+        self.fail_cancel = False
+        self.cancel_status = "cancelled"
         self.frames: list[dict[str, Any]] = []
         self.connections: list[web.WebSocketResponse] = []
         self.invalid_frames: list[str] = []
@@ -94,7 +96,9 @@ class FakeGeminiLiveServer:
         identifier = request.match_info["id"]
         self.cancels.append(identifier)
         self.cancel_received.set()
-        return web.json_response({"id": identifier, "status": "cancelled"})
+        if self.fail_cancel:
+            return web.json_response({"error": {"message": "failure"}}, status=500)
+        return web.json_response({"id": identifier, "status": self.cancel_status})
 
     async def _live(self, request):
         if self.fail_upgrade_status is not None:

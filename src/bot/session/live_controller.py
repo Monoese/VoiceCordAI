@@ -65,6 +65,7 @@ class LiveModeController:
         user_id: int,
         grant_token: int,
         serial: int,
+        arrival_at: float | None = None,
     ) -> None:
         """Loop-thread callback from WakeWordPool for Live mode."""
         if (
@@ -84,8 +85,14 @@ class LiveModeController:
         if not may_interact(self._deps.guild, user_id):
             self._deps.notices.ignored(user_id, "word", "access")
             return
+        source = self._deps.consent.snapshot.scanner(user_id)
+        if source is None or source.token != grant_token:
+            return
         if self.desk is not None:
-            self.desk.said_wake_word(user_id, grant_token, serial)
+            if source.source == "call":
+                self.desk.call.wake_in_call(user_id, grant_token, arrival_at)
+            else:
+                self.desk.said_wake_word(user_id, grant_token, serial, arrival_at)
 
     def forget_wake(self) -> None:
         """No "Alexa" said before now, by anybody, may start anything any more."""
@@ -153,7 +160,7 @@ class LiveModeController:
         )
 
         def on_failed(user_id: int, token: int) -> None:
-            grant = self._deps.consent.snapshot.grants.get(user_id)
+            grant = self._deps.consent.snapshot.scanner(user_id)
             if (
                 self.wake_pool is not wake_pool
                 or grant is None
@@ -348,7 +355,7 @@ class LiveModeController:
             self.wake_pool.remove_user(user_id)
 
     def ensure_detector(self, user_id: int) -> None:
-        grant = self._deps.consent.snapshot.grants.get(user_id)
+        grant = self._deps.consent.snapshot.scanner(user_id)
         if (
             self.wake_pool is not None
             and not self._flags.closed
