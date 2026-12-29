@@ -14,6 +14,7 @@ from discord.ext.commands.view import StringView
 
 from src.ai_services.registry import ProviderSpec, removed_provider_hint
 from src.bot.session.call_card import duration
+from src.bot.session import past_cards
 from src.bot.session.provider_switcher import IN_PROGRESS
 from src.bot.tasks.task_cards import stopping
 from src.bot.tasks.task_board import TaskBoard, PI_UNAVAILABLE
@@ -24,6 +25,7 @@ from src.bot.tasks.task_buttons import TaskButton, expired
 from src.ai_services.harness import PiLaunch
 from src.bot.tasks.task_sleep import pi_off
 from src.bot.settings import DENIED, GuildConfig, load
+from src.bot.settings_ui import Panel, notification, summary
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.notices import RECEIPT_S, receipt, wake_word_name, discord_length
 from src.config.config import Config
@@ -239,23 +241,33 @@ class VoiceCog(commands.Cog):
                 lambda id: self.bot.get_guild(id),
                 self.task_owner_id,
                 self._database if self._loaded else None,
-                changed=lambda old, new: self._published(gid, old, new),
+                changed=lambda actor, old, new: self._published(gid, actor, old, new),
                 stop_pi=lambda: self.board_for(gid).stop_admission(),
             )
         return self._configs[gid]
 
-    def _published(self, gid: int, old: GuildSettings, new: GuildSettings) -> None:
+    def _published(
+        self, gid: int, actor: int, old: GuildSettings, new: GuildSettings
+    ) -> None:
         if board := self._boards.get(gid):
             board.settings_changed(
                 old.TASK_APPROVAL != new.TASK_APPROVAL, old.ACCESS != new.ACCESS
             )
+        session = self._sessions.get(gid)
         if old.ACCESS != new.ACCESS:
-            if session := self._sessions.get(gid):
+            if session:
                 self._recheck_access(session.guild)
             if (ctx := self._connecting.get(gid)) and not self._config(gid).allows(
                 ctx.author.id
             ):
                 self._connecting.pop(gid, None)
+        if (
+            session
+            and session.ui_manager.standby_message
+            and old != new
+            and self._config(gid).database
+        ):
+            session.notices.spawn_notice(notification(actor, old, new), keep=True)
 
     async def _initialize(self, guilds: tuple[int, ...]) -> None:
         self._store = TaskStore(Config.PI_WORKDIR)
@@ -272,6 +284,16 @@ class VoiceCog(commands.Cog):
                 await db.aclose()
                 self._database = None
             else:
+                try:
+                    previous = await db.transaction(past_cards.previous)
+                    if previous:
+                        cleanup = asyncio.create_task(
+                            past_cards.retire(self.bot, db, previous)
+                        )
+                        self._cleanup_tasks.add(cleanup)
+                        cleanup.add_done_callback(self._cleanup_tasks.discard)
+                except Exception as exc:
+                    log_unexpected(logger, "Could not load old voice messages", exc=exc)
                 for gid, snapshot in snapshots.items():
                     config = self._config(gid)
                     config.current, config.invalid = snapshot
@@ -1400,29 +1422,52 @@ class VoiceCog(commands.Cog):
     @commands.hybrid_command(name="settings", ignore_extra=False)
     @commands.guild_only()
     async def settings_command(self, ctx: commands.Context) -> None:
-        """Find the controls, timers and current tasks."""
+        """See tasks and edit this server’s voice, auto-leave, Pi and access settings."""
         await self._settings(ctx)
 
     async def _settings(self, ctx: commands.Context) -> None:
-        session = self.session_for(ctx)
         assert ctx.guild
-        board = self.board_for(ctx.guild.id)
+        guild = ctx.guild
+        board = self.board_for(guild.id)
+        panel = None
+        if isinstance(ctx, MenuContext):
+
+            def current() -> bool:
+                return (
+                    not self._closing
+                    and self._boards.get(guild.id) is board
+                    and board.access.available()
+                    and self.bot.get_guild(guild.id) is guild
+                )
+
+            panel = Panel(
+                board.settings,
+                guild,
+                ctx.author.id,
+                current,
+                lambda: self._sessions.get(guild.id),
+            )
+            if panel.owner and board.settings.current.ACCESS.allowed_user_ids:
+                await ctx.defer()
+                if current():
+                    await panel.lookup()
+                if not current() or not board.settings.allows(ctx.author.id):
+                    await ctx.send(DENIED)
+                    return
+        session = self.session_for(ctx)
         spec = session.ai_coordinator.active_spec if session else None
         local = board.runner is not None
         settings = board.settings.current
         tasks = board.settings.allows(ctx.author.id, task=True)
         jobs = board.jobs() if tasks else ()
-        wake = duration(settings.LIVE_WINDOW_IDLE_SECONDS)
-        word = wake_word_name()
-        timers = f"Silence: {duration(settings.LIVE_BUTTON_IDLE_SECONDS)} after Join · {wake} after {word}"
-        timers += f"\nWithout interaction: {duration(settings.LIVE_BUTTON_NO_REPLY_SECONDS)} after Join · {duration(settings.LIVE_NO_REPLY_SECONDS)} after {word}, then a 5s pause or 30s more."
-        lines = (
-            [f"{_controls(session) or spec.label} · shared call", timers]
+        lines = [
+            f"{_controls(session) or spec.label} · shared call"
             if session and spec
-            else ["Voice disconnected."]
-        )
-        if not board.settings.database and ctx.author.id == self.task_owner_id:
-            lines.append("Settings read-only. Check the host logs.")
+            else "Voice disconnected."
+        ]
+        lines.extend(summary(board.settings, bool(panel and panel.owner)))
+        if not panel:
+            lines.append("Open /settings from the / menu to edit.")
         if local:
             owner = settings.TASK_APPROVAL == "owner"
             if not owner or board.owner_known:
@@ -1478,7 +1523,10 @@ class VoiceCog(commands.Cog):
                 await ctx.send(page, suppress_embeds=True)
                 page = ""
             page = f"{page}\n{line}" if page else line
-        await ctx.send(page, suppress_embeds=True)
+        if panel:
+            await ctx.send(page, suppress_embeds=True, view=panel.buttons())
+        else:
+            await ctx.send(page, suppress_embeds=True)
 
     @commands.hybrid_command(name="help", ignore_extra=False)
     @commands.guild_only()
@@ -1544,7 +1592,7 @@ class VoiceCog(commands.Cog):
 `/cancel` 选择要停止的任务，`/cancel all` 全部停止。即使没人说话，OpenAI Live 也可能回来播报。
 
 **影响所有人**
-`/set` 为本服务器保存模型和 Pi 开关，`/settings` 查看超时和任务。
+`/set` 保存本服模型和 Pi 开关。在 `/` 菜单打开 `/settings` 改声音和自动退出。主人在 **Access** 加人、在 **Pi** 设审批。开放语音会关闭 Pi。
 `/clear` 只清对话，`/disconnect` 只离开语音。任务继续，仍可查询。重启会中断任务。
 
 **同意范围**
@@ -1569,7 +1617,7 @@ Voice history stays in RAM. Task files and Pi memory stay on the bot’s compute
 OpenAI Live may read updates to the room even after silence.
 
 **For everyone**
-`/set` saves this server’s model or Pi on/off · `/settings` timers and tasks
+`/set` saves the model and Pi switch. Open `/settings` in the `/` menu for voice and timers. Owner: add people in **Access**, set approval in **Pi**. Opening voice to everyone turns Pi off.
 `/clear` forget the conversation · `/disconnect` leave voice
 Tasks keep running and stay visible after either. Restarting the bot interrupts them.""")
         await ctx.send("\n".join(lines), suppress_embeds=True)

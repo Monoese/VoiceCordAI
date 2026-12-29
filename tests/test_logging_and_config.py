@@ -157,6 +157,8 @@ def test_third_party_debug_requires_opt_in(tmp_path, opt_in):
                      "google_genai", "discord.gateway", "discord.ext.voice_recv",
                      "src_other"):
             get_logger(name).debug("third-party-debug")
+        get_logger("discord.gateway").debug("For Shard ID %s: WebSocket Event: %s",0,"private-form-data")
+        get_logger("discord.http").debug("%s %s has received %s","GET","member-url","private-form-data")
         get_logger("websockets.client").info("third-party-info")
         """,
         Config.BASE_DIR,
@@ -166,6 +168,7 @@ def test_third_party_debug_requires_opt_in(tmp_path, opt_in):
         **({"LOG_THIRD_PARTY_DEBUG": "1"} if opt_in else {}),
     )
     for output in (result.stderr, path.read_text()):
+        assert "private-form-data" not in output
         assert output.count("application-debug") == 4
         assert output.count("third-party-debug") == (9 if opt_in else 0)
         assert output.count("third-party-info") == 1

@@ -28,7 +28,7 @@ Application Commands** for the `/` menu.
 
 | `/set` | How you talk | Web search | Pi |
 | --- | --- | --- | --- |
-| `openai-live` (default) | one shared call | on | yes, and it can say results aloud |
+| `openai-live` (default) | one shared call | on by default | yes, and it can say results aloud |
 | `gemini-live` | one shared call | off | by text, not voice |
 
 The bot starts with OpenAI if configured, otherwise Gemini. `/set` works even before
@@ -45,8 +45,13 @@ model explicitly: who is heard and how the call is billed have changed.
 ## Access and privacy
 
 - Only the Discord application owner (team owner for a team) has access on a new
-  server. Add trusted people or roles in `/settings`. The owner always has access.
-  Opening voice to everyone turns Pi off; only the owner can cancel or answer existing work.
+  server. From Discord's `/` menu, open `/settings` → **Access** to add trusted people
+  or roles. The owner always has access. A typed command gives a summary, not a form.
+  Opening voice to everyone keeps the list but turns Pi off; only the owner can manage
+  existing work. **Use the list again** restricts access immediately, leaving Pi off.
+- Missing members are kept unless explicitly removed. Lists over 25 people are
+  preserved but not editable there; use roles for larger groups. Enable Server Members
+  Intent in Discord and set `MEMBERS_INTENT=1` before restarting for role access.
 - On the first complete Discord login, the bot copies old settings from the environment
   to each server it belongs to. No list becomes owner only. Remove old names listed in
   the log after upgrading; **a new database would import them again**. If you used
@@ -61,6 +66,8 @@ model explicitly: who is heard and how the call is billed have changed.
   keep is up to their terms; the bot asks for no stored sessions where they offer the choice.
 - **The card is the control.** Deleting it, or moving the bot to another voice channel, ends
   the session at once. Clearing reactions withdraws 👂 but does not undo **Join**.
+  On restart, the bot tries to mark old cards **Ended** and remove cost reminders.
+  A crash or missing Discord permissions can leave stale messages.
 - **Logs** hold no conversations and no keys, unless you set `LOG_THIRD_PARTY_DEBUG=1`: use
   that only for short, private debugging.
 
@@ -106,7 +113,7 @@ may run at another company.
    the Linux service, also with its `PATH`:
    `sudo -u voicecord -H env PATH=/usr/local/bin:/usr/bin:/bin pi`
 2. Use a list in `/settings`, even if it's only you. Do not open voice to everyone.
-3. Recommended: require owner approval. Only the owner can then press **Run**,
+3. Recommended: in `/settings` → **Pi**, require owner approval. Only the owner can then press **Run**,
    change that round or answer Pi. The rule is fixed when the round is requested.
    Everyone on the list can cancel.
 4. Turn it on with `/set` (tasks: Pi on). This survives restarts.
@@ -133,7 +140,9 @@ Good to know:
   not prompts, credentials or voice history. Use local storage and one bot only.
   With Docker, mount persistent volumes for both paths (one for their common
   parent with the defaults). **Stop the bot before copying bot.db and PI_WORKDIR;
-  always back up and restore them together**, also when moving computers. An old database
+  always back up and restore them together**, also when moving computers. Transfer
+  `.env` privately. Without the database the bot starts over, including the one-time import.
+  An old database
   can miss a later access change or Keep decision. A second process using the same
   database will not start. An unreadable database leaves only owner voice and read-only
   defaults; a busy or invalid jobs directory disables only Pi. Untracked folders from older versions are left alone. Check

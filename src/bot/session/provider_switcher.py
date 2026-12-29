@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
+from src.core.preferences import SessionPreferences
 from collections.abc import Awaitable, Callable
 
 from discord.ext import commands
@@ -142,19 +144,60 @@ class ProviderSwitcher:
             return
         if mode is not None:
             admission = self._board.admission
-            # Approval can change during Pi preflight. Stage from the published rules.
-            preferences = resolve_preferences(spec, coord.preferences, None)
+        # Approval and voice can change during preflight.
+        preferences = resolve_preferences(spec, coord.preferences, None)
+        await self._promote(
+            ctx,
+            ctx.author.id,
+            preferences,
+            mode,
+            admission,
+            voice_epoch,
+            lambda: self._newest_request is request,
+        )
 
+    async def refresh(
+        self, actor: int, valid: Callable[[], bool], *, voice: bool
+    ) -> bool:
+        """Refresh the current provider without persisting a second /set request."""
+        coord = self._deps.coordinator
+        preferences = coord.preferences
+        if voice:
+            preferences = replace(preferences, settings=self._board.settings.current)
+        if not valid() or self._busy:
+            return False
+        return bool(
+            await self._promote(
+                None,
+                actor,
+                preferences,
+                None,
+                self._board.admission,
+                self._flags.voice_epoch,
+                valid,
+            )
+        )
+
+    async def _promote(
+        self,
+        ctx: commands.Context | None,
+        actor: int,
+        preferences: SessionPreferences,
+        mode: str | None,
+        admission: object,
+        voice_epoch: int,
+        valid: Callable[[], bool],
+    ) -> bool | None:
+        coord = self._deps.coordinator
+        provider_name = preferences.provider_name
+        spec = coord.provider_specs[provider_name]
         ticket = object()
         refused = None
         voice_connected = False
         async with self._deps.lock:
             if self._flags.closed or self._flags.control_lost:
                 return
-            if (
-                self._newest_request is not request
-                or admission is not self._board.admission
-            ):
+            if not valid() or admission is not self._board.admission:
                 refused = SUPERSEDED if coord.voice_current else VOICE_UNCHANGED
             elif self._busy:
                 refused = IN_PROGRESS if coord.voice_current else VOICE_UNCHANGED
@@ -172,7 +215,8 @@ class ProviderSwitcher:
                 )
                 self._switch_ticket = ticket
         if refused is not None:
-            await receipt(ctx, refused)
+            if ctx is not None:
+                await receipt(ctx, refused)
             return
         try:
             candidate = await coord.prepare_candidate_provider(
@@ -190,7 +234,9 @@ class ProviderSwitcher:
                 async with self._deps.lock:
                     if self._flags.closed or self._flags.control_lost:
                         return
-                    if not self._board.settings.allows(ctx.author.id):
+                    if not self._board.settings.allows(actor) or (
+                        ctx is None and not valid()
+                    ):
                         cancel_reason = "access changed"
                     elif admission is not self._board.admission:
                         cancel_reason = "the Pi setting changed"
@@ -203,6 +249,7 @@ class ProviderSwitcher:
                     else:
                         in_call = bool(self._deps.consent.snapshot.calls)
                         self._flags.switching_provider = True
+                        coord.voice_settings = preferences.settings
                         dispose = coord.promote_candidate_provider(candidate)
                         continued = self._live.change_provider(candidate)
                         promoted = True
@@ -233,7 +280,11 @@ class ProviderSwitcher:
                     self._deps.guild.id,
                     cancel_reason or "session ended",
                 )
-                if cancel_reason is not None and not self._flags.closed:
+                if (
+                    ctx is not None
+                    and cancel_reason is not None
+                    and not self._flags.closed
+                ):
                     await receipt(
                         ctx,
                         self._cancelled(cancel_reason, provider_name, mode)
@@ -244,6 +295,8 @@ class ProviderSwitcher:
             result = await asyncio.shield(handoff)
             if result is None or self._flags.closed or self._flags.control_lost:
                 return
+            if ctx is None:
+                return result and coord.voice_current
             text = (
                 model_line(spec, coord.preferences)
                 if coord.voice_current

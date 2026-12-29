@@ -34,6 +34,10 @@ DENIED = "You don’t have access here. Ask the bot owner to add you with /setti
 type Snapshot = tuple[GuildSettings, frozenset[str]]
 
 
+def moved_settings_present() -> bool:
+    return bool(legacy_names(_LEGACY))
+
+
 def defaults() -> GuildSettings:
     return GuildSettings(AI_SERVICE_PROVIDER=default_provider())
 
@@ -44,10 +48,6 @@ def validate(name: str, value: Any, guild_id: int) -> bool:
         return (
             type(value) is AccessPolicy
             and value.mode in ("list", "open")
-            and (
-                value.is_restricted
-                or not (value.allowed_user_ids or value.allowed_role_ids)
-            )
             and guild_id not in value.allowed_role_ids
             and all(
                 type(ids) is frozenset
@@ -224,7 +224,7 @@ class GuildConfig:
         owner_id: int | None,
         database: Database | None = None,
         stop_pi: Callable[[], None] = lambda: None,
-        changed: Callable[[GuildSettings, GuildSettings], None] | None = None,
+        changed: Callable[[int, GuildSettings, GuildSettings], None] | None = None,
     ):
         self.guild_id = gid
         self.lookup = lookup
@@ -268,7 +268,12 @@ class GuildConfig:
         valid: Callable[[], bool] = lambda: True,
     ) -> str | None:
         changes = changes.copy()
-        opening = changes == {"ACCESS": AccessPolicy(mode="open")}
+        requested = changes.get("ACCESS")
+        opening = (
+            isinstance(requested, AccessPolicy)
+            and not requested.is_restricted
+            and self.current.ACCESS.is_restricted
+        )
         if (
             opening
             and actor == self.owner_id
@@ -293,7 +298,8 @@ class GuildConfig:
                     return "Only the bot owner can change this."
                 if base and vars(base)[name] != vars(old)[name]:
                     if name == "ACCESS":
-                        return "Access changed. Check the new list and try again."
+                        a = old.ACCESS
+                        return f"Access changed to {a.mode} ({len(a.allowed_user_ids)} people, {len(a.allowed_role_ids)} roles). Check the new list and try again."
                     return (
                         f"{name} changed to {vars(old)[name]}. Check it and try again."
                     )
@@ -311,7 +317,7 @@ class GuildConfig:
                 },
             )
             if not new.ACCESS.is_restricted:
-                if "ACCESS" in changes and not opening:
+                if old.ACCESS.is_restricted and not opening:
                     return "Confirm public access separately."
                 if changes.get("DELEGATION_MODE") == "local":
                     return "Pi needs a list. Ask the owner to update /settings."
@@ -368,7 +374,7 @@ class GuildConfig:
                 return NOT_SAVED
         self.current, self.invalid = new, frozenset(invalid)
         if self.changed:
-            self.changed(old, new)
+            self.changed(actor, old, new)
         if not self.database:
             return _READ_ONLY
         if changes.get("DELEGATION_MODE") == "local" and new.DELEGATION_MODE != "local":

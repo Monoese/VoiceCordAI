@@ -228,7 +228,7 @@ class AIServiceCoordinator:
     async def prepare_candidate_provider(
         self,
         provider_name: str,
-        ctx: commands.Context,
+        ctx: commands.Context | None,
         is_voice_connected: bool,
         preferences: SessionPreferences | None = None,
     ) -> LiveProvider | None:
@@ -237,6 +237,8 @@ class AIServiceCoordinator:
             self.preferences, provider_name=provider_name
         )
         if not is_voice_connected:
+            if ctx is None:
+                return None
             await receipt(
                 ctx,
                 "Connect to voice before switching providers."
@@ -245,7 +247,8 @@ class AIServiceCoordinator:
             )
             return None
         if (
-            self.bot_state.active_ai_provider_name == provider_name
+            ctx is not None
+            and self.bot_state.active_ai_provider_name == provider_name
             and self.voice_current
             and self.active_ai_service_manager is not None
             and self.bot_state.current_state != BotStateEnum.CONNECTION_ERROR
@@ -266,5 +269,8 @@ class AIServiceCoordinator:
             return candidate
         except Exception as exc:
             await self.dispose_manager(candidate, provider_name)
-            await self._report_failure(ctx, provider_name=provider_name, exc=exc)
+            if ctx is not None:
+                await self._report_failure(ctx, provider_name=provider_name, exc=exc)
+            else:
+                log_unexpected(logger, "Voice refresh failed", exc=exc)
             return None

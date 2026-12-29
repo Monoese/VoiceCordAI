@@ -205,3 +205,18 @@ async def wait_until(predicate, *, limit_s: float = 4.0) -> None:
         if asyncio.get_running_loop().time() > deadline:
             raise AssertionError("Timed out waiting for condition")
         await asyncio.sleep(0.02)
+
+
+def hold_staging(session) -> tuple[asyncio.Event, asyncio.Event]:
+    """Park the next `/set` off-lock, before its candidate exists."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    prepare = session.ai_coordinator.prepare_candidate_provider
+
+    async def stage(*args):
+        entered.set()
+        await release.wait()
+        return await prepare(*args)
+
+    session.ai_coordinator.prepare_candidate_provider = stage
+    return entered, release

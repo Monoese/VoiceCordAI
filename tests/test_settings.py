@@ -9,7 +9,10 @@ from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import discord
 import pytest
+from unittest.mock import AsyncMock
+from tests.support.settings_ui import panel, view, press, form, submit, components
 
 from src.ai_services.registry import PROVIDERS
 from src.bot import settings as store
@@ -643,5 +646,585 @@ async def test_repairing_open_does_not_restore_a_stray_local_row(hosts, monkeypa
     cog = await start(*hosts)
     try:
         assert not cog.board_for(1).runner
+    finally:
+        await cog.cog_unload()
+
+
+async def test_private_settings_and_retry(hosts, monkeypatch):
+    monkeypatch.setenv("LIVE_WINDOW_IDLE_SECONDS", "42")
+    cog = await start(*hosts)
+    one = hosts[0]
+    try:
+        s = cog.board_for(1).settings
+        p = await panel(cog.bot, one, OWNER)
+        assert "default 30s" in p.answer and ".env" in p.answer
+        assert {b.label for b in view(p).children} == {
+            "Voice",
+            "Auto-leave",
+            "Pi",
+            "Access",
+            "Open to everyone",
+        }
+        sent = await text_command(cog.bot, one, SimpleNamespace(id=OWNER), "settings")
+        assert "menu" in sent.await_args.args[0] and not sent.await_args.kwargs.get(
+            "view"
+        )
+        old = s.current
+        timer = await form(p, "Auto-leave")
+        draft = dict(
+            LIVE_WINDOW_IDLE_SECONDS="1 min",
+            LIVE_NO_REPLY_SECONDS="2m",
+            LIVE_BUTTON_IDLE_SECONDS="oops",
+            LIVE_BUTTON_NO_REPLY_SECONDS="60s",
+        )
+        failed = await submit(p, timer, **draft)
+        assert all(
+            word in failed.answer for word in [*draft.values(), "Nothing saved", "Join"]
+        )
+        assert old is s.current
+        again = await form(failed, "Edit again")
+        assert {k: v["value"] for k, v in components(again).items()} == draft
+        saved = await submit(p, again, LIVE_BUTTON_IDLE_SECONDS="60")
+        assert "next" in saved.answer and "wake" in saved.answer
+        assert (
+            s.current.LIVE_WINDOW_IDLE_SECONDS == 60
+            and s.current.LIVE_NO_REPLY_SECONDS == 120
+        )
+        clear = await form(p, "Auto-leave")
+        assert not view(await submit(p, clear, LIVE_WINDOW_IDLE_SECONDS=""))
+        assert s.current.LIVE_WINDOW_IDLE_SECONDS == 30
+    finally:
+        await cog.cog_unload()
+
+
+async def test_owner_access_and_retained_list(hosts, monkeypatch):
+    monkeypatch.setattr(Config, "MEMBERS_INTENT", False)
+    one = hosts[0]
+    monkeypatch.setattr(TaskBoard, "preflight", fake_launch)
+    cog = await start(*hosts)
+    try:
+        b = cog.board_for(1)
+        s = b.settings
+        assert not await s.save(OWNER, {"ACCESS": access(A, ALICE)})
+        one.fetch_member = AsyncMock(
+            side_effect=lambda uid: SimpleNamespace(id=uid) if uid == ALICE else None
+        )
+        p = await panel(cog.bot, one, OWNER)
+        assert one.fetch_member.await_count == 2
+        forbidden = await press(p, "Access", uid=ALICE)
+        assert forbidden.answer == "Only the bot owner can change this."
+        m = await form(p, "Access")
+        assert "roles" not in components(m) and "MEMBERS_INTENT" in str(
+            m.to_components()
+        )
+        assert (await submit(p, m, people=[], uid=ALICE)).answer == forbidden.answer
+        assert (await submit(p, m, people=[], guild=hosts[1])).answer
+        assert s.current.ACCESS == access(A, ALICE)
+        await submit(p, m, people=[])
+        assert s.current.ACCESS == access(A)
+        assert not await b.configure(OWNER, "local", None, None)
+        assert "changed" in (await press(p, "Open to everyone")).answer
+        p = await panel(cog.bot, one, OWNER)
+        prompt = await press(p, "Open to everyone")
+        assert (
+            "Pi turns off" in prompt.answer
+            and "list is kept" in prompt.answer
+            and b.runner
+        )
+        await press(prompt, "Confirm")
+        assert not b.runner and not s.current.ACCESS.is_restricted
+        assert s.current.ACCESS.allowed_user_ids == {A}
+        assert not s.allows(A, task=True) and s.allows(B)
+        assert await b.configure(A, "local", None, None)
+        await cog.cog_unload()
+        cog = await start(*hosts)
+        p = await panel(cog.bot, one, OWNER)
+        s = cog.board_for(1).settings
+        assert s.allows(B) and not s.allows(A, task=True)
+        await press(p, "Use the list again")
+        assert (
+            s.current.ACCESS == access(A)
+            and not s.allows(B)
+            and not cog.board_for(1).runner
+        )
+    finally:
+        await cog.cog_unload()
+
+
+async def test_forms_apply_and_approval(hosts, monkeypatch):
+    one = hosts[0]
+    monkeypatch.setattr(Config, "OPENAI_API_KEY", "fake")
+    monkeypatch.setattr(TaskBoard, "preflight", fake_launch)
+    cog = await start(*hosts)
+    board = cog.board_for(1)
+    assert not await board.settings.save(OWNER, {"ACCESS": access(A, B)})
+    assert not await board.configure(OWNER, "local", None, None)
+    room = await Room.open(monkeypatch, board=board)
+    probe.register_session(cog, room.session)
+    try:
+        await room.click(A)
+        room.session.notices.send_notice = room.session.ui_manager.send_notice
+        coord = room.session.ai_coordinator
+        manager = coord.active_ai_service_manager
+        p = await panel(cog.bot, one, A)
+        v = await form(p, "Voice")
+        assert len(components(v)) == 5
+        saved = await submit(p, v, STYLE=["Shorter"])
+        assert "/connect" in saved.answer and "voice:" not in saved.answer.lower()
+        assert coord.active_ai_service_manager is manager
+        await press(saved, "Apply now")
+        await room.settle()
+        assert room.inside == {A} and coord.voice_settings.STYLE == "Shorter"
+        assert coord.active_ai_service_manager is not manager
+        assert any("Speaking style" in card.content for card in room.cards)
+        p = await panel(cog.bot, one, OWNER)
+        manager = coord.active_ai_service_manager
+        change = await submit(p, await form(p, "Pi"), TASK_APPROVAL=["owner"])
+        assert "next round" in change.answer
+        assert coord.voice_current and coord.active_ai_service_manager is not manager
+        assert room.inside == {A}
+    finally:
+        await cog.cog_unload()
+        await room.close()
+
+
+async def test_last_control_records_only_once(hosts, monkeypatch):
+    one = hosts[0]
+    cog = await start(one)
+    board = cog.board_for(1)
+    room = await Room.open(monkeypatch, board=board)
+    card = room.cards[0]
+    try:
+        card.author = SimpleNamespace(id=7)
+        card.type = discord.MessageType.default
+        card.guild = one
+        one.get_channel_or_thread = lambda cid: room.text
+        room.text.fetch_message = AsyncMock(return_value=card)
+        await cog.cog_unload()
+        monkeypatch.setattr(
+            VoiceBot, "user", property(lambda bot: SimpleNamespace(id=7))
+        )
+        cog = await start(one)
+        await cog.on_ready()
+        await cog.cog_unload()
+        assert card.content == "Ended" and card.view is None
+        room.text.fetch_message.assert_awaited_once_with(card.id)
+    finally:
+        await room.close()
+
+
+async def test_sdk_voices_and_access_selections(hosts, monkeypatch):
+    one = hosts[0]
+    monkeypatch.setattr(Config, "MEMBERS_INTENT", True)
+    monkeypatch.setattr(Config, "OPENAI_API_KEY", None)
+    cog = await start(*hosts)
+    try:
+        s = cog.board_for(1).settings
+        p = await panel(cog.bot, one, OWNER)
+        keys = components(await form(p, "Voice"))
+        assert keys["GEMINI_LIVE_VOICE"]["type"] == 4
+        assert "LIVE_VOICE" not in keys and "LIVE_ENABLE_WEB_SEARCH" not in keys
+        monkeypatch.setattr(Config, "OPENAI_API_KEY", "fake")
+        from openai.types.live.built_in_voice import BuiltInVoice
+        from typing import get_args
+
+        assert not await s.save(OWNER, {"LIVE_VOICE": "custom"})
+        fields = components(await form(p, "Voice"))
+        assert {o["value"] for o in fields["LIVE_VOICE"]["options"]} == {
+            *get_args(BuiltInVoice),
+            "custom",
+        }
+        one.get_role = lambda r: r if r in (1, 7) else None
+        one.get_member = lambda uid: (
+            SimpleNamespace(id=uid, roles=[SimpleNamespace(id=7)]) if uid == B else None
+        )
+        m = await form(p, "Access")
+        for bad in (1, 9):
+            assert (
+                "Nothing saved" in (await submit(p, m, people=[A], roles=[bad])).answer
+            )
+            assert not s.allows(A)
+        await submit(p, m, people=[A], roles=[7])
+        assert s.allows(A) and s.allows(B)
+        # Missing resolved data must not replace either selector with an empty set.
+        m = await form(p, "Access")
+        assert "remove" in components(m)
+        await submit(p, m, roles=[])
+        assert s.allows(A) and not s.allows(B)
+        await submit(p, await form(p, "Access"), remove=[A])
+        assert not s.allows(A)
+        long = access(*range(101, 127))
+        assert not await s.save(OWNER, {"ACCESS": long})
+        p = await panel(cog.bot, one, OWNER)
+        m = await form(p, "Access")
+        assert "people" not in components(m) and "26 people" in str(m.to_components())
+        await submit(p, m, roles=[7])
+        assert s.current.ACCESS.allowed_user_ids == long.allowed_user_ids and s.allows(
+            B
+        )
+        one.fetch_member.assert_not_called()
+    finally:
+        await cog.cog_unload()
+
+
+async def test_modal_conflict_and_channel_validation(hosts):
+    one, two = hosts
+    cog = await start(*hosts)
+    try:
+        p = await panel(cog.bot, one, OWNER)
+        s = cog.board_for(1).settings
+        channel = MagicMock(spec=discord.TextChannel, id=8, guild=two)
+        one.get_channel_or_thread = lambda id: channel
+        m = await form(p, "Pi")
+        assert (
+            "Nothing saved"
+            in (
+                await submit(p, m, TASK_CARD_CHANNEL=[8], TASK_APPROVAL=["owner"])
+            ).answer
+        )
+        assert s.current.TASK_APPROVAL == "off"
+        channel.guild = one
+        saved = await submit(p, m, TASK_CARD_CHANNEL=[8])
+        assert "Approval" not in saved.answer and "next new task" in saved.answer
+        first = await form(p, "Pi")
+        second = await form(p, "Pi")
+        assert components(first)["TASK_CARD_CHANNEL"]["default_values"]
+        await submit(p, first, PI_MAX_JOBS_PER_GUILD=["2"])
+        stale = await submit(
+            p, second, TASK_CARD_CHANNEL=[], PI_MAX_JOBS_PER_GUILD=["4"]
+        )
+        assert "changed to 2" in stale.answer and s.current.TASK_CARD_CHANNEL == 8
+        await submit(p, second, TASK_CARD_CHANNEL=[])
+        assert s.current.PI_MAX_JOBS_PER_GUILD == 2 and not s.current.TASK_CARD_CHANNEL
+        again = await form(p, "Auto-leave")
+        invalid = await submit(p, again, LIVE_BUTTON_IDLE_SECONDS="  xxx  ")
+        assert (
+            components(await form(invalid, "Edit again"))["LIVE_BUTTON_IDLE_SECONDS"][
+                "value"
+            ]
+            == "  xxx  "
+        )
+    finally:
+        await cog.cog_unload()
+
+
+async def test_open_to_list_ejects_immediately_and_notifies_without_names(
+    hosts, monkeypatch
+):
+    one = hosts[0]
+    cog = await start(one)
+    b = cog.board_for(1)
+    assert not await b.settings.save(OWNER, {"ACCESS": access(A)})
+    room = await Room.open(monkeypatch, board=b)
+    probe.register_session(cog, room.session)
+    try:
+        room.session.notices.send_notice = room.session.ui_manager.send_notice
+        p = await panel(cog.bot, one, OWNER)
+        prompt = await press(p, "Open to everyone")
+        assert (
+            await press(prompt, "Confirm", uid=A)
+        ).answer == "Only the bot owner can change this."
+        assert b.settings.current.ACCESS == access(A)
+        await press(prompt, "Confirm")
+        await room.click(A, card=room.cards[0])
+        await room.click(B, card=room.cards[0])
+        assert room.inside == {A, B} and not b.settings.allows(A, task=True)
+        p = await panel(cog.bot, one, OWNER)
+        await press(p, "Use the list again")
+        await room.settle()
+        assert room.inside == {A} and b.settings.allows(A, task=True)
+        assert [c.content for c in room.cards if "updated Access" in c.content] == [
+            f"<@{OWNER}> updated Access."
+        ] * 2
+    finally:
+        await cog.cog_unload()
+        await room.close()
+
+
+@pytest.mark.parametrize(
+    "event", ["access", "settings", "guild", "disconnect", "session", "model"]
+)
+async def test_apply_is_bound_to_what_was_saved(hosts, monkeypatch, event):
+    one = hosts[0]
+    cog = await start(one)
+    board = cog.board_for(1)
+    assert not await board.settings.save(OWNER, {"ACCESS": access(A)})
+    room = await Room.open(monkeypatch, board=board)
+    probe.register_session(cog, room.session)
+    try:
+        coord = room.session.ai_coordinator
+        p = await panel(cog.bot, one, A)
+        v = await form(p, "Voice")
+        saved = await submit(p, v, STYLE=["Shorter"])
+        assert not view(saved) and "applied now" in saved.answer
+        await room.click(A)
+        v = await form(p, "Voice")
+        saved = await submit(p, v, STYLE=["More detailed"])
+        if event == "access":
+            await board.settings.save(OWNER, {"ACCESS": access()})
+            await board.settings.save(OWNER, {"ACCESS": access(A)})
+        if event == "settings":
+            await board.settings.save(A, {"STYLE": "Natural"})
+        if event == "guild":
+            cog.bot.get_guild = lambda gid: guild(gid)
+        if event == "disconnect":
+            await cog.on_disconnect()
+        if event == "session":
+            probe.cog_sessions(cog).clear()
+        if event == "model":
+            await text_command(cog.bot, one, room.people[A], "set", "gemini-live")
+        manager = coord.active_ai_service_manager
+        assert (await press(saved, "Apply now")).answer
+        assert (
+            coord.active_ai_service_manager is manager
+            and coord.voice_settings.STYLE == "Shorter"
+        )
+    finally:
+        probe.register_session(cog, room.session)
+        await cog.cog_unload()
+        await room.close()
+
+
+async def test_refresh_failure_keeps_saved_approval_and_stale_tools_closed(
+    hosts, monkeypatch
+):
+    monkeypatch.setattr(TaskBoard, "preflight", fake_launch)
+    one = hosts[0]
+    cog = await start(one)
+    b = cog.board_for(1)
+    assert not await b.configure(OWNER, "local", None, None)
+    room = await Room.open(monkeypatch, board=b)
+    probe.register_session(cog, room.session)
+    try:
+        coord = room.session.ai_coordinator
+        coord.prepare_candidate_provider = AsyncMock(return_value=None)
+        p = await panel(cog.bot, one, OWNER)
+        receipt = await submit(p, await form(p, "Pi"), TASK_APPROVAL=["owner"])
+        assert "Voice tools not updated" in receipt.answer
+        assert not coord.voice_current and b.settings.current.TASK_APPROVAL == "owner"
+    finally:
+        await cog.cog_unload()
+        await room.close()
+
+
+async def test_startup_removes_only_old_verified_cost_notice(hosts, monkeypatch):
+    one = hosts[0]
+    cog = await start(one)
+    b = cog.board_for(1)
+    assert not await b.settings.save(OWNER, {"ACCESS": access(A)})
+    room = await Room.open(monkeypatch, board=b)
+    try:
+        await room.click(A)
+        await room.let(600)
+        await room.click(A)
+        await room.let(301)
+        await room.settle()
+        cost = room.tasks[0]
+        card = room.cards[0]
+        for message in (cost, card):
+            message.guild = one
+            message.type = discord.MessageType.default
+            message.author = SimpleNamespace(id=7 if message is cost else 8)
+        await cog.cog_unload()
+        await room.session.ui_manager.stop()
+        one.get_channel_or_thread = lambda cid: room.text
+        room.text.fetch_message = AsyncMock(
+            side_effect=lambda mid: card if mid == card.id else cost
+        )
+        monkeypatch.setattr(
+            VoiceBot, "user", property(lambda bot: SimpleNamespace(id=7))
+        )
+        cog = await start(one)
+        new = await Room.open(monkeypatch, board=cog.board_for(1))
+        try:
+            await cog.on_ready()
+            await cog.cog_unload()
+            cost.delete.assert_awaited_once()
+            assert card.content != "Ended" and new.cards[0].content != "Ended"
+            assert room.text.fetch_message.await_count == 2
+        finally:
+            await new.close()
+    finally:
+        await room.close()
+
+
+async def test_form_restart_fuzz(hosts, monkeypatch):
+    monkeypatch.setattr(TaskBoard, "preflight", fake_launch)
+    monkeypatch.setattr(Config, "OPENAI_API_KEY", "fake")
+    one = hosts[0]
+    cog = await start(one)
+    try:
+        for seed in range(int(os.getenv("VCAI_FUZZ_SEEDS", "8"))):
+            rng = random.Random(seed)
+            b = cog.board_for(1)
+            s = b.settings
+            assert not await s.save(OWNER, {"ACCESS": access(A, B), "STYLE": "Natural"})
+            room = await Room.open(monkeypatch, board=b)
+            probe.register_session(cog, room.session)
+            try:
+                await room.click(A)
+                await room.click(B)
+                p = await panel(cog.bot, one, A)
+                owner = await panel(cog.bot, one, OWNER)
+                saved = await submit(p, await form(p, "Voice"), STYLE=["Shorter"])
+                actions = [
+                    press(saved, "Apply now"),
+                    submit(p, await form(p, "Voice"), STYLE=["More detailed"]),
+                    submit(
+                        owner,
+                        await form(owner, "Pi"),
+                        TASK_APPROVAL=[rng.choice(["owner", "off"])],
+                    ),
+                    room.click(A, "Leave"),
+                    text_command(
+                        cog.bot,
+                        one,
+                        room.people[B],
+                        "set",
+                        rng.choice(["cloud", "local", "gemini-live", "openai-live"]),
+                    ),
+                ]
+                if rng.randrange(2):
+                    actions.append(
+                        press(await press(owner, "Open to everyone"), "Confirm")
+                    )
+                else:
+                    actions.append(
+                        submit(owner, await form(owner, "Access"), people=[B])
+                    )
+                rng.shuffle(actions)
+                work = []
+                for action in actions:
+                    work.append(asyncio.create_task(action))
+                    for _ in range(rng.randrange(4)):
+                        await asyncio.sleep(0)
+                await asyncio.gather(*work)
+                await room.session.wait_quiescent()
+                await room.settle()
+                assert room.inside == {B}
+                if not s.current.ACCESS.is_restricted:
+                    assert not b.runner and not s.allows(B, task=True)
+                expected = s.current
+                await cog.cog_unload()
+            finally:
+                await room.close()
+            cog = await start(one)
+            assert (await press(saved, "Apply now")).answer
+            new = cog.board_for(1)
+            assert new.settings.current == expected
+            assert bool(new.runner) == (expected.DELEGATION_MODE == "local")
+    finally:
+        await cog.cog_unload()
+
+
+async def test_apply_rechecks_during_staging(hosts, monkeypatch):
+    from tests.support.sessions import hold_staging
+
+    one = hosts[0]
+    cog = await start(one)
+    b = cog.board_for(1)
+    assert not await b.settings.save(OWNER, {"ACCESS": access(A, B)})
+    room = await Room.open(monkeypatch, board=b)
+    probe.register_session(cog, room.session)
+    try:
+        await room.click(B)
+        coord = room.session.ai_coordinator
+        manager = coord.active_ai_service_manager
+        p = await panel(cog.bot, one, A)
+        saved = await submit(p, await form(p, "Voice"), STYLE=["Shorter"])
+        entered, release = hold_staging(room.session)
+        pending = asyncio.create_task(press(saved, "Apply now"))
+        await asyncio.wait_for(entered.wait(), 2)
+        assert not await b.settings.save(OWNER, {"ACCESS": access(B)})
+        assert not await b.settings.save(OWNER, {"ACCESS": access(A, B)})
+        release.set()
+        assert "not updated" in (await pending).answer
+        assert coord.active_ai_service_manager is manager and room.inside == {B}
+    finally:
+        await cog.cog_unload()
+        await room.close()
+
+
+async def test_late_or_failed_ack_does_not_gate_refresh(hosts, monkeypatch, caplog):
+    from tests.support.settings_ui import click
+
+    one = hosts[0]
+    cog = await start(one)
+    board = cog.board_for(1)
+    room = await Room.open(monkeypatch, board=board)
+    probe.register_session(cog, room.session)
+    try:
+        p = await panel(cog.bot, one, OWNER)
+        modal = await form(p, "Voice")
+        action = click(one, OWNER)
+        action.response.defer.side_effect = RuntimeError("secret-form-text")
+        with pytest.raises(RuntimeError) as error:
+            await submit(p, modal, action=action, STYLE=["Shorter"])
+        await modal.on_error(action, error.value)
+        assert "secret-form-text" not in caplog.text + action.answer
+        assert board.settings.current.STYLE == "Shorter"
+        assert room.session.ai_coordinator.voice_settings.STYLE == "Shorter"
+    finally:
+        await cog.cog_unload()
+        await room.close()
+
+
+async def test_access_confirmation_conflict_and_form_permission(hosts, monkeypatch):
+    one = hosts[0]
+    monkeypatch.setattr(TaskBoard, "preflight", fake_launch)
+    cog = await start(one)
+    b = cog.board_for(1)
+    s = b.settings
+    try:
+        assert not await s.save(OWNER, {"ACCESS": access(ALICE)})
+        one.fetch_member = AsyncMock(
+            side_effect=discord.NotFound(MagicMock(status=404), "gone")
+        )
+        p = await panel(cog.bot, one, OWNER)
+        a = await form(p, "Access")
+        assert "Left the server" in str(a.to_components())
+        confirm = await press(p, "Open to everyone")
+        stranger = await panel(cog.bot, one, ALICE)
+        edit = await form(stranger, "Auto-leave")
+        assert not await b.configure(OWNER, "local", None, None)
+        await submit(p, a, remove=[ALICE])
+        assert "changed" in (await press(confirm, "Confirm")).answer
+        assert b.runner and s.current.ACCESS == access()
+        assert (
+            "access"
+            in (await submit(stranger, edit, LIVE_WINDOW_IDLE_SECONDS="90s")).answer
+        )
+        assert s.current.LIVE_WINDOW_IDLE_SECONDS == 30
+        assert "access" in (await press(stranger, "Voice")).answer
+    finally:
+        await cog.cog_unload()
+
+
+async def test_unavailable_members_kept_and_not_authorized_by_rest(hosts, monkeypatch):
+    one = hosts[0]
+    monkeypatch.setattr(Config, "MEMBERS_INTENT", True)
+    cog = await start(one)
+    try:
+        s = cog.board_for(1).settings
+        assert not await s.save(
+            OWNER, {"ACCESS": AccessPolicy(frozenset({7}), frozenset({A, B}))}
+        )
+        one.get_role = lambda r: None
+        one.fetch_member = AsyncMock(side_effect=OSError)
+        p = await panel(cog.bot, one, OWNER)
+        m = await form(p, "Access")
+        assert "Unknown" in str(m.to_components())
+        await submit(p, m, people=[ALICE])
+        assert s.current.ACCESS == AccessPolicy(
+            frozenset({7}), frozenset({A, B, ALICE})
+        )
+        one.fetch_member = AsyncMock(
+            side_effect=lambda uid: SimpleNamespace(
+                id=uid, roles=[SimpleNamespace(id=7)]
+            )
+        )
+        p = await panel(cog.bot, one, OWNER)
+        await submit(p, await form(p, "Access"), people=[A, B])
+        assert not s.allows(ALICE)
     finally:
         await cog.cog_unload()

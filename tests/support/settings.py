@@ -17,6 +17,7 @@ class OfflineGuild(GuildConfig):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.saved = {}
+        self.snapshot = None
 
     @property
     def current(self):
@@ -29,7 +30,10 @@ class OfflineGuild(GuildConfig):
             roles, users, "list" if roles or users else "open"
         )
         values.update(self.saved)
-        return GuildSettings(**values)
+        current = GuildSettings(**values)
+        if current != self.snapshot:
+            self.snapshot = current
+        return self.snapshot
 
     @current.setter
     def current(self, value):

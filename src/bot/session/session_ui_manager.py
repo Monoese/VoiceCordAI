@@ -12,6 +12,8 @@ import discord
 
 from src.ai_services.registry import ProviderSpec
 from src.bot.session.call_settings import LiveWindowState
+from src.bot.session.past_cards import record
+from src.storage import Database
 from src.bot.session.call_card import (
     duration,
     CallCard,
@@ -57,6 +59,7 @@ class SessionUIManager:
         guild: discord.Guild,
         bot_state: BotState,
         *,
+        database: Database | None = None,
         settings: Callable[[], GuildSettings] = GuildSettings,
         spec_lookup: Callable[[], ProviderSpec | None] = lambda: None,
         providers: Callable[[], Iterable[ProviderSpec]] = lambda: (),
@@ -65,6 +68,7 @@ class SessionUIManager:
         typed_input: Callable[[], bool] = lambda: False,
     ):
         self.guild = guild
+        self.database = database
         self._settings = settings
         self._spec_lookup = spec_lookup
         self._providers = providers
@@ -286,6 +290,7 @@ class SessionUIManager:
             async with asyncio.timeout(CREATE_TIMEOUT_S):
                 message = await self._post(channel)
                 self.standby_message = message
+                await record(self.database, self.guild_id, message, "card")
                 if self.get_message_content() != self._posted:
                     self.schedule_update()  # Nobody could edit it until now.
                 await message.add_reaction(Config.REACTION_GRANT_CONSENT)
@@ -337,6 +342,8 @@ class SessionUIManager:
                 self.guild_id,
                 exc=exc,
             )
+            return
+        await record(self.database, self.guild_id, message, None)
 
     async def send_notice(self, text: str, *, keep: bool = False) -> None:
         """Posts a one-off message in the channel that holds the status message."""

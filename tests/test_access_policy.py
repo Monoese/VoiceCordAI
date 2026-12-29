@@ -204,7 +204,13 @@ async def test_every_command_checks_access_by_text_and_menu(monkeypatch, name):
         request = Menu(user)
         await request.invoke(bot, guild, name, denied=not allowed, **options)
         if allowed:
-            assert request.answer == sent.await_args.args[0]
+            answer = sent.await_args.args[0]
+            if name == "settings":
+                hint = "Open /settings from the / menu to edit.\n"
+                assert hint in answer and not sent.await_args.kwargs.get("view")
+                assert request.response.send_message.await_args.kwargs["view"]
+                answer = answer.replace(hint, "")
+            assert request.answer == answer
         else:
             sent.assert_not_awaited()
             assert "don’t have access" in request.answer

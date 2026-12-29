@@ -18,7 +18,7 @@ from src.ai_services.registry import PROVIDERS
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.guild_session import GuildSession
 from tests.support.sessions import session_with_board
-from tests.support.settings import Scenario
+from tests.support.settings import OfflineGuild, Scenario
 from src.config.config import Config
 from src.exceptions import StateTransitionError
 from tests.support import probe
@@ -35,7 +35,7 @@ def session_mock():
     mock.notices = MagicMock()
     mock.board = MagicMock(running_count=0)
     mock.board.jobs.return_value = ()
-    mock.board.settings.current = Scenario
+    mock.board.settings = OfflineGuild(789, lambda gid: None, None)
     mock.voice_connection = MagicMock()
     return mock
 

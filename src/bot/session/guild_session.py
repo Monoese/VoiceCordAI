@@ -70,6 +70,7 @@ class GuildSession:
             self.guild,
             self.bot_state,
             spec_lookup=lambda: self.ai_coordinator.active_spec,
+            database=board.settings.database,
             settings=lambda: board.settings.current,
             local_tasks_on=lambda: board.runner is not None,
             voice_current=lambda: self.ai_coordinator.voice_current,

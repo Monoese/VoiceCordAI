@@ -65,6 +65,15 @@ class _DebugFilter(logging.Filter):
     """Keep library DEBUG records containing credentials out of both outputs."""
 
     def filter(self, record: logging.LogRecord) -> bool:
+        # Even diagnostic mode must not dump Discord form submissions, defaults
+        # or REST lookups of the owner's access list.
+        if (
+            record.levelno <= logging.DEBUG
+            and record.args
+            and record.name
+            in {"discord.gateway", "discord.http", "discord.webhook.async_"}
+        ):
+            return False
         return (
             record.levelno > logging.DEBUG
             or Config.LOG_THIRD_PARTY_DEBUG

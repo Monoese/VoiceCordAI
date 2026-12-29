@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from importlib import import_module
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 from discord.ext import commands
@@ -392,6 +392,37 @@ async def reply(server: Server) -> None:
     await check_change(server)
 
 
+def settings_action(label: str, action: str = "submit"):
+    from tests.support.settings_ui import panel, press, form, submit
+
+    async def drive(server: Server) -> None:
+        board = server.session.board
+        board.settings.database = MagicMock()
+        uid = board.settings.owner_id
+        p = await panel(server.bot, server.guild, uid)
+        if action in {"open", "confirm"}:
+            prompt = await press(p, "Open to everyone")
+            assert "Pi turns off" in prompt.answer
+            if action == "confirm":
+                assert "open now" in (await press(prompt, "Confirm")).answer
+            return
+        modal = await form(p, label)
+        if action == "retry":
+            invalid = await submit(p, modal, LIVE_NO_REPLY_SECONDS="oops")
+            modal = await form(invalid, "Edit again")
+        if action == "apply":
+            receipt = await submit(p, modal, STYLE=["Shorter"])
+            assert "Applied" in (await press(receipt, "Apply now")).answer
+        else:
+            response = await submit(p, modal)
+            assert (
+                "Nothing changed" in response.answer
+                or "Nothing saved" in response.answer
+            )
+
+    return drive
+
+
 def task_click(server: Server, source=950, uid=ALICE):
     click = Click(server.room.people[uid])
     click.channel = server.room.text
@@ -533,6 +564,16 @@ INPUTS: dict[str, Input] = {
     "Question.skip": Input(answer("skip")),
     "AnswerModal": Input(answer("submit")),
     "/settings": Input(command("settings")),
+    "PiForm": Input(settings_action("Pi")),
+    "AccessForm": Input(settings_action("Access")),
+    "AccessForm (open confirmation)": Input(settings_action("Access", "open")),
+    "VoiceForm": Input(settings_action("Voice")),
+    "VoiceForm (Apply now)": Input(
+        settings_action("Voice", "apply"), needs_connection=True, **KEEPS_THE_CALL
+    ),
+    "AccessForm (confirm)": Input(settings_action("Access", "confirm")),
+    "TimersForm": Input(settings_action("Auto-leave")),
+    "TimersForm (edit again)": Input(settings_action("Auto-leave", "retry")),
     "/help": Input(command("help")),
     # Reactions on the card
     "on_raw_reaction_add 👂": Input(ear_added),

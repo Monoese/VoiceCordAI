@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from types import MappingProxyType
-from typing import Any
+from typing import get_args, Any
 
 from src.ai_services.interface import LiveProvider
 from src.ai_services.providers.gemini_live.config import GeminiLiveSettings
@@ -47,6 +47,9 @@ class ProviderSpec:
         [SessionPreferences | None], None
     ]  # raises ConfigurationError; offline
     local_tasks: bool = False
+    voice_field: str = ""
+    voices: Callable[[], tuple[str, ...]] = tuple
+    search_field: str = ""
 
     @property
     def label(self) -> str:
@@ -83,6 +86,12 @@ def _gemini_live() -> type[LiveProvider]:
     return GeminiLiveProvider
 
 
+def _live_voices() -> tuple[str, ...]:
+    from openai.types.live.built_in_voice import BuiltInVoice
+
+    return get_args(BuiltInVoice)
+
+
 OPENAI_LIVE = ProviderSpec(
     name="openai-live",
     vendor_label="OpenAI",
@@ -96,6 +105,9 @@ OPENAI_LIVE = ProviderSpec(
         preferences
     ).validate(),
     local_tasks=True,
+    voice_field="LIVE_VOICE",
+    voices=_live_voices,
+    search_field="LIVE_ENABLE_WEB_SEARCH",
 )
 
 GEMINI_LIVE = ProviderSpec(
@@ -106,6 +118,7 @@ GEMINI_LIVE = ProviderSpec(
     api_key=lambda: Config.GEMINI_API_KEY,
     factory=partial(_build, _gemini_live),
     load=_gemini_live,
+    voice_field="GEMINI_LIVE_VOICE",  # Gemini's SpeechConfig.voice is just str.
     build_config=GeminiLiveSettings.from_config,
     validate=lambda preferences=None: GeminiLiveSettings.from_config(
         preferences

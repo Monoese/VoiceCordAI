@@ -17,6 +17,7 @@ from tests.support.live_sessions import live_session, open_call
 from tests.support.providers import spec
 from tests.support.sessions import (
     grant_token,
+    hold_staging,
     make_guild_and_channel,
     make_session,
     wait_until,
@@ -54,21 +55,6 @@ def _ctx():
 
 def _replies(ctx) -> list[str]:
     return [c.args[0] for c in ctx.send.await_args_list]
-
-
-def hold_staging(session) -> tuple[asyncio.Event, asyncio.Event]:
-    """Park the next `/set` off-lock, before its candidate exists."""
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    prepare = session.ai_coordinator.prepare_candidate_provider
-
-    async def stage(*args):
-        entered.set()
-        await release.wait()
-        return await prepare(*args)
-
-    session.ai_coordinator.prepare_candidate_provider = stage
-    return entered, release
 
 
 @pytest.mark.asyncio

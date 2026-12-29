@@ -52,6 +52,7 @@ from src.bot.session.notices import (
 )
 from src.config.config import Config
 from src.core.consent import ConsentGrant
+from src.bot.session.past_cards import record
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -432,6 +433,7 @@ class CallDesk:
         with suppress(Exception):
             async with asyncio.timeout(5):
                 await message.delete()
+            await record(self._deps.ui.database, self._deps.guild.id, message, None)
 
     async def _cost(self, notice: CostReminder, vendor: str) -> None:
         def current() -> bool:
@@ -458,6 +460,7 @@ class CallDesk:
         except Exception as exc:
             log_unexpected(logger, "Could not send call cost reminder", exc=exc)
             return
+        await record(self._deps.ui.database, self._deps.guild.id, sent, "cost")
         if current():
             self._cost_message = sent
         else:

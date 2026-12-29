@@ -9,7 +9,9 @@ The same commands and access checks serve Discord's `/` menu and text messages
 Register once at login. Menu set, clear and disconnect are public from defer on;
 access refusals, other menu commands and buttons are private. Expire only bot
 receipts, mistakes and transient notices after 60s; keep work and session endings. Replace the cost reminder every 15
-minutes of connected time with people, and delete it on last exit.
+minutes of connected time with people, and delete it on last exit. Track cards and
+cost reminders by message ID; session/past_cards.py retires only verified pre-start
+messages from this bot, best effort.
 
 ## Where things live
 
@@ -19,6 +21,11 @@ minutes of connected time with people, and delete it on last exit.
   declares all Discord settings; bot/settings.py owns validation, import and publication.
   Import once on first full READY in the same transaction as its marker. One writer
   per guild, compare only edited fields, join writes through publication.
+  bot/settings_ui.py: text summary, private menu. Bind every action to guild,
+  opener and current access. Check raw select IDs, not partial resolved values.
+  REST membership is for display only. Public notices name fields, never lists.
+  Freeze timers/cues on admission or wake, approval per round. Refresh approval
+  through ProviderSwitcher. Apply now also binds the saved snapshot and session.
   Never start a second process on a busy database. Read failure: owner voice only, Pi off.
 - `src/audio/`: capture, wake word, playback. Keep inbound DAVE decryption and
   patches to `voice_recv` internals in `dave_adapter.py`.
@@ -68,7 +75,8 @@ new branch of a listener.
   tasks go on. A shared call keeps its people and reconnects. A forgotten
   conversation ignores late writes.
 - Authorize audio by packet arrival, not callback time.
-- Empty list = owner only. Open voice disables Pi; only the application or team
+- Empty list = owner only. Open voice keeps but ignores the list, disables Pi and
+  requires confirmation. Reusing the list leaves Pi off. Only the application or team
   owner can manage remaining work. Role lists require Members intent. Recheck access from the current guild
   cache, never the original message. On loss stop just that caller, not
   their ear. Clear mixed speech and /say credit, including in-flight

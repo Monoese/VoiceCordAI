@@ -13,6 +13,8 @@ Pi is an optional [coding agent](docs/hosting.md#pi) on the computer that runs t
 
 ## Use it
 
+First, ask the bot owner to add you in Discord’s `/` menu → `/settings` → **Access**.
+
 1. Join a voice channel and send `/connect` in a text channel. The bot posts a card.
 2. Read the card, then press **Join** and talk. Press **Leave** to stop.
 3. Or hands-free: add 👂 to the card once, say “Alexa” and wait for the tone. Remove 👂
@@ -23,6 +25,7 @@ Pi is an optional [coding agent](docs/hosting.md#pi) on the computer that runs t
 | type instead of talking, while a shared call is on | OpenAI Live: `/say` |
 | give Pi a task, change it or continue it without joining voice | `/task`, `/tell`, **Continue** |
 | switch the model, or turn Pi on and off, for everyone | `/set` |
+| change the voice or auto-leave timers | `/settings` in Discord’s `/` menu |
 | leave the call yourself | **Leave** or `/hangup` |
 | make the bot forget the conversation | `/clear` |
 | leave voice for everyone, keeping tasks | `/disconnect` |
@@ -70,8 +73,7 @@ OPENAI_API_KEY=your_openai_api_key
 ```
 
 For Gemini use `GEMINI_API_KEY=…` instead of the OpenAI line. Only the Discord application
-owner (team owner for a team) has access at first. Add friends in `/settings` on each
-server. The bot remembers the model and Pi switch you choose with `/set`.
+owner (team owner for a team) has access at first. Use **Access** in each server’s `/settings` menu. The bot remembers the model and Pi switch you choose with `/set`.
 
 **Is Pi installed on this computer?** Then everyone you allow can turn it on and run commands
 there. Read [about Pi](docs/hosting.md#pi) before you add anyone.
