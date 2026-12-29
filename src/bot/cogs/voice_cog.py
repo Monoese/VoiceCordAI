@@ -19,14 +19,13 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from src.ai_services.registry import NO_LOCAL_TASKS, ProviderSpec
+from src.ai_services.registry import NO_LOCAL_TASKS, ProviderSpec, removed_provider_hint
 from src.bot.session.ai_service_coordinator import PI_PAUSED
 from src.bot.session.call_card import duration
 from src.bot.session.provider_switcher import IN_PROGRESS
 from src.bot.session.task_cards import stopping
 from src.bot.session.context import current_access_policy
 from src.bot.session.guild_session import GuildSession
-from src.bot.session.live_policy import PTT_SILENCE_S
 from src.bot.session.notices import RECEIPT_S, receipt, wake_word_name
 from src.config.config import Config
 from src.core.access import Action
@@ -47,10 +46,6 @@ TASK_ENDED = "Task ended or access denied."
 CONNECTING = "Still connecting. Try again shortly."
 CANCELLED = "Connection cancelled."
 UNFINISHED = "I couldn’t finish that. Check the card before repeating it."
-
-
-def _kind(spec: ProviderSpec) -> str:
-    return "one speaker" if spec.manual_turns else "shared call"
 
 
 def _connect_first() -> str:
@@ -956,7 +951,7 @@ class VoiceCog(commands.Cog):
     @commands.hybrid_command(name="set", ignore_extra=False)
     @commands.guild_only()
     @app_commands.describe(
-        model="Shared call or one speaker", tasks="Allow new Pi tasks on the host"
+        model="Shared call model", tasks="Allow new Pi tasks on the host"
     )
     @app_commands.choices(
         tasks=[
@@ -997,6 +992,9 @@ class VoiceCog(commands.Cog):
                 f"Use `{prefix}set <model> [cloud|local]`, `{prefix}set local` or `{prefix}set cloud`.",
             )
             return
+        if model and (hint := removed_provider_hint(model)):
+            await receipt(ctx, hint)
+            return
         session = self.session_for(ctx)
         if not session:
             await receipt(ctx, _connect_first())
@@ -1022,7 +1020,7 @@ class VoiceCog(commands.Cog):
     ) -> list[app_commands.Choice[str]]:
         return [
             app_commands.Choice(
-                name=f"{s.name} · {_kind(s)}" + ("" if s.local_tasks else " · no Pi"),
+                name=f"{s.name} · shared call" + ("" if s.local_tasks else " · no Pi"),
                 value=s.name,
             )
             for s in self.provider_specs.values()
@@ -1127,20 +1125,13 @@ class VoiceCog(commands.Cog):
         jobs = session.board.jobs()
         wake = duration(Config.LIVE_WINDOW_IDLE_SECONDS)
         word = wake_word_name()
-        timers = (
-            f"{word}: {wake} of silence · {Config.REACTION_TRIGGER_PTT} auto-releases after {duration(PTT_SILENCE_S)}"
-            if spec.manual_turns
-            else f"Silence: {duration(Config.LIVE_BUTTON_IDLE_SECONDS)} after Join · {wake} after {word}"
-        )
-        lines = [f"{_controls(session) or spec.label} · {_kind(spec)}", timers]
+        timers = f"Silence: {duration(Config.LIVE_BUTTON_IDLE_SECONDS)} after Join · {wake} after {word}"
+        lines = [f"{_controls(session) or spec.label} · shared call", timers]
         if local:
             owner = Config.TASK_APPROVAL == "owner"
             if coord.active_pi_launch and (not owner or session.board.owner_known):
                 approval = "owner approval" if owner else "no approval"
-                updates = (
-                    "updates on cards" if spec.manual_turns else "updates may be spoken"
-                )
-                lines.append(f"Pi on · {approval} · {updates}")
+                lines.append(f"Pi on · {approval} · updates may be spoken")
             else:
                 lines.append("Pi unavailable")
         else:
@@ -1203,11 +1194,7 @@ class VoiceCog(commands.Cog):
                 if zh
                 else f"In chat, replace `/` with `{prefix}`."
             )
-        ear, mic, word = (
-            Config.REACTION_GRANT_CONSENT,
-            Config.REACTION_TRIGGER_PTT,
-            wake_word_name(),
-        )
+        ear, word = Config.REACTION_GRANT_CONSENT, wake_word_name()
         if zh:
             specs = (
                 session.ai_coordinator.provider_specs
@@ -1226,8 +1213,7 @@ class VoiceCog(commands.Cog):
             lines.append(f"""**语音**
 进入语音频道，发 `/connect`，先读控制卡。
 多人通话：点 **Join** 加入，**Leave** 退出。通话中可用 `/say 内容` 打字，大家都能听到回答。
-轮流提问：点 {mic} 开口，再点一次就能听回答。再加 {mic} 可打断回答。
-先点 {ear}，再说“{word}”。取消 {ear} 会关闭本地唤醒，并退出靠唤醒加入的通话，不影响 **Join** 或 {mic}。
+先点 {ear}，再说“{word}”。取消 {ear} 会关闭本地唤醒，并退出靠唤醒加入的通话，不影响 **Join**。
 `/hangup` 只结束你这边的通话，取消为你播报任务消息，{ear} 仍然有效。
 
 **Pi** · 启用后可用，任务公开
@@ -1241,14 +1227,13 @@ class VoiceCog(commands.Cog):
 `/clear` 清空对话，已完成的任务不能再继续。消息保留，进行中的任务不受影响。`/disconnect` 结束会话并停止任务。
 
 **同意范围**
-点 {ear}、{mic} 或 **Join** 即同意本次会话中所有人共享对话。切换模型后，{companies} 也能使用之前的内容。退出不抹去历史。
-多人通话只混合发送已加入者的声音；轮流提问时边说边发。
+点 {ear} 或 **Join** 即同意本次会话中所有人共享对话。切换模型后，{companies} 也能使用之前的内容。退出不抹去历史。
+通话只混合发送已加入者的声音。
 你也同意启用后由 Pi 在主机执行命令。任务请求、修改和回答会发给 Pi 及其服务商，任务卡、回复和文件在任务频道公开。""")
         else:
             lines.append(f"""**Talk**
 Join voice → `/connect` → read the card.
 Shared: **Join** · **Leave** · `/say text` while muted.
-One speaker: add {mic}, speak, remove it. Add again to interrupt.
 Hands-free: add {ear}, then say “{word}”. Remove {ear} to stop wake listening.
 `/hangup` stops your part and opts you out of spoken updates. {ear} stays on.
 
@@ -1268,7 +1253,7 @@ OpenAI Live may read updates to the room even after silence.
     @commands.hybrid_command(name="hangup", ignore_extra=False)
     @commands.guild_only()
     async def hangup_command(self, ctx: commands.Context) -> None:
-        """Stop only your call or turn and opt out of spoken task updates."""
+        """Stop only your call and opt out of spoken task updates."""
         session = self.session_for(ctx)
         if not session:
             await receipt(ctx, _connect_first())

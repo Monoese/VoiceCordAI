@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import itertools
-import math
 import threading
 import time
 from collections import deque
@@ -86,8 +85,6 @@ class OwnerQueue:
     started_at: float
     pending: deque[IngressPacket]
     prefix: tuple[PrerollFrame | IngressPacket, ...]
-    dropped: int = 0  # Evicted from this queue or still waiting at close.
-    ended_at: float = math.inf  # The speaker let go; send nothing newer.
 
 
 class VoiceIngress(voice_recv.AudioSink):
@@ -128,7 +125,7 @@ class VoiceIngress(voice_recv.AudioSink):
 
     def _authorized_since(self, user_id: int) -> float | None:
         snap = self.registry.snapshot
-        grants = (m.get(user_id) for m in (snap.grants, snap.permits, snap.calls))
+        grants = (m.get(user_id) for m in (snap.grants, snap.calls))
         since = max((g.granted_at for g in grants if g is not None), default=None)
         if since is None:
             return None
@@ -242,7 +239,6 @@ class VoiceIngress(voice_recv.AudioSink):
                 if (
                     scan is None
                     or scan.grant is not ear
-                    or grant.source == "ptt"
                     or not scan.invalid_through < after_seq <= scan.serial
                 ):
                     raise ValueError("Invalid wake boundary")
@@ -275,7 +271,6 @@ class VoiceIngress(voice_recv.AudioSink):
             return owner
 
     def _drop_owner(self, owner: OwnerQueue) -> None:
-        owner.dropped += len(owner.pending)
         owner.pending.clear()
         owner.prefix = ()
         if self._owners.get(owner.grant.user_id) is owner:
@@ -313,7 +308,7 @@ class VoiceIngress(voice_recv.AudioSink):
             scan = self._scans.get(uid) if since is not None and at >= since else None
             send_owner = (
                 owner is not None
-                and owner.started_at <= at <= owner.ended_at
+                and owner.started_at <= at
                 and snap.get(uid, owner.grant.source) is owner.grant
             )
             send_scan = (
@@ -333,7 +328,6 @@ class VoiceIngress(voice_recv.AudioSink):
                 bytes(data.pcm),
             )
             if send_owner and owner is not None:
-                owner.dropped += len(owner.pending) == owner.pending.maxlen
                 owner.pending.append(frame)
             if send_scan and scan is not None:
                 scan.serial += 1

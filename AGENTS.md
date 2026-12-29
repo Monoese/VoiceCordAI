@@ -1,10 +1,8 @@
 # AGENTS.md
 
 VoiceCordAI is a Python 3.13 Discord voice bot managed with `uv`. OpenAI and
-Gemini share one streaming pipeline. Manual models (`openai`, `gemini`) serve one
-person at a time: they ask on push-to-talk release, then play the answer, and can
-delegate background tasks to local Pi. `openai-live` and `gemini-live` hold one call
-that everybody shares, mixed into one stream. `openai-live` can also delegate to Pi.
+Gemini share one streaming pipeline. `openai-live` and `gemini-live` hold one call
+that everybody shares, mixed into one stream. Only `openai-live` can delegate to Pi.
 Switch with `/set [model] [tasks]` (text: `/set local` or `/set cloud` for tasks).
 The same commands and access checks serve Discord's `/` menu and text messages
 (`COMMAND_PREFIX`, default `/`). Only the hidden text alias `brain` is extra.
@@ -25,22 +23,19 @@ receipts, mistakes and transient notices after 60s; keep work and session ending
   `harness/pi_rpc.py` supervises Pi, `pi_workspace.py` its files.
 - `src/bot/session/`: `GuildSession` routes events, owns the action lock and fans
   out revocation. Put behavior in a collaborator: `LiveModeController` owns the
-  capture and picks by `capabilities.manual_turns`: `LiveWindowRuntime`
-  (`live_window.py`, `live_policy.py`) for one person, `CallDesk` + `LiveCall`
-  (`call_desk.py`, `live_call.py`, `call_roster.py`) for a shared call. `runtime.py`
-  is what both offer. Also `ProviderSwitcher`, `SessionNotices`,
+  capture. `CallDesk` + `LiveCall` run the call (`call_desk.py`, `live_call.py`,
+  `call_roster.py`, `call_settings.py`). Also `ProviderSwitcher`, `SessionNotices`,
   `TaskBoard` / `BoardCard` / `TaskSleep`, `Announcements` (pending lines and audiences),
   `LinkRecovery`, `SessionFence` (fail closed).
 
-## Five rules for every input
+## Rules for every input
 
 1. Decide and record in the callback, before its first await. No queue.
 2. A stop acts at once and voids earlier starts, also an "Alexa" still being
    recognized: one person's, or everybody's if it is global.
 3. After an await or another thread, check by token, epoch or serial that this
    operation is still valid, not that the state looks right.
-4. Adding 🎙️ is one press, whatever became of it, until it is removed.
-5. The state decides what is sent, shown and sounded. No second copy.
+4. The state decides what is sent, shown and sounded. No second copy.
 
 `tests/support/inputs.py` lists the inputs and whom each stops. Add new ones, also a
 new branch of a listener.
@@ -50,17 +45,14 @@ new branch of a listener.
 1. **Consent.** Unconsented audio must never leave the process. On withdrawal,
    synchronously fence the capture and publication of that exact grant before any
    await (`gate_close_sync` for Live). Never gate withdrawal on access. It ends the
-   listening, not what was said before. Removing 👂 leaves 🎙️ and Join alone. PTT
-   release is not withdrawal: the window asks and answers. After 30 s without
-   speech seal the same way, even before opening. Removing
-   🎙️ after that must not cancel the answer.
+   listening, not what was said before. Removing 👂 leaves Join alone.
 2. **Logging.** Never log credentials, user content, provider error messages or
    exception text. For unexpected exceptions use only
    `src.utils.safe_log.log_unexpected(..., exc=exc)`. Report exception types and
    places, not values.
 
 - A session has one `Conversation`, shared by everybody and every model, in RAM only
-  and bounded. One agreement (👂, 🎙️ or Join) covers the session, all configured
+  and bounded. One agreement (👂 or Join) covers the session, all configured
   companies and local tasks. Tell people this on the card. Withdrawal stops
   listening; it never filters earlier words or task summaries out of history.
   Request no session storage and refuse a session reported as stored.
@@ -92,28 +84,16 @@ new branch of a listener.
   speech then; withdraw unconfirmed credit without undoing accepted jobs.
   Only a confirmed, still current send enters history in write order and
   restarts that person's timer. Never retry.
-- On turn-based models, protect a held 🎙️ or wake speech (including the first
-  two seconds and two-second pauses), not the answer. Either trigger can replace
-  the answer. Capture the new speaker immediately; only opening waits for the
-  last connection to close. Each manual press is one question. Release
-  seals capture and queues `UtteranceEnd`. Late packets are ordinary gaps. If
-  local queues evict frames, the drain leaves any behind, chunks are missing or
-  upload times out, never commit and ask for a repeat. Keep the permit until
-  gated (`retire_permit`) so withdrawal can still reach it.
 - No local call duration cap. Bound silence, unanswered questions and pending
   delegations; tell people when the vendor ends a turn at its limit.
   `/hangup` works without access.
-- History keeps questions when transcripts arrive and only the played portion of
-  manual answers (`heard_reply.py`).
-- Keep `LiveWindowPolicy` pure. Only manual `_push` and shared `LiveCall._send`
-  push audio. Check exact grants under `publication_lock`, before the policy lock.
+- Only `LiveCall._send` pushes audio. Check exact grants under `publication_lock`.
 - Keep the same card and 👂 grants across provider and task-mode changes.
   Stage off-lock, recheck the voice epoch and finish promotion even if cancelled.
   Gate the old connection at once. Give its final transcript a bounded wait
   before disposal; never open on the new provider before disposal finishes.
-  Shared → shared replaces only the connection. Keep people, retry budget
-  and history, never PCM at a different rate. Otherwise end the turn or call
-  synchronously.
+  With healthy capture replace only the connection. Keep people, retry budget
+  and history, never PCM at a different rate. Otherwise end the call synchronously.
 - All models can `show_text` in the status channel. A pending post survives an
   individual departure while others remain, not the connection ending.
   Acknowledge only after Discord accepts; keep a scrubbed preview in history.
@@ -151,16 +131,15 @@ new branch of a listener.
   approval and limits. Restore the sleeper only on a certain non-send, never
   with lost memory. Forget and close fence sleepers and unstarted follow-ups;
   join all deletions. A started round still finishes after clear.
-- Bind `tell_task` to round, running or asleep, and question at delegation,
-  press or latest wake onset. Refuse for 3 s from settlement, measured at input.
+- Bind `tell_task` to round, running or asleep, and question at delegation.
+  Refuse for 3 s from settlement, measured at input.
   Only `tell_task`, `/tell` and **Continue** may wake; plain replies never do.
   Retire only this task’s pending result. Keep its history.
 - Serialize up to ten changes per round. Verify each public note before steering
   Pi once. Only an exact user echo and a matching queued reply mean "read".
 - Pi's two tools use RPC input dialogs. Never await replies or handlers in the
   reader. `/tell` and card replies answer the job’s one open question. Modal,
-  Skip and question replies target exactly that question. Wake also refuses
-  changes for 3 s after a question closes.
+  Skip and question replies target exactly that question.
   Verify a public note before answering, independently of pending changes.
   Use the result ticket for the question; retire its line when it closes.
   Send only bounded regular files opened by name relative to the job descriptor,
@@ -205,8 +184,8 @@ new branch of a listener.
   of `TaskRegistry.background`.
 - For consent or lifecycle changes, test the race (e.g. revoke then re-grant
   while work is pending), not just the end state. Raise `VCAI_FUZZ_SEEDS`
-  for deeper interleavings; `VCAI_FUZZ_START` splits session-interleaving,
-  shared-session and manual-task runs into parallel parts.
+  for deeper interleavings; `VCAI_FUZZ_START` splits session-interleaving
+  and shared-session runs into parallel parts.
 - In `tests/architecture/`, lower the private-access and `getattr` limits when
   their counts shrink. Never raise them to pass.
 - Each fact has one place: README (what it is, first call), `docs/hosting.md`

@@ -1,66 +1,26 @@
-"""Seeded interleaving fuzz for ``GuildSession`` (one person at a time).
-
-The call that everybody shares has its own in `test_shared_session_fuzz.py`.
-
-Drives real ``BotState`` + ``StateTransitionValidator``, ``ConsentRegistry``,
-``ConversationMemory`` and ``LiveWindowRuntime`` with fake network/audio edges and event-gated async operations released in random order.
-
-A deterministic prefix exercises the same operation handlers as the random
-schedule so every seed tests real transitions and the push oracle.
-"""
+"""Interleave shared calls with delayed Discord and provider operations."""
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import random
-from collections import Counter, defaultdict
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.ai_services.events import (
-    ReplyFinishedEvent,
-    TranscriptDeltaEvent,
-    WindowOwner,
-    WindowStartedEvent,
-    ToolBatchRequestedEvent,
-    ToolOutput,
-)
+from src.ai_services.events import ToolBatchRequestedEvent, ToolOutput
+from src.audio.contracts import CallChunk
+from src.config.config import Config
+from src.core.consent import ConsentRegistry
 from tests.ai_services.fake_live_server import FakeLiveWSServer
 from tests.support.live_windows import Window
-from src.bot.session.guild_session import GuildSession
-from src.bot.session.live_policy import LiveWindowState
-from src.bot.state import BotStateEnum
-from src.config.config import Config
-from src.core.consent import ConsentGrant, ConsentRegistry
-from tests.support import probe
-from tests.support.live_harness import (
-    LIVE_CAPS,
-    MANUAL_CAPS,
-    FakeClock,
-    FakeProvider,
-    FakeSession,
-    chunk,
-)
-from tests.support.providers import spec, specs
+from tests.support.shared_call import Session, Vendor
+from tests.support.shared_room import Room
+from tests.support.shared_history import OPERATIONS, PEOPLE, History, card_of
 
 SEEDS = int(os.environ.get("VCAI_FUZZ_SEEDS", "8"))
 START = int(os.environ.get("VCAI_FUZZ_START", "0"))  # To split a deep run.
 STEPS = 200
-USERS = (1, 2, 3)
-
-
-def _reaction_with_users(emoji: str, user_ids: set[int]):
-    snapshot = sorted(user_ids)
-
-    async def _users(type=None):
-        for uid in snapshot:
-            yield SimpleNamespace(id=uid)
-
-    return SimpleNamespace(emoji=emoji, burst_count=0, users=_users)
 
 
 class _StateTransitionLogCatcher(logging.Handler):
@@ -74,597 +34,88 @@ class _StateTransitionLogCatcher(logging.Handler):
             self.errors.append(msg)
 
 
-async def _run_fuzz_seed(
-    seed: int,
-    *,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def _run_fuzz_seed(seed, monkeypatch):
     rng = random.Random(seed)
-    monkeypatch.setattr(Config, "LIVE_READY_CUE", False)
+    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset(PEOPLE))
+    room = await Room.open(monkeypatch)
+    game = History(room, rng)
+    catcher = _StateTransitionLogCatcher()
+    logging.getLogger().addHandler(catcher)
+    forgotten = set()
+    checked = set()
+    gates = []
 
-    clock = FakeClock()
-    pumps: list = []
-    probe.patch_fuzz_edges(monkeypatch, clock, pumps)
+    async def read():
+        return card_of(game)
 
-    guild = MagicMock()
-    guild.id = 1000 + seed
-    guild.voice_client = None
-    members = {
-        uid: SimpleNamespace(id=uid, display_name=f"User{uid}", name=f"User{uid}")
-        for uid in USERS
-    }
-    guild.get_member = MagicMock(side_effect=lambda uid: members.get(uid))
-
-    bot = MagicMock()
-    bot.user = SimpleNamespace(id=9999)
-
-    gates: list[asyncio.Event] = []
-    draining = [False]
-    coverage: Counter[str] = Counter()
-    op_exceptions: list[BaseException] = []
-    live_providers: list[FakeProvider] = []
-
-    # Shared model of Discord voice channel & status card reactions.
-    present_users: set[int] = set(USERS)
-    voice_channel = SimpleNamespace(id=7, voice_states={uid: None for uid in USERS})
-    model_ear: set[int] = set()
-    model_mic: set[int] = set()
-    known_words: set[str] = set()
-    forgotten_words: set[str] = set()
-    leaks: list[str] = []
-    stale_tokens: dict[int, int] = {}
-
-    def _on_revoke(grant: ConsentGrant) -> None:
-        if grant.source == "wake_word":
-            stale_tokens[grant.user_id] = grant.token
-
-    # Users whose remove/clear is in flight (ref-counted so overlapping ops don't clobber).
-    inflight_ear_removals: Counter[int] = Counter()
-    inflight_mic_removals: Counter[int] = Counter()
-    presses: Counter[int] = Counter()
-    turns: defaultdict[int, set[int]] = defaultdict(set)
-    reconcile_fail_next = [False]
-
-    def _sync_voice_states() -> None:
-        voice_channel.voice_states = {uid: None for uid in present_users}
-
-    class _TrackedLiveProvider(FakeProvider):
-        async def open_window(self, **kwargs):
-            opened = await super().open_window(**kwargs)
-            if not kwargs["cancel_signal"].cancelled:
-                for message in kwargs["history"]:
-                    for word in message.text.split():
-                        if word in forgotten_words or word not in known_words:
-                            leaks.append(word)
-                    coverage["told"] += 1
-            return opened
-
-    def _factory(caps):
-        def make(**_):
-            p = _TrackedLiveProvider(consent)
-            p.capabilities = caps
-            live_providers.append(p)
-            return p
-
-        return make
-
-    manual, live = _factory(MANUAL_CAPS), _factory(LIVE_CAPS)
-    session = GuildSession(
-        guild,
-        bot,
-        specs(
-            spec("openai", factory=manual),
-            spec("gemini", factory=manual),
-            spec("openai-live", factory=live),
-            spec("gemini-live", factory=live),
-        ),
-    )
-    consent = probe.consent(session)
-    state = probe.bot_state(session)
-
-    # Wire fake edges on the session.
-    session.voice_connection.is_connected = MagicMock(return_value=True)
-    session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
-    session.voice_connection.start_listening = MagicMock(return_value=True)
-    session.voice_connection.stop_listening = MagicMock()
-    session.voice_connection.stop_playback = MagicMock()
-    session.send_notice = AsyncMock()
-    status_msg = MagicMock()
-    status_msg.edit = AsyncMock()
-    status_msg.delete = AsyncMock()
-    status_msg.add_reaction = AsyncMock()
-    status_msg.remove_reaction = AsyncMock()
-    session.ui_manager.standby_message = status_msg
-
-    session.ui_manager.restore_reactions = AsyncMock()
-
-    async def _fetch_status():
-        if reconcile_fail_next[0]:
-            reconcile_fail_next[0] = False
-            raise RuntimeError("transient gateway error")
-        return SimpleNamespace(
-            reactions=[
-                _reaction_with_users(Config.REACTION_GRANT_CONSENT, model_ear),
-                _reaction_with_users(Config.REACTION_TRIGGER_PTT, model_mic),
-            ]
-        )
-
-    session.ui_manager.fetch_status_message = AsyncMock(side_effect=_fetch_status)
-
-    async def _gated_preflight(_preferences):
-        if not draining[0]:
-            gate = asyncio.Event()
-            gates.append(gate)
-            await gate.wait()
-
-    session.ai_coordinator.preflight = _gated_preflight
-
-    first, second = "openai", "gemini"  # `/set` also visits the shared calls.
-    await state.set_state(BotStateEnum.STANDBY)
-    session.origin_channel_id = voice_channel.id
-    provider = manual()
-    session.ai_coordinator.active_ai_service_manager = provider
-    await state.set_active_ai_provider_name(first)
-    assert await session.live.start_live_mode(provider)
-
-    log_catcher = _StateTransitionLogCatcher()
-    root_logger = logging.getLogger("src.bot")
-    root_logger.addHandler(log_catcher)
-
-    active_op_tasks: set[asyncio.Task] = set()
-
-    def _spawn(coro) -> asyncio.Task:
-        t = asyncio.create_task(coro)
-        active_op_tasks.add(t)
-
-        def _done(done_task: asyncio.Task) -> None:
-            active_op_tasks.discard(done_task)
-            if not done_task.cancelled():
-                exc = done_task.exception()
-                if exc is not None:
-                    op_exceptions.append(exc)
-
-        t.add_done_callback(_done)
-        return t
-
-    def _release_one_gate() -> None:
-        open_gates = [g for g in gates if not g.is_set()]
-        if open_gates:
-            rng.choice(open_gates).set()
-        for p in live_providers:
-            if p.pending:
-                if rng.random() < 0.8:
-                    p.resolve_all()
-                else:
-                    p.fail_all()
-
-    def _release_all_gates() -> None:
-        for g in gates:
-            g.set()
-        for p in live_providers:
-            if p.pending:
-                p.resolve_all()
-
-    def _check_invariants(step: int, *, quiescent: bool = False) -> None:
-        tag = f"seed={seed} step={step}"
-        if op_exceptions:
-            raise AssertionError(
-                f"{tag}: unexpected operation error"
-            ) from op_exceptions[0]
-        # 1. No unconsented pushes and no question asked without a permit.
-        for p in live_providers:
-            assert not p.violations, f"{tag}: Live push violations {p.violations}"
-            for sess in p.sessions:
-                assert sess.push_after_gate == 0, (
-                    f"{tag}: push_after_gate on {sess.session_id}"
-                )
-
-        # 2. Permits subset of model mic; grants subset of model ear (allowing in-flight removals).
-        snap = consent.snapshot
-        inflight_mic = {u for u, c in inflight_mic_removals.items() if c > 0}
-        inflight_ear = {u for u, c in inflight_ear_removals.items() if c > 0}
-        # A released press keeps its permit until its call has settled.
-        answering = {u for u in snap.permits if session.live.answers(u)}
-        assert set(snap.permits) <= (model_mic | inflight_mic | answering), (
-            f"{tag}: permits={set(snap.permits)} not <= model_mic={model_mic} | {inflight_mic}"
-        )
-        assert set(snap.grants) <= (model_ear | inflight_ear), (
-            f"{tag}: grants={set(snap.grants)} not <= model_ear={model_ear} | {inflight_ear}"
-        )
-
-        # 2b. One press starts at most one turn.
-        for uid, permit in snap.permits.items():
-            turns[uid].add(permit.token)
-            assert len(turns[uid]) <= presses[uid], f"{tag}: {uid} spoke again"
-        if quiescent:
-            assert session.live.lit_mics == model_mic, tag
-
-        # 3. Every BotState transition was legal.
-        assert not log_catcher.errors, (
-            f"{tag}: illegal state transition logged: {log_catcher.errors}"
-        )
-
-        # 4. At most one Live owner, and OPENING/ACTIVE owner holds a current grant or permit.
-        rt = probe.live_runtime(session)
-        if rt is not None:
-            st = rt.status
-            if st.owner_user_id is not None or st.state in (
-                LiveWindowState.OPENING,
-                LiveWindowState.ACTIVE,
-            ):
-                assert st.owner_user_id is not None, f"{tag}: {st.state} with no owner"
-                valid_holders = (
-                    snap.grants if st.consent_source == "wake_word" else snap.permits
-                )
-                assert st.owner_user_id in valid_holders, (
-                    f"{tag}: Live owner {st.owner_user_id} in {st.state} not in holders {valid_holders}"
-                )
-
-        # 5. Only people with consent have detectors.
-        if quiescent:
-            pool = session.live.wake_pool
-            if pool is not None:
-                for uid in USERS:
-                    assert not pool.has_user(uid) or uid in snap.grants, tag
-            assert set(snap.permits) <= model_mic | answering, (
-                f"{tag}: quiescent permits {set(snap.permits)} > {model_mic}"
-            )
-            assert set(snap.grants) <= model_ear, (
-                f"{tag}: quiescent grants {set(snap.grants)} > {model_ear}"
-            )
-
-        # 6. Only recorded words go to a vendor, and nothing forgotten.
-        assert not leaks, f"{tag}: told without consent: {leaks}"
-
-    consent.subscribe(_on_revoke)
-    try:
-        prefix = (
-            "consent_add",
-            "member_voice_update",
-            "member_voice_update",
-            "wake_detected",
-            "live_pump_and_events",
-            "voice_conn_update",
-            "voice_conn_update",
-            "set_provider",
-        )
-        for step in range(-len(prefix), STEPS):
-            scripted = step < 0
-            op = (
-                prefix[step]
-                if scripted
-                else rng.choice(
-                    [
-                        "consent_add",
-                        "consent_remove",
-                        "ptt_add",
-                        "ptt_remove",
-                        "reactions_cleared",
-                        "reconcile",
-                        "set_provider",
-                        "voice_conn_update",
-                        "member_voice_update",
-                        "wake_detected",
-                        "utterance_end",
-                        "reply_finished",
-                        "release_gate",
-                        "live_pump_and_events",
-                        "hangup",
-                        "forget",
-                    ]
-                )
-            )
-            uid = USERS[0] if scripted else rng.choice(USERS)
-            member = members[uid]
-
-            if op == "consent_add":
-                model_ear.add(uid)
-
-                async def _do_consent_add(u: int = uid) -> None:
-                    await session.handle_consent_reaction(u, True)
-
-                _spawn(_do_consent_add())
-
-            elif op == "consent_remove":
-                model_ear.discard(uid)
-                inflight_ear_removals[uid] += 1
-
-                async def _do_consent_remove(u: int = uid) -> None:
-                    try:
-                        await session.handle_consent_reaction(u, False)
-                    finally:
-                        inflight_ear_removals[u] -= 1
-
-                _spawn(_do_consent_remove())
-
-            elif op == "ptt_add":
-                presses[uid] += uid not in model_mic  # A repeat is no press.
-                model_mic.add(uid)
-
-                async def _do_ptt_add(u: int = uid, m=member) -> None:
-                    await session.handle_pushtotalk_reaction(u, True, m)
-
-                _spawn(_do_ptt_add())
-
-            elif op == "ptt_remove":
-                model_mic.discard(uid)
-                inflight_mic_removals[uid] += 1
-
-                async def _do_ptt_remove(u: int = uid, m=member) -> None:
-                    try:
-                        await session.handle_pushtotalk_reaction(u, False, m)
-                    finally:
-                        inflight_mic_removals[u] -= 1
-
-                _spawn(_do_ptt_remove())
-
-            elif op == "reactions_cleared":
-                kind = rng.choice([None, "consent", "ptt"])
-                cleared_ear = set(model_ear) if kind in (None, "consent") else set()
-                cleared_mic = set(model_mic) if kind in (None, "ptt") else set()
-                if kind in (None, "consent"):
-                    model_ear.clear()
-                    for u in cleared_ear:
-                        inflight_ear_removals[u] += 1
-                if kind in (None, "ptt"):
-                    model_mic.clear()
-                    for u in cleared_mic:
-                        inflight_mic_removals[u] += 1
-
-                async def _do_clear(k=kind, ce=cleared_ear, cm=cleared_mic) -> None:
-                    try:
-                        await session.handle_reactions_cleared(k)
-                    finally:
-                        for u in ce:
-                            inflight_ear_removals[u] -= 1
-                        for u in cm:
-                            inflight_mic_removals[u] -= 1
-
-                _spawn(_do_clear())
-
-            elif op == "reconcile":
-                fail = rng.random() < 0.25
-                reconcile_fail_next[0] = fail
-                ce = set(model_ear) if fail else set()
-                cm = set(model_mic) if fail else set()
-                if fail:
-                    # Uncertain reset revokes all grants & permits locally without changing Discord reactions.
-                    for u in ce:
-                        inflight_ear_removals[u] += 1
-                    for u in cm:
-                        inflight_mic_removals[u] += 1
-
-                async def _do_reconcile(e_set=ce, m_set=cm) -> None:
-                    try:
-                        await session.reconcile_after_gateway_reset()
-                    finally:
-                        for u in e_set:
-                            inflight_ear_removals[u] -= 1
-                        for u in m_set:
-                            inflight_mic_removals[u] -= 1
-
-                _spawn(_do_reconcile())
-
-            elif op == "set_provider":
-                target = (
-                    second
-                    if scripted
-                    else rng.choice(["openai", "gemini", "openai-live", "gemini-live"])
-                )
-                ctx = SimpleNamespace(send=AsyncMock(), channel=MagicMock())
-                _spawn(session.set_provider(ctx, target))
-
-            elif op == "voice_conn_update":
-                before_ch, after_ch = (7, None) if session.voice_ok else (None, 7)
-                _spawn(session.handle_voice_connection_update(before_ch, after_ch))
-
-            elif op == "member_voice_update":
-                leaving = uid in present_users and len(present_users) > 1
-                if leaving:
-                    present_users.discard(uid)
-                else:
-                    present_users.add(uid)
-                _sync_voice_states()
-                before = SimpleNamespace(channel=voice_channel if leaving else None)
-                after = SimpleNamespace(channel=None if leaving else voice_channel)
-                _spawn(session.handle_member_voice_update(member, before, after))
-
-            elif op == "wake_detected":
-                grant = consent.snapshot.grants.get(uid)
-                if (scripted or rng.random() < 0.7) and grant is not None:
-                    token = grant.token
-                else:
-                    token = stale_tokens.get(uid, 999999)
-                rt = probe.live_runtime(session)
-                if rt is not None:
-                    rt.on_wake_word_detected(uid, token, user_name=f"User{uid}")
-
-            elif op == "utterance_end":
-                if pumps and pumps[-1].finished:
-                    pumps[-1].end(speech=rng.random() < 0.8)
-
-            elif op == "reply_finished":
-                for p in live_providers:
-                    if p.sessions and p.sessions[-1].ended_after is not None:
-                        p.sink()(ReplyFinishedEvent(p.sessions[-1].window_epoch, 1))
-                        coverage["answered"] += 1
-
-            elif op == "release_gate":
-                _release_one_gate()
-
-            elif op == "live_pump_and_events":
-                rt = probe.live_runtime(session)
-                if rt is not None:
-                    gap = rt.status.consent_source == "ptt" and rng.random() < 0.2
-                    clock.advance(30 if gap else rng.uniform(0.1, 2.0))
-                    rt.tick()
-                    # Emit WindowStartedEvent and TranscriptDeltaEvent for an active Live session, and push a PCM chunk.
-                    st = rt.status
-                    for p in live_providers:
-                        if p.pending:
-                            p.resolve_all()
-                        if p.sessions and p.calls:
-                            last_sess = p.sessions[-1]
-                            if (
-                                not last_sess.gated
-                                and st.state is LiveWindowState.ACTIVE
-                            ):
-                                p.sink()(
-                                    WindowStartedEvent(
-                                        window_epoch=last_sess.window_epoch,
-                                        socket_epoch=1,
-                                        session_id=last_sess.session_id or "",
-                                        expires_at_mono=None,
-                                        model="gpt-live",
-                                    )
-                                )
-                                word = f"w{len(known_words)}"
-                                known_words.add(word)
-                                p.sink()(
-                                    TranscriptDeltaEvent(
-                                        window_epoch=last_sess.window_epoch,
-                                        socket_epoch=1,
-                                        role="user",
-                                        delta=f"{word} ",
-                                        start_ms=0,
-                                        end_ms=100,
-                                    )
-                                )
-                    if pumps:
-                        pumps[-1].feed(chunk(step))
-                        pumps[-1].vad(rng.choice([True, False]), clock())
-
-            elif op == "hangup":
-                if probe.live_runtime(session) is not None:
-                    ctx = SimpleNamespace(
-                        author=member,
-                        send=AsyncMock(),
-                        defer=AsyncMock(),
-                        channel=MagicMock(),
+    def check():
+        game.check()
+        assert not catcher.errors, (seed, catcher.errors)
+        for vendor in room.vendors:
+            for session in vendor.sessions:
+                if session not in checked:
+                    checked.add(session)
+                    assert not forgotten.intersection(
+                        line.text for line in session.history
                     )
-                    _spawn(session.live.hangup_live_window(ctx))
-
-            elif op == "forget":
-
-                async def _do_forget() -> None:
-                    forgotten_words.update(known_words)
-                    await session.live.clear_history(MagicMock(send=AsyncMock()))
-
-                _spawn(_do_forget())
-
-            if scripted:
-                draining[0] = True
-                await asyncio.gather(*active_op_tasks)
-                _release_all_gates()
-                await session.wait_quiescent()
-                draining[0] = False
-                if op == "member_voice_update":
-                    pool = session.live.wake_pool
-                    assert pool.has_user(uid) == (uid in present_users)
-                    coverage["member_leave" if leaving else "member_join"] += 1
-                elif op == "wake_detected":
-                    rt = probe.live_runtime(session)
-                    for _ in range(50):
-                        if rt.state is LiveWindowState.ACTIVE:
-                            break
-                        _release_all_gates()
-                        await asyncio.sleep(0)
-                    assert rt.state is LiveWindowState.ACTIVE, seed
-                    coverage["wake_call"] += 1
-                elif op == "live_pump_and_events":
-                    call = provider.sessions[-1]
-                    for _ in range(50):
-                        if call.pushes:
-                            break
-                        await asyncio.sleep(0)
-                    assert call.pushes, seed
-                    coverage["wake_push"] += 1
-                elif op == "voice_conn_update":
-                    assert session.voice_ok == (after_ch is not None)
-                    coverage["reconnect" if session.voice_ok else "disconnect"] += 1
-                elif op == "set_provider" and state.active_ai_provider_name == target:
-                    assert session.live.runtime.provider is live_providers[-1]
-                    coverage["switch"] += 1
-            else:
-                for _ in range(rng.randint(0, 3)):
-                    await asyncio.sleep(0)
-
-            _check_invariants(step, quiescent=False)
-
-            # Periodically release gates and settle so long-running invariants are checked too.
-            if step == -1:
-                required = {
-                    "member_leave",
-                    "member_join",
-                    "wake_call",
-                    "wake_push",
-                    "disconnect",
-                    "reconnect",
-                    "switch",
-                }
-                assert not required.difference(coverage), (seed, coverage)
-            if step >= 0 and step % 40 == 39:
-                draining[0] = True
-                try:
-                    _release_all_gates()
-                    if active_op_tasks:
-                        await asyncio.wait_for(
-                            asyncio.gather(
-                                *list(active_op_tasks), return_exceptions=True
-                            ),
-                            timeout=2.0,
-                        )
-                    _release_all_gates()
-                    await asyncio.wait_for(session.wait_quiescent(), timeout=2.0)
-                    rt = probe.live_runtime(session)
-                    if rt is not None:
-                        _release_all_gates()
-                        await asyncio.wait_for(rt.wait_idle(), timeout=2.0)
-                finally:
-                    draining[0] = False
-                _check_invariants(step, quiescent=True)
-
-        # Final settle + cleanup.
-        draining[0] = True
-        _release_all_gates()
-        if active_op_tasks:
-            await asyncio.wait_for(
-                asyncio.gather(*list(active_op_tasks), return_exceptions=True),
-                timeout=2.0,
+        pool = room.session.live.wake_pool
+        if pool:
+            assert (
+                pool.scans.keys()
+                <= room.session.consent_registry.snapshot.grants.keys()
             )
-        _release_all_gates()
-        rt_before_cleanup = probe.live_runtime(session)
-        pool = session.live.wake_pool
-        await asyncio.wait_for(session.cleanup(), timeout=2.0)
-        await asyncio.wait_for(session.wait_quiescent(), timeout=2.0)
 
-        # 7. Final post-cleanup invariants.
-        tag = f"seed={seed} final"
-        assert not probe.pending_tasks(session), (
-            f"{tag}: pending tasks {probe.pending_tasks(session)}"
+    async def release():
+        for gate in gates:
+            gate.set()
+        await game.settled()
+        check()
+
+    room.session.ui_manager.fetch_status_message = read
+    try:
+        uid = PEOPLE[0]
+        await game.out_and_back(uid)
+        await game.ear_on(uid)
+        await game.word(uid)
+        await release()
+        await room.talk(uid)
+        await game.uplink(uid)
+        assert room.vendor.sessions[-1].voices == {uid}
+        await game.voice_drop(uid)
+        old = room.vendor
+        await room.command(
+            uid, lambda ctx: room.session.set_provider(ctx, "gemini-live")
         )
-        if rt_before_cleanup is not None:
-            assert rt_before_cleanup.closed is True, f"{tag}: Live runtime not closed"
-        assert consent.snapshot.grants == {}, f"{tag}: grants remained after cleanup"
-        assert consent.snapshot.permits == {}, f"{tag}: permits remained after cleanup"
-        if pool is not None:
-            assert not any(pool.has_user(uid) for uid in USERS), tag
-        if op_exceptions:
-            raise AssertionError(
-                f"{tag}: unexpected operation error"
-            ) from op_exceptions[0]
-        for p in live_providers:
-            assert not p.violations, f"{tag}: Live push violations {p.violations}"
-        assert not log_catcher.errors, f"{tag}: {log_catcher.errors}"
+        assert room.vendor is not old
+        for step in range(STEPS):
+            uid = rng.choice(PEOPLE)
+            op = rng.choice([*OPERATIONS, "join", "word", "clear", "talk", "switch"])
+            if op == "clear":
+                marker = f"forgotten-{seed}-{step}"
+                room.session.conversation_memory.current.record("user", marker)
+                forgotten.add(marker)
+            if op in ("switch", "reader_dies"):
+                await game.vendor_answers(uid)
+            if op in ("open_later", "close_later", "discord_later"):
+                gates.append(
+                    {
+                        "open_later": room.vendor.may_open,
+                        "close_later": room.vendor.may_close,
+                        "discord_later": room.discord,
+                    }[op]
+                )
+            await getattr(game, op)(uid)
+            if gates and rng.randrange(3) == 0:
+                gates.pop(rng.randrange(len(gates))).set()
+            check()
+            if step % 40 == 39:
+                await release()
+        await release()
     finally:
-        consent.unsubscribe(_on_revoke)
-        root_logger.removeHandler(log_catcher)
-        draining[0] = True
-        _release_all_gates()
-        if active_op_tasks:
-            await asyncio.gather(*active_op_tasks, return_exceptions=True)
-        if not session.is_cleaned_up:
-            await session.cleanup()
+        logging.getLogger().removeHandler(catcher)
+        for gate in gates:
+            gate.set()
+        await room.close()
 
 
 @pytest.mark.asyncio
@@ -700,14 +151,20 @@ async def test_parallel_gate_close_interleaving(after):
 
 def test_push_oracle_reports_audio_without_a_grant():
     consent = ConsentRegistry()
-    provider = FakeProvider(consent)
-    grant = consent.grant(1)
-    owner = WindowOwner(1, 1, "Ada", "wake_word", grant.token)
-    session = FakeSession(provider, window_epoch=1, session_id="s", owner=owner)
-    assert session.push(b"") and not provider.violations
-    consent.revoke_sync(1)
-    session.push(b"")
-    assert provider.violations
+    vendor = Vendor(consent)
+    session = Session(vendor, 1, (), lambda _: None)
+    old = consent.join_call(1)
+    chunk = CallChunk(((old.token, b"\x01" * 1920),), 1920, frozenset({old.token}))
+    assert session.push(chunk) and not vendor.violations
+    consent.leave_call_sync(1)
+    consent.join_call(1)
+    session.send()
+    assert len(vendor.violations) == 1
+    session.push(chunk)
+    assert len(vendor.violations) == 2
+    session.gate_close_sync()
+    assert not session.push(chunk.without(old.token))
+    assert vendor.violations[-1] == "push after gate"
 
 
 @pytest.mark.asyncio

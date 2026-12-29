@@ -20,7 +20,7 @@ from tests.support.sessions import Click, make_session
 from tests.support.shared_call import ALICE, BOB, CAROL, MODELS, HandDrivenMixer, Vendor
 from tests.support.stack import VOICE
 
-EAR, MIC = Config.REACTION_GRANT_CONSENT, Config.REACTION_TRIGGER_PTT
+EAR = Config.REACTION_GRANT_CONSENT
 NAMES = {ALICE: "Alice", BOB: "Bob", CAROL: "Carol"}
 
 
@@ -123,7 +123,7 @@ class Room:
             monkeypatch.setattr(live_controller, "PiSupervisor", lambda _: FakeRunner())
             coord.active_pi_launch = MagicMock()
         room.seq = 0
-        room.lit = {EAR: set(), MIC: set()}  # The reactions on the card.
+        room.lit = {EAR: set()}  # The reactions on the card.
         room.discord = asyncio.Event()  # Cleared: it takes our answers late.
         room.discord.set()
         await session.switcher.initialize_capture(room.ctx)  # type: ignore[arg-type]

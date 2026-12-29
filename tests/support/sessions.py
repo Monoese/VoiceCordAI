@@ -7,16 +7,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 from src.bot.session.guild_session import GuildSession
 from src.bot.state import BotStateEnum
-from tests.support.live_harness import MANUAL_CAPS, FakeOutput, FakeProvider
+from tests.support.live_harness import FakeOutput, FakeProvider
 
 
 async def make_session(
     provider=None, *, task_owner_id=None, clock=time.monotonic
 ) -> GuildSession:
-    """A connected session in STANDBY whose capture has not been started.
-
-    Its fake model answers one person at a time, unless the caller brings another.
-    """
+    """A connected session in STANDBY whose capture has not been started."""
     guild = SimpleNamespace(
         id=1, voice_client=None, me=SimpleNamespace(voice=SimpleNamespace(mute=False))
     )
@@ -34,11 +31,10 @@ async def make_session(
     session.voice_connection.audio_playback_manager = FakeOutput()
     if provider is None:
         provider = FakeProvider(session.consent_registry)
-        provider.capabilities = MANUAL_CAPS
     session.ai_coordinator.active_ai_service_manager = provider
     session.send_notice = session.notices.send_notice = AsyncMock()
     await session.bot_state.set_state(BotStateEnum.STANDBY)
-    await session.bot_state.set_active_ai_provider_name("openai")
+    await session.bot_state.set_active_ai_provider_name("openai-live")
     return session
 
 

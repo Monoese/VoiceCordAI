@@ -23,7 +23,6 @@ from typing import Any
 from src.ai_services.interface import LiveProvider
 from src.ai_services.providers.gemini_live.config import GeminiLiveSettings
 from src.ai_services.providers.openai_live.config import OpenAILiveSettings
-from src.ai_services.providers.openai_realtime.config import OpenAIRealtimeSettings
 from src.config.config import Config
 from src.exceptions import ConfigurationError
 from src.core.preferences import SessionPreferences
@@ -47,14 +46,11 @@ class ProviderSpec:
     validate: Callable[
         [SessionPreferences | None], None
     ]  # raises ConfigurationError; offline
-    # Push-to-talk asks one question. Without it the model holds one call that
-    # everybody shares. Either may have a local task tool.
-    manual_turns: bool = False
     local_tasks: bool = False
 
     @property
     def label(self) -> str:
-        return self.vendor_label if self.manual_turns else f"{self.vendor_label} Live"
+        return f"{self.vendor_label} Live"
 
     def create(self, preferences: SessionPreferences | None = None) -> LiveProvider:
         """Build a new manager with settings read from `Config` now."""
@@ -75,14 +71,6 @@ def _build(
     return load()(service_config=service_config)
 
 
-def _openai_realtime() -> type[LiveProvider]:
-    from src.ai_services.providers.openai_realtime.provider import (
-        OpenAIRealtimeProvider,
-    )
-
-    return OpenAIRealtimeProvider
-
-
 def _openai_live() -> type[LiveProvider]:
     from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
 
@@ -94,22 +82,6 @@ def _gemini_live() -> type[LiveProvider]:
 
     return GeminiLiveProvider
 
-
-OPENAI = ProviderSpec(
-    name="openai",
-    vendor_label="OpenAI",
-    key_env="OPENAI_API_KEY",
-    model_env="OPENAI_REALTIME_MODEL_NAME",
-    api_key=lambda: Config.OPENAI_API_KEY,
-    factory=partial(_build, _openai_realtime),
-    load=_openai_realtime,
-    build_config=OpenAIRealtimeSettings.from_config,
-    validate=lambda preferences=None: OpenAIRealtimeSettings.from_config(
-        preferences
-    ).validate(),
-    manual_turns=True,
-    local_tasks=True,
-)
 
 OPENAI_LIVE = ProviderSpec(
     name="openai-live",
@@ -123,22 +95,6 @@ OPENAI_LIVE = ProviderSpec(
     validate=lambda preferences=None: OpenAILiveSettings.from_config(
         preferences
     ).validate(),
-    local_tasks=True,
-)
-
-GEMINI = ProviderSpec(
-    name="gemini",
-    vendor_label="Google Gemini",
-    key_env="GEMINI_API_KEY",
-    model_env="GEMINI_REALTIME_MODEL_NAME",
-    api_key=lambda: Config.GEMINI_API_KEY,
-    factory=partial(_build, _gemini_live),
-    load=_gemini_live,
-    build_config=GeminiLiveSettings.from_gemini_config,
-    validate=lambda preferences=None: GeminiLiveSettings.from_gemini_config(
-        preferences
-    ).validate(),
-    manual_turns=True,
     local_tasks=True,
 )
 
@@ -158,7 +114,7 @@ GEMINI_LIVE = ProviderSpec(
 
 # Insertion order is user-visible (warnings, `/set` hints); keep it stable.
 PROVIDERS: Mapping[str, ProviderSpec] = MappingProxyType(
-    {spec.name: spec for spec in (OPENAI, OPENAI_LIVE, GEMINI, GEMINI_LIVE)}
+    {spec.name: spec for spec in (OPENAI_LIVE, GEMINI_LIVE)}
 )
 
 
@@ -177,10 +133,20 @@ def load_usable_providers(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> None
             spec.load()
 
 
+def removed_provider_hint(name: str) -> str | None:
+    name = name.strip().lower()
+    replacement = {"openai": "openai-live", "gemini": "gemini-live"}.get(name)
+    if replacement:
+        return f"{name} was removed. Use {replacement}."
+    return None
+
+
 def validate_selected_provider(
     name: str, specs: Mapping[str, ProviderSpec] = PROVIDERS
 ) -> None:
     """Validate provider selection and structural settings independently of credentials."""
+    if hint := removed_provider_hint(name):
+        raise ConfigurationError(f"AI_SERVICE_PROVIDER={hint}")
     spec = specs.get(name)
     if spec is None:
         raise ConfigurationError(

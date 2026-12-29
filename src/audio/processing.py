@@ -50,7 +50,7 @@ VAD_FORMAT = AudioFormat(
 )
 
 OPENAI_FORMAT = AudioFormat(
-    sample_rate=24000,  # OpenAI Realtime API requirement
+    sample_rate=24000,  # OpenAI Live input
     channels=1,
     sample_width=Config.SAMPLE_WIDTH,
 )

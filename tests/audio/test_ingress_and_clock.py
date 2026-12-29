@@ -13,11 +13,10 @@ from discord.ext.voice_recv import router
 from discord.ext.voice_recv.buffer import HeapJitterBuffer
 
 from src.audio import capture_clock, wakeword
-from src.audio.contracts import UtteranceEnd
+from src.audio.call_mixer import CallMixer
+from src.audio.capture_clock import CoalescedAsyncQueue
 from src.audio.dave_adapter import PacketArrivals, install_dave_receive_adapter
 from src.audio.ingress import PREROLL_FRAMES, VoiceIngress
-from src.audio.capture_clock import CoalescedAsyncQueue
-from src.audio.owner_pump import OwnerChunk, OwnerStreamPump
 from src.audio.processing import (
     DISCORD_FORMAT,
     OPENAI_FORMAT,
@@ -25,8 +24,8 @@ from src.audio.processing import (
     RealtimeAudioProcessor,
 )
 from src.audio.wakeword import WakeWordPool
-from src.core.consent import ConsentRegistry
 from src.config.config import Config
+from src.core.consent import ConsentRegistry
 from tests.support.ingress import (
     BlockingModel,
     drain,
@@ -45,7 +44,7 @@ def sink():
     reader.cleanup()
 
 
-@pytest.mark.parametrize("source", ["wake_word", "ptt"])
+@pytest.mark.parametrize("source", ["wake_word", "button"])
 def test_jitter_buffer_residue_before_consent(monkeypatch, sink, source):
     # Install the real adapter on a router feeding the pinned heap. No extra
     # attributes can be set on the real slotted RTPPacket.
@@ -60,19 +59,14 @@ def test_jitter_buffer_residue_before_consent(monkeypatch, sink, source):
     fake = SimpleNamespace(reader=SimpleNamespace(voice_client=vc), sink=sink)
     user = SimpleNamespace(id=1)
     registry = sink.registry
-    if source == "ptt":
-        registry.grant(
-            1
-        )  # Existing wake permission never authorizes earlier PTT audio.
-    else:
-        registry.grant(1)
+    registry.grant(1)  # An ear cannot authorize earlier audio for Join.
     router.PacketRouter.feed_rtp(fake, rtp(117))
     assert heap.pop() is None
     if source == "wake_word":
         registry.revoke_sync(1)
         grant = registry.grant(1)
     else:
-        grant = registry.issue_ptt_permit(1)
+        grant = registry.join_call(1)
     owner = sink.open_owner(identity(sink, grant))
     router.PacketRouter.feed_rtp(fake, rtp(118))
     stale = heap.pop()
@@ -150,96 +144,69 @@ def test_router_p99_and_reader_queue_isolation(monkeypatch, sink):
     assert not owner.pending and not scan.pending
 
 
-def pump_for(sink, *, seq=0, target_rate=24000):
-    grant = sink.registry.issue_ptt_permit(1)
-    pump = OwnerStreamPump(sink, loop=Mock(), target_rate=target_rate)
-    pump.activate(identity(sink, grant, seq))
-    return pump
+def mixer_for(sink, *, seq=0):
+    mixer = CallMixer(sink, loop=Mock())
+    mixer.add(identity(sink, sink.registry.join_call(1), seq))
+    mixer.set_running(True)
+    return mixer
+
+
+def audio(chunk):
+    if not chunk.voices:
+        return bytes(chunk.size)
+    ((_, data),) = chunk.voices
+    return data
 
 
 def test_exact_dtx_and_wraparound_with_reordered_and_late_packets(sink):
-    pump = pump_for(sink, seq=31)
+    mixer = mixer_for(sink, seq=31)
     start = 0xFFFFFF00
     write(sink, 1, ts=start)
     write(sink, 2, ts=start + 960)
-    tick(pump, 4)
-    first = pump.chunks.get_nowait()
-    assert first.identity.seq == 31 and len(first.pcm) == 1920
-    assert first.pcm == RealtimeAudioProcessor().convert_sync(
+    tick(mixer, 4)
+    silence, first = drain(mixer.chunks)
+    assert not silence.voices and len(audio(first)) == 1920
+    assert first.voices[0][0] == sink.registry.snapshot.calls[1].token
+    assert audio(first) == RealtimeAudioProcessor().convert_sync(
         pcm(100) + pcm(200), DISCORD_FORMAT, OPENAI_FORMAT, "reference"
     )
     write(sink, 3, ts=start + 960)
-    tick(pump, 38)
+    tick(mixer, 38)
     write(sink, 44, ts=start + 43 * 960)
     write(sink, 43, ts=start + 42 * 960)
-    tick(pump, 4)
-    chunks = drain(pump.chunks)
-    assert [c.identity.seq for c in chunks] == list(range(32, 53))
-    assert [c.pcm for c in chunks[:20]] == [bytes(1920)] * 20
-    assert chunks[20].pcm == RealtimeAudioProcessor().convert_sync(
+    tick(mixer, 4)
+    chunks = drain(mixer.chunks)
+    assert len(chunks) == 21
+    assert [audio(c) for c in chunks[:20]] == [bytes(1920)] * 20
+    assert audio(chunks[20]) == RealtimeAudioProcessor().convert_sync(
         pcm(4300) + pcm(4400), DISCORD_FORMAT, OPENAI_FORMAT, "reference"
     )
-    assert pump._stream.jitter.late == 1
+    assert mixer._lanes[1].jitter.late == 1
 
 
 def test_ssrc_switch_resets_anchor_and_filter(sink):
-    pump = pump_for(sink)
+    mixer = mixer_for(sink)
     write(sink, 1)
     write(sink, 2)
-    tick(pump, 4)
-    pump.chunks.get_nowait()
+    tick(mixer, 4)
+    assert len(drain(mixer.chunks)) == 2
     write(sink, 3, ssrc=8, ts=0xABCDE000)
     write(sink, 4, ssrc=8, ts=0xABCDE000 + 960)
-    tick(pump, 4)
-    assert pump.chunks.get_nowait().pcm == bytes(1920)
-    assert pump.chunks.get_nowait().pcm == RealtimeAudioProcessor().convert_sync(
+    tick(mixer, 4)
+    assert audio(mixer.chunks.get_nowait()) == bytes(1920)
+    assert audio(mixer.chunks.get_nowait()) == RealtimeAudioProcessor().convert_sync(
         pcm(300) + pcm(400), DISCORD_FORMAT, OPENAI_FORMAT, "reference"
     )
 
 
-def test_gate_discards_half_and_stops_silence(sink):
-    pump = pump_for(sink)
-    write(sink, 1)
-    tick(pump, 3)
-    assert pump._stream.half
-    pump.gate_close_sync()
-    write(sink, 2)
-    tick(pump, 60)
-    assert not drain(pump.chunks)
-    grant = sink.registry.issue_ptt_permit(2)
-    pump.activate(identity(sink, grant))
-    tick(pump, 4)
-    assert pump.chunks.get_nowait().pcm == bytes(1920)
-    write(sink, 4, uid=2)
-    tick(pump, 4)
-    assert any(any(c.pcm) for c in drain(pump.chunks))
-    sink.registry.revoke_ptt_permit_sync(2)
-    tick(pump, 8)
-    assert not drain(pump.chunks)
-
-
-def test_owner_vad_30ms_and_target_format(sink):
-    pump = pump_for(sink, target_rate=16000)
-    vad = pump._stream.vad = Mock()
-    vad.is_speech.side_effect = [True, True, False, False]
-    tick(pump, 8)
-    events = drain(pump.vad_events)
-    assert [ev.speaking for ev in events] == [True, False]
-    assert all(ev.identity.reader_epoch == sink.reader_epoch for ev in events)
-    assert all(ev.observed_at >= ev.identity.captured_at for ev in events)
-    assert vad.is_speech.call_count == 4
-    assert all(c.args == (bytes(960), 16000) for c in vad.is_speech.call_args_list)
-    assert [len(c.pcm) for c in drain(pump.chunks)] == [1280] * 3
-
-
 def test_gate_close_during_inflight_conversion(monkeypatch, sink):
-    pump = pump_for(sink)
+    mixer = mixer_for(sink)
     write(sink, 1)
     write(sink, 2)
-    tick(pump, 3)
+    tick(mixer, 3)
     started = threading.Event()
     release = threading.Event()
-    processor = pump._stream.processor
+    processor = mixer._lanes[1].processor
     convert = processor.convert_sync
 
     def blocked(*args):
@@ -248,30 +215,31 @@ def test_gate_close_during_inflight_conversion(monkeypatch, sink):
         return convert(*args)
 
     monkeypatch.setattr(processor, "convert_sync", blocked)
-    worker = threading.Thread(target=pump._tick)
+    worker = threading.Thread(target=mixer._tick)
     worker.start()
     try:
         assert started.wait(2)
-        sink.registry.revoke_ptt_permit_sync(1)
+        sink.registry.leave_call_sync(1)
         assert worker.is_alive()
     finally:
         release.set()
         worker.join(3)
-    assert not drain(pump.chunks) and not drain(pump.vad_events)
+    assert all(not c.voices and not c.speaking for c in drain(mixer.chunks))
 
 
 @pytest.mark.asyncio
 async def test_clock_thread_reader_cleanup_stops_and_unblocks_loop(sink):
-    pump = OwnerStreamPump(sink)
-    pump.activate(identity(sink, sink.registry.grant(1)))
-    pump.start()
-    chunk = await asyncio.wait_for(pump.chunks.get(), 3)
-    assert chunk.pcm == bytes(1920)
+    mixer = CallMixer(sink)
+    mixer.add(identity(sink, sink.registry.join_call(1)))
+    mixer.set_running(True)
+    mixer.start()
+    chunk = await asyncio.wait_for(mixer.chunks.get(), 3)
+    assert audio(chunk) == bytes(1920)
     sink.cleanup()
-    await asyncio.to_thread(pump.join, 2)
-    assert not pump.is_alive()
+    await asyncio.to_thread(mixer.join, 2)
+    assert not mixer.is_alive()
     with pytest.raises(asyncio.QueueShutDown):
-        await pump.chunks.get()
+        await mixer.chunks.get()
 
 
 @pytest.mark.asyncio
@@ -338,17 +306,17 @@ async def test_wake_worker_scores_full_windows_and_splices_the_prefix_once(
         assert [f.serial for f in history] == [5, 6, 7]
         assert all(len(f.pcm) == 960 for f in history)
         # Frame 8 is in-flight and 9 is queued. They must splice exactly once,
-        # even with inference stopped, and no pre-wake audio can enter PTT.
-        ptt = sink.registry.issue_ptt_permit(1)
-        pump = OwnerStreamPump(sink)
-        with pytest.raises(ValueError):
-            pump.activate(identity(sink, ptt), after_seq=serial)
-        pump.activate(identity(sink, grant, seq=serial + 1), after_seq=serial)
+        # even with inference stopped.
+        permit = sink.registry.join_call(1, ear_token=grant.token, called=True)
+        mixer = CallMixer(sink)
+        mixer.add(identity(sink, permit, seq=serial + 1), after_seq=serial)
+        mixer.set_running(True)
         write(sink, 10)
-        tick(pump, 8)
-        chunks = drain(pump.chunks)
-        assert [c.identity.seq for c in chunks] == [5, 6, 7]
-        samples = np.frombuffer(b"".join(c.pcm for c in chunks), dtype="<i2")
+        tick(mixer, 8)
+        silence, *chunks = drain(mixer.chunks)
+        assert not silence.voices and len(chunks) == 3
+        assert all(c.voices[0][0] == permit.token for c in chunks)
+        samples = np.frombuffer(b"".join(audio(c) for c in chunks), dtype="<i2")
         assert list(samples.reshape(6, 480)[:, -1]) == [500, 600, 700, 800, 900, 1000]
         assert samples.tobytes() == RealtimeAudioProcessor().convert_sync(
             b"".join(pcm(i * 100) for i in range(5, 11)),
@@ -356,11 +324,11 @@ async def test_wake_worker_scores_full_windows_and_splices_the_prefix_once(
             OPENAI_FORMAT,
             "uninterrupted",
         )
-        assert pump._stream.processor is not pool._processor
+        assert mixer._lanes[1].processor is not pool._processor
         sink.registry.revoke_sync(1)
         assert not pool.preroll(1, token, after_seq=0)
         assert pool.detector_count() == 0 and not pool.has_user(1)
-        assert pump._stream is None
+        assert not mixer.hears(1, permit.token)
     finally:
         model.resume.set()
         pool.close()
@@ -429,13 +397,13 @@ async def test_revoke_during_onnx_cannot_publish_even_after_regrant(monkeypatch,
     assert model.reset.called
 
 
-def test_bounded_per_grant_preroll_and_ptt_isolation(sink):
+def test_bounded_per_grant_preroll_and_button_isolation(sink):
     grant = sink.registry.grant(1)
     scan = sink.add_scan(grant)
     assert scan.preroll.maxlen == PREROLL_FRAMES <= 150
     write(sink, 1)
-    ptt = sink.registry.issue_ptt_permit(1)
-    owner = sink.open_owner(identity(sink, ptt))
+    button = sink.registry.join_call(1)
+    owner = sink.open_owner(identity(sink, button))
     assert not owner.pending and not owner.prefix
     sink.registry.revoke_sync(1)
     assert not scan.pending
@@ -444,29 +412,28 @@ def test_bounded_per_grant_preroll_and_ptt_isolation(sink):
 
 
 def test_absolute_deadline_skips_stalled_slots(monkeypatch, sink):
-    pump = pump_for(sink)
+    mixer = mixer_for(sink)
     clock = Mock()
     # At the second deadline the OS wakes us 105 ms late.
     clock.perf_counter.side_effect = [0, 0, 0, 0.001, 0.125, 0.126]
     monkeypatch.setattr(capture_clock, "time", clock)
     wait = Mock(side_effect=[False, False, True])
-    monkeypatch.setattr(pump._shutdown, "wait", wait)
+    monkeypatch.setattr(mixer._shutdown, "wait", wait)
     tick_mock = Mock()
-    monkeypatch.setattr(pump, "_tick", tick_mock)
-    pump.run()
+    monkeypatch.setattr(mixer, "_tick", tick_mock)
+    mixer.run()
     assert [c.args[0] for c in tick_mock.call_args_list] == [0, 5]
-    assert pump.skipped_slots == 5
+    assert mixer.skipped_slots == 5
     assert wait.call_args.args[0] == pytest.approx(0.014)
 
 
 def test_first_packet_after_a_stall(sink):
-    pump = pump_for(sink)
+    mixer = mixer_for(sink)
     write(sink, 1)
-    pump._tick(skipped=50)
-    tick(pump, 2)
-    assert pump._stream.half and any(pump._stream.half)
-    first = pump.chunks.get_nowait()
-    assert first.pcm == bytes(1920)
+    mixer._tick(skipped=50)
+    tick(mixer, 2)
+    tick(mixer, 1)
+    assert any(audio(drain(mixer.chunks)[1]))
 
 
 @pytest.mark.asyncio
@@ -600,7 +567,7 @@ def test_owner_stays_audible_when_packets_leave_the_playout_window(
     sink, scenario, first_ts
 ):
     """A sender outside the jitter window must recover, not stay silent for the call."""
-    pump = pump_for(sink)
+    mixer = mixer_for(sink)
     ticks = 700
     arrivals = scenario(ticks)
     newest, lags, silent = 0, [], 0
@@ -608,12 +575,12 @@ def test_owner_stays_audible_when_packets_leave_the_playout_window(
         for index in arrivals.get(t, ()):
             newest = max(newest, index)
             write(sink, index, ts=first_ts + index * 960, value=index + 1)
-        tick(pump, 1)
-        for chunk in drain(pump.chunks):
+        tick(mixer, 1)
+        for chunk in drain(mixer.chunks):
             if t < 400:
                 continue
             # Each frame carries its own index as a constant level.
-            level = int(np.frombuffer(chunk.pcm, "<i2")[-1])
+            level = int(np.frombuffer(audio(chunk), "<i2")[-1])
             if level == 0:
                 silent += 1
             else:
@@ -625,22 +592,22 @@ def test_owner_stays_audible_when_packets_leave_the_playout_window(
 
 
 def test_reanchor_needs_five_rejected_ticks_and_resets_the_filter(sink):
-    pump = pump_for(sink)
+    mixer = mixer_for(sink)
     write(sink, 1)
     write(sink, 2)
-    tick(pump, 4)
-    drain(pump.chunks)
+    tick(mixer, 4)
+    drain(mixer.chunks)
     jump = 1000
     for i in range(4):
         write(sink, jump + i, value=5000)
-        tick(pump, 1)
+        tick(mixer, 1)
     # DTX ticks neither count nor clear the run.
-    tick(pump, 6)
-    assert not any(any(c.pcm) for c in drain(pump.chunks))
+    tick(mixer, 6)
+    assert not any(any(audio(c)) for c in drain(mixer.chunks))
     write(sink, jump + 10, value=100)
     write(sink, jump + 11, value=200)
-    tick(pump, 6)
-    heard = b"".join(c.pcm for c in drain(pump.chunks))
+    tick(mixer, 6)
+    heard = b"".join(audio(c) for c in drain(mixer.chunks))
     reference = RealtimeAudioProcessor().convert_sync(
         pcm(200), DISCORD_FORMAT, OPENAI_FORMAT, "reference"
     )
@@ -665,81 +632,21 @@ def test_first_packet_after_a_resume_gets_a_fresh_decoder(sink):
     assert resumed > before and started(4) == resumed
 
 
-# -------------------------------------------------------------- push-to-talk release
-def _loud(seq):
-    return 12000 if seq % 2 else -12000
-
-
-def test_a_release_sends_what_arrived_before_it_and_then_an_end(sink, monkeypatch):
-    monkeypatch.setattr(capture_clock.webrtcvad.Vad, "is_speech", lambda *_: True)
-    pump = pump_for(sink)
-    for seq in range(1, 6):
-        write(sink, seq)
-        tick(pump, 1)
-    late = rtp(6)  # Arrived in time, still in the voice library's queue.
-    sink.arrivals.record(late, 1, time.monotonic())
-    pump.finish_sync()
-    write(sink, 7, value=9999)
-    sink.write(SimpleNamespace(id=1), SimpleNamespace(packet=late, pcm=pcm(600)))
-    tick(pump, 20)
-    *chunks, end = drain(pump.chunks)
-    assert isinstance(end, UtteranceEnd) and end.speech
-    assert all(isinstance(c, OwnerChunk) for c in chunks)
-    heard = np.frombuffer(b"".join(c.pcm for c in chunks), "<i2")
-    assert 590 <= heard.max() <= 620  # Packet 6, but not packet 7.
-    assert end.identity.grant_token == chunks[0].identity.grant_token
-    tick(pump, 5)
-    assert not drain(pump.chunks)
-    sink.registry.issue_ptt_permit(1)  # The capture is free for the next press.
-
-
-@pytest.mark.parametrize("lost", ["ingress", "drain", "none"])
-def test_a_press_detects_queue_eviction_and_unfinished_drain(sink, lost):
-    pump = pump_for(sink)
-    # A full, contiguous burst must fit. A sparse one can outlast the drain.
-    for seq in range(40 if lost == "ingress" else 32):
-        write(sink, seq, ts=seq * 960 * (2 if lost == "drain" else 1))
-    if lost == "ingress":
-        tick(pump, 50)  # Plenty of time to drain what fit.
-    pump.finish_sync()
-    tick(pump, 70)
-    *chunks, end = drain(pump.chunks)
-    assert isinstance(end, UtteranceEnd)
-    assert end.complete is (lost == "none")
-    assert end.identity.seq == len(chunks)
-
-
-def test_a_silent_press_is_reported_as_such(sink):
-    pump = pump_for(sink)
-    pump.finish_sync()
-    tick(pump, 20)
-    assert drain(pump.chunks)[-1].speech is False
-
-
-def test_a_withdrawal_after_the_release_drops_the_end_too(sink):
-    pump = pump_for(sink)
-    write(sink, 1)
-    pump.finish_sync()
-    tick(pump, 1)
-    sink.registry.revoke_ptt_permit_sync(1)
-    tick(pump, 20)
-    assert not drain(pump.chunks)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stale", ["token", "reader"])
 async def test_capture_never_starts_on_an_old_permission(sink, stale):
-    old = sink.registry.grant(1)
-    sink.registry.revoke_sync(1)
-    current = sink.registry.grant(1)
+    old = sink.registry.join_call(1)
+    sink.registry.leave_call_sync(1)
+    current = sink.registry.join_call(1)
     wrong = {
         "token": {"grant_token": old.token},
         "reader": {"reader_epoch": sink.reader_epoch + 1},
     }[stale]
-    pump = OwnerStreamPump(sink)
+    mixer = CallMixer(sink)
+    mixer.set_running(True)
     with pytest.raises(ValueError, match="Stale"):
-        pump.activate(replace(identity(sink, current), **wrong))
-    pump.activate(identity(sink, current))
+        mixer.add(replace(identity(sink, current), **wrong))
+    mixer.add(identity(sink, current))
     write(sink, 1, at=old.granted_at)  # Decoded under the new permission.
-    tick(pump, 6)
-    assert not any(any(chunk.pcm) for chunk in drain(pump.chunks))
+    tick(mixer, 6)
+    assert not any(any(audio(chunk)) for chunk in drain(mixer.chunks))

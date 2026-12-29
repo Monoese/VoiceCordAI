@@ -1,24 +1,12 @@
-"""End-to-end offline integration tests for the full OpenAI Live pipeline.
-
-Exercises the REAL GuildSession, OutputController (PcmOutputSource),
-ConsentRegistry, VoiceIngress, OwnerStreamPump, ConversationMemory,
-LiveWindowRuntime, OpenAILiveProvider/Session (real OpenAI Live SDK),
-SessionUIManager, and VoiceCog (/hangup) against the local FakeLiveWSServer.
-"""
+"""Live calls across session and SDK boundaries."""
 
 from __future__ import annotations
 
 import asyncio
-import base64
-import struct
-import time
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-
-from tests.support.live_sessions import live_session, open_call, session_on_fakes
 
 from src.ai_services.providers.gemini_live.config import GeminiLiveSettings
 from src.ai_services.providers.gemini_live.provider import GeminiLiveProvider
@@ -26,30 +14,24 @@ from src.ai_services.providers.openai_live.config import OpenAILiveSettings
 from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.guild_session import GuildSession
-from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.call_settings import LiveWindowState
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
 from tests.ai_services.fake_live_server import FakeLiveWSServer
-from tests.support.sessions import (
-    Click,
-    make_guild_and_channel as _make_guild_and_channel,
-    wait_until as _wait_until,
-)
+from tests.support.live_sessions import session_on_fakes
 from tests.support.providers import spec
+from tests.support.sessions import Click
+from tests.support.sessions import make_guild_and_channel as _make_guild_and_channel
+from tests.support.sessions import wait_until as _wait_until
 from tests.support.stack import VOICE, GeminiLive, receive, stack
-
-
-def _make_live_24k_pcm(samples: int = 960, value: int = 4000) -> bytes:
-    """40 ms of 24 kHz mono s16le PCM."""
-    return struct.pack("<h", value) * samples
 
 
 @pytest.mark.asyncio
 async def test_a_model_without_local_tasks_keeps_its_shared_call_cloud_only(
     monkeypatch,
 ):
-    async with stack(GeminiLive, "press", monkeypatch, DELEGATION_MODE="local") as bot:
+    async with stack(GeminiLive, "join", monkeypatch, DELEGATION_MODE="local") as bot:
         await bot.open()
         assert "**Pi off**" in bot.session.ui_manager.get_message_content()
         assert bot.session.board.runner is None
@@ -78,15 +60,15 @@ async def test_voice_cog_hangup_command_routes_to_session():
 
 
 @pytest.mark.asyncio
-async def test_b1_a_switch_and_back_stops_the_existing_voice_reader(monkeypatch):
+async def test_b1_a_switch_and_back_keeps_a_working_voice_reader(monkeypatch):
     """B1 regression: a switch uses real VoiceConnectionManager.stop_listening + start_listening."""
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
 
     guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
     bot = MagicMock()
     bot.user = SimpleNamespace(id=9999)
 
-    session = session_on_fakes(guild, bot, "openai", "gemini-live")
+    session = session_on_fakes(guild, bot, "openai-live", "gemini-live")
     session.voice_connection._owned_client = vc
     session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
     session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
@@ -110,7 +92,7 @@ async def test_b1_a_switch_and_back_stops_the_existing_voice_reader(monkeypatch)
         assert vc.is_listening() is True
         assert session.bot_state.current_state is BotStateEnum.STANDBY
 
-        await session.set_provider(ctx, "openai")
+        await session.set_provider(ctx, "openai-live")
         assert session.live.runtime is not None
         assert session.reader_ok is True
         assert vc.is_listening() is True
@@ -121,13 +103,13 @@ async def test_b1_a_switch_and_back_stops_the_existing_voice_reader(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_b3_consent_reaction_during_handoff(monkeypatch):
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
 
     guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
     bot = MagicMock()
     bot.user = SimpleNamespace(id=9999)
 
-    session = session_on_fakes(guild, bot, "openai", "gemini-live")
+    session = session_on_fakes(guild, bot, "openai-live", "gemini-live")
     session.voice_connection._owned_client = vc
     session.voice_connection.connect_to_channel = AsyncMock(return_value=True)
     session.voice_connection.current_channel = MagicMock(return_value=voice_channel)
@@ -164,127 +146,6 @@ async def test_b3_consent_reaction_during_handoff(monkeypatch):
         assert session.consent_registry.snapshot.grants[member.id] is grant
     finally:
         await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_a_repeated_press_keeps_the_question():
-    session, provider = await live_session()
-    try:
-        await open_call(session, provider)
-        await session.handle_pushtotalk_reaction(1, True)
-        await session.wait_quiescent()
-        assert session.live.runtime.state is LiveWindowState.ACTIVE
-    finally:
-        await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_codex_b2_b4_b5_regressions_with_real_sdk():
-    """Regressions for Codex cross-model findings B2 (foreign-thread signal), B4 (4s/10s pre-roll), B5 (hangup cancels handoff)."""
-    import threading
-
-    from src.bot.session.live_policy import LiveWindowSettings
-    from tests.support.live_harness import (
-        ALICE,
-        BOB,
-        S,
-        chunk,
-        make_harness,
-    )
-    from tests.support.live_windows import Window as LiveTestWindow
-
-    # 3. B2: Foreign-thread revoke cancels the opening synchronously, and keeps what was said.
-    async with FakeLiveWSServer() as server:
-        h = await make_harness()
-        h.rt._provider = OpenAILiveProvider(LiveTestWindow(server).config)
-        server.allow_started.clear()
-        try:
-            g = h.consent.grant(ALICE)
-            assert h.rt.on_wake_word_detected(ALICE, g.token) == "opened"
-            sig = h.rt._ctx.signal
-            t = threading.Thread(target=h.consent.revoke_sync, args=(ALICE,))
-            t.start()
-            t.join(2)
-            assert not t.is_alive()
-            assert sig.cancelled is True
-            assert sig.quarantine is False
-            server.allow_started.set()
-            await h.rt.wait_idle()
-            await _wait_until(lambda: h.rt.state is S.STANDBY)
-        finally:
-            server.allow_started.set()
-            await h.rt.shutdown()
-            await h.rt.provider.aclose()
-
-    # 4. B4: 4,000 ms (100 chunks) and 10,000 ms (250 chunks) pre-roll + live chunk arrive contiguously with 0 drops.
-    for preroll_ms, count in ((4000, 100), (10000, 250)):
-        async with FakeLiveWSServer() as server:
-            cfg = replace(LiveTestWindow(server).config, preroll_max_ms=preroll_ms)
-            h = await make_harness(
-                settings=LiveWindowSettings(preroll_max_ms=preroll_ms),
-            )
-            h.rt._provider = OpenAILiveProvider(cfg)
-            server.allow_started.clear()
-            try:
-                g = h.consent.grant(ALICE)
-                assert h.rt.on_wake_word_detected(ALICE, g.token) == "opened"
-                await asyncio.wait_for(server.start_received.wait(), 3)
-                for i in range(count):
-                    assert h.pump.feed(chunk(i % 251))
-                await h.settle()  # The pump drained before the provider was ready.
-                server.allow_started.set()
-                await _wait_until(
-                    lambda h=h, s=server, count=count: (
-                        h.rt.state is S.ACTIVE
-                        and h.rt.session is not None
-                        and sum("audio" in frame for frame in s.frames) == count
-                    )
-                )
-                live_marker = bytes([254]) * len(chunk(0))
-                assert h.pump.feed(live_marker)
-                await _wait_until(
-                    lambda s=server, marker=live_marker: any(
-                        "audio" in f and base64.b64decode(f["audio"]) == marker
-                        for f in s.frames
-                    )
-                )
-                sent = [
-                    base64.b64decode(f["audio"])[0]
-                    for f in server.frames
-                    if "audio" in f
-                ]
-                assert sent == [*(i % 251 for i in range(count)), 254]
-            finally:
-                server.allow_started.set()
-                await h.rt.shutdown()
-                await h.rt.provider.aclose()
-
-    # Hangup during the handoff cancels the waiting speaker.
-    async with FakeLiveWSServer() as server:
-        h = await make_harness()
-        h.clock.now = time.monotonic()
-        h.rt._provider = OpenAILiveProvider(LiveTestWindow(server).config)
-        try:
-            g_a = h.consent.grant(ALICE)
-            assert h.rt.on_wake_word_detected(ALICE, g_a.token) == "opened"
-            await _wait_until(lambda: h.rt.state is S.ACTIVE)
-            h.clock.advance(9)
-            h.rt.tick()
-            h.output.state = "playing"
-            g_b = h.consent.grant(BOB)
-            server.allow_closed.clear()
-            assert h.rt.on_wake_word_detected(BOB, g_b.token) == "handoff"
-            await asyncio.wait_for(server.close_received.wait(), 2)
-            assert h.rt.hangup() is True
-            server.allow_closed.set()
-            await h.rt.wait_idle()
-            await asyncio.sleep(0.05)
-            assert h.rt.state is S.STANDBY
-            assert len(server.paths) == 1
-        finally:
-            server.allow_closed.set()
-            await h.rt.shutdown()
-            await h.rt.provider.aclose()
 
 
 @pytest.mark.asyncio

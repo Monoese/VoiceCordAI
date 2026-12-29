@@ -9,26 +9,27 @@ import pytest
 from src.core.consent import ConsentRegistry
 
 
-def test_monotonic_tokens_and_independent_ptt(monkeypatch):
+def test_monotonic_tokens_and_independent_join(monkeypatch):
     registry = ConsentRegistry()
     ticks = iter([1.0, 2.0, 3.0, 4.0, 5.0])
     monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
     wake = registry.grant(1)
     assert registry.grant(1) is wake
-    permit = registry.issue_ptt_permit(1)
+    permit = registry.join_call(1)
     assert registry.revoke_sync(1) is wake
-    assert registry.snapshot.permits[1] is permit
+    assert registry.snapshot.calls[1] is permit
     new = registry.grant(1)
-    second = registry.issue_ptt_permit(1)
-    assert registry.revoke_ptt_permit_sync(1) is second
+    assert registry.leave_call_sync(1) is permit
+    second = registry.join_call(1)
+    assert registry.leave_call_sync(1) is second
     assert registry.snapshot.grants[1] is new
     registry.revoke_all_sync()
-    ptt_only = registry.issue_ptt_permit(2)
+    button_only = registry.join_call(2)
     assert not registry.snapshot.grants
-    for i, grant in enumerate((wake, permit, new, second, ptt_only), start=1):
+    for i, grant in enumerate((wake, permit, new, second, button_only), start=1):
         assert grant.token == i
         assert grant.granted_at == float(i)
-    assert ptt_only.source == "ptt"
+    assert button_only.source == "call"
     assert wake.source == "wake_word"
 
 
@@ -66,7 +67,7 @@ def test_revoke_all_grants_sync_keeps_permits():
     registry = ConsentRegistry()
     g1 = registry.grant(1)
     g2 = registry.grant(2)
-    p1 = registry.issue_ptt_permit(1)
+    p1 = registry.join_call(1)
     revoked = []
     registry.subscribe(revoked.append)
 
@@ -75,7 +76,7 @@ def test_revoke_all_grants_sync_keeps_permits():
     assert set(returned) == {g1, g2}
     assert set(revoked) == {g1, g2}
     assert registry.snapshot.grants == {}
-    assert registry.snapshot.permits == {1: p1}
+    assert registry.snapshot.calls == {1: p1}
     # Idempotent when empty
     assert registry.revoke_all_grants_sync() == ()
 
@@ -97,7 +98,7 @@ def test_a_raising_listener_never_skips_the_others(handled):
 
     if handled:
         registry.on_listener_error = on_error
-    grants = {registry.grant(1), registry.grant(2), registry.issue_ptt_permit(1)}
+    grants = {registry.grant(1), registry.grant(2), registry.join_call(1)}
     if handled:
         registry.revoke_all_sync()
         assert len(errors) == 3  # One listener per grant.
@@ -108,21 +109,20 @@ def test_a_raising_listener_never_skips_the_others(handled):
 
 
 # ------------------------------------------------------------- the shared call
-def test_a_call_permit_is_separate_from_ear_and_press():
+def test_a_call_permit_is_separate_from_ear():
     registry = ConsentRegistry()
     ended = []
     registry.subscribe(ended.append)
     permit = registry.join_call(1)
     assert permit.source == "call" and registry.snapshot.get(1, "call") is permit
     assert registry.join_call(1) is permit  # A second click changes nothing.
-    ear, press = registry.grant(1), registry.issue_ptt_permit(1)
+    ear = registry.grant(1)
     registry.revoke_sync(1)
-    registry.revoke_ptt_permit_sync(1)
-    assert ended == [ear, press]
+    assert ended == [ear]
     assert registry.snapshot.calls[1] is permit
     assert registry.leave_call_sync(1) is permit
     assert registry.leave_call_sync(1) is None
-    assert ended == [ear, press, permit]
+    assert ended == [ear, permit]
     assert registry.join_call(1).token != permit.token  # Old audio stays stale.
 
 

@@ -14,9 +14,8 @@ from tests.support.providers import spec, specs
 @pytest.mark.asyncio
 async def test_set_provider_unknown_name_lists_every_valid_provider():
     factories = specs(
-        spec("openai", factory=MagicMock()),
-        spec("gemini", factory=MagicMock()),
         spec("openai-live", factory=MagicMock()),
+        spec("gemini-live", factory=MagicMock()),
     )
     guild = SimpleNamespace(id=1, voice_client=None)
     session = GuildSession(guild, MagicMock(), factories)

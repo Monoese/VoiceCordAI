@@ -134,10 +134,8 @@ class TaskSleep:
     def closed(self) -> bool:
         return self.closing.is_set()
 
-    def targets(
-        self, jobs: dict[int, Job], current: Conversation, at: float | None
-    ) -> Targets:
-        now = self.clock() if at is None else at
+    def targets(self, jobs: dict[int, Job], current: Conversation) -> Targets:
+        now = self.clock()
         targets = {
             number: task.target(now)
             for number, task in self.tasks.items()

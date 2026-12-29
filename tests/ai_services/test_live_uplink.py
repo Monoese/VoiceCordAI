@@ -1,4 +1,4 @@
-"""The Live writer and owner pump share one bounded, synchronous gate."""
+"""One bounded, synchronous gate between the call and its Live writer."""
 
 import asyncio
 import threading
@@ -7,33 +7,6 @@ from unittest.mock import MagicMock
 import pytest
 
 from src.ai_services.live_uplink import GatedPcmUplink
-
-
-@pytest.mark.asyncio
-async def test_a_held_question_keeps_the_large_queue_until_release():
-    uplink = opened()
-    uplink.hold_question(lambda: pytest.fail("unexpected timeout"))
-    assert uplink.push(b"first") and await uplink.next_chunk() == b"first"
-    chunks = [bytes([i]) for i in range(250)]
-    assert all(uplink.push(pcm) for pcm in chunks)
-    assert uplink.finish()
-    assert [await uplink.next_chunk() for _ in chunks] == chunks
-    assert await uplink.next_chunk() == b""
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("writer_resumes", [True, False])
-async def test_stalled_upload_never_reaches_the_end_marker(monkeypatch, writer_resumes):
-    uplink = opened()
-    failed = asyncio.Event()
-    uplink.hold_question(failed.set)
-    monkeypatch.setattr(uplink, "DRAIN_TIMEOUT_S", 0)
-    assert uplink.push(b"last") and await uplink.next_chunk() == b"last"
-    assert uplink.finish()
-    if writer_resumes:
-        assert await uplink.next_chunk() is None  # Before even the timer can run.
-    await asyncio.wait_for(failed.wait(), 1)
-    assert await uplink.next_chunk() is None
 
 
 def opened(preroll_ms=4000):
@@ -143,28 +116,3 @@ def test_closed_loop_drops_wakeups_without_raising():
     assert uplink.push(b"shutdown")
     uplink.close_sync(quarantine=True)
     assert uplink.quarantined
-
-
-@pytest.mark.asyncio
-async def test_finish_follows_the_queued_audio_once():
-    uplink = opened()
-    assert uplink.push(b"last")
-    assert uplink.finish() and not uplink.finish()
-    assert not uplink.push(b"late")
-    assert [await uplink.next_chunk() for _ in range(2)] == [b"last", b""]
-    parked = asyncio.create_task(uplink.next_chunk())
-    await asyncio.sleep(0)
-    assert not parked.done()  # The writer stays until the gate closes.
-    uplink.close_sync(quarantine=False)
-    assert await asyncio.wait_for(parked, 1) is None
-
-
-@pytest.mark.asyncio
-async def test_a_gate_closed_before_the_end_suppresses_it():
-    uplink = opened()
-    waiter = asyncio.create_task(uplink.next_chunk())
-    await asyncio.sleep(0)
-    assert uplink.finish()
-    uplink.close_sync(quarantine=False)
-    assert await asyncio.wait_for(waiter, 1) is None
-    assert not uplink.finish()

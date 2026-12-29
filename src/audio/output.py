@@ -18,8 +18,8 @@ Threading rules (see the v3 review, §3.2):
   `stop_playing()`. The `read()` and `after()` threads only post
   generation-tagged callbacks with `loop.call_soon_threadsafe`.
 
-`OutputController` implements `OutputPort` on top of the source: Turn/Live
-profiles, prefill + priming timeout, drain hangover → `pause()`, `after()`
+`OutputController` implements `OutputPort` on top of the source: prefill,
+priming timeout, drain hangover → `pause()`, `after()`
 re-arm, smooth fade-out flush, and the Live owner-VAD duck → flush → un-duck
 heuristic.
 """
@@ -32,7 +32,7 @@ import logging
 import threading
 import time
 import wave
-from collections import OrderedDict, deque
+from collections import deque
 from pathlib import Path
 from typing import Any
 from collections.abc import Callable
@@ -41,7 +41,6 @@ import discord
 import numpy as np
 
 from src.audio.contracts import (
-    OutputProfile,
     OutputStateSnapshot,
     OwnerVadChanged,
     PlaybackStreamHandle,
@@ -82,10 +81,9 @@ DUCK_RAMP_SAMPLES = OUTPUT_RATE * 5 // 1000  # 5 ms gain ramp (240)
 UNDUCK_RAMP_SAMPLES = OUTPUT_RATE * 10 // 1000  # 10 ms gain ramp back to 1.0
 DUCK_GAIN = 10 ** (-12 / 20)  # -12 dB ≈ 0.25119
 
-TURN_PREFILL_MS = 80.0
 LIVE_PREFILL_MS = 50.0
 PRIMING_TIMEOUT_MS = 120.0
-TURN_HANGOVER_MS = 200.0
+FIRST_CUE_HANGOVER_MS = 200.0
 LIVE_HANGOVER_MS = 400.0
 # A stalled link delivers its backlog at once. Keep that speech, then shorten long
 # pauses until the queue is back under LIVE_CATCH_UP_MS.
@@ -99,7 +97,6 @@ AUDIBLE_PEAK = 128
 AUDIBLE_HOLD_S = 0.8
 
 _DSP_STATE_KEY = "pcm_output"
-_MAX_TRACKED_STREAMS = 16
 _MAX_READ_ATTEMPTS = 3
 
 SourceNotify = Callable[[str, int], None]
@@ -111,11 +108,6 @@ def _pcm_peak(pcm: bytes) -> int:
     return max(int(samples.max()), -int(samples.min())) if len(samples) else 0
 
 
-def _played_ms(out_frames: int) -> int:
-    """Milliseconds of model audio in `out_frames` 48 kHz frames (floor)."""
-    return out_frames * 1000 // OUTPUT_RATE
-
-
 class _SourceStream:
     """Queued source-format PCM for one stream allocation (guarded by the ring lock)."""
 
@@ -124,14 +116,12 @@ class _SourceStream:
         "format",
         "frame_bytes",
         "ratio",
-        "profile",
         "max_bytes",
         "chunks",
         "head",
         "queued_bytes",
         "partial",
         "eos",
-        "overflowed",
         "quiet_run",
         "skipped_bytes",
         "dropped_bytes",
@@ -142,30 +132,23 @@ class _SourceStream:
         self,
         token: int,
         audio_format: AudioFormat,
-        profile: OutputProfile,
         max_bytes: int,
     ) -> None:
         self.token = token
         self.format = audio_format
         self.frame_bytes = audio_format.channels * audio_format.sample_width
         self.ratio = resample_ratio(audio_format.sample_rate, OUTPUT_RATE)
-        self.profile = profile
         self.max_bytes = max(self.frame_bytes, max_bytes - max_bytes % self.frame_bytes)
         self.chunks: deque[bytes] = deque()
         self.head = 0  # Read offset into chunks[0].
         self.queued_bytes = 0
         self.partial = b""  # Sub-frame remainder waiting for the next chunk.
         self.eos = False
-        self.overflowed = False
         self.quiet_run = 0  # Silent chunks appended since the last speech.
         self.skipped_bytes = 0  # Silence removed to catch up.
         self.dropped_bytes = 0  # Oldest audio evicted by the queue limit.
         # 48 kHz frames of this stream's audio actually returned by read().
         self.delivered_frames = 0
-
-    @property
-    def played_ms(self) -> int:
-        return _played_ms(self.delivered_frames)
 
     @property
     def bytes_per_ms(self) -> float:
@@ -477,28 +460,18 @@ class PcmOutputSource(discord.AudioSource):
         self,
         token: int,
         audio_format: AudioFormat,
-        profile: OutputProfile,
         max_bytes: int,
-    ) -> tuple[int, int, bool] | None:
-        """Replace the current stream (its queued audio is dropped with a fade).
-
-        Returns the replaced stream's ``(token, played_ms, overflowed)``, read
-        atomically with the swap so no delivered frame is missed.
-        """
+    ) -> None:
         if audio_format.sample_width != 2 or audio_format.channels not in (1, 2):
             raise AudioProcessingError(
                 f"Unsupported output source format: {audio_format}"
             )
-        stream = _SourceStream(token, audio_format, profile, max_bytes)
+        stream = _SourceStream(token, audio_format, max_bytes)
         with self._lock:
             if self._closed:
-                return None
-            old = self._stream
+                return
             self._arm_fade_locked()
             self._stream = stream
-            if old is None:
-                return None
-            return old.token, old.played_ms, old.overflowed
 
     def _current(self, token: int) -> _SourceStream | None:
         stream = self._stream
@@ -518,18 +491,7 @@ class PcmOutputSource(discord.AudioSource):
             data, stream.partial = data[:cut], data[cut:]
             if not data:
                 return True
-            if stream.profile is OutputProfile.LIVE:
-                stream.append_live(data, quiet)
-            else:
-                if (
-                    stream.overflowed
-                    or stream.queued_bytes + len(data) > stream.max_bytes
-                ):
-                    # Keep the contiguous prefix; played_ms can then describe it.
-                    stream.overflowed = True
-                    stream.partial = b""
-                    return False
-                stream.append(data)
+            stream.append_live(data, quiet)
             self._drain_notified = False
             return True
 
@@ -543,10 +505,8 @@ class PcmOutputSource(discord.AudioSource):
             self._drain_notified = False
             return True
 
-    def flush(
-        self, token: int | None = None, *, keep_stream: bool = False
-    ) -> int | None:
-        """Clear queued audio and arm a fade; returns the stream's played_ms.
+    def flush(self, token: int | None = None, *, keep_stream: bool = False) -> None:
+        """Clear queued audio and arm a fade.
 
         Without `keep_stream` the stream is detached so later enqueues for its
         token are ignored. With it (Live barge-in), only the tail is cleared.
@@ -554,19 +514,17 @@ class PcmOutputSource(discord.AudioSource):
         with self._lock:
             stream = self._stream if token is None else self._current(token)
             if stream is None:
-                return None
-            played = stream.played_ms
+                return
             stream.clear()
             if not keep_stream:
                 self._stream = None
             self._arm_fade_locked()
-            return played
 
     def limit_queue(self, token: int, limit_ms: float) -> None:
         """Change a Live stream's queue limit, dropping its oldest excess now."""
         with self._lock:
             stream = self._current(token)
-            if stream is None or stream.profile is not OutputProfile.LIVE:
+            if stream is None:
                 return
             limit = int(limit_ms * stream.bytes_per_ms)
             stream.max_bytes = limit - limit % stream.frame_bytes
@@ -610,20 +568,10 @@ class PcmOutputSource(discord.AudioSource):
             self._stream = None
             self._gen += 1
 
-    def played_ms(self, token: int) -> int | None:
-        with self._lock:
-            stream = self._current(token)
-            return stream.played_ms if stream is not None else None
-
     def delivered_frames(self, token: int) -> int | None:
         with self._lock:
             stream = self._current(token)
             return stream.delivered_frames if stream is not None else None
-
-    def stream_overflowed(self, token: int) -> bool:
-        with self._lock:
-            stream = self._current(token)
-            return bool(stream is not None and stream.overflowed)
 
     def stream_drained(self, token: int) -> bool:
         """True once `token` ended (EOS) and its queue is empty."""
@@ -702,12 +650,9 @@ class OutputController:
         self._loop = loop
         self._source = PcmOutputSource(notify=self._post_from_thread)
         self._token_counter = itertools.count(1)
-        self._latest_tokens: dict[str, int] = {}
-        self._played: OrderedDict[str, tuple[int, int]] = OrderedDict()
-        self._overflowed: set[str] = set()
         self._active: PlaybackStreamHandle | None = None
         self._active_eos = False
-        self._last_profile = OutputProfile.TURN
+        self._had_stream = False  # Before the first reply only cues can play.
         self._state: str = "idle"
         self._closed = False
 
@@ -790,47 +735,12 @@ class OutputController:
             and active.stream_id == handle.stream_id
         )
 
-    def _profile(self) -> OutputProfile:
-        return self._active.profile if self._active is not None else self._last_profile
-
-    def _prefill_ms(self) -> float:
-        return (
-            LIVE_PREFILL_MS
-            if self._profile() is OutputProfile.LIVE
-            else TURN_PREFILL_MS
-        )
-
     def _hangover_s(self) -> float:
-        ms = (
-            LIVE_HANGOVER_MS
-            if self._profile() is OutputProfile.LIVE
-            else TURN_HANGOVER_MS
-        )
-        return ms / 1000.0
+        return (
+            LIVE_HANGOVER_MS if self._had_stream else FIRST_CUE_HANGOVER_MS
+        ) / 1000.0
 
-    def _record_played(self, stream_id: str, token: int, played_ms: int) -> None:
-        self._played[stream_id] = (token, played_ms)
-        self._played.move_to_end(stream_id)
-        while len(self._played) > _MAX_TRACKED_STREAMS:
-            old_id, _ = self._played.popitem(last=False)
-            if self._active is None or self._active.stream_id != old_id:
-                self._overflowed.discard(old_id)
-                self._latest_tokens.pop(old_id, None)
-
-    def _finalize_active(self, stats: tuple[int, int, bool] | None = None) -> None:
-        """Freeze the active stream's played_ms/overflow and forget the handle."""
-        active = self._active
-        if active is None:
-            return
-        if stats is not None and stats[0] == active.token:
-            played, overflowed = stats[1], stats[2]
-        else:
-            played = self._source.played_ms(active.token)
-            overflowed = self._source.stream_overflowed(active.token)
-        if played is not None:
-            self._record_played(active.stream_id, active.token, played)
-        if overflowed:
-            self._overflowed.add(active.stream_id)
+    def _finalize_active(self) -> None:
         self._active = None
         self._active_eos = False
 
@@ -896,10 +806,9 @@ class OutputController:
         active = self._active
         if active is not None:
             logger.debug(
-                "Guild %s: PCM output playing stream=%s profile=%s queued_ms=%.0f.",
+                "Guild %s: PCM output playing stream=%s queued_ms=%.0f.",
                 self.guild.id,
                 active.stream_id,
-                active.profile.value,
                 self._source.queued_ms(),
             )
         return True
@@ -940,7 +849,7 @@ class OutputController:
                 PRIMING_TIMEOUT_MS / 1000.0,
                 self._on_priming_timeout,
             )
-        if self._active_eos or self._source.queued_ms() >= self._prefill_ms():
+        if self._active_eos or self._source.queued_ms() >= LIVE_PREFILL_MS:
             self._start_output()
 
     def _on_priming_timeout(self) -> None:
@@ -1064,8 +973,6 @@ class OutputController:
         self,
         stream_id: str,
         response_format: tuple[int, int],
-        *,
-        profile: OutputProfile = OutputProfile.TURN,
     ) -> PlaybackStreamHandle:
         rate, channels = response_format
         if rate <= 0 or channels not in (1, 2):
@@ -1074,25 +981,18 @@ class OutputController:
         self._reset_barge()
         self._priming_timer.cancel()
         token = next(self._token_counter)
-        handle = PlaybackStreamHandle(stream_id, token, (rate, channels), profile)
+        handle = PlaybackStreamHandle(stream_id, token, (rate, channels))
         audio_format = AudioFormat(rate, channels, Config.SAMPLE_WIDTH)
         bytes_per_s = rate * channels * Config.SAMPLE_WIDTH
-        if profile is OutputProfile.LIVE:
-            max_bytes = int(bytes_per_s * LIVE_MAX_BUFFER_MS / 1000.0)
-        else:
-            max_bytes = int(bytes_per_s * Config.AUDIO_PLAYBACK_MAX_BUFFERED_SECONDS)
-        replaced = self._source.begin(token, audio_format, profile, max_bytes)
-        self._finalize_active(replaced)
-        self._latest_tokens[stream_id] = token
-        self._overflowed.discard(stream_id)
-        self._record_played(stream_id, token, 0)
+        max_bytes = int(bytes_per_s * LIVE_MAX_BUFFER_MS / 1000.0)
+        self._source.begin(token, audio_format, max_bytes)
         self._active = handle
         self._active_eos = False
         self._last_speech_at = None
         self._underruns_before = self._source.underrun_frames
         self._audible_until = None
         self._silence_peak = 0
-        self._last_profile = profile
+        self._had_stream = True
         if self._player_running():
             self._state = "draining"
             self._hangover_timer.arm(
@@ -1105,18 +1005,14 @@ class OutputController:
     def enqueue(self, handle: PlaybackStreamHandle, pcm: bytes) -> None:
         if self._closed or not pcm or not self._is_active(handle):
             return
-        live = handle.profile is OutputProfile.LIVE
-        peak = _pcm_peak(pcm) if live else 0
-        quiet = live and peak < AUDIBLE_PEAK
-        accepted = self._source.enqueue(handle.token, pcm, quiet=quiet)
-        if self._source.stream_overflowed(handle.token):
-            self._overflowed.add(handle.stream_id)
-        if not accepted:
+        peak = _pcm_peak(pcm)
+        quiet = peak < AUDIBLE_PEAK
+        if not self._source.enqueue(handle.token, pcm, quiet=quiet):
             return
         now = self._last_delta_at = self._now()
         if quiet:
             self._silence_peak = max(self._silence_peak, peak)
-        elif live:
+        else:
             self._last_speech_at = now
             self._audible_until = now + self._source.queued_ms() / 1000.0
         self._on_audio_available()
@@ -1140,27 +1036,14 @@ class OutputController:
         self._source.set_cue(b"")
         self.flush()
 
-    def flush(self, handle: PlaybackStreamHandle | None = None) -> int | None:
-        if handle is None:
-            target = self._active
-            if target is None:
-                return None
-        else:
-            if self._latest_tokens.get(handle.stream_id) != handle.token:
-                return None  # Superseded allocation: never touch the newer stream.
-            if not self._is_active(handle):
-                return self.get_played_ms(handle.stream_id)
-            target = handle
+    def flush(self, handle: PlaybackStreamHandle | None = None) -> None:
+        target = self._active
+        if target is None or (handle is not None and not self._is_active(handle)):
+            return
         tail_ms = self._source.queued_ms()
         skipped_ms, dropped_ms = self._source.discarded_ms(target.token)
-        played = self._source.flush(target.token)
-        if played is None:
-            played = self.get_played_ms(target.stream_id) or 0
-        self._record_played(target.stream_id, target.token, played)
-        if self._source.stream_overflowed(target.token):
-            self._overflowed.add(target.stream_id)
-        self._active = None
-        self._active_eos = False
+        self._source.flush(target.token)
+        self._finalize_active()
         self._reset_barge()
         self._priming_timer.cancel()
         if self._player_running():
@@ -1172,36 +1055,16 @@ class OutputController:
             self._hangover_timer.cancel()
             self._state = "idle"
         logger.debug(
-            "Guild %s: PCM output flushed stream=%s played_ms=%s underruns=%d "
+            "Guild %s: PCM output flushed stream=%s underruns=%d "
             "skipped_silence_ms=%d dropped_ms=%d tail_ms=%.0f silence_peak=%d.",
             self.guild.id,
             target.stream_id,
-            played,
             self._source.underrun_frames - self._underruns_before,
             skipped_ms,
             dropped_ms,
             tail_ms,
             self._silence_peak,
         )
-        return played
-
-    def get_played_ms(self, stream_id: str) -> int | None:
-        token = self._latest_tokens.get(stream_id)
-        if token is None:
-            return None
-        live = self._source.played_ms(token)
-        if live is not None:
-            return live
-        recorded = self._played.get(stream_id)
-        if recorded is not None and recorded[0] == token:
-            return recorded[1]
-        return None
-
-    def stream_overflowed(self, stream_id: str) -> bool:
-        if stream_id in self._overflowed:
-            return True
-        token = self._latest_tokens.get(stream_id)
-        return token is not None and self._source.stream_overflowed(token)
 
     def is_playing_cue(self) -> bool:
         """Whether a cue is all there is to hear: with a reply it is mixed in."""
@@ -1218,7 +1081,7 @@ class OutputController:
         )
 
     def _audible(self) -> bool | None:
-        if self._profile() is not OutputProfile.LIVE:
+        if not self._had_stream:
             return None
         until = self._audible_until
         return (
@@ -1231,7 +1094,6 @@ class OutputController:
     def _barge_eligible(self) -> bool:
         return (
             self._active is not None
-            and self._active.profile is OutputProfile.LIVE
             and self._state == "playing"
             and bool(self._audible())  # Streamed silence cannot be interrupted.
         )
@@ -1335,7 +1197,7 @@ class OutputController:
         self._barge_flush_timer.cancel()
         self._ducked = False
         self._duck_at = None
-        if active is None or active.profile is not OutputProfile.LIVE:
+        if active is None:
             self._source.set_gain(1.0, 0)
             return
         self._source.flush(active.token, keep_stream=True)

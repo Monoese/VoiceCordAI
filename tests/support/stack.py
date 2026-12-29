@@ -1,12 +1,11 @@
 """The whole bot except Discord and the vendor, for every model.
 
-Discord voice packets go in, the real wake pool, pump, session and adapter talk
+Discord voice packets go in, the real wake pool, mixer, session and adapter talk
 to a loopback server, and a stand-in for discord.py's player hears what comes out.
 """
 
 import asyncio
 import base64
-import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -15,17 +14,14 @@ import numpy as np
 
 from src.audio import wakeword
 from src.bot.session.guild_session import GuildSession
-from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.call_settings import LiveWindowState
 from src.config.config import Config
 from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
 from tests.ai_services.fake_live_server import FakeLiveWSServer
-from tests.ai_services.fake_openai_realtime_server import RealtimeServer
 from tests.support.ingress import rtp
 from tests.support.providers import (
     gemini_live_settings,
-    gemini_settings,
     openai_live_settings,
-    openai_realtime_settings,
     spec,
 )
 from tests.support.sessions import Click, make_guild_and_channel, wait_until
@@ -75,7 +71,7 @@ class HearsTheVoice:
 
 
 class OpenAILive:
-    name, manual = "openai-live", False
+    name = "openai-live"
     Server = FakeLiveWSServer
 
     def __init__(self, server):
@@ -117,14 +113,14 @@ class OpenAILive:
         start = [f for f in self.server.frames if f["type"] == "session.start"][-1]
         return str(start["session"].get("input", ""))
 
-    async def answer(self, question, text, *, manual, seconds=0.4):
+    async def answer(self, question, text, *, seconds=0.4):
         for source, words in (("input", question), ("output", text)):
             kind = f"session.{source}_transcript.delta"
             await self.server.send({"type": kind, "delta": words})
         data = reply(seconds)
         await self.server.send({"type": "session.output_audio.delta", "delta": data})
 
-    async def request_text(self, manual, **fields):
+    async def request_text(self, **fields):
         await self.server.parallel_tools("show_text", [fields])
 
     @property
@@ -149,7 +145,7 @@ class OpenAILive:
                 },
             }
         )
-        await self.answer("the steps?", "They're in chat.", manual=False)
+        await self.answer("the steps?", "They're in chat.")
 
     async def finish(self):
         """The answer is complete."""
@@ -160,115 +156,6 @@ class OpenAILive:
 
     async def drop(self):
         self.server.drop()
-
-
-class OpenAIRealtime(OpenAILive):
-    name, manual = "openai", True
-
-    class Server(RealtimeServer):
-        opened = ended = 0
-
-        async def _handle(self, conn):
-            self.opened += 1
-            await super()._handle(conn)
-            self.ended += 1
-
-    turn = asked = 0
-
-    async def _sent(self, kind):
-        """The adapter sends `kind` once for every press."""
-        await wait_until(lambda: self.server.types.count(kind) == self.asked)
-
-    def settings(self):
-        return openai_realtime_settings(websocket_base_url=self.server.url)
-
-    @property
-    def calls(self):
-        return self.server.opened
-
-    @property
-    def ended(self):
-        return self.server.ended
-
-    @property
-    def audio(self):
-        kind = "input_audio_buffer.append"
-        return [f["audio"] for f in self.server.frames if f["type"] == kind]
-
-    @property
-    def told(self):
-        last = max(
-            n for n, kind in enumerate(self.server.types) if kind == "session.update"
-        )
-        items = [
-            f["item"]
-            for f in self.server.frames[last:]
-            if f["type"] == "conversation.item.create"
-        ]
-        return str(items or "")
-
-    async def answer(self, question, text, *, manual, seconds=0.4):
-        key = await self.begin(question, manual)
-        await self.server.assistant(key, text=text)
-        await self.server.audio(base64.b64decode(reply(seconds)), key)
-
-    async def begin(self, question, manual):
-        self.turn += 1
-        key = str(self.turn)
-        if manual:
-            self.asked += 1
-            await self._sent("input_audio_buffer.commit")
-        else:
-            await self.server.speech(key)
-        await self.server.committed(key)
-        if manual:
-            await self._sent("response.create")
-        await self.server.user(key, text=question)
-        await self.server.created(key)
-        return key
-
-    async def request_text(self, manual, **fields):
-        key = await self.begin("the steps?", manual)
-        await self.server.done(
-            key,
-            output=[
-                {
-                    "type": "function_call",
-                    "name": "show_text",
-                    "call_id": "display",
-                    "arguments": json.dumps(fields),
-                }
-            ],
-        )
-
-    async def after_text(self):
-        def followup():
-            return next(
-                (
-                    f["response"]["metadata"]
-                    for f in self.server.frames
-                    if f["type"] == "response.create"
-                    and "metadata" in f.get("response", {})
-                ),
-                None,
-            )
-
-        await wait_until(followup)
-        metadata = followup()
-        self.turn += 1
-        key = str(self.turn)
-        await self.server.created(key, metadata=metadata)
-        await self.server.assistant(key, text="They're in chat.")
-        await self.server.audio(base64.b64decode(reply(0.4)), key)
-
-    async def finish(self):
-        await self.server.done(str(self.turn))
-
-    async def interrupted(self):
-        await self.server.speech(str(self.turn + 1))
-
-    async def drop(self):
-        self.server.conn.transport.abort()
 
 
 class GeminiLive(OpenAILive):
@@ -299,11 +186,7 @@ class GeminiLive(OpenAILive):
     def told(self):
         return str(self.server.creates[-1].get("input") or "")
 
-    async def request_text(self, manual, **fields):
-        if manual:
-            await self.server.wait_for("input.audio.activity_end")
-        if self.manual:
-            await self._status("in_progress")
+    async def request_text(self, **fields):
         await self.server.send(
             {
                 "event_type": "function_call",
@@ -312,31 +195,16 @@ class GeminiLive(OpenAILive):
                 "arguments": fields,
             }
         )
-        if self.manual:
-            await self._status("requires_action")
 
     @property
     def outputs(self):
         return [f["result"] for f in self.server.of_type("function_result")]
 
     async def after_text(self):
-        await self.answer("the steps?", "They're in chat.", manual=False)
+        await self.answer("the steps?", "They're in chat.")
 
-    async def _status(self, value):
-        await self.server.send(
-            {
-                "event_type": "interaction.status_update",
-                "interaction_id": f"int_{self.calls}",
-                "status": value,
-            }
-        )
-
-    async def answer(self, question, text, *, manual, seconds=0.4):
+    async def answer(self, question, text, *, seconds=0.4):
         self.turn += 1
-        if self.manual:
-            if manual:
-                await self.server.wait_for("input.audio.activity_end")
-            await self._status("in_progress")
         kind = "output.transcript."
         for source, words in (("user", question), ("model", text)):
             tid = {"transcript_id": f"{source}{self.turn}"}
@@ -362,8 +230,6 @@ class GeminiLive(OpenAILive):
     async def finish(self):
         stream = {"stream_id": f"s{self.turn}"}
         await self.server.send({"event_type": "output.audio.stop"} | stream)
-        if self.manual:
-            await self._status("idle")
 
     async def interrupted(self):
         await self.server.send(
@@ -374,21 +240,12 @@ class GeminiLive(OpenAILive):
         await self.server.drop()
 
 
-class Gemini(GeminiLive):
-    name, manual = "gemini", True
-
-    def settings(self):
-        return gemini_settings(base_url=self.server.base_url)
-
-
-MODELS = (OpenAILive, GeminiLive, OpenAIRealtime, Gemini)
+MODELS = (OpenAILive, GeminiLive)
 
 
 class Stack:
     def __init__(self, model, trigger):
         self.model, self.trigger = model, trigger
-        self.manual = model.manual and trigger == "press"
-        self.shared = not model.manual  # One call for everybody, with buttons.
         self.guild, self.voice, self.text, self.member, self.vc = (
             make_guild_and_channel(user_id=USER)
         )
@@ -426,7 +283,7 @@ class Stack:
 
     @property
     def active(self):
-        if self.shared and not any(p.connected for p in self.runtime.status.people):
+        if not any(p.connected for p in self.runtime.status.people):
             return False
         return self.runtime.state is LiveWindowState.ACTIVE
 
@@ -484,36 +341,25 @@ class Stack:
             await wait_until(lambda: pool.has_user(USER))
 
     async def open(self):
-        """Press push-to-talk or Join, or say the wake word, until the call is up."""
+        """Join, or say the wake word, until the call is up."""
         calls = self.model.calls
-        if self.trigger == "press" and self.shared:
+        if self.trigger == "join":
             assert "You’re in" in (await self.click("Join")).answer
-        elif self.trigger == "press":
-            await self.session.handle_pushtotalk_reaction(USER, True, self.member)
         else:
             await self.frames(*VOICE)
         await wait_until(lambda: self.active and self.model.calls > calls)
 
-    async def release(self):
-        """Take the reaction off again. A call by wake word or button has none."""
-        if self.trigger == "press" and not self.shared:
-            await self.session.handle_pushtotalk_reaction(USER, False, self.member)
-
     async def ask(self, question="a question", text="an answer", **kwargs):
         """Speak, and let the model begin to answer. Playback has started."""
         await self.speak()
-        if self.manual:
-            await self.release()
         before = self.played
-        await self.model.answer(question, text, manual=self.manual, **kwargs)
+        await self.model.answer(question, text, **kwargs)
         await wait_until(lambda: self.played > before)
 
     async def withdraw(self):
-        """Take 👂 off, or press Leave. 🎙️ has only the clearing of all reactions."""
-        if self.trigger == "press" and self.shared:
+        """Take 👂 off, or press Leave."""
+        if self.trigger == "join":
             await self.click("Leave")
-        elif self.trigger == "press":
-            await self.session.handle_reactions_cleared(None)
         else:
             await self.session.handle_consent_reaction(USER, False, self.member)
 

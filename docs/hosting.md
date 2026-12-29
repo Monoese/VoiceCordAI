@@ -31,11 +31,11 @@ person or role and choose **Copy ID**.
 | --- | --- | --- | --- |
 | `openai-live` (default) | one shared call | on | yes, and it can say results aloud |
 | `gemini-live` | one shared call | off | no |
-| `openai` | one person at a time | no | yes, results on cards |
-| `gemini` | one person at a time | off | yes, results on cards |
 
 `AI_SERVICE_PROVIDER` chooses the one to start with. You can switch to every model whose
-API key is set.
+API key is set. With only a Gemini key, Pi is unavailable, even if
+`DELEGATION_MODE=local`. If upgrading from `openai` or `gemini`, choose a shared
+model explicitly: who is heard and how the call is billed have changed.
 
 - `openai-live` uses a second model (`LIVE_BACKEND_MODEL`) to search and to write
   in the chat.
@@ -55,7 +55,7 @@ API key is set.
   oldest lines go. Pi's questions and short results are part of it. What the AI companies
   keep is up to their terms; the bot asks for no stored sessions where they offer the choice.
 - **The card is the control.** Deleting it, or moving the bot to another voice channel, ends
-  the session at once. Clearing its reactions withdraws 👂 and 🎙️.
+  the session at once. Clearing reactions withdraws 👂 but does not undo **Join**.
 - **Logs** hold no conversations and no keys, unless you set `LOG_THIRD_PARTY_DEBUG=1`: use
   that only for short, private debugging.
 
@@ -133,7 +133,7 @@ Good to know:
 | What you see | What to do |
 | --- | --- |
 | It stops at the start (status 78) | Read the last line: a setting is wrong or missing, the token was refused, or Message Content Intent is off. |
-| `/connect` asks for `OPENAI_API_KEY`, but you use Gemini | Set `AI_SERVICE_PROVIDER=gemini-live` or `gemini`. |
+| `/connect` asks for `OPENAI_API_KEY`, but you use Gemini | Set `AI_SERVICE_PROVIDER=gemini-live`. |
 | No commands in the `/` menu | Restart Discord. Then check the bot's log and your Use Application Commands permission. Chat commands still work. |
 | Chat commands do nothing | Check Message Content Intent, `COMMAND_PREFIX` and the allowed IDs. |
 | Reactions do nothing | Use the newest card; `/connect` links to it. Check Add Reactions and Read Message History. |

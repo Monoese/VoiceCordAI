@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-type Trigger = Literal["ear", "ptt", "word", "join"]
+type Trigger = Literal["ear", "word", "join"]
 type IgnoredReason = Literal[
     "access",
     "switching",
@@ -31,7 +31,6 @@ type IgnoredReason = Literal[
     "ended",
     "ending",
     "deaf",
-    "shared",
 ]
 
 RECEIPT_S = 60
@@ -103,8 +102,7 @@ def _label(trigger: Trigger) -> str:
         return f"'{wake_word_name()}'"
     if trigger == "join":
         return "**Join**"
-    ear = trigger == "ear"
-    return Config.REACTION_GRANT_CONSENT if ear else Config.REACTION_TRIGGER_PTT
+    return Config.REACTION_GRANT_CONSENT
 
 
 def retry(trigger: Trigger) -> str:
@@ -210,7 +208,6 @@ class SessionNotices:
             "ending": f"The last call is closing. In a moment, {again}.",
             "deaf": DEAFENED,
             "ended": f"Session ended. Use `{Config.COMMAND_PREFIX}connect`.",
-            "shared": "Use **Join** on this model.",
         }[reason]
 
     async def safe_ctx_send(self, ctx: commands.Context, text: str) -> None:
@@ -219,9 +216,8 @@ class SessionNotices:
         except Exception:
             logger.warning("Failed to send reply in guild %s", self.guild.id)
 
-    def no_detector(self, user_id: int, *, shared: bool = False) -> None:
-        """The card lists this person as opted in, yet nobody listens for them."""
-        other = _label("join" if shared else "ptt")
+    def no_detector(self, user_id: int) -> None:
+        other = _label("join")
         self.throttled_notice(
             ("no_detector", user_id),
             f"{self.member_name(user_id)}: I can’t detect “{wake_word_name()}” for you right now. Use {other}.",
@@ -291,11 +287,8 @@ class SessionNotices:
         self, revoked: bool, *, call: Literal["ended", "on", "none"] | None = None
     ) -> None:
         """`call`: what became of a call that everybody shares, if the model holds one."""
-        ptt = Config.REACTION_TRIGGER_PTT
         parts = []
-        if call is None:
-            parts.append(f"If {ptt} is lit, remove and add it again.")
-        elif call == "ended":
+        if call == "ended":
             parts.append("Call ended. Press **Join** to return.")
         elif call == "on":
             parts.append("Check who’s still in on the card.")

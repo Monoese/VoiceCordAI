@@ -12,14 +12,11 @@ from src.audio import wakeword
 from src.bot.cogs import voice_cog
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session import link_recovery
-from src.bot.session.live_policy import LiveWindowState
 from src.bot.state import BotStateEnum
 from tests.support import probe
 from tests.support.ingress import BlockingModel, write
-from tests.support.live_harness import MANUAL_CAPS
-from tests.support.live_sessions import Card, ask, live_session, open_call
-from tests.support.sessions import make_session, wait_until
-
+from tests.support.live_sessions import Card, live_session, open_call
+from tests.support.sessions import Click, make_session, wait_until
 
 FORBIDDEN = discord.Forbidden(MagicMock(status=403), "no access")
 
@@ -42,7 +39,7 @@ def set_voice(session, *, connected: bool) -> None:
 @pytest.mark.asyncio
 async def test_short_gateway_reconnect_keeps_the_call(monkeypatch):
     session, provider = await live_session()
-    card = Card(session, mic={1})
+    card = Card(session)
     call = await open_call(session, provider)
     monkeypatch.setattr(link_recovery, "GATEWAY_GRACE_S", 0.1)
 
@@ -59,7 +56,7 @@ async def test_short_gateway_reconnect_keeps_the_call(monkeypatch):
 @pytest.mark.asyncio
 async def test_long_gateway_outage_ends_the_call_until_reactions_are_read(short_grace):
     session, provider = await live_session()
-    Card(session, mic={1})
+    Card(session)
     call = await open_call(session, provider)
 
     session.links.gateway_lost()
@@ -69,15 +66,14 @@ async def test_long_gateway_outage_ends_the_call_until_reactions_are_read(short_
     await session.wait_quiescent()
     assert session.bot_state.current_state is BotStateEnum.CONNECTION_ERROR
     assert "checking Discord reactions" in session.ui_manager.get_message_content()
-    await session.handle_pushtotalk_reaction(1, False)
-    await session.handle_pushtotalk_reaction(1, True)
+    click = Click(SimpleNamespace(id=1, roles=[], bot=False))
+    await session.live.desk.join_clicked(click)
+    assert "Discord reconnects" in click.answer
     assert not provider.pending
 
     assert await session.reconcile_after_gateway_reset()
 
     assert session.bot_state.current_state is BotStateEnum.STANDBY
-    session.notices.send_notice.assert_awaited_once()
-    await session.handle_pushtotalk_reaction(1, False)
     await open_call(session, provider)  # Capture stayed attached.
     await session.cleanup()
 
@@ -86,7 +82,7 @@ async def test_long_gateway_outage_ends_the_call_until_reactions_are_read(short_
 async def test_repeated_losses_do_not_postpone_the_deadline(monkeypatch):
     monkeypatch.setattr(link_recovery, "GATEWAY_GRACE_S", 0.1)
     session, provider = await live_session()
-    card = Card(session, mic={1})
+    card = Card(session)
     call = await open_call(session, provider)
 
     async def retry_forever():
@@ -113,7 +109,7 @@ async def test_repeated_losses_do_not_postpone_the_deadline(monkeypatch):
 async def test_stalled_reread_does_not_extend_the_grace_period(short_grace):
     """RESUMED alone proves nothing: a removal may have been missed."""
     session, provider = await live_session()
-    card = Card(session, mic={1})
+    card = Card(session)
     call = await open_call(session, provider)
     card.release.clear()
 
@@ -132,35 +128,10 @@ async def test_stalled_reread_does_not_extend_the_grace_period(short_grace):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answering", [False, True])
-async def test_gateway_outage_drops_a_press_in_any_phase(short_grace, answering):
-    """A question cut off is never asked, and an asked one is not answered."""
-    session, provider = await live_session(MANUAL_CAPS)
-    card = Card(session, mic={1})
-    call = await open_call(session, provider)
-    if answering:
-        card.mic.clear()
-        await ask(session, call)
-
-    session.links.gateway_lost()
-    await wait_until(lambda: call.gated)
-    await session.wait_quiescent()
-    assert session.bot_state.current_state is BotStateEnum.CONNECTION_ERROR
-    await session.handle_pushtotalk_reaction(1, False)
-    await session.wait_quiescent()
-    assert (call.ended_after is not None) is answering
-
-    assert await session.reconcile_after_gateway_reset()
-    session.notices.send_notice.assert_awaited_once()
-    assert not provider.violations
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
 async def test_a_call_from_before_the_outage_is_dropped_in_any_order(short_grace):
     """A finished re-read may win the lock before the suspension settles."""
     session, provider = await live_session()
-    Card(session, mic={1})  # The read sees the button still held.
+    Card(session)
     fetch = session.ui_manager.fetch_status_message
     call = await open_call(session, provider)
 
@@ -279,7 +250,7 @@ async def test_reaction_added_during_the_read_is_kept(fails):
 
 
 @pytest.mark.asyncio
-async def test_regrant_and_new_press_during_the_read_survive():
+async def test_regrant_and_rejoin_during_the_read_survive():
     """The same user may hold a newer grant and permit than the one being checked."""
     session, provider = await live_session()
     await session.handle_consent_reaction(1, True)
@@ -291,7 +262,7 @@ async def test_regrant_and_new_press_during_the_read_survive():
     await card.reading.wait()
     for added in (False, True):
         await session.handle_consent_reaction(1, added)
-    await session.handle_pushtotalk_reaction(1, False)
+    session.live.runtime.stop_user(1)
     await session.live.runtime.wait_idle()
     second = await open_call(session, provider)
     card.release.set()
@@ -380,17 +351,6 @@ async def test_owner_leaving_during_a_voice_migration_ends_the_call():
 
 
 @pytest.mark.asyncio
-async def test_press_released_without_a_known_channel_is_not_answered():
-    session, provider = await live_session(MANUAL_CAPS)
-    call = await open_call(session, provider)
-    set_voice(session, connected=False)
-    await session.handle_pushtotalk_reaction(1, False)
-    await wait_until(lambda: call.gated)
-    assert call.ended_after is None and not provider.violations
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
 async def test_dead_reader_ends_the_call_and_refuses_new_ones():
     session, provider = await live_session()
     call = await open_call(session, provider)
@@ -398,14 +358,14 @@ async def test_dead_reader_ends_the_call_and_refuses_new_ones():
     session.deps.on_reader_stopped()
     assert call.gated  # Synchronously, before any notice.
     await session.wait_quiescent()
-    await session.handle_pushtotalk_reaction(1, False)
-    await session.handle_pushtotalk_reaction(1, True)
+    click = Click(SimpleNamespace(id=1, roles=[], bot=False))
+    await session.live.desk.join_clicked(click)
     await session.wait_quiescent()
 
     assert len(provider.calls) == 1
-    lost, refused = session.notices.send_notice.await_args_list
+    [lost] = session.notices.send_notice.await_args_list
     assert "Restart with" in lost.args[0]
-    assert "can’t receive audio" in refused.args[0]
+    assert "can’t receive audio" in click.answer
     await session.cleanup()
 
 
@@ -578,8 +538,12 @@ async def test_wake_audio_from_a_suspension_never_opens_a_call(
         write(live.ingress, seq, value=0)
     await wait_until(lambda: provider.pending)
     provider.resolve_all()
-    await wait_until(lambda: provider.sessions and provider.sessions[-1].pushes)
-    assert not any(any(pcm) for pcm in provider.sessions[-1].pushes)
+    await wait_until(
+        lambda: provider.sessions and len(provider.sessions[-1].pushes) >= 8
+    )
+    assert not any(
+        any(pcm) for chunk in provider.sessions[-1].pushes for _, pcm in chunk.voices
+    )
     await session.cleanup()
 
 
@@ -605,6 +569,10 @@ async def test_a_stop_invalidates_only_the_affected_wake_audio(
     ctx = MagicMock(send=AsyncMock(), defer=AsyncMock())
     if stop == "clear":
         await live.clear_history(ctx)
+        if in_call:
+            await wait_until(lambda: provider.pending)
+            provider.resolve_all()
+            await wait_until(lambda: len(provider.sessions) == 2)
     else:
         ctx.author.id = 2 if stop == "other" else 1
         await live.hangup_live_window(ctx)
@@ -624,14 +592,22 @@ async def test_a_stop_invalidates_only_the_affected_wake_audio(
     write(live.ingress, 25, value=0)
     await wait_until(lambda: live.wake_pool.preroll(1, grant.token, after_seq=0))
     await session.wait_quiescent()
-    assert len(model.samples) == scans and len(provider.calls) == calls
+    assert len(model.samples) == scans
+    assert len(provider.calls) == calls + int(in_call and stop == "clear")
 
     for seq in range(26, 40):  # Still listening, from the clear onwards only.
         write(live.ingress, seq, value=0)
-    await wait_until(lambda: provider.pending)
-    provider.resolve_all()
-    await wait_until(lambda: provider.sessions and provider.sessions[-1].pushes)
-    assert not any(any(pcm) for pcm in provider.sessions[-1].pushes)
+    if in_call and stop == "clear":
+        await wait_until(lambda: len(model.samples) > scans)
+    else:
+        await wait_until(lambda: provider.pending)
+        provider.resolve_all()
+    await wait_until(
+        lambda: provider.sessions and len(provider.sessions[-1].pushes) >= 8
+    )
+    assert not any(
+        any(pcm) for chunk in provider.sessions[-1].pushes for _, pcm in chunk.voices
+    )
     await session.cleanup()
 
 
@@ -695,10 +671,9 @@ async def test_a_broken_revocation_listener_ends_the_session(ending):
         assert ended == ["consent withdrawal did not complete"]
         # Teardown is only queued; nothing may be granted in the meantime.
         await session.handle_consent_reaction(1, True)
-        await session.handle_pushtotalk_reaction(1, True)
     assert call.gated and session.flags.control_lost
     assert not session.consent_registry.snapshot.grants
-    assert not session.consent_registry.snapshot.permits
+    assert not session.consent_registry.snapshot.calls
     await session.cleanup()
 
 
@@ -712,7 +687,7 @@ async def test_a_broken_step_never_leaves_a_suspended_call_open(short_grace):
     session.links.gateway_lost()
     await wait_until(lambda: session.flags.control_link_down)
     assert call.gated and session.flags.control_lost and len(ended) == 1
-    assert not session.consent_registry.snapshot.permits
+    assert not session.consent_registry.snapshot.calls
     await session.cleanup()
 
 
@@ -787,30 +762,4 @@ async def test_an_older_read_cannot_undo_a_newer_one(error):
     slow.release.set()
     assert await first
     assert session.bot_state.get_consented_user_ids() == {1}
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("removal_seen", [True, False])
-async def test_a_press_during_the_read_needs_a_removal(removal_seen):
-    """The old press was still lit after a hang-up. An add alone may be a repeat."""
-    session, provider = await live_session()
-    await open_call(session, provider)
-    session.live.runtime.hangup()
-    await session.live.runtime.wait_idle()
-    session.links.gateway_lost()
-    card = Card(session)
-    card.release.clear()
-    read = asyncio.create_task(session.reconcile_after_gateway_reset())
-    await card.reading.wait()
-    if removal_seen:
-        await session.handle_pushtotalk_reaction(1, False)
-        call = await open_call(session, provider)
-    else:
-        await session.handle_pushtotalk_reaction(1, True)
-        await session.wait_quiescent()
-        assert session.live.runtime.state is LiveWindowState.STANDBY
-    card.release.set()
-    assert await read
-    assert not removal_seen or not call.gated
     await session.cleanup()

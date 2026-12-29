@@ -19,7 +19,7 @@ from src.ai_services.registry import (
     usable_provider_names,
 )
 from src.exceptions import ConfigurationError
-from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.call_settings import LiveWindowState
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -176,13 +176,7 @@ class ProviderSwitcher:
                     elif voice_epoch != self._flags.voice_epoch:
                         cancel_reason = "the session changed meanwhile"
                     else:
-                        rt = self._live.runtime
-                        in_call = (
-                            bool(self._deps.consent.snapshot.calls)
-                            if self._live.desk
-                            else rt is not None
-                            and rt.state is not LiveWindowState.STANDBY
-                        )
+                        in_call = bool(self._deps.consent.snapshot.calls)
                         self._flags.switching_provider = True
                         dispose = await coord.promote_candidate_provider(
                             provider_name, candidate, preferences, launch
@@ -227,11 +221,7 @@ class ProviderSwitcher:
             elif continued and self._deps.consent.snapshot.calls:
                 text += " " + RECONNECTING
             elif in_call and not continued:
-                text += (
-                    f" Previous turn ended. Add {Config.REACTION_TRIGGER_PTT} again to ask."
-                    if spec.manual_turns
-                    else " Previous call ended. Press **Join** to talk."
-                )
+                text += " Previous call ended. Press **Join** to talk."
             if self._deps.ui.has_work():
                 text += " Existing tasks continue."
             await receipt(ctx, text)

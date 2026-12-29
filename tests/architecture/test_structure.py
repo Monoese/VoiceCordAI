@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
 SESSION_DIR = ROOT / "src/bot/session"
 
-TESTS_PRIVATE_MAX = 107
+TESTS_PRIVATE_MAX = 91
 SESSION_GETATTR_MAX = 23
 
 TEST_MODULE_IMPORT = re.compile(r"^tests(\.\w+)*\.test_\w+$")

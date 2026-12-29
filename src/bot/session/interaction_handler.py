@@ -28,12 +28,9 @@ def _normalize_emoji(emoji: object) -> str:
 
 
 def reaction_kind(emoji: object) -> str | None:
-    """Classify a status-card reaction emoji as ``"consent"``, ``"ptt"`` or neither."""
     normalized = _normalize_emoji(emoji)
     if normalized == _normalize_emoji(Config.REACTION_GRANT_CONSENT):
         return "consent"
-    if normalized == _normalize_emoji(Config.REACTION_TRIGGER_PTT):
-        return "ptt"
     return None
 
 
@@ -58,24 +55,20 @@ class InteractionHandler:
         self.ui_manager = ui_manager
         self.guild_session = guild_session
 
-    async def read_reactions(
-        self, message: discord.Message
-    ) -> tuple[set[int], set[int]]:
+    async def read_reactions(self, message: discord.Message) -> set[int]:
         consent: set[int] = set()
-        ptt: set[int] = set()
         for reaction in message.reactions:
             kind = reaction_kind(reaction.emoji)
             if kind is None:
                 continue
-            target = consent if kind == "consent" else ptt
             kinds = [discord.ReactionType.normal]
             if reaction.burst_count:  # Super reactions are listed separately.
                 kinds.append(discord.ReactionType.burst)
             for each in kinds:
                 async for user in reaction.users(type=each):
                     if not self._is_bot(user.id):
-                        target.add(user.id)
-        return consent, ptt
+                        consent.add(user.id)
+        return consent
 
     def _is_status_message(self, guild_id: int | None, message_id: int) -> bool:
         status_id = self.ui_manager.get_message_id()
@@ -101,14 +94,9 @@ class InteractionHandler:
         if kind is None:
             return
         member = getattr(payload, "member", None) if added else None
-        if kind == "consent":
-            await self.guild_session.handle_consent_reaction(
-                payload.user_id, added, member=member
-            )
-        else:
-            await self.guild_session.handle_pushtotalk_reaction(
-                payload.user_id, added, member=member
-            )
+        await self.guild_session.handle_consent_reaction(
+            payload.user_id, added, member=member
+        )
 
     async def handle_raw_reaction_clear(
         self, payload: discord.RawReactionClearEvent

@@ -1,8 +1,8 @@
 """Gemini duplex contract and lifecycle tests through the installed SDK."""
 
-import re
 import asyncio
 import base64
+import re
 import threading
 from dataclasses import replace
 from typing import get_args
@@ -19,6 +19,7 @@ from src.ai_services.events import (
     ContinuityMessage,
     DelegationFinishedEvent,
     DelegationStartedEvent,
+    SharedCall,
     ToolBatchRequestedEvent,
     ToolCall,
     ToolOutput,
@@ -26,33 +27,31 @@ from src.ai_services.events import (
     UsageUpdatedEvent,
     WindowClosedEvent,
     WindowHealthEvent,
-    WindowOwner,
     WindowStartedEvent,
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession
 from src.ai_services.local_tools import NO_RESULT, SHOW_TEXT
-from src.ai_services.providers.window_provider import WindowOpenCancelledError
 from src.ai_services.providers.gemini_live import session as duplex_session
-from src.ai_services.providers.gemini_live.provider import (
-    GeminiLiveProvider,
-)
 from src.ai_services.providers.gemini_live.config import (
     build_create_params,
     build_gemini_live_tools,
 )
-from src.audio.contracts import OutputPort, OutputProfile, PlaybackStreamHandle
+from src.ai_services.providers.gemini_live.provider import (
+    GeminiLiveProvider,
+)
+from src.ai_services.providers.window_provider import WindowOpenCancelledError
+from src.audio.contracts import OutputPort, PlaybackStreamHandle
 from src.audio.output import OutputController
 from src.exceptions import AIConnectionError, ConfigurationError
-from tests.support.providers import gemini_live_settings
-from tests.support.sessions import make_guild_and_channel, wait_until
 from tests.ai_services.fake_gemini_live_server import (
     FakeGeminiLiveServer,
     find_pydantic_extras,
 )
-
+from tests.support.providers import gemini_live_settings
+from tests.support.sessions import make_guild_and_channel, wait_until
 
 pytestmark = pytest.mark.asyncio
-OWNER = WindowOwner(12, 34, "owner", "ptt", 1)
+OWNER = SharedCall(12, 34)
 HISTORY = (
     ContinuityMessage("developer", "briefly"),
     ContinuityMessage("user", "hello"),
@@ -74,8 +73,8 @@ class Window:
             close_timeout_s=1,
         )
         self.output = Mock(spec=OutputPort)
-        self.output.begin.side_effect = lambda stream, fmt, profile: (
-            PlaybackStreamHandle(stream, self.output.begin.call_count, fmt, profile)
+        self.output.begin.side_effect = lambda stream, fmt: PlaybackStreamHandle(
+            stream, self.output.begin.call_count, fmt
         )
         self.signal = AttemptCancelSignal()
         self.events = []
@@ -178,15 +177,10 @@ async def test_config_and_readiness(window):
     assert provider.processing_audio_format == (16000, 1)
     assert provider.response_audio_format == (24000, 1)
     provider.validate_ready()
-    extra = ({"type": "code_execution"},)
-    assert build_gemini_live_tools(replace(config, tools=extra)) == [
-        {"type": "google_search"},
-        SHOW_TEXT,
-        *extra,
+    assert build_gemini_live_tools(config) == [{"type": "google_search"}, SHOW_TEXT]
+    assert build_gemini_live_tools(replace(config, enable_google_search=False)) == [
+        SHOW_TEXT
     ]
-    assert build_gemini_live_tools(
-        replace(config, enable_google_search=False, tools=extra)
-    ) == [SHOW_TEXT, *extra]
     for key in ("model", "api_key"):
         with pytest.raises(ConfigurationError):
             GeminiLiveProvider(replace(config, **{key: " "})).validate_ready()
@@ -286,9 +280,9 @@ async def test_duplex(window):
     assert window.of_type(DelegationFinishedEvent) == [
         DelegationFinishedEvent(45, 1, "s", None, "completed")
     ]
-    handle = PlaybackStreamHandle("gemini-45-1", 1, (24000, 1), OutputProfile.LIVE)
+    handle = PlaybackStreamHandle("gemini-45-1", 1, (24000, 1))
     assert window.output.method_calls == [
-        call.begin(handle.stream_id, (24000, 1), profile=OutputProfile.LIVE),
+        call.begin(handle.stream_id, (24000, 1)),
         call.enqueue(handle, b"\x01\x02"),
     ]
     a, b = await asyncio.gather(session.close("idle"), session.close("idle"))
@@ -412,13 +406,13 @@ async def test_interrupted_and_inline_audio(window):
     ]:
         await window.server.send(event)
     await window.wait_for(TranscriptDeltaEvent)
-    first = PlaybackStreamHandle("gemini-45-1", 1, (24000, 1), OutputProfile.LIVE)
+    first = PlaybackStreamHandle("gemini-45-1", 1, (24000, 1))
     second = replace(first, token=2)
     assert window.output.method_calls == [
-        call.begin(first.stream_id, (24000, 1), profile=OutputProfile.LIVE),
+        call.begin(first.stream_id, (24000, 1)),
         call.enqueue(first, b"\x01\x02"),
         call.flush(first),
-        call.begin(second.stream_id, (24000, 1), profile=OutputProfile.LIVE),
+        call.begin(second.stream_id, (24000, 1)),
         call.enqueue(second, b"\x01\x02"),
         call.enqueue(second, b"\x03\x04"),
         call.flush(second),

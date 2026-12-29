@@ -36,7 +36,6 @@ from .response_steps import ResponseSteps
 from src.audio.contracts import (
     CallChunk,
     OutputPort,
-    OutputProfile,
     PlaybackStreamHandle,
 )
 from src.core.tasks import RESULT_LINE_BYTES
@@ -473,7 +472,6 @@ class OpenAILiveWindowSession:
                             self._output_handle = self._output.begin(
                                 f"live-{self.window_epoch}-{self.socket_epoch}",
                                 self.response_audio_format,
-                                profile=OutputProfile.LIVE,
                             )
                         handle = self._output_handle
                     if not self._first_audio_recv:

@@ -15,29 +15,28 @@ from src.ai_services.events import (
     AttemptCancelSignal,
     DelegationFinishedEvent,
     DelegationSearchEvent,
-    WindowStartedEvent,
     ToolBatchRequestedEvent,
     ToolCall,
-    TranscriptDeltaEvent,
     WindowHealthEvent,
+    WindowStartedEvent,
 )
 from src.ai_services.registry import PROVIDERS
 from src.audio.contracts import CallChunk
 from src.bot.session import link_recovery, live_controller, provider_switcher
 from src.bot.session.call_card import CallCard
 from src.bot.session.live_call import CallStatus, Participant
-from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.call_settings import LiveWindowState
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState, BotStateEnum
 from src.config.config import Config
-from src.exceptions import AIConnectionError
-from src.core.preferences import SessionPreferences
 from src.core.consent import ConsentRegistry
+from src.core.preferences import SessionPreferences
 from src.core.tasks import RESULT_LINE_BYTES, TaskResult
+from src.exceptions import AIConnectionError
 from tests.support.commands import Menu, command_bot, text_command
 from tests.support.fake_runner import FakeRunner
-from tests.support.live_harness import MANUAL_CAPS, FakeProvider
-from tests.support.live_sessions import Card, open_call, ask
+from tests.support.live_sessions import Card
+from tests.support.sessions import wait_until
 from tests.support.providers import spec
 from tests.support.sessions import Click
 from tests.support.shared_call import ALICE, BOB, CAROL
@@ -54,7 +53,7 @@ async def room(monkeypatch):
 
 
 @pytest_asyncio.fixture
-async def local(room, monkeypatch):
+async def local(room, monkeypatch, request):
     """Switch a real session to local work. Only Pi itself is a stand-in."""
     session = room.session
     room.clock.now = time.monotonic()
@@ -78,7 +77,11 @@ async def local(room, monkeypatch):
     assert ALICE in session.consent_registry.snapshot.grants
     assert "Pi can run host commands" in room.card and "**Pi on**" in room.card
     assert "aloud" in room.card and "here" in room.card
-    assert "You’re in" in (await room.click(ALICE)).answer
+    if getattr(request, "param", None) == "wake":
+        await room.say_alexa(ALICE)
+        assert ALICE in room.inside
+    else:
+        assert "You’re in" in (await room.click(ALICE)).answer
     await room.talk(ALICE, frames=24)
     call = room.vendor.sessions[-1]
     call.request("first", "Take notes")
@@ -1278,38 +1281,11 @@ async def test_automatic_write_rechecks_discord_even_in_a_normal_call(
     assert len(call.announcements) == 1
 
 
-def _manual_model(session):
-    manual = FakeProvider(session.consent_registry)
-    manual.capabilities = MANUAL_CAPS
-    session.ai_coordinator.provider_specs["openai"] = spec(
-        "openai", factory=lambda **_: manual
-    )
-    return manual
-
-
-@pytest.mark.parametrize("stop", ["Leave", "hangup"])
-async def test_a_turn_model_confirms_opting_out_of_a_shared_result(room, stop):
-    session = room.session
-    await room.click(ALICE)
-    ticket = session.deps.news.expect(session.conversation_memory.current)
-    old_card = SimpleNamespace(view=session.ui_manager.make_buttons())
-    _manual_model(session)
-    await session.set_provider(room.ctx, "openai")
-    assert ALICE in ticket.audience and session.live.turns is not None
-    if stop == "Leave":
-        answer = (await room.click(ALICE, stop, old_card)).answer
-    else:
-        answer = await room.command(ALICE, session.live.hangup_live_window)
-    assert ALICE not in ticket.audience and "opted out of spoken updates" in answer
-    assert "no turn" in await room.command(ALICE, session.live.hangup_live_window)
-
-
-@pytest.mark.parametrize("target", ["gemini-live", "openai", "cloud"])
+@pytest.mark.parametrize("target", ["gemini-live", "cloud"])
 async def test_a_committed_switch_stops_a_visit(room, waiting, target):
     visit = await _visit(room, waiting)
     old = room.vendor
     session = room.session
-    _manual_model(session)
     if target == "cloud":
         await session.switcher.set_brain(room.ctx, target)
     else:
@@ -1335,7 +1311,6 @@ async def test_a_job_finishing_during_disposal_cannot_reopen_the_old_model(
 ):
     old = room.vendor
     session = room.session
-    _manual_model(session)
     disposing, release = asyncio.Event(), asyncio.Event()
 
     async def dispose():
@@ -1343,7 +1318,7 @@ async def test_a_job_finishing_during_disposal_cannot_reopen_the_old_model(
         await release.wait()
 
     old.aclose = dispose
-    switch = asyncio.create_task(session.set_provider(room.ctx, "openai"))
+    switch = asyncio.create_task(session.set_provider(room.ctx, "gemini-live"))
     try:
         await asyncio.wait_for(disposing.wait(), 1)
         await _finish(room, waiting)
@@ -1356,20 +1331,17 @@ async def test_a_job_finishing_during_disposal_cannot_reopen_the_old_model(
 
 
 @pytest.mark.parametrize("join_before_result", [True, False])
-async def test_a_manual_task_can_gain_an_audience_before_it_ends(
+async def test_a_task_without_listeners_can_gain_an_audience_before_it_ends(
     room, local, join_before_result
 ):
     _, job = local
     session = room.session
     await room.click(ALICE, "Leave")
     await _finish(room, job)
-    _manual_model(session)
-    await session.set_provider(room.ctx, "openai")
     assert session.board.submit("second", "Summarize", fresh_speech=True)[0]
     second = await session.board.runner.started()
     if not join_before_result:
         await _finish(room, second)
-    await session.set_provider(room.ctx, "openai-live")
     await room.click(BOB)
     if join_before_result:
         await _finish(room, second)
@@ -1397,28 +1369,27 @@ async def test_leave_opts_out_even_if_you_rejoin_after_the_task_ends(room, local
     assert not second.announcements
 
 
-async def test_after_switching_to_turns_the_next_question_can_ask_if_it_is_done(
+async def test_after_switching_models_the_next_question_can_ask_if_it_is_done(
     room, local
 ):
     first, job = local
     session = room.session
-    manual = _manual_model(session)
     await room.click(ALICE, "Leave")
     await session.wait_quiescent()
-    notice = await room.command(ALICE, lambda ctx: session.set_provider(ctx, "openai"))
-    assert "OpenAI" in notice and not job.abort
+    notice = await room.command(
+        ALICE, lambda ctx: session.set_provider(ctx, "gemini-live")
+    )
+    assert "Gemini" in notice and not job.abort
     job.finish()
     await session.board.wait_settled()
     assert not first.announcements
     assert session.conversation_memory.current.begin()
-    window = await open_call(session, manual, uid=ALICE)
-    started, line = manual.calls[0]["history"]
+    await room.click(ALICE)
+    window = room.vendor.sessions[-1]
+    started, line = window.history
     assert started.text == 'Task 1 accepted: "Take notes"'
     assert "Done" in line.text
-    await ask(session, window, uid=ALICE)
-    manual.sink()(
-        TranscriptDeltaEvent(window.window_epoch, 1, "user", "Is it done?", None, None)
-    )
+    window.say("user", "Is it done?")
     assert session.conversation_memory.current.lines[-1].text == "Is it done?"
 
 
@@ -1633,15 +1604,6 @@ async def test_losing_a_role_blocks_join_but_not_leave(room, monkeypatch):
     assert room.inside == {ALICE}
     assert "mic is out" in (await room.click(ALICE, "Leave")).answer
     assert not room.inside
-
-
-async def test_the_mic_reaction_points_to_the_button(room):
-    assert room.cards[-1].reactions == [Config.REACTION_GRANT_CONSENT]
-    await room.session.handle_pushtotalk_reaction(ALICE, True, room.people[ALICE])
-    await room.session.handle_pushtotalk_reaction(ALICE, False, room.people[ALICE])
-    await room.settle()
-    (text,) = room.told
-    assert "**Join**" in text and not room.inside
 
 
 async def test_cost_reminder_at_ten_minutes_and_idle_exit_at_fifteen(room):
@@ -1896,68 +1858,35 @@ async def test_a_lost_gateway_ends_the_call_and_says_how_to_go_on(room, monkeypa
     assert room.cues == ["live_end"] and len(room.told) == 1
 
 
-@pytest.mark.parametrize("target", ["gemini-live", "openai"])
 async def test_a_switch_keeps_the_card_and_only_a_shared_call_stays_open(
-    room, target, monkeypatch
+    room, monkeypatch
 ):
     monkeypatch.setattr(Config, "WAKE_WORD_MODEL_PATH", "jasper_v1.onnx")
-    mic = Config.REACTION_TRIGGER_PTT
-    assert mic not in room.cards[-1].reactions
-
-    def turn_based(**_):
-        provider = FakeProvider(room.session.consent_registry)
-        provider.capabilities = MANUAL_CAPS
-        return provider
-
+    target = "gemini-live"
+    assert room.cards[-1].reactions == [Config.REACTION_GRANT_CONSENT]
     session, old = room.session, room.cards[-1]
-    session.ai_coordinator.provider_specs["openai"] = spec("openai", turn_based)
     await room.click(ALICE)
     await room.ear(BOB)
     await room.say_alexa(BOB)
     previous = room.vendor.sessions[-1]
     await room.talk(BOB)
     previous.say("user", "Bob spoke")
-    old_view = old.view
     room.cues.clear()
     said = await room.command(ALICE, lambda ctx: session.set_provider(ctx, target))
     assert PROVIDERS[target].label in said
     await room.settle()
     assert BOB in session.consent_registry.snapshot.grants
     assert room.cards == [old]
-    assert (old.view is None) is (target == "openai")
+    assert old.view is not None and old.reactions == [Config.REACTION_GRANT_CONSENT]
     assert not previous.open
-    if target == "gemini-live":
-        assert room.inside == {ALICE, BOB}
-        assert "Reconnecting everyone" in said
-        assert room.cues == ["live_end", "live_start"]
-        current = room.vendor.sessions[-1]
-        assert [m.text for m in current.history] == ["Bob spoke"]
-        await room.ear(BOB, False)
-        await room.talk(ALICE, BOB)
-        assert room.inside == {ALICE} and current.voices == {ALICE}
-    else:
-        assert room.cues == ["live_end"]
-        assert "ended" in said and "Jasper" in room.card and "Alexa" not in room.card
-        assert mic in old.reactions
-        assert not session.consent_registry.snapshot.calls
-        assert old_view.is_finished() and not session.live.runtime.provider.calls
-        await open_call(session, session.live.runtime.provider, uid=ALICE)
-        answer = await room.command(
-            BOB, lambda ctx: session.set_provider(ctx, "openai-live")
-        )
-        await room.settle()
-        assert "ended" in answer and "Join" in answer
-        assert (
-            mic not in old.reactions and Config.REACTION_GRANT_CONSENT in old.reactions
-        )
-        assert not room.inside and not room.vendor.sessions
-        assert not session.consent_registry.snapshot.permits
-        assert BOB in session.consent_registry.snapshot.grants
-        late = Click(room.people[ALICE])
-        await old_view.children[0].callback(late)
-        assert not room.inside
-        await room.say_alexa(BOB)
-        assert room.inside == {BOB}
+    assert room.inside == {ALICE, BOB}
+    assert "Reconnecting everyone" in said
+    assert room.cues == ["live_end", "live_start"]
+    current = room.vendor.sessions[-1]
+    assert [m.text for m in current.history] == ["Bob spoke"]
+    await room.ear(BOB, False)
+    await room.talk(ALICE, BOB)
+    assert room.inside == {ALICE} and current.voices == {ALICE}
 
 
 async def test_switch_discards_buffered_speech_at_a_different_rate(room):
@@ -2197,9 +2126,7 @@ async def test_a_deleted_card_ends_everything_at_once(room):
     await room.settle()
 
 
-@pytest.mark.parametrize(
-    "name", [n for n, s in PROVIDERS.items() if not s.manual_turns]
-)
+@pytest.mark.parametrize("name", PROVIDERS)
 async def test_the_card_of_a_shared_call_is_plain_and_fits(name, monkeypatch):
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {1})
     monkeypatch.setattr(Config, "COMMAND_PREFIX", "😀" * 32)
@@ -2545,3 +2472,34 @@ async def test_the_card_of_a_broken_link_fits(monkeypatch, name, issue):
     ui = SessionUIManager(SimpleNamespace(id=1), state, spec_lookup=lambda: model)
     ui.connection_issue = issue
     assert len(ui.get_message_content()) <= 2000
+
+
+@pytest.mark.parametrize("local", ["wake"], indirect=True)
+@pytest.mark.parametrize(
+    "event", ["hangup", "leave", "withdraw", "voice", "gateway", "reader"]
+)
+async def test_losing_a_speaker_does_not_cancel_accepted_work(
+    room, local, event, monkeypatch
+):
+    call, job = local
+    session = room.session
+    if event == "hangup":
+        await room.command(ALICE, session.live.hangup_live_window)
+    elif event == "leave":
+        await room.leave_voice(ALICE)
+    elif event == "withdraw":
+        await room.ear(ALICE, False)
+        assert ALICE not in room.inside
+    elif event == "voice":
+        await session.handle_voice_connection_update(7, None)
+    elif event == "gateway":
+        monkeypatch.setattr("src.bot.session.link_recovery.GATEWAY_GRACE_S", 0)
+        session.links.gateway_lost()
+        await wait_until(lambda: session.flags.control_link_down)
+    else:
+        session.deps.on_reader_stopped()
+    await session.wait_quiescent()
+    assert not call.open and not job.abort and session.board.running_count == 1
+    job.finish()
+    await session.board.wait_settled()
+    assert "Done" in room.tasks[0].reply.await_args.args[0]

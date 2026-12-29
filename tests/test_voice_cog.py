@@ -9,16 +9,17 @@ import asyncio
 import gc
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-import pytest
+
 import discord
+import pytest
 from discord.ext import commands
 
-from tests.support import probe
 from src.ai_services.registry import PROVIDERS
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.guild_session import GuildSession
 from src.config.config import Config
 from src.exceptions import StateTransitionError
+from tests.support import probe
 from tests.support.providers import spec, specs
 from tests.support.sessions import make_guild_and_channel, wait_until
 
@@ -36,7 +37,7 @@ def session_mock():
     return mock
 
 
-def _in_session(mode, provider="openai"):
+def _in_session(mode, provider="openai-live"):
     session = session_mock()
     session.ai_coordinator = MagicMock(active_spec=PROVIDERS[provider])
     session.ai_coordinator.preferences.delegation_mode = mode
@@ -78,7 +79,7 @@ async def test_settings_show_approval_and_job_limit(monkeypatch):
     monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
     session.board.owner_known = False
     await cog.settings_command.callback(cog, ctx)
-    assert "auto-releases after 30s" in ctx.send.await_args.args[0]
+    assert "15 min after Join · 30s after Alexa" in ctx.send.await_args.args[0]
     text = ctx.send.await_args.args[0]
     assert "3 slots" in text and "Pi unavailable" in text
 
@@ -216,7 +217,8 @@ class TestVoiceCogInitialization:
     def provider_specs(self):
         """Create provider specs with fake factories."""
         return specs(
-            spec("openai", factory=MagicMock()), spec("gemini", factory=MagicMock())
+            spec("openai-live", factory=MagicMock()),
+            spec("gemini-live", factory=MagicMock()),
         )
 
     @pytest.fixture
@@ -283,7 +285,7 @@ class TestVoiceCogSessionManagement:
 
     @pytest.fixture
     def provider_specs(self):
-        return specs(spec("openai", factory=MagicMock()))
+        return specs(spec("openai-live", factory=MagicMock()))
 
     @pytest.fixture
     def voice_cog(self, mock_bot, provider_specs):
@@ -329,7 +331,7 @@ class TestVoiceCogCommands:
 
     @pytest.fixture
     def provider_specs(self):
-        return specs(spec("openai", factory=MagicMock()))
+        return specs(spec("openai-live", factory=MagicMock()))
 
     @pytest.fixture
     def voice_cog(self, mock_bot, provider_specs):
@@ -432,7 +434,9 @@ class TestVoiceCogCommands:
     @pytest.mark.asyncio
     async def test_set_provider_command_no_session(self, voice_cog, mock_ctx):
         """Test set provider command when no session exists."""
-        await voice_cog.set_provider_command.callback(voice_cog, mock_ctx, "openai")
+        await voice_cog.set_provider_command.callback(
+            voice_cog, mock_ctx, "openai-live"
+        )
 
         mock_ctx.send.assert_awaited_once()
         assert "connect" in mock_ctx.send.await_args.args[0]
@@ -443,10 +447,12 @@ class TestVoiceCogCommands:
         mock_session = session_mock()
         probe.cog_sessions(voice_cog)[789] = mock_session
 
-        await voice_cog.set_provider_command.callback(voice_cog, mock_ctx, "openai")
+        await voice_cog.set_provider_command.callback(
+            voice_cog, mock_ctx, "openai-live"
+        )
 
         mock_session.set_provider.assert_called_once_with(
-            mock_ctx, "openai", None, acknowledge=None
+            mock_ctx, "openai-live", None, acknowledge=None
         )
 
     @pytest.mark.asyncio
@@ -458,7 +464,9 @@ class TestVoiceCogCommands:
         mock_session.set_provider.side_effect = StateTransitionError("Test error")
         probe.cog_sessions(voice_cog)[789] = mock_session
 
-        await voice_cog.set_provider_command.callback(voice_cog, mock_ctx, "openai")
+        await voice_cog.set_provider_command.callback(
+            voice_cog, mock_ctx, "openai-live"
+        )
 
         mock_ctx.send.assert_awaited_once()
         assert "couldn’t recover" in mock_ctx.send.await_args.args[0]
@@ -526,7 +534,7 @@ class TestVoiceCogEventHandlers:
 
     @pytest.fixture
     def provider_specs(self):
-        return specs(spec("openai", factory=MagicMock()))
+        return specs(spec("openai-live", factory=MagicMock()))
 
     @pytest.fixture
     def voice_cog(self, mock_bot, provider_specs):
@@ -764,7 +772,7 @@ class TestVoiceCogConcurrency:
 
     @pytest.fixture
     def provider_specs(self):
-        return specs(spec("openai", factory=MagicMock()))
+        return specs(spec("openai-live", factory=MagicMock()))
 
     @pytest.fixture
     def voice_cog(self, mock_bot, provider_specs):
@@ -841,7 +849,7 @@ class TestVoiceCogAutoLeave:
         bot = AsyncMock(spec=commands.Bot)
         bot.user = MagicMock()
         bot.user.id = self.BOT_ID
-        return VoiceCog(bot, specs(spec("openai", factory=MagicMock())))
+        return VoiceCog(bot, specs(spec("openai-live", factory=MagicMock())))
 
     @pytest.fixture
     def guild(self):

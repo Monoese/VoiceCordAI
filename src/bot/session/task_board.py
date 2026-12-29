@@ -147,9 +147,9 @@ class TaskBoard:
             if not t.record.conversation.forgotten
         )
 
-    def targets(self, at: float | None = None) -> Targets:
-        """One snapshot at press, onset or delegation, not at tool delivery."""
-        return self._sleep.targets(self._jobs, self._deps.memory.current, at)
+    def targets(self) -> Targets:
+        """Snapshot at delegation, not at tool delivery."""
+        return self._sleep.targets(self._jobs, self._deps.memory.current)
 
     def _press(
         self, number: int, follow_up: int, interaction: discord.Interaction
@@ -176,7 +176,6 @@ class TaskBoard:
         fresh_speech: bool,
         targets: Targets,
         voice_users: tuple[int, ...] = (),
-        wake_onset: float | None = None,
     ) -> TaskDecision:
         if (
             self._sleep.closed
@@ -203,7 +202,6 @@ class TaskBoard:
                     conversation=current,
                     target=targets.get(number),
                     voice_users=voice_users,
-                    wake_onset=wake_onset,
                 )
             if call.name != "run_task":
                 return TaskDecision(NOT_AVAILABLE)
@@ -299,7 +297,6 @@ class TaskBoard:
         voice_users: tuple[int, ...] = (),
         question_id: int | None = None,
         skip: bool = False,
-        wake_onset: float | None = None,
     ) -> TaskDecision:
         job = self._jobs.get(number)
         sleeper = self._sleep.tasks.get(number)
@@ -334,22 +331,6 @@ class TaskBoard:
             )
             return TaskDecision(
                 reply, accepted=accepted, spends_speech=accepted and by is None
-            )
-        # Wake VAD and vendor turns need not agree. Don't steer with a late
-        # answer, even if a second onset erased the original question snapshot.
-        recently_closed = (
-            wake_onset is not None
-            and opened is None
-            and job is not None
-            and (
-                (job.question is not None and job.question.message is not None)
-                or job.question_closed_at > wake_onset
-                or self._deps.news.clock() - job.question_closed_at < 3.0
-            )
-        )
-        if by is None and recently_closed:
-            return TaskDecision(
-                "The question changed and nothing was sent; ask the person again."
             )
         if (
             self._sleep.closed
@@ -649,7 +630,6 @@ class TaskBoard:
             timer.cancel()
             question.close()
             if question.message:
-                job.question_closed_at = self._deps.news.clock()
                 job.question_epoch = object()
             job.question = None
             job.progress("Working")

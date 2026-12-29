@@ -7,7 +7,7 @@ import pytest
 
 from src.ai_services.providers.gemini_live.session import GeminiLiveWindowSession
 from src.ai_services.providers.openai_live.session import OpenAILiveWindowSession
-from src.audio.contracts import OutputProfile, PlaybackStreamHandle
+from src.audio.contracts import PlaybackStreamHandle
 from tests.support.live_harness import FakeOutput
 from tests.support.providers import gemini_live_settings, openai_live_settings
 
@@ -51,7 +51,7 @@ async def test_live_session_gate(make_session, quarantine, preroll_ms, capacity)
     uplink.mark_started()
     assert all(session.push(b"frame") for _ in range(capacity))
     assert not session.push(b"full")
-    handle = PlaybackStreamHandle("live", 1, (24000, 1), OutputProfile.LIVE)
+    handle = PlaybackStreamHandle("live", 1, (24000, 1))
     session._output_handle = handle
     session.gate_close_sync(quarantine=quarantine)
     session.gate_close_sync()

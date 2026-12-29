@@ -120,7 +120,7 @@ def may_interact(
     user_id: int,
     member: discord.Member | discord.User | None = None,
 ) -> bool:
-    """True if `user_id` may grant consent, hold PTT or be captured.
+    """True if `user_id` may grant consent or be captured.
 
     Fails closed when the policy is restricted and the member is not cached.
     """

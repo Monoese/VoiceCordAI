@@ -6,23 +6,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from src.audio.contracts import PlaybackStreamHandle
 from src.audio.output import OutputController
-from src.bot.session.voice_connection_manager import VoiceConnectionManager
-from tests.support.sessions import make_guild_and_channel
-
-from src.ai_services.events import WindowClosedEvent
-from src.audio.contracts import OutputProfile, PlaybackStreamHandle
 from src.bot.cogs import voice_cog
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.guild_session import GuildSession
+from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.config.config import Config
 from src.exceptions import StateTransitionError
 from tests.support import probe
 from tests.support.fake_runner import FakeRunner
-from tests.support.live_harness import closed_result
-from tests.support.live_sessions import ask, live_session, open_call
+from tests.support.live_sessions import live_session, open_call
 from tests.support.sessions import (
     Click,
+    make_guild_and_channel,
     make_session,
     wait_until,
 )
@@ -64,14 +61,11 @@ async def test_a_waiting_task_cannot_start_once_the_session_ends(end, monkeypatc
 async def test_an_answer_that_outlived_its_connection_stops_too(end):
     session, provider = await live_session()
     call = await open_call(session, provider)
-    await ask(session, call)
     output = session.audio_playback_manager
-    output.active_handle = PlaybackStreamHandle(
-        "reply", 7, (24000, 1), OutputProfile.LIVE
-    )
-    epoch = session.live.runtime.window_epoch
-    provider.sink()(WindowClosedEvent(epoch, 1, closed_result("expired")))
+    output.active_handle = PlaybackStreamHandle("reply", 7, (24000, 1))
+    assert session.live.runtime.stop_user(1)
     await session.wait_quiescent()
+    assert call.gated
     stopped = session.voice_connection.stop_playback
     stopped.assert_not_called()
 
@@ -85,7 +79,7 @@ async def test_an_open_call_is_gated_before_any_await(end):
     session, provider = await live_session()
     call = await open_call(session, provider)
     getattr(session, end)()
-    assert call.gated and not session.consent_registry.snapshot.permits
+    assert call.gated and not session.consent_registry.snapshot.calls
     await session.cleanup()
 
 
@@ -117,9 +111,8 @@ async def test_an_empty_room_is_silent_before_cleanup(monkeypatch):
     timer = probe.start_empty_channel_timer(cog, session.guild)
     await asyncio.wait_for(posting.wait(), 2)
     assert call.gated
-    await session.handle_pushtotalk_reaction(1, False)
-    await session.handle_pushtotalk_reaction(1, True)
-    assert not session.consent_registry.snapshot.permits
+    assert session.flags.closed or session.flags.control_lost
+    assert not session.consent_registry.snapshot.calls
     posted.set()
     await timer
     assert session.is_cleaned_up
@@ -171,7 +164,7 @@ async def test_a_failed_switch_is_silent_before_it_answers(command):
         cog, "set_provider_command" if command == "set" else "brain_command"
     )
     session.ai_coordinator.shutdown = AsyncMock()
-    await callback.callback(cog, ctx, "openai" if command == "set" else "cloud")
+    await callback.callback(cog, ctx, "openai-live" if command == "set" else "cloud")
     assert gated == [True] and session.is_cleaned_up
 
 

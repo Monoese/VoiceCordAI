@@ -241,10 +241,9 @@ def test_a_button_does_not_reach_back_to_what_the_ear_heard(sink, mixer):
     assert not tokens(drain(mixer.chunks))
 
 
-@pytest.mark.parametrize("source", ["ear", "press"])
-def test_only_a_permit_for_the_call_opens_a_lane(sink, mixer, source):
+def test_only_a_permit_for_the_call_opens_a_lane(sink, mixer):
     registry = sink.registry
-    grant = registry.grant(1) if source == "ear" else registry.issue_ptt_permit(1)
+    grant = registry.grant(1)
     with pytest.raises(ValueError):
         mixer.add(identity(sink, grant))
 

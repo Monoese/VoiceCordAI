@@ -8,10 +8,10 @@ import pytest
 
 from src.ai_services.events import (
     AttemptCancelSignal,
-    History,
     ControlEventSink,
+    History,
     ProviderCapabilities,
-    WindowOwner,
+    SharedCall,
 )
 from src.ai_services.interface import (
     LiveProvider,
@@ -24,11 +24,9 @@ from src.bot.state import BotState, BotStateEnum
 from src.exceptions import ConfigurationError
 from tests.support.providers import openai_live_settings, spec
 
-
 LIVE_CAPABILITIES = ProviderCapabilities(
     input_format=(24000, 1),
     output_format=(24000, 1),
-    turn_boundaries=False,
     interruption_signal="none",
 )
 
@@ -68,7 +66,7 @@ class FakeLiveProvider(LiveProvider):
         history: History,
         output: OutputPort,
         events: ControlEventSink,
-        owner: WindowOwner,
+        owner: SharedCall,
         cancel_signal: AttemptCancelSignal,
         on_ready_check=None,
     ) -> LiveWindowSession:

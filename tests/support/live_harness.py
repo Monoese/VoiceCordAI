@@ -1,61 +1,27 @@
-"""Shared fakes and harness for deterministic LiveWindowRuntime tests."""
+"""Shared call test doubles with controllable opening and closing."""
 
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
-from src.ai_services.interface import LiveProvider
 from src.ai_services.events import (
     AttemptCancelSignal,
-    ProviderCapabilities,
+    SharedCall,
     WindowCloseResult,
-    WindowOwner,
-    WindowStartedEvent,
+)
+from src.ai_services.interface import LiveProvider
+from src.ai_services.providers.openai_live.config import (
+    OPENAI_LIVE_CAPABILITIES as LIVE_CAPS,
 )
 from src.audio.contracts import (
-    PlaybackStreamHandle,
-    CaptureIdentity,
     OutputStateSnapshot,
     OwnerVadChanged,
-    UtteranceEnd,
+    PlaybackStreamHandle,
 )
-from src.audio.capture_clock import CoalescedAsyncQueue
-from src.audio.owner_pump import OwnerChunk
 from src.core.consent import ConsentRegistry
-from src.bot.session.conversation_memory import ConversationMemory
-from src.bot.session.live_policy import (
-    BusyNotice,
-    LiveWindowPolicy,
-    LiveWindowSettings,
-    LiveWindowState,
-)
-from src.bot.session.live_window import (
-    LiveHealthNotice,
-    LiveWindowRuntime,
-    LiveWindowStatus,
-)
-
-GUILD = 42
-CHANNEL = 4200
-ALICE = 1
-BOB = 2
-CHUNK_BYTES = 1920  # 40 ms of 24 kHz mono s16.
-
-SETTINGS = LiveWindowSettings(
-    idle_timeout_s=30.0,
-    delegation_max_wait_s=120.0,
-    preroll_max_ms=4000,
-    expiry_margin_s=15.0,
-    open_timeout_s=30.0,
-    close_timeout_s=5.0,
-)
-
-S = LiveWindowState
 
 
 class FakeClock:
@@ -86,7 +52,7 @@ class FakeOutput:
         self.flushed: list[PlaybackStreamHandle | None] = []
         self.vad: list[OwnerVadChanged] = []
 
-    def begin(self, stream_id, response_format, *, profile=None):  # pragma: no cover
+    def begin(self, stream_id, response_format):  # pragma: no cover
         raise NotImplementedError
 
     def enqueue(self, handle, pcm) -> None:  # pragma: no cover
@@ -98,20 +64,13 @@ class FakeOutput:
     def reset_owner_vad(self) -> None:
         pass
 
-    def flush(self, handle=None) -> int | None:
+    def flush(self, handle=None) -> None:
         self.flushes += 1
         self.flushed.append(handle)
-        return None
 
     def silence(self) -> None:
         self.cue = False
         self.flush()
-
-    def get_played_ms(self, stream_id) -> int | None:  # pragma: no cover
-        return None
-
-    def stream_overflowed(self, stream_id) -> bool:  # pragma: no cover
-        return False
 
     def overlay_cue(self, cue_name: str) -> bool:
         return False
@@ -137,61 +96,6 @@ class FakeOutput:
         pass
 
 
-class FakePump:
-    """OwnerStreamPump stand-in backed by the real CoalescedAsyncQueue."""
-
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
-        self.chunks = CoalescedAsyncQueue[OwnerChunk | UtteranceEnd](loop, 4096)
-        self.vad_events = CoalescedAsyncQueue[OwnerVadChanged](loop, 256)
-        self.identity: CaptureIdentity | None = None
-        self.activations: list[tuple[CaptureIdentity, int | None]] = []
-        self.gates = 0
-        self.finished = 0
-        self.seq = 0
-        self.reject_after_seq = False
-
-    def activate(
-        self, identity: CaptureIdentity, *, after_seq: int | None = None
-    ) -> None:
-        if after_seq is not None and self.reject_after_seq:
-            raise ValueError("Invalid wake boundary")
-        if self.identity is not None:
-            self.gate_close_sync()
-        self.identity = identity
-        self.seq = identity.seq
-        self.finished = 0
-        self.activations.append((identity, after_seq))
-
-    def gate_close_sync(self) -> None:
-        self.identity = None
-        self.gates += 1
-        self.chunks.clear()
-        self.vad_events.clear()
-
-    def finish_sync(self) -> None:
-        self.finished += 1
-
-    def end(self, *, speech: bool = True) -> bool:
-        """What the real pump does shortly after `finish_sync()`."""
-        if self.identity is None:
-            return False
-        identity, self.identity = self.identity, None
-        end = dataclasses.replace(identity, seq=self.seq)
-        return self.chunks.push(UtteranceEnd(end, speech, True))
-
-    def feed(self, pcm: bytes) -> bool:
-        if self.identity is None:
-            return False
-        identity = dataclasses.replace(self.identity, seq=self.seq)
-        self.seq += 1
-        return self.chunks.push(OwnerChunk(identity, pcm))
-
-    def vad(self, speaking: bool, at: float) -> bool:
-        if self.identity is None:
-            return False
-        return self.vad_events.push(OwnerVadChanged(self.identity, speaking, at))
-
-
 class FakeSession:
     def __init__(
         self,
@@ -199,46 +103,36 @@ class FakeSession:
         *,
         window_epoch: int,
         session_id: str,
-        owner: WindowOwner,
+        owner: SharedCall,
     ) -> None:
         self.provider = provider
         self.window_epoch = window_epoch
         self.socket_epoch = 1
         self.session_id: str | None = session_id
         self.owner = owner
-        self.pushes: list[bytes] = []
+        self.pushes: list = []
         self.tool_outputs: list[tuple] = []
-        self.ended_after: int | None = None  # Pushes before the end was requested.
         self.gated = False
         self.gate_calls: list[bool] = []
         self.push_after_gate = 0
         self.close_calls: list[tuple[str, bool]] = []
 
-    def push(self, pcm: bytes) -> bool:
-        snap = self.provider.consent.snapshot
-        grant = snap.get(self.owner.user_id, self.owner.consent_source)
-        if grant is None or grant.token != self.owner.grant_token:
+    def push(self, pcm) -> bool:
+        tokens = {p.token for p in self.provider.consent.snapshot.calls.values()}
+        if any(token not in tokens for token, _ in pcm.voices):
             self.provider.violations.append(f"push after revoke on {self.session_id}")
         if self.gated:
             self.push_after_gate += 1
             return False
-        if self.ended_after is not None:
-            self.provider.violations.append(f"push after end on {self.session_id}")
         self.pushes.append(pcm)
         return True
 
-    def end_utterance(self) -> bool:
-        grant = self.provider.consent.snapshot.get(
-            self.owner.user_id, self.owner.consent_source
-        )
-        if grant is None or grant.token != self.owner.grant_token:
-            self.provider.violations.append(f"end after revoke on {self.session_id}")
-        if self.ended_after is not None:
-            self.provider.violations.append(f"second end on {self.session_id}")
-        if self.gated:
-            return False
-        self.ended_after = len(self.pushes)
-        return True
+    def drop_voice_sync(self, token):
+        self.pushes = [chunk.without(token) for chunk in self.pushes]
+
+    def end(self, reason, *, quarantine=False):
+        self.gate_close_sync(quarantine=quarantine)
+        return asyncio.create_task(self.close(reason, quarantine=quarantine))
 
     async def submit_tool_outputs(self, batch_id, outputs, *, can_publish) -> bool:
         if can_publish():
@@ -276,20 +170,6 @@ class OpenCancelled(Exception):
 class _PendingOpen:
     future: asyncio.Future[Any]
     kwargs: dict[str, Any]
-
-
-def capabilities(*, manual_turns: bool = False) -> ProviderCapabilities:
-    return ProviderCapabilities(
-        input_format=(24000, 1),
-        output_format=(24000, 1),
-        turn_boundaries=False,
-        interruption_signal="none",
-        manual_turns=manual_turns,
-    )
-
-
-LIVE_CAPS = capabilities()
-MANUAL_CAPS = capabilities(manual_turns=True)
 
 
 class FakeProvider(LiveProvider):
@@ -366,140 +246,6 @@ class FakeProvider(LiveProvider):
         pass
 
 
-@dataclass
-class Harness:
-    rt: LiveWindowRuntime
-    consent: ConsentRegistry
-    memory: ConversationMemory
-    clock: FakeClock
-    output: FakeOutput
-    provider: FakeProvider
-    pump: FakePump
-    statuses: list[LiveWindowStatus] = field(default_factory=list)
-    busy: list[BusyNotice] = field(default_factory=list)
-    health: list[LiveHealthNotice] = field(default_factory=list)
-
-    async def settle(self) -> None:
-        for _ in range(4):
-            for _ in range(6):
-                await asyncio.sleep(0)
-            await self.rt.wait_idle()
-
-    def emit(self, event) -> None:
-        self.provider.sink()(event)
-
-    async def open_active(
-        self, user_id: int = ALICE, *, via: str = "wake"
-    ) -> FakeSession:
-        if via == "wake":
-            grant = self.consent.snapshot.grants.get(user_id) or self.consent.grant(
-                user_id
-            )
-            assert (
-                self.rt.on_wake_word_detected(
-                    user_id, grant.token, user_name=f"u{user_id}"
-                )
-                == "opened"
-            )
-        else:
-            self.consent.issue_ptt_permit(user_id)
-            assert self.rt.on_ptt_added(user_id, user_name=f"u{user_id}") == "opened"
-        await self.settle()
-        assert self.rt.state is S.OPENING
-        self.provider.resolve_all()
-        await self.settle()
-        assert self.rt.state is S.ACTIVE
-        session = self.provider.sessions[-1]
-        self.emit(
-            WindowStartedEvent(
-                window_epoch=self.rt.window_epoch,
-                socket_epoch=1,
-                session_id=session.session_id or "",
-                expires_at_mono=None,
-                model="gpt-live",
-            )
-        )
-        return session
-
-
-async def make_harness(
-    *,
-    settings: LiveWindowSettings = SETTINGS,
-    status_hook: Callable[[], None] | None = None,
-    health_hook: Callable[[LiveHealthNotice], Awaitable[None]] | None = None,
-    is_member_present: Callable[[int], bool] | None = None,
-    memory: ConversationMemory | None = None,
-    tick_interval_s: float | None = None,
-) -> Harness:
-    loop = asyncio.get_running_loop()
-    consent = ConsentRegistry()
-    memory = memory or ConversationMemory()
-    clock = FakeClock()
-    output = FakeOutput()
-    provider = FakeProvider(consent)
-    provider.capabilities = MANUAL_CAPS
-    pump = FakePump(loop)
-    h = Harness(
-        rt=None,  # type: ignore[arg-type]
-        consent=consent,
-        memory=memory,
-        clock=clock,
-        output=output,
-        provider=provider,
-        pump=pump,
-    )
-
-    def on_status() -> None:
-        h.statuses.append(h.rt.status)
-        if status_hook is not None:
-            status_hook()
-
-    async def on_busy(notice: BusyNotice) -> None:
-        h.busy.append(notice)
-
-    async def on_health(notice: LiveHealthNotice) -> None:
-        h.health.append(notice)
-        if health_hook is not None:
-            await health_hook(notice)
-
-    h.rt = LiveWindowRuntime(
-        guild_id=GUILD,
-        provider=provider,  # type: ignore[arg-type]
-        output=output,  # type: ignore[arg-type]
-        consent=consent,
-        memory=memory,
-        settings=settings,
-        clock=clock,
-        tick_interval_s=tick_interval_s,
-        on_status_change=on_status,
-        on_busy=on_busy,
-        on_health=on_health,
-        is_member_present=is_member_present,
-    )
-    h.rt.attach_capture(pump, voice_epoch=1, reader_epoch=1)
-    return h
-
-
-def chunk(i: int) -> bytes:
-    return bytes([i % 256]) * CHUNK_BYTES
-
-
-def owner(user_id: int = ALICE, *, source: str = "wake_word", token: int = 11):
-    return WindowOwner(
-        guild_id=GUILD,
-        user_id=user_id,
-        user_name=f"u{user_id}",
-        consent_source=source,  # type: ignore[arg-type]
-        grant_token=token,
-    )
-
-
-def identity_for(o: WindowOwner) -> CaptureIdentity:
-    return CaptureIdentity(
-        1, o.user_id, o.consent_source, o.grant_token, 0.0, 0, voice_epoch=1
-    )
-
-
 def closed_result(reason="user_hangup", **kw) -> WindowCloseResult:
     base = dict(
         session_id="s",
@@ -511,10 +257,3 @@ def closed_result(reason="user_hangup", **kw) -> WindowCloseResult:
     )
     base.update(kw)
     return WindowCloseResult(**base)
-
-
-def active_policy(now: float = 0.0, o: WindowOwner | None = None) -> LiveWindowPolicy:
-    p = LiveWindowPolicy(SETTINGS)
-    p.request_open(o or owner(), now)
-    assert p.on_open_succeeded(p.window_epoch, now) == (True, ())
-    return p

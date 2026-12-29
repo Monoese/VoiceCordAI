@@ -8,50 +8,30 @@ Phase 5's refactor does not have to edit these test bodies.
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, call
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.bot.session.live_window import LiveWindowRuntime
-from src.config.config import Config
+from src.bot.session.live_call import WakeWord
 from tests.support import probe
-from tests.support.sessions import make_session
-
-
-def _reaction_with_users(emoji: str, user_ids: list[int]):
-    async def _users(type=None):
-        for uid in user_ids:
-            yield SimpleNamespace(id=uid)
-
-    return SimpleNamespace(emoji=emoji, burst_count=0, users=_users)
+from tests.support.live_sessions import Card, live_session, open_call
+from tests.support.sessions import make_session, wait_until
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["ptt", None, "consent"])
-async def test_bulk_ptt_clear_revokes_live_permits(kind):
-    """Kills M05: bulk PTT (or all) reaction clear revokes Live PTT permits and notifies runtime."""
-    session = await make_session()
+@pytest.mark.parametrize("kind", [None, "consent"])
+async def test_bulk_clear_takes_only_ear_bound_people_out(kind):
+    session, provider = await live_session()
     try:
-        rt_mock = MagicMock(spec=LiveWindowRuntime)
-        rt_mock.close = AsyncMock()
-        rt_mock.answers.return_value = False
-        probe.install_live_runtime(session, rt_mock)
-        consent = probe.consent(session)
-        consent.issue_ptt_permit(1)
-        consent.issue_ptt_permit(2)
-
+        call = await open_call(session, provider)
+        await session.handle_consent_reaction(1, True)
+        grant = session.consent_registry.grant(2)
+        session.voice_connection.current_channel().voice_states[2] = None
+        await session.live.runtime.join(2, "Bob", WakeWord(grant.token))
         await session.handle_reactions_cleared(kind)
-
-        if kind == "ptt":
-            assert consent.snapshot.permits == {}
-            assert rt_mock.on_ptt_removed.call_count == 2
-            rt_mock.on_ptt_removed.assert_has_calls([call(1), call(2)], any_order=True)
-        elif kind is None:
-            assert consent.snapshot.permits == {}
-        else:
-            assert set(consent.snapshot.permits) == {1, 2}
-            rt_mock.on_ptt_removed.assert_not_called()
+        snap = session.consent_registry.snapshot
+        assert not snap.grants and set(snap.calls) == {1}
+        assert not call.gated
     finally:
         await session.cleanup()
 
@@ -60,15 +40,13 @@ async def test_bulk_ptt_clear_revokes_live_permits(kind):
 @pytest.mark.parametrize("trigger", ["fence", "deleted"])
 async def test_fence_disconnects_live_runtime(trigger):
     """Kills M06: fencing control loss disconnects the Live runtime exactly once and empties consent."""
-    session = await make_session()
+    session, provider = await live_session()
     try:
-        rt_mock = MagicMock(spec=LiveWindowRuntime)
-        rt_mock.close = AsyncMock()
-        rt_mock.answers.return_value = False
-        probe.install_live_runtime(session, rt_mock)
+        call = await open_call(session, provider)
+        runtime = session.live.runtime
+        runtime.on_disconnect = MagicMock(wraps=runtime.on_disconnect)
         consent = probe.consent(session)
         consent.grant(1)
-        consent.issue_ptt_permit(2)
 
         if trigger == "fence":
             session.fence_control_lost()
@@ -77,36 +55,32 @@ async def test_fence_disconnects_live_runtime(trigger):
             assert await session.handle_status_message_deleted() is True
             assert await session.handle_status_message_deleted() is False
 
-        rt_mock.on_disconnect.assert_called_once()
+        assert call.gated
+        runtime.on_disconnect.assert_called_once()
         assert consent.snapshot.grants == {}
-        assert consent.snapshot.permits == {}
+        assert consent.snapshot.calls == {}
     finally:
         await session.cleanup()
 
 
 @pytest.mark.asyncio
-async def test_gateway_reconcile_revokes_stale_live_permits():
-    """Kills M07: gateway reconcile revokes Live PTT permits whose reactions vanished."""
-    session = await make_session()
+async def test_gateway_reconcile_revokes_stale_ears():
+    session, provider = await live_session()
     try:
-        rt_mock = MagicMock(spec=LiveWindowRuntime)
-        rt_mock.close = AsyncMock()
-        rt_mock.answers.return_value = False
-        probe.install_live_runtime(session, rt_mock)
-        consent = probe.consent(session)
-        consent.issue_ptt_permit(1)
-        consent.issue_ptt_permit(2)
-
-        session.ui_manager.standby_message = MagicMock()
-        session.ui_manager.fetch_status_message = AsyncMock(
-            return_value=SimpleNamespace(
-                reactions=[_reaction_with_users(Config.REACTION_TRIGGER_PTT, [1])]
-            )
-        )
-
-        assert await session.reconcile_after_gateway_reset() is True
-        assert set(consent.snapshot.permits) == {1}
-        rt_mock.on_ptt_removed.assert_called_once_with(2)
+        card = Card(session, ear={1})
+        card.super_ear.add(3)
+        session.consent_registry.grant(3)
+        session.consent_registry.grant(1)
+        ear = session.consent_registry.grant(2)
+        session.voice_connection.current_channel().voice_states[2] = None
+        session.live.runtime.join(2, "Bob", WakeWord(ear.token))
+        await wait_until(lambda: provider.pending)
+        provider.resolve_all()
+        await wait_until(lambda: provider.sessions)
+        assert await session.reconcile_after_gateway_reset()
+        assert set(session.consent_registry.snapshot.grants) == {1, 3}
+        assert not session.consent_registry.snapshot.calls
+        assert provider.sessions[0].gated
     finally:
         await session.cleanup()
 
@@ -139,18 +113,18 @@ async def test_start_cleanup_fences_consent_before_first_await():
     session = await make_session()
     consent = probe.consent(session)
     consent.grant(1)
-    consent.issue_ptt_permit(2)
+    consent.join_call(2)
 
     task = session.start_cleanup()
     assert consent.snapshot.grants == {}
-    assert consent.snapshot.permits == {}
+    assert consent.snapshot.calls == {}
     await task
 
 
 @pytest.mark.asyncio
 async def test_wait_quiescent_awaits_notices_spawned_during_live_wait_idle():
     """A callback that spawns a notice while the Live runtime drains is awaited too."""
-    session = await make_session()
+    session, _ = await live_session()
     fired = False
 
     async def wait_idle():
@@ -159,14 +133,11 @@ async def test_wait_quiescent_awaits_notices_spawned_during_live_wait_idle():
             fired = True
             session.notices.spawn_notice("late news")
 
-    rt_mock = MagicMock(spec=LiveWindowRuntime)
-    rt_mock.wait_idle = AsyncMock(side_effect=wait_idle)
-    probe.install_live_runtime(session, rt_mock)
+    session.live.runtime.wait_idle = AsyncMock(side_effect=wait_idle)
     try:
         await session.wait_quiescent()
         assert fired
         session.send_notice.assert_awaited_once_with("late news")
         assert probe.pending_tasks(session) == set()
     finally:
-        probe.install_live_runtime(session, None)
         await session.cleanup()

@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.call_settings import LiveWindowState
 from src.bot.state import BotStateEnum
 from tests.support.live_sessions import live_session, open_call
 from tests.support.sessions import make_session

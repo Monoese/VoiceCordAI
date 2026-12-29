@@ -14,7 +14,7 @@ from src.ai_services.providers.window_provider import (
 )
 from src.ai_services.events import (
     AttemptCancelSignal,
-    Caller,
+    SharedCall,
     History,
     ControlEventSink,
     ProviderCapabilities,
@@ -55,7 +55,7 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
             raise ConfigurationError("OPENAI_API_KEY is required for openai-live.")
         config.validate()
 
-    def _start_params(self, owner: Caller, history: History) -> dict[str, Any]:
+    def _start_params(self, owner: SharedCall, history: History) -> dict[str, Any]:
         config = self._config
         secret = config.safety_hmac_key or _EPHEMERAL_SAFETY_HMAC_KEY
         if isinstance(secret, str):
@@ -97,7 +97,7 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
         history: History,
         output: OutputPort,
         events: ControlEventSink,
-        owner: Caller,
+        owner: SharedCall,
         cancel_signal: AttemptCancelSignal,
         on_ready_check: Callable[[], bool] | None = None,
     ) -> OpenAILiveWindowSession:
@@ -129,7 +129,7 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
         history: History,
         output: OutputPort,
         events: ControlEventSink,
-        owner: Caller,
+        owner: SharedCall,
         signal: AttemptCancelSignal,
         ready: Callable[[], bool] | None,
     ) -> OpenAILiveWindowSession:

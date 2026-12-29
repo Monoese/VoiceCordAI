@@ -24,7 +24,6 @@ from src.audio import output as output_mod
 from src.audio.contracts import (
     CaptureIdentity,
     OutputPort,
-    OutputProfile,
     OwnerVadChanged,
 )
 from src.audio.output import (
@@ -262,20 +261,20 @@ def test_source_is_pcm_and_never_blocks_on_underrun():
 
 def test_contended_read_returns_silence_instead_of_blocking():
     source = PcmOutputSource()
-    source.begin(1, RATE_24K, OutputProfile.TURN, BIG)
+    source.begin(1, RATE_24K, BIG)
     source.enqueue(1, pcm_const(1000, 100))
     assert source._read_guard.acquire(blocking=False)
     try:
         assert source.read() == SILENCE_FRAME
     finally:
         source._read_guard.release()
-    assert source.played_ms(1) == 0
+    assert source.delivered_frames(1) / 48 == 0
 
 
 # --------------------------------------------------------------------------- 2. 10-minute drift
 def test_ten_minute_24k_stream_has_exact_sample_count():
     source = PcmOutputSource()
-    source.begin(1, RATE_24K, OutputProfile.TURN, BIG)
+    source.begin(1, RATE_24K, BIG)
     chunk = pcm_sine(40, amp=8000)  # 960 samples, phase-continuous at 440 Hz*40 ms.
     total_ms = 10 * 60 * 1000
     chunks = total_ms // 40
@@ -286,14 +285,14 @@ def test_ten_minute_24k_stream_has_exact_sample_count():
         source.read()
         reads += 2
         if i % 1500 == 1499:  # Each minute: cursor equals wall frames, no drift.
-            assert source.played_ms(1) == reads * 20
+            assert source.delivered_frames(1) / 48 == reads * 20
     source.end_stream(1)
     while not source.stream_drained(1):
         source.read()
     assert source.underrun_frames == 0
     assert source.delivered_frames(1) == total_ms * 48  # 28,800,000 frames exactly.
-    assert source.played_ms(1) == total_ms
-    assert abs(source.played_ms(1) - reads * 20) < 20
+    assert source.delivered_frames(1) / 48 == total_ms
+    assert abs(source.delivered_frames(1) / 48 - reads * 20) < 20
 
 
 # --------------------------------------------------------------------------- 3. DSP equivalence
@@ -308,7 +307,7 @@ def test_chunked_output_matches_full_buffer_realtime_dsp(rate, channels):
     )
 
     source = PcmOutputSource()
-    source.begin(1, fmt, OutputProfile.TURN, BIG)
+    source.begin(1, fmt, BIG)
     frame_bytes = 2 * channels
     sizes = itertools.cycle([7, 33, 20, 3, 61, 12])  # ms, deliberately off-grid
     pos, out = 0, []
@@ -338,14 +337,13 @@ def test_chunked_output_matches_full_buffer_realtime_dsp(rate, channels):
 # --------------------------------------------------------------------------- 4. flush fade
 def test_flush_fades_from_last_sample_to_silence_without_a_step():
     source = PcmOutputSource()
-    source.begin(1, RATE_24K, OutputProfile.TURN, BIG)
+    source.begin(1, RATE_24K, BIG)
     source.enqueue(1, pcm_const(20000, 200))
     for _ in range(3):
         last = frames_of(source.read())[-1]
     assert last[0] > 19000
 
-    played = source.flush(1)
-    assert played == 60
+    source.flush(1)
     assert source.enqueue(1, pcm_const(20000, 40)) is False  # Synchronously invalid.
     assert source.queued_ms() == 0
 
@@ -359,9 +357,7 @@ def test_flush_fades_from_last_sample_to_silence_without_a_step():
     assert source.read() == SILENCE_FRAME
 
 
-def test_controller_flush_is_synchronous_and_played_ms_excludes_padding_and_underruns(
-    ctrl, vc, loop
-):
+def test_controller_flush_is_synchronous(ctrl, vc, loop):
     h = ctrl.begin("resp", (24000, 1))
     ctrl.enqueue(h, pcm_const(5000, 100))
     assert vc.calls == ["play"]
@@ -371,35 +367,25 @@ def test_controller_flush_is_synchronous_and_played_ms_excludes_padding_and_unde
     ctrl.enqueue(h, pcm_const(5000, 30))  # Not a multiple of 20 ms.
     vc.pump(1)  # Plays one full 20 ms frame.
     vc.pump(1)  # Holds the 10 ms remainder for one read...
-    assert ctrl.get_played_ms("resp") == 120
+    assert ctrl.source.delivered_frames(h.token) == 120 * 48
     vc.pump(1)  # ...then plays it padded/faded to a full frame.
-    assert ctrl.get_played_ms("resp") == 130
-
-    played = ctrl.flush(h)
-    assert played == 130
+    assert ctrl.source.delivered_frames(h.token) == 130 * 48
+    ctrl.flush(h)
     ctrl.enqueue(h, pcm_const(5000, 100))  # Stale after flush: ignored.
     ctrl.end_stream(h)
     assert ctrl.snapshot().queued_ms == 0
-    assert ctrl.get_played_ms("resp") == 130
-    assert ctrl.flush(h) == 130  # Repeat flush of the same allocation is harmless.
-
-    # A cue afterwards never counts toward the response's played_ms.
-    cue = ctrl.begin("cue_start_recording_1", (48000, 2))
-    ctrl.enqueue(cue, pcm_const(3000, 60, rate=48000, channels=2))
-    ctrl.end_stream(cue)
-    vc.pump(3)
-    assert ctrl.get_played_ms("resp") == 130
-    assert ctrl.get_played_ms("cue_start_recording_1") == 60
+    ctrl.flush(h)
+    assert ctrl.snapshot().active_handle is None
 
 
 def test_short_final_partial_frame_counts_only_real_samples():
     source = PcmOutputSource()
-    source.begin(1, AudioFormat(48000, 2, 2), OutputProfile.TURN, BIG)
+    source.begin(1, AudioFormat(48000, 2, 2), BIG)
     source.enqueue(1, st(4000, 30))
     source.end_stream(1)
     first, second = frames_of(source.read()), frames_of(source.read())
     assert np.all(first[:, 0] == 4000)
-    assert source.played_ms(1) == 30
+    assert source.delivered_frames(1) / 48 == 30
     assert np.all(second[:480, 0] == 4000)
     assert np.all(second[480 + FLUSH_FADE_SAMPLES :] == 0)
     assert np.max(np.abs(np.diff(second[:, 0]))) <= 4000 / FLUSH_FADE_SAMPLES + 1
@@ -423,9 +409,9 @@ def test_reused_stream_id_isolated_from_stale_handle(ctrl, vc, loop):
     assert ctrl.snapshot().queued_ms == pytest.approx(100)
     assert ctrl.flush(old) is None
     assert ctrl.snapshot().queued_ms == pytest.approx(100)
-    assert ctrl.get_played_ms("resp") == 0
+    assert ctrl.source.delivered_frames(new.token) == 0
     drive(loop, vc, 2)
-    assert ctrl.get_played_ms("resp") == 40
+    assert ctrl.source.delivered_frames(new.token) == 40 * 48
 
 
 def test_stale_after_callback_cannot_unmount_newer_player(ctrl, vc, loop):
@@ -454,15 +440,15 @@ def test_prefill_play_drain_pause_then_resume_not_replay(ctrl, vc, loop):
     h = ctrl.begin("t1", (24000, 1))
     ctrl.enqueue(h, pcm_const(1000, 40))
     assert vc.calls == [] and ctrl.state == "priming"
-    ctrl.enqueue(h, pcm_const(1000, 40))  # 80 ms Turn prefill reached.
+    ctrl.enqueue(h, pcm_const(1000, 40))  # Cross the 50 ms prefill.
     assert vc.calls == ["play"] and ctrl.state == "playing"
     ctrl.end_stream(h)
 
     drive(loop, vc, 4)  # Last frame with EOS known posts the drain notification.
     assert ctrl.state == "draining"
-    assert ctrl.get_played_ms("t1") == 80
+    assert ctrl.snapshot().queued_ms == 0
     assert not ctrl.is_playing_cue() and ctrl.snapshot().active_handle is None
-    loop.advance(0.17)  # Hangover armed at frame 4; drive() already ticked 20 ms.
+    loop.advance(0.37)  # 20 ms since drain, just short of 400 ms.
     assert "pause" not in vc.calls
     loop.advance(0.02)
     assert vc.calls == ["play", "pause"] and ctrl.state == "idle" and ctrl.paused
@@ -474,7 +460,7 @@ def test_prefill_play_drain_pause_then_resume_not_replay(ctrl, vc, loop):
 
 
 def test_late_low_water_notification_after_new_audio_does_not_pause(ctrl, vc, loop):
-    h = ctrl.begin("t", (24000, 1), profile=OutputProfile.LIVE)
+    h = ctrl.begin("t", (24000, 1))
     ctrl.enqueue(h, pcm_const(1000, 60))
     vc.pump(3)
     vc.pump(1)  # Underrun: drained notification is posted but not yet delivered.
@@ -499,7 +485,7 @@ def test_after_unmounts_player_and_next_audio_rearms_play(ctrl, vc, loop):
     ctrl.enqueue(h, pcm_const(1000, 100))
     ctrl.end_stream(h)
     drive(loop, vc, 6)
-    loop.advance(0.3)
+    loop.advance(0.4)
     assert vc.calls == ["play", "pause"]
     vc.finish(RuntimeError("voice reconnect"))  # Paused player torn down externally.
     loop.run_pending()
@@ -518,10 +504,10 @@ def test_short_packet_below_prefill_plays_via_eos_and_priming_timeout(ctrl, vc, 
     ctrl.end_stream(h)  # EOS releases priming immediately.
     assert vc.calls == ["play"]
     drive(loop, vc, 3)
-    loop.advance(0.3)
-    assert ctrl.get_played_ms("short") == 20
+    loop.advance(0.4)
+    assert ctrl.snapshot().queued_ms == 0
 
-    live = ctrl.begin("live", (24000, 1), profile=OutputProfile.LIVE)
+    live = ctrl.begin("live", (24000, 1))
     ctrl.enqueue(live, pcm_const(1000, 20))  # Below the 50 ms Live prefill, no EOS.
     assert ctrl.state == "priming" and vc.calls[-1] == "pause"
     loop.advance(0.119)
@@ -535,7 +521,7 @@ def test_stop_calls_stop_playing_even_when_paused_never_stop(ctrl, vc, loop):
     ctrl.enqueue(h, pcm_const(1000, 100))
     ctrl.end_stream(h)
     drive(loop, vc, 6)
-    loop.advance(0.3)
+    loop.advance(0.4)
     assert ctrl.paused and not vc.is_playing()  # is_playing() is False while paused.
     asyncio.run(ctrl.stop())
     assert vc.calls == ["play", "pause", "stop_playing"]
@@ -546,7 +532,7 @@ def test_stop_calls_stop_playing_even_when_paused_never_stop(ctrl, vc, loop):
 
 
 def test_live_handle_survives_idle_and_resumes(ctrl, vc, loop):
-    h = ctrl.begin("live", (24000, 1), profile=OutputProfile.LIVE)
+    h = ctrl.begin("live", (24000, 1))
     ctrl.enqueue(h, pcm_const(1000, 60))
     drive(loop, vc, 4)
     loop.advance(0.37)
@@ -559,33 +545,13 @@ def test_live_handle_survives_idle_and_resumes(ctrl, vc, loop):
 
 
 # --------------------------------------------------------------------------- 7. overflow
-def test_turn_overflow_keeps_contiguous_prefix(ctrl, vc, monkeypatch):
-    monkeypatch.setattr(Config, "AUDIO_PLAYBACK_MAX_BUFFERED_SECONDS", 0.1)
-    vc.connected = False  # Keep everything queued.
-    h = ctrl.begin("t", (24000, 1))
-    ctrl.enqueue(h, pcm_const(1, 40))
-    ctrl.enqueue(h, pcm_const(2, 40))
-    assert not ctrl.stream_overflowed("t")
-    ctrl.enqueue(h, pcm_const(3, 40))  # Exceeds the 100 ms budget.
-    assert ctrl.stream_overflowed("t")
-    assert ctrl.snapshot().queued_ms == pytest.approx(80)
-    source = ctrl.source
-    frames = [frames_of(source.read())[100, 0] for _ in range(4)]
-    assert frames == [1, 1, 2, 2]
-    ctrl.enqueue(h, pcm_const(4, 20))  # Space freed, but the stream stays truncated.
-    assert ctrl.snapshot().queued_ms == 0
-    assert ctrl.get_played_ms("t") == 80
-    assert ctrl.stream_overflowed("t")
-
-
 def test_live_overflow_caps_depth_and_drops_oldest(ctrl, vc):
     vc.connected = False
-    h = ctrl.begin("live", (48000, 2), profile=OutputProfile.LIVE)
+    h = ctrl.begin("live", (48000, 2))
     for i in range(110):  # 2.2 s of 20 ms speech chunks, nothing read.
         ctrl.enqueue(h, st(1000 + i, 20))
     assert ctrl.snapshot().queued_ms == pytest.approx(2000)
     assert ctrl.source.discarded_ms(h.token) == (0, 200)
-    assert not ctrl.stream_overflowed("live")
     first = frames_of(ctrl.source.read())
     assert first[100, 0] == 1010  # Oldest 10 chunks dropped, newest kept.
 
@@ -594,7 +560,7 @@ def test_live_overflow_caps_depth_and_drops_oldest(ctrl, vc):
 def test_live_backlog_shortens_long_pauses_but_keeps_all_speech(ctrl, vc, chunk_ms):
     """A stall delivers its backlog at once; only the middle of a pause may go."""
     vc.connected = False
-    h = ctrl.begin("live", (48000, 2), profile=OutputProfile.LIVE)
+    h = ctrl.begin("live", (48000, 2))
 
     def send(first: int, step: int, ms: int) -> None:
         for i in range(ms // chunk_ms):
@@ -623,7 +589,7 @@ def test_live_backlog_shortens_long_pauses_but_keeps_all_speech(ctrl, vc, chunk_
 
 def test_shortened_pause_of_uneven_chunks_never_eats_speech(ctrl, vc):
     vc.connected = False
-    h = ctrl.begin("live", (48000, 2), profile=OutputProfile.LIVE)
+    h = ctrl.begin("live", (48000, 2))
     for _ in range(4):
         ctrl.enqueue(h, st(5000, 100))
     for ms in (100, 100, 100, 20, 20, 60, 100, 20, 20, 20, 20, 20, 40):
@@ -635,7 +601,7 @@ def test_shortened_pause_of_uneven_chunks_never_eats_speech(ctrl, vc):
 
 
 def test_live_silence_is_not_skipped_without_a_backlog(ctrl, vc, loop):
-    h = ctrl.begin("live", (24000, 1), profile=OutputProfile.LIVE)
+    h = ctrl.begin("live", (24000, 1))
     for _ in range(14):
         ctrl.enqueue(h, pcm_const(0, 20))
     for _ in range(50):  # 300 ms queued at most.
@@ -646,7 +612,7 @@ def test_live_silence_is_not_skipped_without_a_backlog(ctrl, vc, loop):
 
 
 def test_live_speech_counts_as_audible_until_the_backlog_has_played(ctrl, vc, loop):
-    h = ctrl.begin("live", (24000, 1), profile=OutputProfile.LIVE)
+    h = ctrl.begin("live", (24000, 1))
     for _ in range(15):
         ctrl.enqueue(h, pcm_const(9000, 100))
     for _ in range(14):
@@ -660,7 +626,7 @@ def test_live_speech_counts_as_audible_until_the_backlog_has_played(ctrl, vc, lo
 
 # --------------------------------------------------------------------------- 8. Live barge-in
 def _live_playing(ctrl, vc, loop, ms=200):
-    h = ctrl.begin("live", (48000, 2), profile=OutputProfile.LIVE)
+    h = ctrl.begin("live", (48000, 2))
     ctrl.enqueue(h, st(20000, ms))
     assert ctrl.state == "playing"
     return h
@@ -680,11 +646,11 @@ def test_short_vad_blip_does_not_duck(ctrl, vc, loop):
 def test_an_answer_that_starts_while_the_owner_talks_is_cut_too(
     ctrl, vc, loop, stream_exists
 ):
-    h = ctrl.begin("live", (48000, 2), profile=OutputProfile.LIVE)
+    h = ctrl.begin("live", (48000, 2))
     ctrl.on_owner_vad(vad(True, loop.now))
     loop.advance(1)
     if not stream_exists:
-        h = ctrl.begin("next", (48000, 2), profile=OutputProfile.LIVE)
+        h = ctrl.begin("next", (48000, 2))
     ctrl.enqueue(h, st(20000, 2000))
     loop.advance(0.13)
     assert ctrl.ducked
@@ -703,7 +669,7 @@ def test_an_answer_that_starts_while_the_owner_talks_is_cut_too(
 @pytest.mark.parametrize("before", [0.06, 1.07])
 def test_the_end_of_a_question_does_not_duck_the_answer(ctrl, vc, loop, before):
     """The end of speech is noticed late, when the answer may already play."""
-    h = ctrl.begin("live", (48000, 2), profile=OutputProfile.LIVE)
+    h = ctrl.begin("live", (48000, 2))
     ctrl.on_owner_vad(vad(True, loop.now))
     loop.advance(before)
     ctrl.enqueue(h, st(20000, 2000))
@@ -715,7 +681,7 @@ def test_the_end_of_a_question_does_not_duck_the_answer(ctrl, vc, loop, before):
 
 
 def test_silence_before_an_answer_does_not_count_as_talking_over_it(ctrl, vc, loop):
-    h = ctrl.begin("live", (48000, 2), profile=OutputProfile.LIVE)
+    h = ctrl.begin("live", (48000, 2))
     ctrl.on_owner_vad(vad(True, loop.now))
     ctrl.enqueue(h, st(0, 200))
     for _ in range(9):
@@ -736,14 +702,6 @@ def test_nothing_is_timed_while_the_owner_talks_and_nothing_plays(ctrl, vc, loop
     ctrl.flush(h)
     loop.advance(0.5)
     assert not loop.armed
-
-
-def test_turn_profile_never_ducks(ctrl, vc, loop):
-    h = ctrl.begin("t", (24000, 1))
-    ctrl.enqueue(h, pcm_const(20000, 200))
-    ctrl.on_owner_vad(vad(True, loop.now))
-    loop.advance(0.5)
-    assert not ctrl.ducked
 
 
 def test_sustained_speech_ducks_minus_12db_with_5ms_ramp(ctrl, vc, loop):
@@ -826,7 +784,7 @@ def test_brief_interjection_keeps_the_queued_reply(ctrl, vc, loop):
     _stream(ctrl, vc, loop, h, 0, 1.0)
     assert not ctrl.ducked and ctrl.barge_flushes == 0
     assert ctrl.source.discarded_ms(h.token)[1] == 0
-    assert ctrl.get_played_ms("live") == 1000
+    assert ctrl.source.delivered_frames(h.token) == 1000 * 48
 
 
 def test_talking_over_a_reply_drops_only_the_stale_backlog(ctrl, vc, loop):
@@ -925,7 +883,7 @@ async def test_a_cue_file_is_loaded_once_and_mixed_over_the_reply(
     assert abs(frames[2][500, 0] - 7000) <= 10
     assert frames[2][500, 1] == frames[2][500, 0]
     assert ctrl.source.cue_ms() == 0
-    assert ctrl.get_played_ms("resp") == 120
+    assert ctrl.source.delivered_frames(resp.token) == 120 * 48
     await ctrl.stop()
     assert "stop" not in vc.calls
 
@@ -943,30 +901,17 @@ async def test_real_loop_thread_notifications(guild, vc):
     worker.join()
     await asyncio.sleep(0)
     assert ctrl.state == "draining"
-    await asyncio.sleep(0.25)
+    await asyncio.sleep(0.45)  # 400 ms after the threaded drain.
     assert vc.calls == ["play", "pause"]
     await ctrl.stop()
     assert vc.calls == ["play", "pause", "stop_playing"]
-
-
-def test_superseding_stream_freezes_previous_played_ms(ctrl, vc, loop):
-    a = ctrl.begin("a", (24000, 1))
-    ctrl.enqueue(a, pcm_const(1000, 200))
-    drive(loop, vc, 2)
-    b = ctrl.begin("b", (24000, 1))  # Interrupts "a" with a fade.
-    assert ctrl.get_played_ms("a") == 40
-    ctrl.enqueue(a, pcm_const(1000, 40))  # Superseded handle is inert.
-    ctrl.enqueue(b, pcm_const(1000, 100))
-    drive(loop, vc, 3)
-    assert ctrl.get_played_ms("a") == 40
-    assert ctrl.get_played_ms("b") == 60
 
 
 def test_b3_same_stream_enqueue_during_empty_read_preserves_next_drain(guild, vc, loop):
     """B3 regression: enqueuing on the active handle while an empty read is mid-DSP must not lose the next drain."""
     ctrl = OutputController(guild, loop=loop)
     ctrl.start()
-    h = ctrl.begin("live-drain", (24000, 1), profile=OutputProfile.LIVE)
+    h = ctrl.begin("live-drain", (24000, 1))
     pcm_60ms = (np.ones(24000 * 60 // 1000, dtype=np.int16) * 2000).tobytes()
     ctrl.enqueue(h, pcm_60ms)
     loop.advance(0.1)
@@ -989,7 +934,7 @@ def test_b3_same_stream_enqueue_during_empty_read_preserves_next_drain(guild, vc
     loop.advance(0.6)
     assert ctrl.snapshot().state == "idle"
     assert vc.calls == ["play", "pause"]
-    assert ctrl.get_played_ms("live-drain") == 120
+    assert ctrl.source.delivered_frames(h.token) == 120 * 48
 
 
 def test_nb2_reset_owner_vad_allows_first_barge_in_on_new_window(guild, vc, loop):
@@ -1001,7 +946,7 @@ def test_nb2_reset_owner_vad_allows_first_barge_in_on_new_window(guild, vc, loop
     # Window ends without a falling VAD edge from the pump.
     ctrl.reset_owner_vad()
 
-    h = ctrl.begin("live-2", (24000, 1), profile=OutputProfile.LIVE)
+    h = ctrl.begin("live-2", (24000, 1))
     pcm_400ms = (np.ones(24000 * 400 // 1000, dtype=np.int16) * 2000).tobytes()
     ctrl.enqueue(h, pcm_400ms)
     loop.advance(0.1)
@@ -1027,20 +972,20 @@ def test_overlay_cue_survives_a_live_stream_starting_right_after_it(guild, vc, l
     assert ctrl.is_playing_cue() is True
     vc.pump(1)
 
-    handle = ctrl.begin("live-1-1", (48000, 2), profile=OutputProfile.LIVE)
+    handle = ctrl.begin("live-1-1", (48000, 2))
     ctrl.enqueue(handle, pcm_const(2000, 200, rate=48000, channels=2))
     assert ctrl.snapshot().active_handle == handle
     assert ctrl.is_playing_cue() is False  # Model audio counts as speech.
     peaks = [np.frombuffer(f, dtype="<i2").max() for f in vc.pump(8)]
     assert peaks == [3000] * 4 + [2000] * 4  # Mixed, then the model alone.
-    assert ctrl.get_played_ms("live-1-1") == 160  # The cue is never counted.
+    assert ctrl.source.delivered_frames(handle.token) == 160 * 48
 
 
 def test_overlay_cue_after_flush_plays_out_then_pauses(guild, vc, loop):
     ctrl = OutputController(guild, loop=loop)
     ctrl.start()
     cache_cue(ctrl, "live_end", pcm_const(1000, 600, rate=48000, channels=2))
-    handle = ctrl.begin("live-1-1", (48000, 2), profile=OutputProfile.LIVE)
+    handle = ctrl.begin("live-1-1", (48000, 2))
     ctrl.enqueue(handle, pcm_const(2000, 200, rate=48000, channels=2))
     ctrl.flush(handle)
     assert ctrl.overlay_cue("live_end") is True
@@ -1086,7 +1031,7 @@ def test_streamed_silence_plays_but_is_not_speech(guild, vc, loop):
     """gpt-live keeps sending audio between replies; that must not look like talking."""
     ctrl = OutputController(guild, loop=loop)
     ctrl.start()
-    handle = ctrl.begin("live-1-1", (24000, 1), profile=OutputProfile.LIVE)
+    handle = ctrl.begin("live-1-1", (24000, 1))
 
     def stream(value: int, seconds: float) -> set[str]:
         states = set()
@@ -1099,7 +1044,7 @@ def test_streamed_silence_plays_but_is_not_speech(guild, vc, loop):
 
     assert stream(0, 5) == {"idle"}
     assert ctrl.snapshot().state == "playing"
-    assert ctrl.get_played_ms("live-1-1") >= 4900  # Silence is still played.
+    assert ctrl.source.delivered_frames(handle.token) >= 4900 * 48
     assert stream(-32768, 1) == {"playing"}
     assert stream(300, 1) == {"playing"}  # Quiet speech counts.
     assert stream(20, 0.5) == {"playing"}  # A pause between words does not.
@@ -1110,9 +1055,25 @@ def test_streamed_silence_plays_but_is_not_speech(guild, vc, loop):
     assert ctrl.snapshot().speech_state == "idle"
 
 
-def test_turn_output_reports_its_player_state(guild, vc, loop):
-    ctrl = OutputController(guild, loop=loop)
+@pytest.mark.asyncio
+async def test_cue_before_first_stream_and_after_restart(ctrl, vc, loop):
+    cache_cue(ctrl, "live_start", pcm_const(1000, 20, rate=48000, channels=2))
+
+    def cue(delay, audible, speech):
+        assert ctrl.overlay_cue("live_start")
+        assert ctrl.snapshot().state == "draining"
+        assert ctrl.snapshot().audible is audible
+        assert ctrl.snapshot().speech_state == speech
+        assert any(vc.pump()[0])
+        loop.advance(delay - 0.001)
+        assert not vc.is_paused()
+        loop.advance(0.001)
+        assert vc.is_paused()
+
+    cue(0.2, None, "draining")
+    handle = ctrl.begin("speech", (24000, 1))
+    ctrl.flush(handle)
+    cue(0.4, False, "idle")
+    await ctrl.stop()
     ctrl.start()
-    handle = ctrl.begin("resp", (24000, 1))
-    ctrl.enqueue(handle, pcm_const(0, 200))
-    assert ctrl.snapshot().speech_state == ctrl.snapshot().state == "playing"
+    cue(0.4, False, "idle")

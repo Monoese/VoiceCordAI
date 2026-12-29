@@ -129,7 +129,6 @@ class Job:
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     question: Question | None = None
     questions: int = 0
-    question_closed_at: float = float("-inf")
     answered: bool = False
     files: int = 0
     dismissals: list[asyncio.Task[None]] = field(default_factory=list)

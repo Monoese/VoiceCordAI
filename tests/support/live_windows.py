@@ -8,13 +8,13 @@ from unittest.mock import Mock
 
 from src.ai_services.events import (
     AttemptCancelSignal,
-    WindowOwner,
+    SharedCall,
 )
 from src.ai_services.providers.openai_live.provider import OpenAILiveProvider
 from src.audio.contracts import OutputPort, PlaybackStreamHandle
 from tests.support.providers import openai_live_settings
 
-OWNER = WindowOwner(321, 123456789, "owner", "ptt", 10)
+OWNER = SharedCall(321, 123456789)
 
 
 class Window:
@@ -38,8 +38,8 @@ class Window:
             close_timeout_s=1,
         )
         self.output = Mock(spec=OutputPort)
-        self.output.begin.side_effect = lambda stream, fmt, profile: (
-            PlaybackStreamHandle(stream, 1, fmt, profile)
+        self.output.begin.side_effect = lambda stream, fmt: PlaybackStreamHandle(
+            stream, 1, fmt
         )
         self.events = []
         self.changed = asyncio.Event()

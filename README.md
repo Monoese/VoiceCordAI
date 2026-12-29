@@ -30,15 +30,14 @@ Pi is an optional [coding agent](docs/hosting.md#pi) on the computer that runs t
 `/help` has the rest, `/help zh` in Chinese. All commands are in Discord's `/` menu
 and also work as chat messages.
 
-There are two kinds of model. With `openai-live` (the default) and `gemini-live`
-everybody shares one call. With `openai` and `gemini` one person asks at a time: add 🎙️,
-speak, and remove it to get the answer.
+Both `openai-live` (the default) and `gemini-live` share one call. Only
+`openai-live` can delegate tasks to Pi.
 
 ## What to know before you join
 
-- Being in the voice channel sends nothing to an AI. Only people who joined the call,
-  added 🎙️ or said “Alexa” are heard. The bot listens for “Alexa” itself, on its own computer.
-- 👂, 🎙️ or **Join** is your agreement for the session. It covers every AI company the
+- Being in the voice channel sends nothing to an AI. Only people who pressed **Join**
+  or said “Alexa” are heard. The bot listens for “Alexa” on its own computer.
+- 👂 or **Join** is your agreement for the session. It covers every AI company the
   card names, and Pi if somebody turns it on.
 - Everyone shares one conversation. Leaving stops your microphone, but what you said stays
   until `/clear` or the end of the session. Discord messages and what the AI companies have

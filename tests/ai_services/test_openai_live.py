@@ -1,15 +1,14 @@
 """Wire and lifecycle tests against the installed SDK, without an API endpoint."""
 
-import re
 import asyncio
 import inspect
+import re
 import time
+from dataclasses import replace
 from typing import get_args
 
 import openai
 import pytest
-from src.ai_services.providers.window_provider import WindowOpenCancelledError
-from src.ai_services.providers.openai_live.response_steps import ResponseSteps
 import pytest_asyncio
 from openai.resources.live.live import AsyncLive, AsyncLiveConnection
 from openai.types import live
@@ -32,9 +31,6 @@ from src.ai_services.events import (
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession
 from src.ai_services.local_tools import LOCAL_TOOLS, RUN_LOCAL_TASK, SHOW_TEXT
-from src.ai_services.providers.openai_live.provider import (
-    OpenAILiveProvider,
-)
 from src.ai_services.providers.openai_live.config import (
     BACKEND,
     SOURCES,
@@ -42,12 +38,15 @@ from src.ai_services.providers.openai_live.config import (
     compute_safety_identifier,
     effective_instructions,
 )
-from src.audio.contracts import OutputProfile, PlaybackStreamHandle
+from src.ai_services.providers.openai_live.provider import (
+    OpenAILiveProvider,
+)
+from src.ai_services.providers.openai_live.response_steps import ResponseSteps
+from src.ai_services.providers.window_provider import WindowOpenCancelledError
+from src.audio.contracts import PlaybackStreamHandle
 from src.exceptions import AIConnectionError, ConfigurationError
 from tests.ai_services.fake_live_server import FakeLiveWSServer
 from tests.support.live_windows import OWNER, Window
-from dataclasses import replace
-
 
 FRESH = "/v1/live/sessions"
 HISTORY = (
@@ -366,8 +365,8 @@ async def test_fresh_audio_transcript_usage_and_concurrent_close(window):
     assert {k.lower(): v for k, v in server.headers[0].items()}[
         "authorization"
     ] == "Bearer local-only"
-    safety = compute_safety_identifier(OWNER.guild_id, OWNER.user_id, b"test-secret")
-    assert str(OWNER.user_id) not in safety
+    safety = compute_safety_identifier(OWNER.guild_id, OWNER.channel_id, b"test-secret")
+    assert str(OWNER.channel_id) not in safety
     assert server.frames == [
         {
             "type": "session.start",
@@ -416,10 +415,8 @@ async def test_fresh_audio_transcript_usage_and_concurrent_close(window):
         TranscriptDeltaEvent(45, 1, "assistant", "howdy", 1, 42),
     ]
     assert [event.seconds for event in window.of_type(UsageUpdatedEvent)] == [1, 3.5]
-    handle = PlaybackStreamHandle("live-45-1", 1, (24000, 1), OutputProfile.LIVE)
-    window.output.begin.assert_called_once_with(
-        "live-45-1", (24000, 1), profile=OutputProfile.LIVE
-    )
+    handle = PlaybackStreamHandle("live-45-1", 1, (24000, 1))
+    window.output.begin.assert_called_once_with("live-45-1", (24000, 1))
     assert [call.args for call in window.output.enqueue.call_args_list] == [
         (handle, b"\x01\x02")
     ] * 2

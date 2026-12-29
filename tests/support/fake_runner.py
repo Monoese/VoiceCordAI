@@ -5,18 +5,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from pytest import MonkeyPatch
-from src.config.config import Config
+
 from src.bot.session.guild_session import GuildSession
-from src.bot.session.live_window import LiveWindowRuntime
+from src.config.config import Config
 from src.core.tasks import NOT_STARTED, TaskResult
 from tests.support.discord_payload import check_payload
-from tests.support.call_only_provider import CallOnlyProvider
-from tests.support.live_harness import (
-    FakeOutput,
-    FakePump,
-    FakeClock,
-    chunk,
-)
+from tests.support.live_harness import FakeClock, FakeProvider
 from tests.support.sessions import make_guild_and_channel, wait_until
 
 
@@ -138,7 +132,7 @@ class FakeRunner:
 
 
 class TaskHarness:
-    def __init__(self, *, local=True, provider=None):
+    def __init__(self, *, local=True):
         self.config = MonkeyPatch()
         if local:
             self.config.setattr(Config, "ALLOWED_USER_IDS", frozenset({42, 43}))
@@ -178,46 +172,11 @@ class TaskHarness:
         self.runner = FakeRunner()
         self.board = s.board
         self.board.runner = self.runner if local else None
-        self.provider = provider or CallOnlyProvider(self.consent)
-        s.live.turns = self.rt = LiveWindowRuntime(
-            guild_id=guild.id,
-            provider=self.provider,
-            output=FakeOutput(),
-            consent=self.consent,
-            memory=s.deps.memory,
-            clock=self.clock,
-            tick_interval_s=None,
-            board=self.board,
-        )
-        self.pump = FakePump(asyncio.get_running_loop())
-        self.rt.attach_capture(
-            self.pump,
-            voice_epoch=0,
-            reader_epoch=0,
-        )
-
-    async def open(self, uid=42, *, wake=False):
-        if wake:
-            token = self.consent.grant(uid).token
-            assert self.rt.on_wake_word_detected(uid, token) == "opened"
-        else:
-            self.consent.issue_ptt_permit(uid)
-            assert self.rt.on_ptt_added(uid) == "opened"
-        await wait_until(lambda: self.rt.session is not None)
-        return self.rt.session
-
-    async def ask(self, uid=42):
-        window = await self.open(uid)
-        assert self.pump.feed(chunk(1))
-        assert self.rt.on_ptt_released(uid)
-        self.pump.end(speech=True)
-        await wait_until(lambda: window.ended_after is not None)
-        return window
+        self.provider = FakeProvider(self.consent)
 
     async def close(self):
         self.sent.set()
         await self.board.aclose()
-        await self.rt.shutdown()
         await self.provider.aclose()
         await self.session.wait_quiescent()
         self.config.undo()

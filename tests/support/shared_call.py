@@ -26,7 +26,7 @@ from src.audio.ingress import VoiceIngress
 from src.bot.session.announcements import Announcements
 from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.session.live_call import LiveCall, WakeWord
-from src.bot.session.live_policy import LiveWindowSettings
+from src.bot.session.call_settings import LiveWindowSettings
 from src.core.consent import ConsentRegistry
 from tests.support.ingress import tick, write
 from tests.support.live_harness import FakeClock, FakeOutput
@@ -86,6 +86,8 @@ class Session:
     def push(self, pcm) -> bool:
         assert isinstance(pcm, CallChunk)
         self._check(pcm)
+        if not self.open:
+            self.vendor.violations.append("push after gate")
         if not (self.open and self.accepts):
             return False
         self.queue.append(pcm)
@@ -228,7 +230,6 @@ class Vendor:
     async def open_window(
         self, *, window_epoch, history, events, cancel_signal, owner, **_
     ) -> Session:
-        assert owner.manual is False
         self.opening += 1
         try:
             return await self._open(window_epoch, history, events, cancel_signal)

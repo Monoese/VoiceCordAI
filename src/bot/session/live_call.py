@@ -58,7 +58,7 @@ from src.bot.session.announcements import Announcement, Announcements
 from src.bot.session.call_roster import CallRoster, Person, Way
 from src.bot.session.call_turns import Answer, CallTurns, Progress
 from src.bot.session.conversation_memory import Conversation, ConversationMemory
-from src.bot.session.live_policy import LiveWindowSettings, LiveWindowState
+from src.bot.session.call_settings import LiveWindowSettings, LiveWindowState
 from src.bot.session.open_errors import classify_open_error
 from src.bot.session.show_text import PendingPosts, TextChannel, outputs
 from src.bot.session.task_board import TaskBoard, TaskDecision

@@ -2,7 +2,6 @@
 
 import asyncio
 import threading
-from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -11,15 +10,9 @@ import pytest
 from src.ai_services.interface import LiveProvider
 from src.audio import wakeword
 from src.bot.session import live_controller
-from src.bot.session.live_policy import LiveWindowState
-from src.bot.session.live_window import (
-    LiveHealthNotice,
-    LiveWindowRuntime,
-    LiveWindowStatus,
-)
-from src.config.config import Config
+from src.bot.session.call_settings import LiveWindowState
 from src.exceptions import ConfigurationError
-from tests.support.live_harness import MANUAL_CAPS
+from tests.support.live_harness import LIVE_CAPS, FakeProvider
 from tests.support.live_sessions import live_session, open_call
 from tests.support.providers import spec
 from tests.support.sessions import (
@@ -33,7 +26,7 @@ IN_PROGRESS = "A switch is in progress"
 
 
 class FakeLive(LiveProvider):
-    capabilities = MANUAL_CAPS
+    capabilities = LIVE_CAPS
     processing_audio_format = (24000, 1)
     response_audio_format = (24000, 1)
 
@@ -79,6 +72,7 @@ def hold_staging(session) -> tuple[asyncio.Event, asyncio.Event]:
 async def test_second_set_during_phase2_is_rejected_and_first_completes():
     mgr1 = FakeLive()
     session = await make_session(mgr1)
+    await session.bot_state.set_active_ai_provider_name("gemini-live")
     a = FakeLive()
     factory_b = MagicMock(return_value=FakeLive())
     session.ai_coordinator.provider_specs.update(
@@ -128,19 +122,18 @@ async def test_second_set_during_candidate_staging_is_rejected():
     mgr1 = FakeLive()
     session = await make_session(mgr1)
     entered, release = hold_staging(session)
-    session.ai_coordinator.provider_specs["openai"] = spec("openai")
     session.ui_manager.refresh_controls = AsyncMock(return_value=True)
     candidate = FakeLive()
     factory_b = MagicMock(return_value=FakeLive())
     session.ai_coordinator.provider_specs.update(
         {
-            "gemini": spec("gemini", factory=lambda **_kw: candidate),
+            "gemini-live": spec("gemini-live", factory=lambda **_kw: candidate),
             "openai-live": spec("openai-live", factory=factory_b),
         }
     )
     ctx1, ctx2 = _ctx(), _ctx()
 
-    first = asyncio.create_task(session.set_provider(ctx1, "gemini"))
+    first = asyncio.create_task(session.set_provider(ctx1, "gemini-live"))
     await asyncio.wait_for(entered.wait(), 1.0)
     await asyncio.wait_for(session.set_provider(ctx2, "openai-live"), 1.0)
 
@@ -163,14 +156,14 @@ async def test_ticket_released_on_every_exit(case):
     session, mgr1 = await live_session()
     factories = session.ai_coordinator.provider_specs
     session.ui_manager.refresh_controls = AsyncMock(return_value=True)
-    factories["openai"] = spec("openai", factory=lambda **_kw: FakeLive())
+    factories["openai-live"] = spec("openai-live", factory=lambda **_kw: FakeLive())
     refused = FakeLive()
-    factories["gemini"] = spec("gemini", factory=lambda **_kw: refused)
-    target = "gemini"
+    factories["gemini-live"] = spec("gemini-live", factory=lambda **_kw: refused)
+    target = "gemini-live"
     if case == "invalid_name":
         target = "nope"
     elif case == "already_set":
-        target = "openai"
+        target = "openai-live"
     elif case == "not_ready":
         refused.validate_ready = MagicMock(side_effect=ConfigurationError("no key"))
     else:  # The voice link was replaced while the candidate was being built.
@@ -179,7 +172,7 @@ async def test_ticket_released_on_every_exit(case):
             session.flags.voice_epoch += 1
             return refused
 
-        factories["gemini"] = spec("gemini", factory=factory)
+        factories["gemini-live"] = spec("gemini-live", factory=factory)
     ctx = _ctx()
 
     await asyncio.wait_for(session.set_provider(ctx, target), 1.0)
@@ -192,7 +185,7 @@ async def test_ticket_released_on_every_exit(case):
         assert "the session changed meanwhile" in _replies(ctx)[0]
     good = FakeLive()
     factories["gemini-ok"] = spec(
-        "gemini", name="gemini-ok", factory=lambda **_kw: good
+        "gemini-live", name="gemini-ok", factory=lambda **_kw: good
     )
     follow_up = _ctx()
     await asyncio.wait_for(session.set_provider(follow_up, "gemini-ok"), 1.0)
@@ -204,23 +197,26 @@ async def test_ticket_released_on_every_exit(case):
 
 
 @pytest.mark.asyncio
-async def test_a_turn_started_while_staging_ends_without_starting_another():
+async def test_a_call_started_while_staging_reconnects():
     session, provider = await live_session()
     entered, release = hold_staging(session)
-    session.ai_coordinator.provider_specs["gemini"] = spec(
-        "gemini", factory=lambda **_kw: FakeLive()
+    candidate = FakeProvider(session.consent_registry)
+    session.ai_coordinator.provider_specs["gemini-live"] = spec(
+        "gemini-live", factory=lambda **_: candidate
     )
     ctx = _ctx()
-    switch = asyncio.create_task(session.set_provider(ctx, "gemini"))
+    switch = asyncio.create_task(session.set_provider(ctx, "gemini-live"))
     await asyncio.wait_for(entered.wait(), 1.0)
     call = await open_call(session, provider)
     release.set()
     await switch
 
-    assert "ended" in _replies(ctx)[-1] and "🎙" in _replies(ctx)[-1]
-    assert session.ai_coordinator.active_ai_service_manager is not provider
-    assert call.gated and not session.consent_registry.snapshot.permits
-    assert session.live.runtime.state is LiveWindowState.STANDBY
+    assert "Reconnecting everyone" in _replies(ctx)[-1]
+    assert session.ai_coordinator.active_ai_service_manager is candidate
+    assert call.gated and set(session.consent_registry.snapshot.calls) == {1}
+    await wait_until(lambda: candidate.pending)
+    candidate.resolve_all()
+    await wait_until(lambda: session.live.runtime.state is LiveWindowState.ACTIVE)
     await session.cleanup()
 
 
@@ -232,10 +228,10 @@ async def test_revoke_during_staging_is_not_undone_by_the_switch():
     await session.handle_consent_reaction(1, True)
     entered, release = hold_staging(session)
     candidate = FakeLive()
-    session.ai_coordinator.provider_specs["gemini"] = spec(
-        "gemini", factory=lambda **_kw: candidate
+    session.ai_coordinator.provider_specs["gemini-live"] = spec(
+        "gemini-live", factory=lambda **_kw: candidate
     )
-    switch = asyncio.create_task(session.set_provider(_ctx(), "gemini"))
+    switch = asyncio.create_task(session.set_provider(_ctx(), "gemini-live"))
     await asyncio.wait_for(entered.wait(), 1.0)
     assert not session.deps.lock.locked()
     async with session.deps.lock:
@@ -264,15 +260,15 @@ async def test_cancel_during_old_provider_dispose_does_not_wedge_later_switches(
 
     mgr1.closing = parked_close
     factories = session.ai_coordinator.provider_specs
-    factories["openai"] = spec("openai")
+    factories["openai-live"] = spec("openai-live")
     session.ui_manager.refresh_controls = AsyncMock(return_value=True)
     candidate, good = FakeLive(), FakeLive()
-    factories["gemini"] = spec("gemini", factory=lambda **_kw: candidate)
+    factories["gemini-live"] = spec("gemini-live", factory=lambda **_kw: candidate)
     factories["gemini-ok"] = spec(
-        "gemini", name="gemini-ok", factory=lambda **_kw: good
+        "gemini-live", name="gemini-ok", factory=lambda **_kw: good
     )
 
-    switch = asyncio.create_task(session.set_provider(_ctx(), "gemini"))
+    switch = asyncio.create_task(session.set_provider(_ctx(), "gemini-live"))
     await asyncio.wait_for(entered.wait(), 1.0)  # promoted; disposing the old provider
     switch.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -302,15 +298,15 @@ async def test_cross_vendor_switch_keeps_card_and_grant():
     session, _provider = await live_session()
     session.ai_coordinator.provider_specs.update(
         {
-            "openai": spec("openai"),
-            "gemini": spec("gemini", factory=lambda **_: FakeLive()),
+            "openai-live": spec("openai-live"),
+            "gemini-live": spec("gemini-live", factory=lambda **_: FakeLive()),
         }
     )
     _, _, channel, _, _ = make_guild_and_channel()
     session.guild.get_member = lambda _: None
     assert await session.ui_manager.create(channel)
     old = session.ui_manager.standby_message
-    assert "OpenAI gets your voice" in old.content
+    assert "OpenAI" in old.content
     pool = session.live.wake_pool
     await session.handle_consent_reaction(1, True)
     first_token = grant_token(session, 1)
@@ -319,12 +315,12 @@ async def test_cross_vendor_switch_keeps_card_and_grant():
     memory.current.record("user", "private")
     ctx = _ctx()
 
-    await session.set_provider(ctx, "gemini")
+    await session.set_provider(ctx, "gemini-live")
     assert "Pi off" in _replies(ctx)[0]
     assert [line.text for line in memory.current.begin()] == ["private"]
     old.delete.assert_not_awaited()
     assert session.ui_manager.standby_message is old
-    assert "Google Gemini gets your voice" in session.ui_manager.get_message_content()
+    assert "Google Gemini" in session.ui_manager.get_message_content()
     assert grant_token(session, 1) == first_token
     assert session.live.wake_pool.has_user(1)
     await session.cleanup()
@@ -383,7 +379,7 @@ async def test_cancel_after_live_promotion_finishes_capture_and_controls(
     candidate = FakeLive()
     session.ai_coordinator.provider_specs.update(
         {
-            "openai": spec("openai"),
+            "openai-live": spec("openai-live"),
             "gemini-live": spec("gemini-live", factory=lambda **_: candidate),
         }
     )
@@ -430,6 +426,7 @@ async def test_cancel_after_live_promotion_finishes_capture_and_controls(
         assert "capture_ok=True" in caplog.text
         assert session.live.runtime.provider is candidate
         assert session.live.ingress is not None
+        session.voice_connection.start_listening.assert_called_once()
         session.ui_manager.refresh_controls.assert_awaited_once()
         assert old.closed
         assert not session.flags.switching_provider
@@ -461,82 +458,12 @@ async def test_live_worker_load_failure_notifies_and_allows_retry(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_new_live_runtime_cues_and_reports_failures_again(monkeypatch):
-    """Epochs restart per runtime: the old one's first call must not mute the new one's."""
-    monkeypatch.setattr(Config, "LIVE_READY_CUE", True)
-    session = await make_session()
-    output = MagicMock()
-    session.voice_connection.audio_playback_manager = output
-    active = LiveWindowStatus(
-        state=LiveWindowState.ACTIVE,
-        owner_user_id=1,
-        owner_user_name="Alice",
-        consent_source="ptt",
-        session_id="s1",
-        usage_seconds=None,
-        window_epoch=1,
-    )
-
-    shown = active
-    monkeypatch.setattr(LiveWindowRuntime, "status", property(lambda _: shown))
-
-    def show(status):
-        nonlocal shown
-        shown = status
-        session.live.on_turn_changed()
-
-    failed = LiveHealthNotice(1, "open_failed", "auth", user_id=1)
-    try:
-        for runtime in (1, 2):
-            assert await session.live.start_live_mode(FakeLive())
-            output.overlay_cue.reset_mock()
-            for _ in range(2):  # Still deduplicated within one runtime.
-                show(active)
-                await session.live.on_health(failed)
-            await session.wait_quiescent()
-            output.overlay_cue.assert_called_once_with("live_start")
-            for state in (LiveWindowState.CLOSING, LiveWindowState.STANDBY):
-                show(
-                    replace(
-                        active, state=state, owner_user_id=None, owner_user_name=None
-                    )
-                )
-            assert [c.args for c in output.overlay_cue.call_args_list] == [
-                ("live_start",),
-                ("live_end",),
-            ]
-            # A call that never became ready ends silently.
-            for state in (LiveWindowState.OPENING, LiveWindowState.CLOSING):
-                show(replace(active, state=state, window_epoch=2))
-            assert output.overlay_cue.call_count == 2
-            # An end missed during a voice drop is not played into the next call.
-            show(replace(active, window_epoch=3))
-            show(replace(active, state=LiveWindowState.OPENING, window_epoch=4))
-            assert output.overlay_cue.call_count == 3
-            # A takeover already has its speaker before the old socket closes.
-            show(replace(active, window_epoch=4))
-            show(
-                replace(
-                    active,
-                    state=LiveWindowState.CLOSING,
-                    window_epoch=4,
-                    owner_user_id=2,
-                    owner_user_name="Bob",
-                )
-            )
-            assert output.overlay_cue.call_count == 4
-            assert session.notices.send_notice.await_count == runtime
-            await session.live.teardown_live_mode()
-    finally:
-        await session.cleanup()
-
-
-@pytest.mark.asyncio
 async def test_disconnect_during_phase2_does_not_restart_capture():
     session, _provider = await live_session()
+    session.flags.reader_ok = False
     session.voice_connection.start_listening.reset_mock()
-    session.ai_coordinator.provider_specs["gemini"] = spec(
-        "gemini", factory=lambda **_kw: FakeLive()
+    session.ai_coordinator.provider_specs["gemini-live"] = spec(
+        "gemini-live", factory=lambda **_kw: FakeLive()
     )
     original_teardown = session.live.teardown_live_mode
     entered, release = asyncio.Event(), asyncio.Event()
@@ -550,7 +477,7 @@ async def test_disconnect_during_phase2_does_not_restart_capture():
     session.live.teardown_live_mode = teardown_live_mode
     ctx = _ctx()
 
-    switch = asyncio.create_task(session.set_provider(ctx, "gemini"))
+    switch = asyncio.create_task(session.set_provider(ctx, "gemini-live"))
     await asyncio.wait_for(entered.wait(), 1.0)
     cleanup = session.start_cleanup()
     release.set()
@@ -568,7 +495,7 @@ async def test_disconnect_during_phase2_does_not_restart_capture():
 async def test_start_live_mode_refuses_after_close(monkeypatch):
     session = await make_session()
     runtime_cls = MagicMock()
-    monkeypatch.setattr(live_controller, "LiveWindowRuntime", runtime_cls)
+    monkeypatch.setattr(live_controller, "CallDesk", runtime_cls)
     session.flags.closed = True
 
     assert await session.live.start_live_mode(FakeLive()) is False
@@ -591,7 +518,7 @@ async def test_failed_capture_start_leaves_nothing_behind(failure):
     assert await session.live.start_live_mode(FakeLive()) is False
 
     live = session.live
-    assert (live.runtime, live.ingress, live.wake_pool, live.pump) == (None,) * 4
+    assert (live.runtime, live.ingress, live.wake_pool, live.mixer) == (None,) * 4
     assert not session.reader_ok
     await session.cleanup()
 
@@ -599,6 +526,7 @@ async def test_failed_capture_start_leaves_nothing_behind(failure):
 async def _connecting(monkeypatch):
     """A `/connect` whose status card can be held at each step."""
     session = await make_session()
+    await session.bot_state.set_active_ai_provider_name("gemini-live")
     session.guild.me = MagicMock()
     monkeypatch.setattr(
         session.notices, "check_permissions", AsyncMock(return_value=True)
@@ -676,44 +604,6 @@ async def test_a_card_that_could_not_be_finished_accepts_no_clicks(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("how", ["release", "clear"])
-async def test_a_mic_taken_off_during_the_handoff_can_be_pressed_again(how):
-    """During the change there is no runtime to receive a mic release."""
-    session, provider = await live_session()
-    session.ai_coordinator.provider_specs.update(
-        {
-            "openai": spec("openai"),
-            "openai-live": spec(
-                "openai-live", factory=lambda **_: FakeLive(), manual_turns=True
-            ),
-        }
-    )
-    await open_call(session, provider)
-    session.live.runtime.hangup()  # The reaction stays, the permit does not.
-    await session.live.runtime.wait_idle()
-    await session.wait_quiescent()
-    assert not session.consent_registry.snapshot.permits
-    assert session.live.lit_mics == {1}
-    start = session.live.start_live_mode
-
-    async def start_live_mode(candidate):
-        assert session.live.runtime is None
-        if how == "release":
-            await session.handle_pushtotalk_reaction(1, False)
-        else:
-            await session.handle_reactions_cleared("ptt")
-        return await start(candidate)
-
-    session.live.start_live_mode = start_live_mode
-    ctx = _ctx()
-    await session.set_provider(ctx, "openai-live")
-    assert "OpenAI" in _replies(ctx)[0] and "Pi off" in _replies(ctx)[0]
-    assert not session.consent_registry.snapshot.permits
-    assert not session.live.lit_mics
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "step", ["prepare_candidate_provider", "promote_candidate_provider"]
 )
@@ -721,8 +611,8 @@ async def test_agreeing_during_staging_counts_for_the_new_vendor(step):
     session, _provider = await live_session()
     session.ai_coordinator.provider_specs.update(
         {
-            "openai": spec("openai", factory=lambda **_: FakeLive()),
-            "gemini": spec("gemini", factory=lambda **_: FakeLive()),
+            "openai-live": spec("openai-live", factory=lambda **_: FakeLive()),
+            "gemini-live": spec("gemini-live", factory=lambda **_: FakeLive()),
         }
     )
     consent = session.consent_registry
@@ -736,7 +626,7 @@ async def test_agreeing_during_staging_counts_for_the_new_vendor(step):
         return await original(*args)
 
     setattr(session.ai_coordinator, step, with_a_click)
-    await session.set_provider(_ctx(), "gemini")
+    await session.set_provider(_ctx(), "gemini-live")
     await asyncio.gather(*clicks)
     assert set(consent.snapshot.grants) == {1}
     await session.cleanup()
@@ -746,14 +636,17 @@ async def test_agreeing_during_staging_counts_for_the_new_vendor(step):
 @pytest.mark.parametrize("restarts", [True, False])
 async def test_a_switch_keeps_the_conversation_even_if_capture_cannot_restart(restarts):
     session, _provider = await live_session()
-    session.ai_coordinator.provider_specs["gemini"] = spec(
-        "gemini", factory=lambda **_: FakeLive()
+    session.flags.reader_ok = False
+    session.voice_connection.start_listening.reset_mock()
+    session.ai_coordinator.provider_specs["gemini-live"] = spec(
+        "gemini-live", factory=lambda **_: FakeLive()
     )
     memory = session.conversation_memory
     memory.current.record("user", "earlier")
     session.voice_connection.start_listening.return_value = restarts
-    await session.set_provider(_ctx(), "gemini")
-    assert session.ai_coordinator.active_spec.name == "gemini"
+    await session.set_provider(_ctx(), "gemini-live")
+    session.voice_connection.start_listening.assert_called_once()
+    assert session.ai_coordinator.active_spec.name == "gemini-live"
     assert (session.live.runtime is not None) is restarts
     assert memory.current
     await session.cleanup()

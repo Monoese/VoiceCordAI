@@ -13,22 +13,22 @@ import discord
 import numpy as np
 import pytest
 from google.genai.interactions import APIWebSocketError, InteractionWebSocketConnection
-
 from openai.resources.live.live import AsyncLiveSessionThinkingResource
 
 from src.ai_services.providers.openai_live.config import WHEN_TO_SAY
 from src.ai_services.registry import PROVIDERS
-from src.bot.session.task_board import TaskBoard
+from src.audio.contracts import CallChunk
 from src.bot.session import show_text
-from src.bot.session.show_text import TextChannel
-from src.config.config import Config
 from src.bot.session.live_call import CallFailed
-from src.bot.session.live_policy import LiveWindowState as S
+from src.bot.session.call_settings import LiveWindowState as S
+from src.bot.session.show_text import TextChannel
+from src.bot.session.task_board import TaskBoard
+from src.config.config import Config
 from tests.support.fake_runner import FakeRunner
 from tests.support.live_harness import FakeClock
 from tests.support.sessions import make_session, wait_until
 from tests.support.shared_call import ALICE, BOB, CallHarness
-from tests.support.stack import Gemini, GeminiLive, OpenAILive, stack
+from tests.support.stack import GeminiLive, OpenAILive, stack
 
 pytestmark = pytest.mark.asyncio
 BOTH = pytest.mark.parametrize("model", [OpenAILive, GeminiLive])
@@ -42,6 +42,8 @@ async def wire(model, *, provider_close_s=2.0, start_s=5.0, board=None, **settin
             close_timeout_s=provider_close_s,
             start_timeout_s=start_s,
         )
+        if "preroll_max_ms" in settings:
+            config = replace(config, preroll_max_ms=settings["preroll_max_ms"])
         if board:
             config = replace(config, delegation_mode="local", enable_web_search=False)
         provider = PROVIDERS[model.name].factory(service_config=config)
@@ -167,7 +169,7 @@ async def test_text_and_a_job_in_one_batch_start_together(monkeypatch):
 async def test_displays_do_not_need_speech_but_share_a_limit_across_calls(monkeypatch):
     now = 100.0
     monkeypatch.setattr(show_text, "time", SimpleNamespace(monotonic=lambda: now))
-    async with stack(OpenAILive, "press", monkeypatch, TASK_CARD_CHANNEL=1234) as bot:
+    async with stack(OpenAILive, "join", monkeypatch, TASK_CARD_CHANNEL=1234) as bot:
         await bot.open()
         bot.text.send = AsyncMock()
         body = "1. **First**\npassword:hunter2\n" + "🐙" * 2000 + "\nBearer secretvalue"
@@ -196,7 +198,7 @@ async def test_displays_do_not_need_speech_but_share_a_limit_across_calls(monkey
         await wait_until(lambda: bot.standby)
         await bot.open()
         assert "Shown in the text channel" in bot.model.told
-        await bot.model.request_text(False, **data)
+        await bot.model.request_text(**data)
         await wait_until(lambda: len(bot.model.outputs) == 5)
         assert bot.model.outputs[-1] == "Could not be shown."
         assert bot.text.send.await_count == 3
@@ -204,7 +206,7 @@ async def test_displays_do_not_need_speech_but_share_a_limit_across_calls(monkey
         await wait_until(lambda: bot.standby)
         now += 60
         await bot.open()
-        await bot.model.request_text(False, **data)
+        await bot.model.request_text(**data)
         await wait_until(lambda: len(bot.model.outputs) == 6)
         assert bot.model.outputs[-1] == "Shown in the text channel."
         assert bot.text.send.await_count == 4
@@ -213,14 +215,13 @@ async def test_displays_do_not_need_speech_but_share_a_limit_across_calls(monkey
 async def test_web_sources_are_inline_scrubbed_and_clickable_in_post_and_preview(
     monkeypatch,
 ):
-    async with stack(OpenAILive, "press", monkeypatch) as bot:
+    async with stack(OpenAILive, "join", monkeypatch) as bot:
         await bot.open()
         bot.text.send = AsyncMock()
         good = "[Site](https://example.org/news?year=2026&month=5)"
         marker = "\ue200cite\ue202turn1\ue202turn2\ue201"
         bad = "[secret](https://example.org/?token=secret)"
         await bot.model.request_text(
-            False,
             title="News\ue200cite\ue202turn3\ue201",
             text=f"First.{marker} {bad}{good}\n" + "🐙" * 1300,
         )
@@ -237,11 +238,10 @@ async def test_web_sources_are_inline_scrubbed_and_clickable_in_post_and_preview
 async def test_display_drops_unsafe_destinations_and_never_displays_a_false_host(
     monkeypatch,
 ):
-    async with stack(OpenAILive, "press", monkeypatch) as bot:
+    async with stack(OpenAILive, "join", monkeypatch) as bot:
         await bot.open()
         bot.text.send = AsyncMock()
         await bot.model.request_text(
-            False,
             title="[fake.org](https://real.org)",
             text=(
                 "[fake.org](http://real.org/page) [Topic](https://real.org/Foo_(bar)) "
@@ -263,14 +263,14 @@ async def test_no_partial_markdown_link_in_any_display_cut(monkeypatch):
     denied = discord.Forbidden(
         SimpleNamespace(status=403, reason="Forbidden"), "denied"
     )
-    async with stack(OpenAILive, "press", monkeypatch) as bot:
+    async with stack(OpenAILive, "join", monkeypatch) as bot:
         await bot.open()
         bot.text.send = AsyncMock(side_effect=[denied, None])
         source = "[Site](https://example.org/article)"
         body = "🐙" * 95 + source
         body += "x" * (440 - 190 - len(source)) + source
         body += "x" * (1920 - 440 - len(source)) + source + "x" * 120
-        await bot.model.request_text(False, title="Report", text=body)
+        await bot.model.request_text(title="Report", text=body)
         await wait_until(lambda: bot.model.outputs)
         first, retry = bot.text.send.await_args_list
         (line,) = bot.session.conversation_memory.current.lines
@@ -280,7 +280,7 @@ async def test_no_partial_markdown_link_in_any_display_cut(monkeypatch):
 
 
 async def test_invalid_text_requests_do_not_post_or_use_up_the_limit(monkeypatch):
-    async with stack(OpenAILive, "press", monkeypatch) as bot:
+    async with stack(OpenAILive, "join", monkeypatch) as bot:
         await bot.open()
         bot.text.send = AsyncMock()
         good = {"title": "Steps", "text": "First"}
@@ -305,11 +305,11 @@ async def test_forbidden_attachment_shows_only_the_beginning(monkeypatch):
     denied = discord.Forbidden(
         SimpleNamespace(status=403, reason="Forbidden"), "denied"
     )
-    async with stack(GeminiLive, "press", monkeypatch) as bot:
+    async with stack(GeminiLive, "join", monkeypatch) as bot:
         await bot.open()
         bot.text.send = AsyncMock(side_effect=[denied, None])
         body = "1. **Jump** @everyone\npassword:secret\n" + " " * 2100 + "Hidden tail"
-        await bot.model.request_text(False, title="Steps", text=body)
+        await bot.model.request_text(title="Steps", text=body)
         await wait_until(lambda: bot.model.outputs)
         assert bot.model.outputs == [
             "Only the beginning could be shown in the text channel."
@@ -335,7 +335,7 @@ async def test_forbidden_attachment_shows_only_the_beginning(monkeypatch):
 async def test_no_retry_for_uncertain_send_or_forbidden_plain_text(
     monkeypatch, attached
 ):
-    async with stack(GeminiLive, "press", monkeypatch) as bot:
+    async with stack(GeminiLive, "join", monkeypatch) as bot:
         await bot.open()
         error = (
             TimeoutError()
@@ -346,7 +346,7 @@ async def test_no_retry_for_uncertain_send_or_forbidden_plain_text(
         )
         bot.text.send = AsyncMock(side_effect=error)
         await bot.model.request_text(
-            False, title="Steps", text="x" * (3000 if attached else 10)
+            title="Steps", text="x" * (3000 if attached else 10)
         )
         await wait_until(lambda: bot.model.outputs)
         assert bot.model.outputs == ["Could not be shown."]
@@ -855,7 +855,7 @@ async def test_a_known_continuation_can_confirm_an_idless_second_task(monkeypatc
 async def test_openai_only_warns_about_lost_tools_and_failed_steps(
     monkeypatch, caplog, code
 ):
-    async with stack(OpenAILive, "press", monkeypatch) as bot:
+    async with stack(OpenAILive, "join", monkeypatch) as bot:
         await bot.open()
         server = bot.model.server
         bot.text.send = AsyncMock()
@@ -1066,23 +1066,6 @@ async def test_gemini_that_wants_a_new_connection_takes_nobody_in_on_the_old_one
 
 
 @pytest.mark.parametrize(
-    ("trigger", "line"),
-    [
-        ("wake", "**Last call:** was ended by the provider"),
-        ("press", "🎙️ is still lit for Alice, but isn’t recording."),
-    ],
-)
-async def test_gemini_restart_on_the_turn_card(monkeypatch, trigger, line):
-    async with stack(Gemini, trigger, monkeypatch) as bot:
-        await bot.open()
-        await bot.model.server.send({"event_type": "interaction.requires_reconnection"})
-        await wait_until(lambda: bot.standby)
-        assert line in bot.session.ui_manager.get_message_content()
-        await bot.session.wait_quiescent()
-        assert any("provider" in n and "limit" in n for n in bot.notices)
-
-
-@pytest.mark.parametrize(
     ("status", "advice"),
     [
         (401, "denied access; check `GEMINI_API_KEY` and permissions"),
@@ -1092,7 +1075,7 @@ async def test_gemini_restart_on_the_turn_card(monkeypatch, trigger, line):
     ],
 )
 async def test_gemini_refuses_the_websocket_upgrade(monkeypatch, status, advice):
-    async with stack(GeminiLive, "press", monkeypatch) as bot:
+    async with stack(GeminiLive, "join", monkeypatch) as bot:
         bot.model.server.fail_upgrade_status = status
         await bot.click("Join")
         await bot.session.wait_quiescent()
@@ -1113,7 +1096,7 @@ async def test_openai_says_why_it_refuses_to_start():
 
 
 async def test_openai_starts_each_call_with_text_and_storage_off(monkeypatch):
-    async with stack(OpenAILive, "press", monkeypatch) as bot:
+    async with stack(OpenAILive, "join", monkeypatch) as bot:
         await bot.open()
         await bot.ask("remember the blue key", "Noted.")
         await bot.session.live.hangup_live_window(bot.ctx)
@@ -1164,3 +1147,27 @@ async def test_gemini_gets_an_answer_to_every_request_for_a_tool():
         await server.wait_for("function_result")
         await asyncio.sleep(0.02)
         assert len(server.of_type("function_result")) == 1
+
+
+@pytest.mark.parametrize("count", [100, 250])
+async def test_the_entire_preroll_precedes_live_audio(count):
+    async with wire(OpenAILive, preroll_max_ms=count * 40) as (h, server):
+        server.allow_started.clear()
+        joining = h.join(ALICE)
+        await asyncio.wait_for(server.start_received.wait(), 3)
+        token = h.consent.snapshot.calls[ALICE].token
+
+        async def feed(i):
+            chunk = CallChunk(((token, bytes([i]) * 1920),), 1920, frozenset({token}))
+            h.mixer.chunks.push(chunk)
+            await h.settle()
+
+        for i in range(count):
+            await feed(i)
+        server.allow_started.set()
+        assert await joining == "joined"
+        await wait_until(lambda: len(sounds(server)) == count)
+        await feed(254)
+        await wait_until(lambda: len(sounds(server)) == count + 1)
+        sent = [base64.b64decode(f["audio"])[0] for f in server.frames if "audio" in f]
+        assert sent == [*range(count), 254]

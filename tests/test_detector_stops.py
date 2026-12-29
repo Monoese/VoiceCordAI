@@ -1,4 +1,4 @@
-"""Turn-based models: a stop also covers an "Alexa" the real detector has just found."""
+"""A stop also covers an "Alexa" the real detector has just found."""
 
 import asyncio
 import time
@@ -9,7 +9,7 @@ import pytest
 import pytest_asyncio
 
 from src.audio import wakeword
-from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.call_settings import LiveWindowState
 from tests.support import probe
 from tests.support.ingress import write
 from tests.support.live_sessions import live_session, open_call
@@ -103,12 +103,12 @@ async def test_a_personal_stop_leaves_the_word_of_somebody_else_alone(stage, sto
     await said_alexa(session, BOB)
     await stop(session)
     await asyncio.sleep(0.02)
-    assert session.live.runtime.status.owner_user_id == BOB
+    assert set(session.consent_registry.snapshot.calls) == {BOB}
 
 
 @pytest.mark.parametrize("stop", PERSONAL)
-async def test_a_personal_stop_leaves_the_turn_of_somebody_else_alone(stage, stop):
+async def test_a_personal_stop_leaves_the_call_of_somebody_else_alone(stage, stop):
     session, provider = stage
     call = await open_call(session, provider, uid=BOB)
     await stop(session)
-    assert not call.gated and session.live.runtime.status.owner_user_id == BOB
+    assert not call.gated and set(session.consent_registry.snapshot.calls) == {BOB}

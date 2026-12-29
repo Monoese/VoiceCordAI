@@ -30,7 +30,7 @@ pytestmark = pytest.mark.asyncio
 
 @pytest_asyncio.fixture
 async def server(monkeypatch):
-    server = await Server.open(monkeypatch, manual=False)
+    server = await Server.open(monkeypatch)
     server.guild.filesize_limit = 100
     try:
         yield server

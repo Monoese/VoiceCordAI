@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from src.bot.session.context import SessionDeps, SessionFlags
     from src.bot.session.fence import SessionFence
     from src.bot.session.live_controller import LiveModeController
-    from src.core.consent import ConsentSnapshot, Source
+    from src.core.consent import ConsentSnapshot
 
 logger = get_logger(__name__)
 
@@ -40,9 +40,6 @@ class _Read:
 
     number: int
     ears: set[int] = field(default_factory=set)
-    mics: set[int] = field(default_factory=set)
-    mics_off: set[int] = field(default_factory=set)
-    mics_cleared: bool = False
 
 
 class LinkRecovery:
@@ -56,9 +53,7 @@ class LinkRecovery:
         fence: SessionFence,
         *,
         revoke_sync: Callable[[int], None],
-        read_reactions: Callable[
-            [discord.Message], Awaitable[tuple[set[int], set[int]]]
-        ],
+        read_reactions: Callable[[discord.Message], Awaitable[set[int]]],
         on_status_deleted: Callable[[], Awaitable[bool]],
         on_voice_restored: Callable[[], None],
     ) -> None:
@@ -170,26 +165,18 @@ class LinkRecovery:
             generation = self._generation
         if self._ended:
             return False
-        alive = await self._reread_card(generation)
+        alive = await self._reread_card()
         if alive:
             await self._gateway_verified(generation)
         return alive
 
-    def reaction_seen(self, user_id: int, source: Source) -> None:
+    def reaction_seen(self, user_id: int) -> None:
         """A repeated add keeps its old grant, but proves the reaction is lit now."""
         for read in self._reads:
-            (read.ears if source == "wake_word" else read.mics).add(user_id)
+            read.ears.add(user_id)
 
-    def mic_removed(self, user_id: int) -> None:
-        for read in self._reads:
-            read.mics_off.add(user_id)
-
-    def mics_cleared(self) -> None:
-        for read in self._reads:
-            read.mics_cleared = True
-
-    async def _reread_card(self, generation: int) -> bool:
-        """Act only on grants and presses that existed before the read began.
+    async def _reread_card(self) -> bool:
+        """Act only on grants that existed before the read began.
 
         Reactions keep arriving while the REST calls run, so anything newer than
         the read is already known to be right.
@@ -199,14 +186,13 @@ class LinkRecovery:
         read = _Read(next(self._read_numbers))
         self._reads.add(read)
         try:
-            return await self._compare_card(read, generation)
+            return await self._compare_card(read)
         finally:
             self._reads.discard(read)
 
-    async def _compare_card(self, read: _Read, generation: int) -> bool:
+    async def _compare_card(self, read: _Read) -> bool:
         ui = self._deps.ui
         before = self._deps.consent.snapshot
-        lit = frozenset(self._live.lit_mics)
         try:
             message = await ui.fetch_status_message()
         except (discord.NotFound, discord.Forbidden):
@@ -223,7 +209,7 @@ class LinkRecovery:
         if message is None:
             return True
         try:
-            consenting, holding = await self._read_reactions(message)
+            consenting = await self._read_reactions(message)
         except Exception:
             logger.warning(
                 "Could not read status reactions in guild %s; failing closed.",
@@ -234,32 +220,21 @@ class LinkRecovery:
             before,
             read,
             grants=before.grants.keys() - consenting,
-            holding=holding,
         )
         if outcome is None:
             return False
-        mics: set[int] = set()  # Put on unseen. Also used up: the next add is no press.
-        if read.number == self._newest_read and generation == self._generation:
-            # Taken off unseen, so the next add is a new press.
-            self._live.mics_off(lit - holding - read.mics)
-            if not read.mics_cleared:
-                mics = holding - lit - read.mics - read.mics_off
-            self._live.lit_mics |= mics
         # Added while nobody told us. REST cannot say when, so it grants nothing.
         ears = consenting - read.ears - before.grants.keys()
         ears -= self._deps.consent.snapshot.grants.keys()
         for uid in ears:
-            self._missed(uid, "ear")
-        if self._live.desk is None:
-            for uid in mics:
-                self._missed(uid, "ptt")
+            self._missed(uid)
         return True
 
-    def _missed(self, user_id: int, trigger: Literal["ear", "ptt"]) -> None:
+    def _missed(self, user_id: int) -> None:
         if in_voice_channel(self._deps.voice, user_id) and may_interact(
             self._deps.guild, user_id
         ):
-            self._deps.notices.ignored(user_id, trigger, "missed")
+            self._deps.notices.ignored(user_id, "ear", "missed")
 
     async def _fail_closed(self, before: ConsentSnapshot, read: _Read) -> bool:
         """Discard every grant and permit we could not verify."""
@@ -267,10 +242,10 @@ class LinkRecovery:
             return True
         desk = self._live.desk  # Whoever joined by the wake word is out with their 👂.
         in_call = desk is not None and bool(desk.call.status.people)
-        revoked = self._withdraw(before, read, grants=set(before.grants), holding=set())
+        revoked = self._withdraw(before, read, grants=set(before.grants))
         if revoked is None:
             return False
-        if revoked or before.permits:
+        if revoked:
             interrupted, self._interrupted = self._interrupted, False
             await self._deps.notices.gateway_reset(
                 revoked, call=self._call(interrupted or in_call)
@@ -278,7 +253,7 @@ class LinkRecovery:
         return True
 
     def _call(self, was_on: bool) -> Literal["ended", "on", "none"] | None:
-        """What became of the shared call. None if this model has none."""
+        """What became of the shared call. None without a desk."""
         if self._live.desk is None:
             return None
         if self._live.desk.call.status.people:
@@ -291,7 +266,6 @@ class LinkRecovery:
         read: _Read,
         *,
         grants: set[int],
-        holding: set[int],
     ) -> bool | None:
         """Revoke unchanged entries of `before`. None if the session has ended."""
         if read.number < self._newest_read:
@@ -303,20 +277,11 @@ class LinkRecovery:
             for uid in grants - read.ears
             if now.grants.get(uid) == before.grants[uid]
         }
-        released = {
-            uid
-            for uid, permit in before.permits.items()
-            if uid not in holding | read.mics
-            and now.permits.get(uid) == permit
-            and not self._live.answers(uid)  # Released on purpose.
-        }
         for uid in revoked:
             self._revoke_sync(uid)
-        for uid in released:
-            self._live.abort_push_to_talk(uid)
         if self._ended:
             return None
-        if revoked or released:
+        if revoked:
             self._deps.ui.schedule_update()
         return bool(revoked)
 

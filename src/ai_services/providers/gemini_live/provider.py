@@ -2,7 +2,6 @@
 
 import asyncio
 from collections.abc import Callable
-from functools import partial
 from typing import Any
 
 from google import genai
@@ -14,7 +13,7 @@ from src.ai_services.providers.window_provider import (
 )
 from src.ai_services.events import (
     AttemptCancelSignal,
-    Caller,
+    SharedCall,
     History,
     ControlEventSink,
     ProviderCapabilities,
@@ -29,7 +28,6 @@ from .config import (
     build_create_params,
 )
 from .session import GeminiLiveWindowSession
-from .turn_session import GeminiTurnSession
 
 logger = get_logger(__name__)
 
@@ -58,13 +56,9 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
 
     def validate_ready(self) -> None:
         if not (self._config.api_key or "").strip():
-            raise ConfigurationError(
-                f"GEMINI_API_KEY is required for {self._config.provider_label}."
-            )
+            raise ConfigurationError("GEMINI_API_KEY is required for gemini-live.")
         if not (self._config.model or "").strip():
-            raise ConfigurationError(
-                f"{self._config.model_env} is required for {self._config.provider_label}."
-            )
+            raise ConfigurationError("GEMINI_LIVE_MODEL is required for gemini-live.")
 
     async def open_window(
         self,
@@ -73,7 +67,7 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
         history: History,
         output: OutputPort,
         events: ControlEventSink,
-        owner: Caller,
+        owner: SharedCall,
         cancel_signal: AttemptCancelSignal,
         on_ready_check: Callable[[], bool] | None = None,
     ) -> GeminiLiveWindowSession:
@@ -98,7 +92,6 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
                 history,
                 output,
                 self._unless_suppressed(events),
-                owner,
                 cancel_signal,
                 on_ready_check,
             ),
@@ -130,17 +123,11 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
         history: History,
         output: OutputPort,
         events: ControlEventSink,
-        owner: Caller,
         signal: AttemptCancelSignal,
         ready: Callable[[], bool] | None,
     ) -> GeminiLiveWindowSession:
         assert self._client is not None
-        manual = self._config.capabilities.manual_turns and owner.manual
-        vad_mode = "manual" if manual else "auto"
-        session_type = GeminiLiveWindowSession
-        if self._config.capabilities.turn_boundaries:
-            session_type = partial(GeminiTurnSession, manual=manual)
-        session = session_type(
+        session = GeminiLiveWindowSession(
             client=self._client,
             window_epoch=window_epoch,
             socket_epoch=next(self._socket_epoch),
@@ -154,9 +141,7 @@ class GeminiLiveProvider(WindowProvider[GeminiLiveWindowSession]):
         try:
             async with asyncio.timeout(timeout):
                 if not signal.cancelled:
-                    params = build_create_params(
-                        self._config, history, vad_mode=vad_mode
-                    )
+                    params = build_create_params(self._config, history)
                     await session.start(params, timeout, signal)
         except Exception:
             if not signal.cancelled:

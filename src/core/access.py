@@ -14,7 +14,7 @@ class Action(StrEnum):
     """What a member is trying to do."""
 
     CONTROL = "control"  # every command
-    INTERACT = "interact"  # consent and PTT reactions, wake word and voice capture
+    INTERACT = "interact"  # consent reactions, wake word and voice capture
 
 
 class RoleLike(Protocol):

@@ -19,7 +19,6 @@ from src.exceptions import ConfigurationError
 OPENAI_LIVE_CAPABILITIES = ProviderCapabilities(
     input_format=(24000, 1),
     output_format=(24000, 1),
-    turn_boundaries=False,
     interruption_signal="none",
     announces_results=True,
     typed_input=True,

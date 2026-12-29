@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from src.bot.session.live_call import CallStatus
-from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.call_settings import LiveWindowState
 from src.bot.session.notices import discord_length, escape_inline
 from src.config.config import Config
 

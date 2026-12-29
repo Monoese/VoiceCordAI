@@ -4,9 +4,7 @@ from pathlib import Path
 import pytest
 
 from src.ai_services.registry import (
-    GEMINI,
     GEMINI_LIVE,
-    OPENAI,
     OPENAI_LIVE,
     default_preferences,
     resolve_preferences,
@@ -25,13 +23,13 @@ from src.exceptions import ConfigurationError
 def test_capabilities_and_modes(monkeypatch):
     assert config.DELEGATION_MODES == DELEGATION_MODES
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({7}))
-    prefs = SessionPreferences(OPENAI.name, "local")
+    prefs = SessionPreferences(OPENAI_LIVE.name, "local")
     # A visit to a model without local tools does not forget our preference.
-    for model in (GEMINI, OPENAI_LIVE, GEMINI_LIVE):
+    for model in (OPENAI_LIVE, GEMINI_LIVE):
         mode = "cloud" if model is GEMINI_LIVE else "local"
         switched = resolve_preferences(model, prefs, None)
         assert switched.delegation_mode == mode
-        assert resolve_preferences(OPENAI, switched, None) == prefs
+        assert resolve_preferences(OPENAI_LIVE, switched, None) == prefs
         if mode == "cloud":
             with pytest.raises(ConfigurationError, match="doesn’t support Pi"):
                 resolve_preferences(model, prefs, "local")
@@ -40,7 +38,7 @@ def test_capabilities_and_modes(monkeypatch):
 def test_only_models_without_the_tool_warn_and_ignore_the_configured_mode(monkeypatch):
     monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({7}))
-    for model in (OPENAI, GEMINI, OPENAI_LIVE, GEMINI_LIVE):
+    for model in (OPENAI_LIVE, GEMINI_LIVE):
         monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", model.name)
         local = default_preferences(model).delegation_mode == "local"
         warned = any("DELEGATION_MODE=local" in text for text in startup_warnings())
@@ -52,9 +50,8 @@ def test_only_a_model_that_can_have_local_tasks_needs_their_settings(monkeypatch
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset())
     Config.validate()
     validate_selected_provider(GEMINI_LIVE.name)
-    for model in (OPENAI_LIVE, OPENAI, GEMINI):
-        with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
-            validate_selected_provider(model.name)
+    with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
+        validate_selected_provider(OPENAI_LIVE.name)
 
 
 def test_vad_aggressiveness(monkeypatch):
@@ -86,7 +83,7 @@ def test_rejects_invalid_settings(monkeypatch, key, value):
     monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({42}))
     with pytest.raises(ConfigurationError, match=key) as error:
-        validate_selected_provider(OPENAI.name)
+        validate_selected_provider(OPENAI_LIVE.name)
     assert "secret" not in str(error.value)
 
 
@@ -134,11 +131,11 @@ async def test_local_requires_an_access_list(monkeypatch):
     monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", frozenset())
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset())
     monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
-    prefs = SessionPreferences(OPENAI.name, "local")
+    prefs = SessionPreferences(OPENAI_LIVE.name, "local")
     with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
-        validate_selected_provider(OPENAI.name)
+        validate_selected_provider(OPENAI_LIVE.name)
     with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
-        resolve_preferences(OPENAI, prefs, None)
+        resolve_preferences(OPENAI_LIVE, prefs, None)
     with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
         await AIServiceCoordinator.preflight(prefs)
 
@@ -147,7 +144,7 @@ async def test_local_requires_an_access_list(monkeypatch):
 async def test_the_log_names_the_pi_setting_and_discord_does_not(monkeypatch, caplog):
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({1}))
     monkeypatch.setattr(Config, "PI_COMMAND", "no-such-program")
-    prefs = SessionPreferences(OPENAI.name, "local")
+    prefs = SessionPreferences(OPENAI_LIVE.name, "local")
     with pytest.raises(ConfigurationError) as raised:
         await AIServiceCoordinator.preflight(prefs)
     assert "PI_COMMAND" in caplog.text and "PI_COMMAND" not in raised.value.message

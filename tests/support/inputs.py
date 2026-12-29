@@ -29,17 +29,13 @@ from src.ai_services.events import (
 )
 from src.audio.wakeword import WakeWordPool
 from src.bot.cogs.voice_cog import CancelPicker
-from src.bot.session.live_policy import LiveWindowState
 from src.config.config import Config
 from src.core.preferences import SessionPreferences
 from tests.support.commands import command_bot, text_command
 from tests.support.fake_runner import FakeRunner
-from tests.support.live_harness import MANUAL_CAPS, FakeProvider
-from tests.support.probe import pretend_speech
-from tests.support.providers import spec
 from tests.support.sessions import Click, wait_until
 from tests.support.shared_call import ALICE, BOB
-from tests.support.shared_room import EAR, MIC, Room
+from tests.support.shared_room import EAR, Room
 
 BOT = 99
 BOTH = frozenset({ALICE, BOB})
@@ -51,9 +47,8 @@ class Server:
     """A cog with one session. Alice does something; Bob and Carol are there too."""
 
     @classmethod
-    async def open(cls, monkeypatch, *, manual: bool) -> Server:
+    async def open(cls, monkeypatch) -> Server:
         server = cls()
-        server.manual = manual
         server.room = room = await Room.open(monkeypatch, owner=ALICE, tasks=True)
         server.session = session = room.session
         session.guild.get_channel_or_thread = lambda _: room.text
@@ -61,29 +56,13 @@ class Server:
         # Task commands need a list of trusted people, and a host for the tasks.
         monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset(room.people))
         monkeypatch.setattr(Config, "TASK_APPROVAL", "off")
-        server.models: list[FakeProvider] = []
-        for name in ("openai", "gemini"):
-            session.ai_coordinator.provider_specs[name] = spec(
-                name, factory=server.new_model
-            )
-        if manual:
-            server.old_card = SimpleNamespace(view=session.ui_manager.make_buttons())
-            await session.set_provider(room.ctx, "openai")
-        else:
-            server.old_card = None
-        session.board.runner = FakeRunner()  # The switch to "openai" took it away.
+        session.board.runner = FakeRunner()
         monkeypatch.setattr(VoiceBot, "user", SimpleNamespace(id=BOT))
         server.guild = session.guild  # What discord.py has in its cache.
         monkeypatch.setattr(VoiceBot, "get_guild", lambda _self, _id: server.guild)
         server.bot = await command_bot(session=session)
         server.cog = server.bot.get_cog("VoiceCog")
         return server
-
-    def new_model(self, **_) -> FakeProvider:
-        model = FakeProvider(self.session.consent_registry)
-        model.capabilities = MANUAL_CAPS
-        self.models.append(model)
-        return model
 
     async def fetch_card(self, _id):
         """The card as Discord has it: with the reactions people put there."""
@@ -111,8 +90,6 @@ class Server:
         )
 
     async def close(self) -> None:
-        for model in self.models:
-            model.resolve_all()
         await self.bot.remove_cog("VoiceCog")
         await self.room.close()
 
@@ -124,11 +101,6 @@ class Server:
     @property
     def inside(self) -> set[int]:
         return self.room.inside if self.session.live.desk is not None else set()
-
-    @property
-    def speaker(self) -> int | None:
-        turns = self.session.live.turns
-        return None if turns is None else turns.status.owner_user_id
 
     async def settle(self) -> None:
         await self.session.wait_quiescent()
@@ -145,7 +117,7 @@ class Server:
         await listener(*args)
 
     async def reaction(self, name: str, emoji: str | None = None, uid=ALICE) -> None:
-        for each in [emoji] if emoji else [EAR, MIC]:
+        for each in [emoji] if emoji else [EAR]:
             if "clear" in name:
                 self.room.lit[each].clear()
             elif name.endswith("add"):
@@ -161,20 +133,6 @@ class Server:
             member=self.room.people[uid],
         )
         await self.event(name, payload)
-
-    async def press_mic(self, uid=ALICE) -> None:
-        await self.reaction("on_raw_reaction_add", MIC, uid)
-        await self.room.settle()
-
-    async def release_mic(self, uid=ALICE) -> None:
-        await self.reaction("on_raw_reaction_remove", MIC, uid)
-
-    async def turn_is_up(self, uid: int) -> None:
-        turns = self.session.live.turns
-        await wait_until(lambda: self.models[-1].pending)
-        self.models[-1].resolve_all()
-        await wait_until(lambda: turns.state is LiveWindowState.ACTIVE)
-        assert self.speaker == uid
 
     async def move(self, member, before: int | None, after: int | None) -> None:
         def at(channel):
@@ -196,15 +154,10 @@ class Server:
 
     async def calls_a_tool(self, name: str, **arguments) -> None:
         call = ToolCall(name + json.dumps(arguments), name, json.dumps(arguments))
-        if self.session.live.desk is not None:
-            window = self.room.vendor.sessions[-1]
-            events = window.events
-        else:
-            window = self.models[-1].sessions[-1]
-            events = self.models[-1].sink()
+        window = self.room.vendor.sessions[-1]
+        events = window.events
         epochs = window.window_epoch, window.socket_epoch
-        if self.session.live.desk is not None:
-            events(DelegationStartedEvent(*epochs, "turn", "turn", "responses", 0))
+        events(DelegationStartedEvent(*epochs, "turn", "turn", "responses", 0))
         events(ToolBatchRequestedEvent(*epochs, "batch", "turn", "turn", (call,)))
         await self.settle()
 
@@ -218,12 +171,9 @@ class Input:
 
     drive: Callable[[Server], Awaitable[object]]
     joins: bool = False  # Alice is in the shared call then.
-    asks: bool = False  # Alice has the turn then.
     words: frozenset[int] = BOTH  # Whose "Alexa", said before it, still counts.
     call: frozenset[int] = BOTH  # Who is still in the shared call.
     audience: frozenset[int] = BOTH  # Who still hears a result after joining by word.
-    turn: frozenset[int] = BOTH  # Whose turn goes on, if it was theirs.
-    takes_mics_off: bool = False  # So the next 🎙️ is a new one.
     ends_session: bool = False
     needs_connection: bool = False  # Only a connected model can do it.
 
@@ -234,7 +184,7 @@ def command(name: str, args: str = ""):
 
 
 async def set_model(server: Server) -> None:
-    await server.command("set", "gemini" if server.manual else "gemini-live")
+    await server.command("set", "gemini-live")
 
 
 async def set_brain(server: Server, via: str = "brain") -> None:
@@ -277,13 +227,6 @@ async def ear_added(server: Server) -> None:
     await server.reaction("on_raw_reaction_add", EAR)
 
 
-async def remove_the_mic(server: Server) -> None:
-    """Before that, it is on: Discord reports no removal of nothing."""
-    if ALICE not in server.session.live.lit_mics and not server.manual:
-        await server.press_mic()
-    await server.release_mic()
-
-
 def channel_gone(name: str):
     async def drive(server: Server) -> None:
         room, guild = server.room, server.session.guild
@@ -313,11 +256,11 @@ def card_deleted(name: str):
 
 
 async def press_join(server: Server) -> None:
-    await server.room.click(ALICE, "Join", server.old_card)
+    await server.room.click(ALICE, "Join")
 
 
 async def press_leave(server: Server) -> None:
-    await server.room.click(ALICE, "Leave", server.old_card)
+    await server.room.click(ALICE, "Leave")
 
 
 def press_on_task(label: str, *, approval: bool):
@@ -377,8 +320,7 @@ async def task(server: Server) -> None:
 
 async def say(server: Server) -> None:
     await server.command("say", "Hello")
-    if not server.manual:
-        assert server.room.vendor.sessions[-1].messages == ["Hello"]
+    assert server.room.vendor.sessions[-1].messages == ["Hello"]
 
 
 async def tell(server: Server) -> None:
@@ -482,37 +424,20 @@ async def check_change(server: Server) -> None:
 
 async def fresh_speech(server: Server) -> None:
     """A model only gets a task from new words, so somebody says some first."""
-    if server.manual:
-        speaker = server.speaker
-        assert speaker is not None
-        pretend_speech(server.session)
-        await server.release_mic(speaker)
-        call = server.models[-1].sessions[-1]
-        await wait_until(lambda: call.ended_after is not None)
-    else:
-        await server.room.talk(*server.inside, frames=60)
+    await server.room.talk(*server.inside, frames=60)
 
 
 async def tell_task(server: Server) -> None:
     await server.task()
     await fresh_speech(server)
     await server.calls_a_tool("tell_task", number=1, text="Use blue")
-    if server.manual:
-        # The task wasn't there at the press.
-        window = server.models[-1].sessions[-1]
-        assert "ask the person" in window.tool_outputs[-1][1][0].output
-    else:
-        await check_change(server)
+    await check_change(server)
 
 
 async def read_task(server: Server) -> None:
     await server.task()
     await server.calls_a_tool("read_task", number=1)
-    if server.manual:
-        window = server.models[-1].sessions[-1]
-        result = window.tool_outputs[-1][1][0].output
-    else:
-        result = server.room.vendor.sessions[-1].replies[-1]
+    result = server.room.vendor.sessions[-1].replies[-1]
     assert "Compare the files" in result
 
 
@@ -533,9 +458,9 @@ def new_connection(name: str):
 
 
 # --------------------------------------------------------------------- the list
-KEEPS_THE_CALL = {"words": NOBODY, "turn": NOBODY}  # The connection is replaced.
-STOPS_ALICE = {"words": ONLY_BOB, "call": ONLY_BOB, "turn": ONLY_BOB}
-STOPS_ALL = {"words": NOBODY, "call": NOBODY, "turn": NOBODY}
+KEEPS_THE_CALL = {"words": NOBODY}  # The connection is replaced.
+STOPS_ALICE = {"words": ONLY_BOB, "call": ONLY_BOB}
+STOPS_ALL = {"words": NOBODY, "call": NOBODY}
 ENDS = {**STOPS_ALL, "ends_session": True, "audience": NOBODY}
 
 INPUTS: dict[str, Input] = {
@@ -562,23 +487,16 @@ INPUTS: dict[str, Input] = {
     "/help": Input(command("help")),
     # Reactions on the card
     "on_raw_reaction_add 👂": Input(ear_added),
-    "on_raw_reaction_add 🎙️": Input(reaction("on_raw_reaction_add", MIC), asks=True),
     "on_raw_reaction_remove 👂": Input(
         reaction("on_raw_reaction_remove", EAR), words=ONLY_BOB, audience=ONLY_BOB
     ),
-    "on_raw_reaction_remove 🎙️": Input(remove_the_mic),  # Asks, and gets the answer.
     "on_raw_reaction_clear": Input(
         reaction("on_raw_reaction_clear"),
         words=NOBODY,
         audience=NOBODY,
-        turn=NOBODY,
-        takes_mics_off=True,
     ),
     "on_raw_reaction_clear_emoji 👂": Input(
         reaction("on_raw_reaction_clear_emoji", EAR), words=NOBODY, audience=NOBODY
-    ),
-    "on_raw_reaction_clear_emoji 🎙️": Input(
-        reaction("on_raw_reaction_clear_emoji", MIC), turn=NOBODY, takes_mics_off=True
     ),
     # Buttons and menus
     "CallButtons.join_button": Input(press_join, joins=True),
@@ -608,7 +526,7 @@ INPUTS: dict[str, Input] = {
     "on_ready": Input(new_connection("on_ready"), **ENDS),
     "on_resumed": Input(lambda server: server.event("on_resumed")),
     # From the detector's thread
-    "WakeWordPool.on_detected": Input(alexa, joins=True, asks=True),
+    "WakeWordPool.on_detected": Input(alexa, joins=True),
     "WakeWordPool.on_detector_failed": Input(detector_failed, words=ONLY_BOB),
     # What the model asks for
     "show_text": Input(show_text, needs_connection=True),

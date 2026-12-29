@@ -8,7 +8,6 @@ from typing import Any
 
 from src.ai_services.providers.gemini_live.config import GeminiLiveSettings
 from src.ai_services.providers.openai_live.config import OpenAILiveSettings
-from src.ai_services.providers.openai_realtime.config import OpenAIRealtimeSettings
 from src.ai_services.registry import PROVIDERS, ProviderSpec
 
 
@@ -32,7 +31,7 @@ def specs(*items: ProviderSpec, **by_name: ProviderSpec) -> dict[str, ProviderSp
     """A mutable name -> spec mapping.
 
     Positional specs are keyed by their own name; keyword names map underscores
-    to dashes: `specs(spec("gemini"), openai_live=spec("openai-live", ...))`.
+    to dashes: `specs(spec("gemini-live"), openai_live=spec("openai-live", ...))`.
     """
     mapping = {item.name: item for item in items}
     mapping.update({name.replace("_", "-"): value for name, value in by_name.items()})
@@ -46,19 +45,9 @@ def _local(settings_cls: Any, overrides: dict[str, Any]) -> Any:
     )
 
 
-def openai_realtime_settings(**overrides: Any) -> OpenAIRealtimeSettings:
-    return _local(OpenAIRealtimeSettings, overrides)
-
-
 def openai_live_settings(**overrides: Any) -> OpenAILiveSettings:
     return _local(OpenAILiveSettings, overrides)
 
 
 def gemini_live_settings(**overrides: Any) -> GeminiLiveSettings:
     return _local(GeminiLiveSettings, overrides)
-
-
-def gemini_settings(**overrides: Any) -> GeminiLiveSettings:
-    """The manual `gemini` model."""
-    values = {"api_key": "local-only", **overrides}
-    return dataclasses.replace(GeminiLiveSettings.from_gemini_config(), **values)

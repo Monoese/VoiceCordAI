@@ -1,16 +1,14 @@
 """Gemini Live Interactions settings."""
 
-from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, Self
+from typing import Any, Self
 
 from src.ai_services.events import History, ProviderCapabilities
 from src.ai_services.group_prompt import (
     GEMINI_QUIET,
     with_group_rules,
-    with_voice_rules,
 )
-from src.ai_services.local_tools import LOCAL_TOOLS, SHOW_TEXT
+from src.ai_services.local_tools import SHOW_TEXT
 from src.config.config import Config
 from src.core.preferences import SessionPreferences
 from src.exceptions import ConfigurationError
@@ -23,16 +21,8 @@ TOOL_WAIT_S = 15.0
 GEMINI_LIVE_CAPABILITIES = ProviderCapabilities(
     input_format=(16000, 1),
     output_format=(24000, 1),
-    turn_boundaries=False,
     interruption_signal="model",
     typed_input=True,
-)
-GEMINI_LIVE_1_CAPABILITIES = ProviderCapabilities(
-    input_format=(16000, 1),
-    output_format=(24000, 1),
-    turn_boundaries=True,
-    interruption_signal="server_event",
-    manual_turns=True,
 )
 API_VERSION = "v1beta"
 
@@ -54,10 +44,7 @@ class GeminiLiveSettings:
     instructions: str = ""
     api_version: str = API_VERSION
     base_url: str | None = None
-    tools: tuple[Mapping[str, Any], ...] = ()
     capabilities: ProviderCapabilities = GEMINI_LIVE_CAPABILITIES
-    model_env: str = "GEMINI_LIVE_MODEL"
-    provider_label: str = "gemini-live"
 
     @classmethod
     def from_config(cls, preferences: SessionPreferences | None = None) -> Self:
@@ -71,36 +58,17 @@ class GeminiLiveSettings:
             instructions=with_group_rules(Config.SYSTEM_INSTRUCTION, GEMINI_QUIET),
         )
 
-    @classmethod
-    def from_gemini_config(cls, preferences: SessionPreferences | None = None) -> Self:
-        """Build settings for `gemini` (`gemini-live-1` over Live Interactions)."""
-        return cls(
-            tools=LOCAL_TOOLS
-            if preferences and preferences.delegation_mode == "local"
-            else (),
-            api_key=Config.GEMINI_API_KEY,
-            model=Config.GEMINI_REALTIME_MODEL_NAME.strip(),
-            voice=Config.GEMINI_LIVE_VOICE,
-            enable_google_search=Config.GEMINI_ENABLE_GOOGLE_SEARCH,
-            preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
-            start_timeout_s=Config.LIVE_START_TIMEOUT_S,
-            instructions=with_voice_rules(Config.SYSTEM_INSTRUCTION),
-            capabilities=GEMINI_LIVE_1_CAPABILITIES,
-            model_env="GEMINI_REALTIME_MODEL_NAME",
-            provider_label="gemini",
-        )
-
     def validate(self) -> None:
         """Offline checks run at startup when this Gemini Live provider is selected."""
         if not self.model.strip():
             raise ConfigurationError(
-                f"{self.model_env} must not be empty. See .env.example."
+                "GEMINI_LIVE_MODEL must not be empty. See .env.example."
             )
 
 
 def build_gemini_live_tools(settings: GeminiLiveSettings) -> list[dict[str, Any]]:
     tools = [{"type": "google_search"}] if settings.enable_google_search else []
-    return [*tools, dict(SHOW_TEXT), *(dict(tool) for tool in settings.tools)]
+    return [*tools, dict(SHOW_TEXT)]
 
 
 def format_silent_history(messages: History) -> str:
@@ -117,8 +85,6 @@ def format_silent_history(messages: History) -> str:
 def build_create_params(
     settings: GeminiLiveSettings,
     history: History,
-    *,
-    vad_mode: Literal["auto", "manual"] = "auto",
 ) -> dict[str, Any]:
     params: dict[str, Any] = {
         "model": settings.model,
@@ -126,7 +92,7 @@ def build_create_params(
         "generation_config": {
             "audio_config": {
                 "input_stream": "audio/pcm;rate=16000",
-                "vad_mode": vad_mode,
+                "vad_mode": "auto",
             },
             "speech_config": [{"voice": settings.voice}],
         },

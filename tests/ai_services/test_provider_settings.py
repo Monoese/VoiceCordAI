@@ -6,19 +6,18 @@ import dataclasses
 
 import pytest
 
+from src.ai_services.local_tools import SHOW_TEXT
 from src.ai_services.providers.gemini_live.config import (
     GeminiLiveSettings,
     build_create_params,
 )
-from src.ai_services.providers.openai_realtime.config import OpenAIRealtimeSettings
 from src.ai_services.providers.openai_live.config import (
     OpenAILiveSettings,
     build_delegation_param,
     effective_instructions,
 )
-from src.ai_services.local_tools import LOCAL_TOOLS, SHOW_TEXT
-from src.core.preferences import SessionPreferences
 from src.config.config import Config
+from src.core.preferences import SessionPreferences
 from src.exceptions import ConfigurationError
 
 LOOKUP_TOOL = {"type": "function", "name": "lookup"}
@@ -46,7 +45,6 @@ GEMINI_LIVE_BASE = GeminiLiveSettings(
 @pytest.mark.parametrize(
     "settings_cls",
     [
-        OpenAIRealtimeSettings,
         OpenAILiveSettings,
         GeminiLiveSettings,
     ],
@@ -60,18 +58,11 @@ def test_settings_are_frozen_and_fresh_per_call(settings_cls):
 
 def test_from_config_reads_config_at_call_time(monkeypatch):
     monkeypatch.setattr(Config, "OPENAI_API_KEY", "o-new")
-    monkeypatch.setattr(Config, "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-new")
-    monkeypatch.setattr(Config, "OPENAI_REQUEST_TIMEOUT", 3.5)
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "g-new")
     monkeypatch.setattr(Config, "GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", False)
     monkeypatch.setattr(Config, "LIVE_MODEL", "gpt-live-new")
     monkeypatch.setattr(Config, "GEMINI_LIVE_VOICE", "Puck")
-    openai = OpenAIRealtimeSettings.from_config()
-    assert (openai.api_key, openai.model, openai.request_timeout_s) == (
-        "o-new",
-        "gpt-realtime-new",
-        3.5,
-    )
+    assert OpenAILiveSettings.from_config().api_key == "o-new"
     assert OpenAILiveSettings.from_config().model == "gpt-live-new"
     gemini = GeminiLiveSettings.from_config()
     assert (gemini.api_key, gemini.voice) == ("g-new", "Puck")
@@ -138,11 +129,9 @@ def test_the_live_model_is_told_exactly_what_its_backend_can_do(mode, search):
     assert "never conclude from them" in told  # A call in another mode came before.
 
 
-def test_only_manual_gemini_offers_local_tools():
-    local = SessionPreferences("gemini", "local")
-    assert GeminiLiveSettings.from_gemini_config(local).tools == LOCAL_TOOLS
-    assert not GeminiLiveSettings.from_gemini_config().tools
-    assert not GeminiLiveSettings.from_config(local).tools
+def test_gemini_does_not_offer_local_tools():
+    config = GeminiLiveSettings.from_config(SessionPreferences("gemini-live", "local"))
+    assert build_create_params(config, ())["tools"] == [SHOW_TEXT]
 
 
 def test_delegation_and_create_params_take_settings():

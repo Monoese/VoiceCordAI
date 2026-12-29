@@ -37,7 +37,6 @@ from src.ai_services.local_tools import NO_RESULT
 from src.audio.contracts import (
     CallChunk,
     OutputPort,
-    OutputProfile,
     PlaybackStreamHandle,
 )
 from src.exceptions import AIConnectionError
@@ -464,7 +463,6 @@ class GeminiLiveWindowSession:
             handle = self._output.begin(
                 f"gemini-{self.window_epoch}-{self.socket_epoch}",
                 self.response_audio_format,
-                profile=OutputProfile.LIVE,
             )
             with self._uplink.lock:
                 opened = self._uplink.is_open

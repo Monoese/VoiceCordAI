@@ -105,8 +105,8 @@ async def test_expiry_during_a_private_answer_cannot_post_in_the_channel(
 async def test_help_language_and_actual_companies(locale, override, zh):
     bot = await command_bot(
         specs(
-            spec("gemini", api_key=lambda: "usable"),
-            spec("openai", api_key=lambda: None),
+            spec("gemini-live", api_key=lambda: "usable"),
+            spec("openai-live", api_key=lambda: None),
         )
     )
     guild, user = MagicMock(), MagicMock()
@@ -160,7 +160,8 @@ async def test_errors_are_visible_like_success_from_the_first_answer(name):
 async def test_menu_descriptions_modes_and_only_usable_models():
     bot = await command_bot(
         specs(
-            spec("gemini", api_key=lambda: "test"), spec("openai", api_key=lambda: None)
+            spec("gemini-live", api_key=lambda: "test"),
+            spec("openai-live", api_key=lambda: None),
         )
     )
     menu = {cmd.name: cmd for cmd in bot.tree.get_commands()}
@@ -174,7 +175,11 @@ async def test_menu_descriptions_modes_and_only_usable_models():
     assert (
         not modes.required and tuple(c.value for c in modes.choices) == DELEGATION_MODES
     )
-    for typed, expected in [("", ["gemini"]), ("Gem", ["gemini"]), ("other", [])]:
+    for typed, expected in [
+        ("", ["gemini-live"]),
+        ("Gem", ["gemini-live"]),
+        ("other", []),
+    ]:
         request = Menu(MagicMock())
         await request.invoke(bot, MagicMock(), "set", model=typed, focused="model")
         assert [
@@ -186,11 +191,11 @@ async def test_menu_descriptions_modes_and_only_usable_models():
 async def test_slow_connect_finishes_privately_and_posts_a_channel_card_only_on_success(
     monkeypatch, works
 ):
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
     bot = await command_bot()
     guild, _, text, member, _ = make_guild_and_channel()
     text.guild = guild
-    session = session_on_fakes(guild, bot, "openai")
+    session = session_on_fakes(guild, bot, "openai-live")
     monkeypatch.setattr(voice_cog, "GuildSession", lambda **kwargs: session)
     go = asyncio.Event()
 
@@ -236,7 +241,7 @@ async def test_stop_while_discord_acknowledges_connect_prevents_join(
     bot = await command_bot()
     guild, _, text, member, _ = make_guild_and_channel()
     text.guild = guild
-    session = session_on_fakes(guild, bot, "openai")
+    session = session_on_fakes(guild, bot, "openai-live")
     session.initialize_session = AsyncMock(return_value=True)
     monkeypatch.setattr(voice_cog, "GuildSession", lambda **kwargs: session)
     request = Menu(member)
@@ -280,10 +285,10 @@ async def test_hangup_is_personal_even_after_losing_access(monkeypatch, menu):
         return reply.await_args.args[0]
 
     try:
-        assert "no turn" in await hangup(2)
+        assert "not in the call" in await hangup(2)
         assert not call.gated
         monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {2})
-        assert "ended" in await hangup(1)
+        assert "mic is out" in await hangup(1)
         assert call.gated
     finally:
         await bot.remove_cog("VoiceCog")
@@ -313,8 +318,11 @@ async def test_a_stop_takes_effect_before_discord_can_answer(name):
         if task.done():
             await task
         assert seen == [True]
-        if name != "clear":
-            request.response.defer.assert_awaited_once_with(ephemeral=name == "hangup")
+        if name == "disconnect":
+            request.response.defer.assert_awaited_once_with(ephemeral=False)
+        elif name == "hangup":
+            request.response.send_message.assert_awaited_once()
+            assert request.response.send_message.await_args.kwargs["ephemeral"]
         go.set()
         provider.may_close.set()
         await task
@@ -347,7 +355,7 @@ async def test_failed_acknowledgement_cannot_strand_a_fenced_session(caplog):
 @pytest.mark.parametrize("raises", [True, False])
 async def test_switch_finishes_if_it_raises_or_the_session_ends(name, raises, caplog):
     session, _ = await live_session()
-    session.ai_coordinator.provider_specs = specs(spec("openai"))
+    session.ai_coordinator.provider_specs = specs(spec("openai-live"))
     bot = await command_bot(session=session)
     request = Menu(SimpleNamespace(id=1))
     observed = []
@@ -360,7 +368,7 @@ async def test_switch_finishes_if_it_raises_or_the_session_ends(name, raises, ca
         session.fence_cleanup()  # The switcher returns without a reply in this case.
 
     session.set_provider = session.switcher.set_brain = ended
-    options = {"model": "gemini"} if name == "model" else {}
+    options = {"model": "gemini-live"} if name == "model" else {}
     try:
         await request.invoke(bot, session.guild, "set", tasks="cloud", **options)
         request.response.defer.assert_awaited_once_with(ephemeral=False)
@@ -372,3 +380,27 @@ async def test_switch_finishes_if_it_raises_or_the_session_ends(name, raises, ca
         assert "private" not in text + caplog.text
     finally:
         await bot.remove_cog("VoiceCog")
+
+
+@pytest.mark.parametrize("name", ["openai", "gemini"])
+@pytest.mark.parametrize("connected", [False, True])
+async def test_removed_name_never_switches_models(name, connected):
+    session = None
+    if connected:
+        session, _ = await live_session()
+        session.set_provider = AsyncMock()
+    try:
+        bot = await command_bot(session=session)
+        guild = session.guild if session else MagicMock()
+        user = SimpleNamespace(id=1, bot=False, roles=[])
+        expected = f"{name} was removed. Use {name}-live."
+        sent = await text_command(bot, guild, user, "set", name.upper())
+        assert sent.await_args.args[0] == expected
+        menu = Menu(user)
+        await menu.invoke(bot, guild, "set", model=name)
+        assert menu.answer == expected
+        if session:
+            session.set_provider.assert_not_awaited()
+    finally:
+        if session:
+            await session.cleanup()

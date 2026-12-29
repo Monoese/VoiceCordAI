@@ -8,15 +8,16 @@ import pytest
 import pytest_asyncio
 from discord.voice_state import ConnectionFlowState
 
-from src.core.preferences import SessionPreferences
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.session.guild_session import GuildSession
-from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.call_settings import LiveWindowState
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState
 from src.config.config import Config
+from src.core.preferences import SessionPreferences
+from tests.support.ingress import write
 from tests.support.live_harness import FakeOutput, FakeProvider
 from tests.support.live_sessions import live_session, open_call
 from tests.support.sessions import wait_until
@@ -102,7 +103,7 @@ async def test_failed_initialization_rolls_back(failure):
         session.consent_registry
     )
     session.ai_coordinator.active_pi_launch = None
-    session.ai_coordinator.preferences = SessionPreferences("openai")
+    session.ai_coordinator.preferences = SessionPreferences("openai-live")
     session.voice_connection.audio_playback_manager = FakeOutput()
 
     async def connect(*args, **kwargs):
@@ -125,7 +126,7 @@ async def test_failed_initialization_rolls_back(failure):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("leaver", [1, 2])
-async def test_only_the_owner_leaving_ends_a_call(leaver):
+async def test_only_the_last_participant_leaving_ends_a_call(leaver):
     session, provider = await live_session()
     call = await open_call(session, provider)
     channel = session.voice_connection.current_channel()
@@ -144,11 +145,13 @@ async def test_wake_word_from_outside_the_channel_or_an_old_grant_opens_nothing(
     consent = session.consent_registry
     old, outside = consent.grant(1), consent.grant(3)
     consent.revoke_sync(1)
-    grant = consent.grant(1)
+    await session.handle_consent_reaction(1, True)
+    grant = consent.snapshot.grants[1]
+    write(session.live.ingress, 1)
     for heard in (old, outside):
-        session.live.on_wake_detected(heard.user_id, heard.token, 0)
+        session.live.on_wake_detected(heard.user_id, heard.token, 1)
     assert session.live.runtime.state is LiveWindowState.STANDBY
-    session.live.on_wake_detected(1, grant.token, 0)
+    session.live.on_wake_detected(1, grant.token, 1)
     await wait_until(lambda: provider.pending)
     await session.cleanup()
 
@@ -188,28 +191,21 @@ async def test_raw_remove_works_for_uncached_member(ui_session):
     )
     assert not consent.snapshot.grants
 
-    # PTT emoji without the variation selector still matches.
-    await handler.handle_raw_reaction(raw(1, "🎙"), True)
-    assert set(consent.snapshot.permits) == {1}
-    await handler.handle_raw_reaction(raw(1, "🎙", member=None), False)
-    provider.resolve_all()
-    await wait_until(lambda: not consent.snapshot.permits)
-
 
 @pytest.mark.asyncio
 async def test_raw_reactions_ignore_bot_other_messages_and_guilds(ui_session):
     session, provider = ui_session
     handler = session.interaction_handler
-    ear, mic = Config.REACTION_GRANT_CONSENT, Config.REACTION_TRIGGER_PTT
+    ear = Config.REACTION_GRANT_CONSENT
     for event in (
         raw(BOT_ID, ear),
         raw(1, ear, message_id=1),
-        raw(1, mic, guild_id=2),
+        raw(1, ear, guild_id=2),
         raw(1, "👍"),
     ):
         await handler.handle_raw_reaction(event, True)
     snapshot = session.consent_registry.snapshot
-    assert not snapshot.grants and not snapshot.permits and not provider.calls
+    assert not snapshot.grants and not snapshot.calls and not provider.calls
 
 
 @pytest.mark.asyncio
@@ -222,14 +218,14 @@ async def test_clear_emoji_and_clear_revoke_and_restore_reactions(ui_session):
     await handler.handle_raw_reaction_clear_emoji(raw(0, Config.REACTION_GRANT_CONSENT))
     assert not consent.snapshot.grants
     assert session.live.wake_pool.detector_count() == 0
-    assert message.add_reaction.await_count == 2
+    message.add_reaction.assert_awaited_once_with(Config.REACTION_GRANT_CONSENT)
 
     call = await open_call(session, provider)
     await handler.handle_raw_reaction_clear(
         SimpleNamespace(guild_id=1, message_id=STATUS_ID)
     )
-    assert call.gated and not consent.snapshot.permits
-    assert message.add_reaction.await_count == 4
+    assert not call.gated and set(consent.snapshot.calls) == {1}
+    assert message.add_reaction.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -244,7 +240,7 @@ async def test_status_message_delete_fails_closed_and_ignores_own_cleanup(ui_ses
     assert await handler.handle_raw_message_delete(1, {STATUS_ID, 3})
     assert call.gated
     snapshot = session.consent_registry.snapshot
-    assert not snapshot.grants and not snapshot.permits
+    assert not snapshot.grants and not snapshot.calls
     assert session.ui_manager.get_message_id() is None
 
     session.ui_manager.standby_message = MagicMock(id=STATUS_ID, delete=AsyncMock())
@@ -256,3 +252,26 @@ def test_status_message_never_shows_an_empty_state():
     state = BotState()
     ui = SessionUIManager(SimpleNamespace(id=1, get_member=lambda _id: None), state)
     assert "Starting" in ui.get_message_content()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("emoji", ["🎙", "🎙️"])
+async def test_old_microphone_is_an_ordinary_reaction(ui_session, emoji):
+    session, provider = ui_session
+    handler = session.interaction_handler
+    await handler.handle_raw_reaction(raw(1, Config.REACTION_GRANT_CONSENT), True)
+    before = session.consent_registry.snapshot
+    session.ui_manager.schedule_update.reset_mock()
+    for added in (True, False):
+        await handler.handle_raw_reaction(raw(1, emoji), added)
+        assert session.consent_registry.snapshot is before
+    await handler.handle_raw_reaction_clear_emoji(raw(0, emoji))
+    reaction = SimpleNamespace(
+        emoji=emoji, burst_count=0, users=MagicMock(side_effect=AssertionError)
+    )
+    await handler.read_reactions(SimpleNamespace(reactions=[reaction]))
+    await session.wait_quiescent()
+    assert session.consent_registry.snapshot is before and 1 in before.grants
+    assert not provider.sessions
+    session.ui_manager.schedule_update.assert_not_called()
+    session.notices.send_notice.assert_not_awaited()

@@ -20,8 +20,8 @@ from src.config.config import (
     Config,
     bytes_for_ms,
     parse_bool_env,
-    parse_positive_int_env,
     parse_positive_float_env,
+    parse_positive_int_env,
     samples_for_ms,
 )
 from src.exceptions import ConfigurationError
@@ -412,11 +412,8 @@ def test_blank_models_voices_and_reactions_use_defaults(blank):
         "LIVE_VOICE",
         "GEMINI_LIVE_MODEL",
         "GEMINI_LIVE_VOICE",
-        "OPENAI_REALTIME_MODEL_NAME",
-        "GEMINI_REALTIME_MODEL_NAME",
         "PI_MODEL",
         "REACTION_GRANT_CONSENT",
-        "REACTION_TRIGGER_PTT",
     )
     defaults = {name: vars(Config)[name] for name in names}
     run_python(
@@ -451,22 +448,14 @@ def test_blank_command_prefix_rejected(monkeypatch, prefix):
         Config.validate()
 
 
-@pytest.mark.parametrize("ptt", ["🎙", "🎙\ufe0f"])
-def test_colliding_reactions_rejected(monkeypatch, ptt):
-    monkeypatch.setattr(Config, "REACTION_GRANT_CONSENT", "🎙")
-    monkeypatch.setattr(Config, "REACTION_TRIGGER_PTT", ptt)
-    with pytest.raises(ConfigurationError, match="REACTION_TRIGGER_PTT"):
-        Config.validate()
-
-
 def test_startup_warnings_for_missing_default_key(monkeypatch):
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
     monkeypatch.setattr(Config, "OPENAI_API_KEY", None)
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "x")
     monkeypatch.setattr(Config, "LIVE_START_TIMEOUT_S", 5)
     monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 5000)
     (warning,) = registry.startup_warnings()
-    assert "OPENAI_API_KEY" in warning and "gemini, gemini-live" in warning
+    assert "OPENAI_API_KEY" in warning and "gemini-live" in warning
     assert "x" not in warning
     assert Config.startup_warnings() == []
     monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 4999)
@@ -515,21 +504,24 @@ def test_removed_settings_are_named_at_startup(monkeypatch):
 async def test_coordinator_config_error_names_env_var_without_secret(
     monkeypatch, caplog, initial
 ):
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai")
+    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
     monkeypatch.setattr(Config, "OPENAI_API_KEY", None)
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "secret-gem")
     factory = Mock(side_effect=ConfigurationError("API key is missing."))
     coordinator = AIServiceCoordinator(
-        BotState(), specs(spec("openai", factory), spec("gemini")), 1
+        BotState(), specs(spec("openai-live", factory), spec("gemini-live")), 1
     )
     ctx = AsyncMock()
     if initial:
         assert not await coordinator.ensure_ready(ctx)
     else:
-        assert await coordinator.prepare_candidate_provider("openai", ctx, True) is None
+        assert (
+            await coordinator.prepare_candidate_provider("openai-live", ctx, True)
+            is None
+        )
     text = ctx.send.await_args.args[0]
     assert "OPENAI_API_KEY" in text and "ref" in text
-    assert ("AI_SERVICE_PROVIDER=gemini" if initial else "set gemini") in text
+    assert ("AI_SERVICE_PROVIDER=gemini-live" if initial else "set gemini-live") in text
     assert "secret-gem" not in text + caplog.text
     assert "ConfigurationError" in caplog.text
 
@@ -537,7 +529,8 @@ async def test_coordinator_config_error_names_env_var_without_secret(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("initial", [True, False])
 @pytest.mark.parametrize(
-    ("provider", "alternative"), [("openai-live", "gemini"), ("gemini-live", "openai")]
+    ("provider", "alternative"),
+    [("openai-live", "gemini-live"), ("gemini-live", "openai-live")],
 )
 async def test_live_missing_key_offers_usable_provider(
     monkeypatch, initial, provider, alternative
@@ -738,3 +731,10 @@ def test_voice_recv_chatter_suppressed_while_errors_preserved(
         assert "WS payload has extra keys" not in output
         assert "CryptoError decoding packet data" in output
         assert "Opus decode failed" in output
+
+
+@pytest.mark.parametrize("emoji", ["🎙", "🎙️"])
+def test_old_microphone_cannot_grant_consent(monkeypatch, emoji):
+    monkeypatch.setattr(Config, "REACTION_GRANT_CONSENT", emoji)
+    with pytest.raises(ConfigurationError, match="REACTION_GRANT_CONSENT.*another"):
+        Config.validate()

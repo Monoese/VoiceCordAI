@@ -8,10 +8,6 @@ import pytest_asyncio
 from src.config.config import Config
 from tests.support.commands import Menu, command_bot, text_command
 from tests.support.ingress import write
-from tests.support.live_harness import MANUAL_CAPS, FakeProvider
-from tests.support.live_sessions import open_call
-from tests.support.providers import spec
-from tests.support.sessions import Click
 from tests.support.shared_call import ALICE, BOB
 from tests.support.shared_room import Room
 
@@ -125,19 +121,3 @@ async def test_the_word_of_somebody_who_lost_access_calls_nobody(room, monkeypat
     await room.say_alexa(ALICE)
     assert room.inside == {BOB}  # Losing access throws nobody out of a call.
     assert "restricted" in room.told[-1]
-
-
-async def test_leave_on_an_old_card_stops_a_turn_too(room):
-    """A click can cross the edit that takes the button away."""
-    session = room.session
-    manual = FakeProvider(session.consent_registry)
-    manual.capabilities = MANUAL_CAPS
-    session.ai_coordinator.provider_specs["openai"] = spec(
-        "openai", factory=lambda **_: manual
-    )
-    old_card = SimpleNamespace(view=session.ui_manager.make_buttons())
-    await session.set_provider(room.ctx, "openai")
-    call = await open_call(session, manual, uid=ALICE)
-    click = Click(room.people[ALICE])
-    await click.press(old_card, "Leave")
-    assert call.gated and "not in the call" in click.answer

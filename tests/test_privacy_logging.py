@@ -23,13 +23,11 @@ from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState
 from src.config.config import Config
+from src.core.tasks import TaskResult
 from src.exceptions import ConfigurationError
 from src.utils.logger import configure_logging
 from src.utils.safe_log import log_unexpected
-from tests.support.live_harness import ALICE, make_harness
-from tests.support.call_only_provider import FunctionCall
 from tests.support.fake_runner import TaskHarness
-from src.core.tasks import TaskResult
 
 MARKER = "sk-" + uuid4().hex
 
@@ -49,8 +47,8 @@ async def test_task_privacy_matrix(fault, caplog):
     try:
         if fault == "send":
             h.channel.send.side_effect = RuntimeError(MARKER)
-        window = await h.ask()
-        window.request(FunctionCall("task", "run_task", {"text": "Compare files"}))
+        accepted, response = h.board.submit("task", "Compare files", fresh_speech=True)
+        assert accepted
         if fault != "send":
             job = await h.runner.started()
             if fault == "edit":
@@ -60,7 +58,7 @@ async def test_task_privacy_matrix(fault, caplog):
         await h.board.wait_settled()
         if fault != "result":
             _assert_type_only(caplog)
-        assert MARKER not in caplog.text + repr(window.responses) + repr(
+        assert MARKER not in caplog.text + repr(response) + repr(
             h.channel.send.await_args_list
         )
         assert all(MARKER not in repr(c.edit.await_args_list) for c in h.cards)
@@ -79,59 +77,6 @@ def test_log_unexpected_logs_type_and_ref_without_text_or_traceback(caplog):
     assert record.exc_info is None
     assert record.filename == "test_privacy_logging.py"  # stacklevel=2 keeps the caller
     _assert_type_only(caplog)
-
-
-@pytest.mark.asyncio
-async def test_live_task_failure_logs_type_only(caplog):
-    async def failing_health(_notice):
-        raise RuntimeError(MARKER)
-
-    h = await make_harness(health_hook=failing_health)
-    grant = h.consent.grant(ALICE)
-    with caplog.at_level(logging.DEBUG, logger="src.bot.session.live_window"):
-        assert h.rt.on_wake_word_detected(ALICE, grant.token) == "opened"
-        await h.settle()
-        h.provider.fail_all(OSError("socket refused"))
-        await h.settle()
-    assert h.health, "open failure should have emitted a health notice"
-    assert "Live task live-health" in caplog.text
-    _assert_type_only(caplog)
-    await h.rt.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_live_close_failure_logs_and_reports_type_only(caplog, monkeypatch):
-    h = await make_harness()
-    session = await h.open_active()
-
-    async def failing_close(reason, *, quarantine=False):
-        raise RuntimeError(MARKER)
-
-    monkeypatch.setattr(session, "close", failing_close)
-    with caplog.at_level(logging.DEBUG, logger="src.bot.session.live_window"):
-        assert h.rt.hangup() is True
-        await h.settle()
-    assert h.rt.last_result is not None
-    assert h.rt.last_result.error == "RuntimeError"
-    assert "close failed" in caplog.text
-    _assert_type_only(caplog)
-    await h.rt.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_live_status_callback_failure_logs_type_only(caplog):
-    def failing_status():
-        raise RuntimeError(MARKER)
-
-    h = await make_harness(status_hook=failing_status)
-    grant = h.consent.grant(ALICE)
-    with caplog.at_level(logging.DEBUG, logger="src.bot.session.live_window"):
-        assert h.rt.on_wake_word_detected(ALICE, grant.token) == "opened"
-        await h.settle()
-    assert h.statuses, "opening should have published a status"
-    assert "Live status callback failed" in caplog.text
-    _assert_type_only(caplog)
-    await h.rt.shutdown()
 
 
 @pytest.mark.asyncio

@@ -37,18 +37,20 @@ async def test_offline_switch_and_same_provider_recovery(caplog):
     ctx = AsyncMock()
     new = FakeProvider(session.consent_registry)
     factory = MagicMock(return_value=new)
-    session.ai_coordinator.provider_specs["openai"] = spec("openai", factory=factory)
+    session.ai_coordinator.provider_specs["openai-live"] = spec(
+        "openai-live", factory=factory
+    )
     await session.bot_state.enter_connection_error_state()
     session.voice_connection.is_connected.return_value = False
-    await session.set_provider(ctx, "openai")
+    await session.set_provider(ctx, "openai-live")
     factory.assert_not_called()
     session.voice_connection.is_connected.return_value = True
     factory.side_effect = ValueError(MARKER)
-    await session.set_provider(ctx, "openai")
+    await session.set_provider(ctx, "openai-live")
     assert MARKER not in caplog.text + str(ctx.send.await_args_list)
     assert "Reference" in str(ctx.send.await_args)
     factory.side_effect = None
-    await session.set_provider(ctx, "openai")
+    await session.set_provider(ctx, "openai-live")
     assert session.ai_coordinator.active_ai_service_manager is new
     assert session.bot_state.current_state == BotStateEnum.STANDBY
     await session.cleanup()
@@ -378,7 +380,7 @@ async def test_status_message_bounded_and_escaped(name):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", [n for n, s in PROVIDERS.items() if s.manual_turns])
+@pytest.mark.parametrize("name", PROVIDERS)
 async def test_the_card_explains_every_model_in_plain_words(name, monkeypatch):
     monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {7})
     model = PROVIDERS[name]
@@ -392,12 +394,12 @@ async def test_the_card_explains_every_model_in_plain_words(name, monkeypatch):
     )
     card = ui.get_message_content()
     assert "Earlier words" in card and len(card) <= 2000
-    assert f"{model.vendor_label} gets your voice as you speak" in card
+    assert f"mics in the call go to {model.vendor_label}" in card
     assert "share one conversation" in card
     assert "Pi can run host commands" in card
     # The wake word needs the consent reaction, so that is named first.
     assert card.index(Config.REACTION_GRANT_CONSENT) < card.index("say “")
-    assert "remove it for the answer" in card
+    assert "Join" in card and "Leave" in card
 
 
 @pytest.mark.asyncio
@@ -509,11 +511,11 @@ async def test_reader_restart_replaces_closed_ingress_and_reloads_detectors(
     assert session.voice_connection.start_listening.call_args.args[0] is ingress
     assert session.live.wake_pool.has_user(1)
 
-    # Push-to-talk on the restarted reader actually captures audio.
+    # Joining on the restarted reader actually captures audio.
     call = await open_call(session, provider)
     for seq in range(1, 6):
         write(ingress, seq, value=5000)
-    await wait_until(lambda: any(any(pcm) for pcm in call.pushes))
+    await wait_until(lambda: any(chunk.voices for chunk in call.pushes))
     await session.cleanup()
 
 
@@ -553,11 +555,6 @@ async def test_gateway_ready_reconciles_missed_consent_revoke_and_deleted_messag
                 burst_count=0,
                 users=lambda type: _users([999, 1]),
             ),
-            SimpleNamespace(
-                emoji=Config.REACTION_TRIGGER_PTT,
-                burst_count=0,
-                users=lambda type: _users([999]),
-            ),
         ],
     )
     channel.fetch_message = AsyncMock(return_value=fetched)
@@ -589,7 +586,9 @@ async def test_disconnect_does_not_wait_behind_slow_set_provider_staging():
     session, provider = await live_session()
     cog = cog_with(session)
     built = MagicMock(side_effect=lambda **_: FakeProvider(session.consent_registry))
-    session.ai_coordinator.provider_specs["gemini"] = spec("gemini", factory=built)
+    session.ai_coordinator.provider_specs["gemini-live"] = spec(
+        "gemini-live", factory=built
+    )
     started, release = asyncio.Event(), asyncio.Event()
 
     async def preflight(_preferences):
@@ -600,7 +599,9 @@ async def test_disconnect_does_not_wait_behind_slow_set_provider_staging():
     ctx = MagicMock()
     ctx.guild.id = 1
     ctx.send = AsyncMock()
-    switch = asyncio.create_task(cog.set_provider_command.callback(cog, ctx, "gemini"))
+    switch = asyncio.create_task(
+        cog.set_provider_command.callback(cog, ctx, "gemini-live")
+    )
     await asyncio.wait_for(started.wait(), 1)
 
     await asyncio.wait_for(cog.disconnect_command.callback(cog, ctx), 1)

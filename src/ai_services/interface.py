@@ -6,7 +6,7 @@ from typing import Protocol, runtime_checkable
 
 from src.ai_services.events import (
     AttemptCancelSignal,
-    Caller,
+    SharedCall,
     CloseReason,
     History,
     ControlEventSink,
@@ -37,24 +37,6 @@ class LiveWindowSession(Protocol):
         self, reason: CloseReason, *, quarantine: bool = False
     ) -> WindowCloseResult:
         """Send session.close and await finalization (bounded by timeout)."""
-        ...
-
-
-@runtime_checkable
-class ManualTurnSession(LiveWindowSession, Protocol):
-    """A window whose push-to-talk owner decides when the utterance ends.
-
-    With `capabilities.manual_turns`, a window whose owner is `manual` holds
-    exactly one utterance and its answer: no server turn detection.
-    Every other window detects turns on the server and may hold many.
-    """
-
-    def end_utterance(self) -> bool:
-        """Ask for the answer once all pushed audio is sent. False if gated.
-
-        Synchronous like `push`. Nothing may be pushed afterwards. The gate still
-        applies: closing it before the end was sent means no answer is requested.
-        """
         ...
 
 
@@ -159,7 +141,7 @@ class LiveProvider(ABC):
         history: History,
         output: OutputPort,
         events: ControlEventSink,
-        owner: Caller,
+        owner: SharedCall,
         cancel_signal: AttemptCancelSignal,
         on_ready_check: Callable[[], bool] | None = None,
     ) -> LiveWindowSession: ...

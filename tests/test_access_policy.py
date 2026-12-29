@@ -16,7 +16,6 @@ from src.core.access import AccessPolicy, Action
 from src.exceptions import ConfigurationError
 from tests.support.commands import Menu, command_bot, text_command
 from tests.support.live_sessions import live_session
-from tests.support.sessions import wait_until
 
 ROLE = 500
 OTHER_ROLE = 501
@@ -261,10 +260,9 @@ async def test_reactions_from_unauthorized_users_are_ignored(monkeypatch):
     handler = session.interaction_handler
     await handler.handle_raw_reaction(raw(2, Config.REACTION_GRANT_CONSENT), True)
     await handler.handle_raw_reaction(raw(3, Config.REACTION_GRANT_CONSENT), True)
-    await handler.handle_raw_reaction(raw(2, Config.REACTION_TRIGGER_PTT), True)
     await session.wait_quiescent()
     assert session.bot_state.get_consented_user_ids() == set()
-    assert not session.consent_registry.snapshot.permits
+    assert not session.consent_registry.snapshot.calls
     await session.cleanup()
 
 
@@ -279,8 +277,6 @@ async def test_reactions_from_authorized_users_pass(monkeypatch):
     )
     await handler.handle_raw_reaction(raw(3, Config.REACTION_GRANT_CONSENT), True)
     assert session.bot_state.get_consented_user_ids() == {2, 3}
-    await handler.handle_raw_reaction(raw(3, Config.REACTION_TRIGGER_PTT), True)
-    assert set(session.consent_registry.snapshot.permits) == {3}
     await session.cleanup()
 
 
@@ -289,14 +285,9 @@ async def test_removals_are_never_gated(monkeypatch):
     session = await _reaction_session({})
     handler = session.interaction_handler
     await handler.handle_raw_reaction(raw(2, Config.REACTION_GRANT_CONSENT), True)
-    await handler.handle_raw_reaction(raw(2, Config.REACTION_TRIGGER_PTT), True)
-    assert set(session.consent_registry.snapshot.permits) == {2}
 
     restrict(monkeypatch, roles=[ROLE])  # user 2 is now outside the policy
-    await handler.handle_raw_reaction(raw(2, Config.REACTION_TRIGGER_PTT), False)
     await handler.handle_raw_reaction(raw(2, Config.REACTION_GRANT_CONSENT), False)
-    session.ai_coordinator.active_ai_service_manager.resolve_all()
-    await wait_until(lambda: not session.consent_registry.snapshot.permits)
     assert session.bot_state.get_consented_user_ids() == set()
     await session.cleanup()
 
@@ -306,9 +297,8 @@ async def test_guild_session_guards_direct_grants(monkeypatch):
     restrict(monkeypatch, users=[3])
     session = await _reaction_session({2: member(2, ROLE)})
     await session.handle_consent_reaction(2, True)
-    await session.handle_pushtotalk_reaction(2, True, member=None)
     assert session.bot_state.get_consented_user_ids() == set()
-    assert not session.consent_registry.snapshot.permits
+    assert not session.consent_registry.snapshot.calls
     await session.handle_consent_reaction(3, True)
     assert session.bot_state.get_consented_user_ids() == {3}
     await session.cleanup()
@@ -321,8 +311,11 @@ async def test_next_reaction_uses_current_roles_even_with_a_cached_member(monkey
     react = session.interaction_handler.handle_raw_reaction
     try:
         await react(raw(2, Config.REACTION_GRANT_CONSENT, member(2, ROLE)), True)
-        await react(raw(2, Config.REACTION_TRIGGER_PTT, member(2)), True)
-        assert not session.consent_registry.snapshot.permits
+        session.notices.ignored = MagicMock()
+        denied = member(2)
+        await react(raw(2, Config.REACTION_GRANT_CONSENT, denied), True)
+        session.notices.ignored.assert_called_once_with(2, "ear", "access", denied)
+        assert not session.consent_registry.snapshot.calls
         assert session.live.wake_pool.has_user(2)
         await react(raw(2, Config.REACTION_GRANT_CONSENT), False)
         assert not session.live.wake_pool.has_user(2)

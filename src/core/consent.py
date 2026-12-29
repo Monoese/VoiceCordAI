@@ -10,8 +10,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Literal
 
-type SpeakerSource = Literal["wake_word", "ptt"]  # What starts one speaker's window.
-type Source = SpeakerSource | Literal["call"]  # Being in a shared call.
+type Source = Literal["wake_word", "call"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,14 +24,11 @@ class ConsentGrant:
 @dataclass(frozen=True, slots=True)
 class ConsentSnapshot:
     grants: Mapping[int, ConsentGrant]
-    permits: Mapping[int, ConsentGrant]
-    calls: Mapping[int, ConsentGrant] = MappingProxyType({})
+    calls: Mapping[int, ConsentGrant]
 
     def get(self, user_id: int, source: Source = "wake_word") -> ConsentGrant | None:
         if source == "wake_word":
             return self.grants.get(user_id)
-        if source == "ptt":
-            return self.permits.get(user_id)
         return self.calls.get(user_id)
 
 
@@ -85,64 +81,30 @@ class ConsentRegistry:
             raise ExceptionGroup("Revocation listeners failed", errors)
         self.on_listener_error(errors)
 
-    def _change(
-        self, user_id: int, source: SpeakerSource, *, issue: bool
-    ) -> ConsentGrant | None:
+    def grant(self, user_id: int) -> ConsentGrant:
         with self.publication_lock:
             snap = self._snapshot
-            previous = snap.get(user_id, source)
-            if not issue and previous is None:
-                return None
-            if issue and previous is not None and source == "wake_word":
+            if previous := snap.grants.get(user_id):
                 return previous  # Duplicate gateway add for the same reaction.
-            entries = dict(snap.grants if source == "wake_word" else snap.permits)
-            if issue:
-                entries[user_id] = ConsentGrant(
-                    user_id,
-                    next(self._tokens),
-                    time.monotonic(),
-                    source,
-                )
-            else:
-                del entries[user_id]
-            ended = [] if previous is None else [previous]
-            if source == "wake_word":
-                snap = replace(snap, grants=MappingProxyType(entries))
-                if not issue:
-                    snap, bound = self._without_ear_bound(snap, {user_id})
-                    ended += bound
-                self._snapshot = snap
-            else:
-                self._snapshot = replace(snap, permits=MappingProxyType(entries))
-            self._notify(*ended)
-            return entries[user_id] if issue else previous
-
-    def grant(self, user_id: int) -> ConsentGrant:
-        grant = self._change(user_id, "wake_word", issue=True)
-        assert grant is not None
-        return grant
-
-    def issue_ptt_permit(self, user_id: int) -> ConsentGrant:
-        grant = self._change(user_id, "ptt", issue=True)
-        assert grant is not None
-        return grant
+            grant = ConsentGrant(
+                user_id, next(self._tokens), time.monotonic(), "wake_word"
+            )
+            self._snapshot = replace(
+                snap, grants=MappingProxyType({**snap.grants, user_id: grant})
+            )
+            return grant
 
     def revoke_sync(self, user_id: int) -> ConsentGrant | None:
-        return self._change(user_id, "wake_word", issue=False)
-
-    def revoke_ptt_permit_sync(self, user_id: int) -> ConsentGrant | None:
-        return self._change(user_id, "ptt", issue=False)
-
-    def retire_permit(self, grant_token: int) -> None:
-        """Drop a push-to-talk permit whose request has been answered.
-
-        Not a withdrawal: its capture has ended, so no listener runs.
-        """
         with self.publication_lock:
             snap = self._snapshot
-            kept = {u: p for u, p in snap.permits.items() if p.token != grant_token}
-            if len(kept) < len(snap.permits):
-                self._snapshot = replace(snap, permits=MappingProxyType(kept))
+            if (previous := snap.grants.get(user_id)) is None:
+                return None
+            grants = dict(snap.grants)
+            del grants[user_id]
+            snap = replace(snap, grants=MappingProxyType(grants))
+            self._snapshot, bound = self._without_ear_bound(snap, {user_id})
+            self._notify(previous, *bound)
+            return previous
 
     def callers(self) -> dict[int, int | None]:
         """Each call permit's ear grant, or None for a button."""
@@ -219,7 +181,6 @@ class ConsentRegistry:
             self._ear_bound.clear()
             self._notify(
                 *old.grants.values(),
-                *old.permits.values(),
                 *old.calls.values(),
             )
 

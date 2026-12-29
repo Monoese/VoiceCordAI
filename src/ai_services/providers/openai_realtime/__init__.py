@@ -1,1 +1,0 @@
-"""Streaming OpenAI Realtime windows."""

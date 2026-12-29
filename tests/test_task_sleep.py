@@ -4,10 +4,10 @@ import asyncio
 import fcntl
 import json
 import os
-from pathlib import Path
 import sys
 import threading
 import time
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -36,7 +36,7 @@ pytestmark = pytest.mark.asyncio
 
 @pytest_asyncio.fixture
 async def server(monkeypatch):
-    s = await Server.open(monkeypatch, manual=False)
+    s = await Server.open(monkeypatch)
     try:
         yield s
     finally:
@@ -330,14 +330,14 @@ async def test_mode_switch_keeps_a_sleeper_but_never_starts_pi_in_cloud(server):
     coord = s.session.ai_coordinator
     coord.preferences = SessionPreferences("openai-live", "local")
     coord.preflight = AsyncMock(return_value=None)
-    await s.command("set", "gemini cloud")
+    await s.command("set", "gemini-live cloud")
     assert not board.runner
     assert "/set local" in tell(s).text
     click = task_click(s)
     await click.press(s.room.tasks[-1], "Continue")
     assert "/set local" in click.answer and not old.deleted
     coord.preflight.return_value = object()
-    await s.command("set", "local")
+    await s.command("set", "openai-live local")
     assert tell(s, 102).accepted and await finish(s) is old
 
 

@@ -14,7 +14,6 @@ CloseReason = Literal[
     "user_hangup",
     "cleared",
     "member_left",
-    "ptt_released",
     "consent_revoked",
     "voice_lost",
     "channel_moved",
@@ -26,7 +25,6 @@ CloseReason = Literal[
     "open_cancelled",
     "answered",
     "incomplete",
-    "no_speech",
     "no_answer",
 ]
 
@@ -36,36 +34,10 @@ class ProviderCapabilities(NamedTuple):
 
     input_format: tuple[int, int]
     output_format: tuple[int, int]
-    turn_boundaries: bool
-    # Who stops an answer that somebody talks over: the vendor says when, we have to
-    # notice it, or the model gives way by itself and must not be cut off.
-    interruption_signal: Literal["server_event", "none", "model"]
-    # Push-to-talk ends the utterance and the reply follows; see ManualTurnSession.
-    # Without them the model holds one call that everybody shares.
-    manual_turns: bool = False
+    # Either detect overlapping speech locally or let the model give way.
+    interruption_signal: Literal["none", "model"]
     announces_results: bool = False
     typed_input: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class WindowOwner:
-    """Immutable owner identity frozen when a Live window attempt starts."""
-
-    guild_id: int
-    user_id: int
-    user_name: str
-    consent_source: Literal["wake_word", "ptt"]
-    grant_token: int
-
-    @property
-    def manual(self) -> bool:
-        """Push-to-talk: the speaker decides when the question ends."""
-        return self.consent_source == "ptt"
-
-    @property
-    def subject(self) -> int:
-        """Whose use of the vendor this is."""
-        return self.user_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,14 +46,10 @@ class SharedCall:
 
     guild_id: int
     channel_id: int
-    manual: Literal[False] = False
 
     @property
     def subject(self) -> int:
         return self.channel_id
-
-
-type Caller = WindowOwner | SharedCall
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,19 +216,6 @@ class UsageUpdatedEvent:
 
 
 @dataclass(frozen=True, slots=True)
-class ReplyFinishedEvent:
-    """The answer to a manual turn is complete and was played.
-
-    Sent exactly once per `end_utterance()`, also for an empty, failed or
-    incomplete answer, unless the window closes first. An answer that called a
-    tool is complete only after the reply to the tool's output.
-    """
-
-    window_epoch: int
-    socket_epoch: int
-
-
-@dataclass(frozen=True, slots=True)
 class WindowClosingEvent:
     """The session listens no more, whoever ended it. `WindowClosedEvent` follows."""
 
@@ -292,7 +247,6 @@ ControlEvent = (
     | DelegationFinishedEvent
     | ToolBatchRequestedEvent
     | UsageUpdatedEvent
-    | ReplyFinishedEvent
     | WindowClosingEvent
     | WindowClosedEvent
     | WindowHealthEvent

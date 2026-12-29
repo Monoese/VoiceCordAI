@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable
 
 import discord
 
@@ -19,8 +19,6 @@ from src.bot.session.call_card import (
     status_lines,
 )
 from src.bot.session.context import ConnectionIssue
-from src.bot.session.live_policy import LiveWindowState
-from src.bot.session.live_window import LiveWindowStatus
 from src.bot.session.notices import (
     clip,
     discord_length,
@@ -28,7 +26,6 @@ from src.bot.session.notices import (
     RECEIPT_S,
     reader_notice,
     escape_inline,
-    member_display_name,
     wake_word_name,
 )
 from src.config.config import Config
@@ -43,7 +40,6 @@ EDIT_RETRY_MAX_S = 60.0
 DELETE_TIMEOUT_S = 3.0
 CREATE_TIMEOUT_S = 10.0
 CARD_LIMIT = 2000
-ALL_REACTIONS = (Config.REACTION_GRANT_CONSENT, Config.REACTION_TRIGGER_PTT)
 
 
 class SessionUIManager:
@@ -71,11 +67,9 @@ class SessionUIManager:
         self.standby_message: discord.Message | None = None
         self.has_work: Callable[[], bool] = lambda: False
         self.pending_updates: Callable[[], bool] = lambda: False
-        self.turn_status: Callable[[], LiveWindowStatus | None] = lambda: None
         self.call_card: CallCard | None = None  # Of a call that everybody shares.
         self.connection_issue: ConnectionIssue | None = None
         self.deafened = False  # By a moderator.
-        self.idle_mics: Callable[[], Sequence[int]] = tuple
         self.switching: Callable[[], bool] = lambda: False  # Nothing can start.
         self.make_buttons: Callable[[], discord.ui.View] | None = None
         self._buttons: discord.ui.View | None = None
@@ -93,16 +87,6 @@ class SessionUIManager:
         """Callback for when bot state changes, which schedules a UI update."""
         self.schedule_update()
 
-    @property
-    def _shared(self) -> bool:
-        """This model holds one call for everybody, with buttons instead of 🎙️."""
-        spec = self._spec_lookup()
-        return spec is not None and not spec.manual_turns
-
-    def _reactions(self) -> tuple[str, ...]:
-        ear = Config.REACTION_GRANT_CONSENT
-        return (ear,) if self._shared else (ear, Config.REACTION_TRIGGER_PTT)
-
     def _get_consented_user_list(self, budget: int) -> str:
         users = sorted(self.bot_state.get_consented_user_ids())
         if not users:
@@ -117,35 +101,17 @@ class SessionUIManager:
             )
         return join_names(names, budget)
 
-    @staticmethod
-    def _close_phrase(reason: str | None, opened: bool) -> str:
-        if reason == "voice_lost":
-            return "ended when the connection to Discord dropped"
-        if reason == "error":
-            return "ended on a connection error" if opened else "couldn't connect"
-        if reason == "open_cancelled":
-            return "couldn't connect (timed out)"
-        if reason in ("expired", "content"):
-            return "was ended by the provider"
-        if reason == "consent_revoked":
-            return "ended because consent was withdrawn"
-        return "ended"
-
     def _privacy_lines(self) -> str:
         spec = self._spec_lookup()
         vendor = spec.vendor_label if spec else "the AI provider"
         companies = " and ".join(
             dict.fromkeys(m.vendor_label for m in self._providers())
         )
-        during = (
-            f"Only mics in the call go to {vendor}, mixed together."
-            if self._shared
-            else f"On your turn, {vendor} gets your voice as you speak."
-        )
+        during = f"Only mics in the call go to {vendor}, mixed together."
         prefix = Config.COMMAND_PREFIX
         lines = (
             f"{during} Everyone in voice hears replies. Wake detection is local.\n"
-            f"With {Config.REACTION_GRANT_CONSENT}, {Config.REACTION_TRIGGER_PTT} or **Join**, "
+            f"With {Config.REACTION_GRANT_CONSENT} or **Join**, "
             f"you agree to share one conversation with everyone here, {companies or vendor} for this session, even after a switch. "
             f"Leaving stops your mic. Earlier words and task summaries stay until `{prefix}clear` or session end. Public posts stay.\n"
         )
@@ -171,7 +137,7 @@ class SessionUIManager:
         else:
             lines += "**Pi off** · You also agree Pi can run host commands if enabled."
         if local or running or self.pending_updates():
-            if spec and spec.local_tasks and self._shared:
+            if spec and spec.local_tasks:
                 lines += "\nI may return after silence to read questions or results aloud without sending your mic. **Leave** opts you out. Tasks continue;"
             else:
                 lines += (
@@ -179,41 +145,6 @@ class SessionUIManager:
                 )
             lines += f" `{prefix}cancel` stops one."
         return lines
-
-    def _turn_heading(self, model: str, word: str) -> str:
-        turn = self.turn_status()
-        mic = Config.REACTION_TRIGGER_PTT
-        if not turn or turn.state is LiveWindowState.STANDBY:
-            text = f"⚪ **{model} · Ready** — one speaker at a time"
-            if mics := self.idle_mics():
-                names = (
-                    escape_inline(member_display_name(self.guild, uid)) for uid in mics
-                )
-                text += f"\n{mic} is still lit for {join_names(names, 180)}, but isn’t recording. Remove and add it again to speak."
-            if turn and turn.last_close_reason in {
-                "error",
-                "open_cancelled",
-                "expired",
-                "voice_lost",
-                "content",
-            }:
-                text += f"\n**Last call:** {self._close_phrase(turn.last_close_reason, turn.last_close_opened)}."
-            return text
-        if turn.owner_user_id is None:
-            return f"**{model} · ending the call…**"
-        name = escape_inline((turn.owner_user_name or str(turn.owner_user_id))[:32])
-        if turn.state is not LiveWindowState.ACTIVE:
-            status = (
-                f"{name}’s question is waiting."
-                if turn.answering
-                else f"capturing {name} now."
-            )
-            return f"🟡 **{model} · connecting** · {status}"
-        if turn.answering:
-            return f"⏳ **{model} · answering {name}** · add {mic} for a new question."
-        if turn.consent_source == "wake_word":
-            return f"🟢 **{model} · {name} via {word}** · `{Config.COMMAND_PREFIX}hangup` to stop."
-        return f"🟢 **{model} · {name}** · remove {mic} for the answer."
 
     def _paused(self, model: str) -> str:
         if self.bot_state.current_state is BotStateEnum.CONNECTION_ERROR:
@@ -234,7 +165,7 @@ class SessionUIManager:
         """Reserve space for the agreement before listing wake grants."""
         spec = self._spec_lookup()
         model = spec.label if spec else self.bot_state.active_ai_provider_name
-        ear, mic = Config.REACTION_GRANT_CONSENT, Config.REACTION_TRIGGER_PTT
+        ear = Config.REACTION_GRANT_CONSENT
         word = escape_inline(wake_word_name()[:32])
         prefix = Config.COMMAND_PREFIX
         top = self._paused(model)
@@ -242,22 +173,10 @@ class SessionUIManager:
             wait = "the tone" if Config.LIVE_READY_CUE else "🟢"
             wake = f"Add {ear}, say “{word}”, wait for {wait}."
             silence = duration(Config.LIVE_WINDOW_IDLE_SECONDS)
-            if self._shared:
-                top = status_lines(self.call_card or CallCard(), model)
-                top += (
-                    f"\n{how_to_lines()}\n{wake} You’re out after {silence} of silence."
-                )
-            else:
-                top = self._turn_heading(model, word)
-                top += f"\nAdd {mic}, speak, then remove it for the answer.\n{wake} `{prefix}hangup` or {silence} of silence ends it."
-        elif not self._shared:
-            top += f"\n`{prefix}hangup` ends your turn."
+            top = status_lines(self.call_card or CallCard(), model)
+            top += f"\n{how_to_lines()}\n{wake} You’re out after {silence} of silence."
         top += f"\nRemove {ear} to stop “{word}” and calls started that way. "
-        top += (
-            "If you pressed **Join**, use **Leave**."
-            if self._shared
-            else f"{mic} is separate."
-        )
+        top += "If you pressed **Join**, use **Leave**."
         top += f"\n{ear} Enabled for: "
         bottom = (
             f"\n\n{self._privacy_lines()}\n-# `{prefix}help` · 中文：`{prefix}help zh`"
@@ -353,8 +272,7 @@ class SessionUIManager:
                 self.standby_message = message
                 if self.get_message_content() != self._posted:
                     self.schedule_update()  # Nobody could edit it until now.
-                for emoji in ALL_REACTIONS:
-                    await self._add_own(message, emoji)
+                await message.add_reaction(Config.REACTION_GRANT_CONSENT)
             return True
         except (TimeoutError, discord.DiscordException) as e:
             log_unexpected(
@@ -435,20 +353,6 @@ class SessionUIManager:
         self._stop_buttons()
         self._buttons = self.make_buttons() if self.make_buttons else None
         self._controls_changed = True
-        message = self.standby_message
-        if message is not None:
-            # Change only our own mic reaction, never anybody else's or the ears.
-            mic = Config.REACTION_TRIGGER_PTT
-            try:
-                async with asyncio.timeout(CREATE_TIMEOUT_S):
-                    if self._shared:
-                        await message.remove_reaction(mic, message.author)
-                    else:
-                        await message.add_reaction(mic)
-            except (TimeoutError, discord.DiscordException):
-                logger.warning(
-                    "Could not update mic reaction in guild %s", self.guild_id
-                )
 
     async def fetch_status_message(self) -> discord.Message | None:
         """Re-fetches the live standby message from Discord for gateway reconciliation."""
@@ -464,26 +368,14 @@ class SessionUIManager:
         self.standby_message = fetched
         return fetched
 
-    async def _add_own(self, message: discord.Message, emoji: str) -> None:
-        """The model can change before and while Discord takes it."""
-        if emoji in self._reactions():
-            await message.add_reaction(emoji)
-            if emoji not in self._reactions():
-                await message.remove_reaction(emoji, message.author)
-
     async def restore_reactions(self) -> None:
         """Re-adds the bot's control reactions after they were cleared."""
         message = self.standby_message
         if message is None:
             return
-        for emoji in ALL_REACTIONS:
-            try:
-                await self._add_own(message, emoji)
-            except discord.DiscordException as e:
-                log_unexpected(
-                    logger,
-                    "Failed to restore reaction %s in guild %s",
-                    emoji,
-                    self.guild_id,
-                    exc=e,
-                )
+        try:
+            await message.add_reaction(Config.REACTION_GRANT_CONSENT)
+        except discord.DiscordException as e:
+            log_unexpected(
+                logger, "Failed to restore reaction in guild %s", self.guild_id, exc=e
+            )

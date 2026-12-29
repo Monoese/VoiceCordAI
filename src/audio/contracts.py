@@ -4,15 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable
 from dataclasses import dataclass, replace
-from enum import Enum
 from typing import Literal, Protocol, runtime_checkable
-
-
-class OutputProfile(Enum):
-    """Playback buffering and interruption profile."""
-
-    TURN = "turn"
-    LIVE = "live"
 
 
 @dataclass(frozen=True)
@@ -26,7 +18,6 @@ class PlaybackStreamHandle:
     stream_id: str
     token: int
     response_format: tuple[int, int]
-    profile: OutputProfile = OutputProfile.TURN
 
 
 @dataclass(frozen=True)
@@ -38,7 +29,7 @@ class OutputStateSnapshot:
     queued_ms: float
     last_delta_at: float | None
     underrun_frames: int
-    # Live only: False while the stream carries silence. None means unknown.
+    # False while the stream carries silence. None before the first stream.
     audible: bool | None = None
 
     @property
@@ -53,20 +44,10 @@ class CaptureIdentity:
 
     reader_epoch: int
     user_id: int
-    consent_source: Literal["wake_word", "ptt", "call"]
+    consent_source: Literal["wake_word", "call"]
     grant_token: int
     captured_at: float
     seq: int
-    voice_epoch: int | None = None  # Checked on manual capture bindings.
-
-
-@dataclass(frozen=True, slots=True)
-class UtteranceEnd:
-    """Follows the last audio chunk of a speaker who let go of push-to-talk."""
-
-    identity: CaptureIdentity
-    speech: bool  # Whether the local VAD heard any.
-    complete: bool  # No local loss before chunking. identity.seq counts emitted chunks.
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,21 +89,15 @@ class OutputPort(Protocol):
         self,
         stream_id: str,
         response_format: tuple[int, int],
-        *,
-        profile: OutputProfile = OutputProfile.TURN,
     ) -> PlaybackStreamHandle: ...
 
     def enqueue(self, handle: PlaybackStreamHandle, pcm: bytes) -> None: ...
 
     def end_stream(self, handle: PlaybackStreamHandle) -> None: ...
 
-    def flush(self, handle: PlaybackStreamHandle | None = None) -> int | None: ...
+    def flush(self, handle: PlaybackStreamHandle | None = None) -> None: ...
 
     def silence(self) -> None: ...
-
-    def get_played_ms(self, stream_id: str) -> int | None: ...
-
-    def stream_overflowed(self, stream_id: str) -> bool: ...
 
     def overlay_cue(self, cue_name: str) -> bool: ...
 

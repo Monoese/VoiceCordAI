@@ -6,31 +6,22 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 
-from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.call_settings import LiveWindowState
 from src.config.config import Config
 from tests.support.commands import command_bot, text_command
-from tests.support.live_harness import MANUAL_CAPS
-from tests.support.live_sessions import EAR, MIC, Card, ask, live_session, open_call
-from tests.support.sessions import wait_until
+from tests.support.live_harness import LIVE_CAPS
+from tests.support.live_sessions import EAR, Card, live_session
 from tests.support.providers import spec
+from tests.support.sessions import Click, wait_until
 
 ALICE, BOB = 1, 2
 
 
-async def room(capabilities=MANUAL_CAPS):
+async def room(capabilities=LIVE_CAPS):
     """Alice and Bob share the bot's voice channel."""
     session, provider = await live_session(capabilities)
     session.voice_connection.current_channel().voice_states[BOB] = None
     return session, provider
-
-
-async def call_by_word(session, provider, uid):
-    await session.handle_consent_reaction(uid, True)
-    grant = session.consent_registry.snapshot.grants[uid]
-    session.live.on_wake_detected(uid, grant.token, 0)
-    await wait_until(lambda: provider.pending)
-    provider.resolve_all()
-    await wait_until(lambda: session.live.runtime.state is LiveWindowState.ACTIVE)
 
 
 async def told(session) -> list[str]:
@@ -73,12 +64,10 @@ def elsewhere(session):
 async def test_a_mic_that_does_nothing_says_why_once(trouble, why):
     session, provider = await room()
     trouble(session)
-    for _ in range(3):
-        await session.handle_pushtotalk_reaction(ALICE, True)
-        await session.handle_pushtotalk_reaction(ALICE, False)
-    [text] = await told(session)
-    assert why in text and (MIC in text or trouble is deaf)
-    assert not provider.calls and not session.consent_registry.snapshot.permits
+    click = Click(SimpleNamespace(id=ALICE, roles=[], bot=False))
+    await session.live.desk.join_clicked(click)
+    assert why in click.answer
+    assert not provider.calls and not session.consent_registry.snapshot.calls
     await session.cleanup()
 
 
@@ -93,13 +82,12 @@ async def test_an_ear_during_a_switch_counts_but_does_not_start_a_call():
 
 
 @pytest.mark.asyncio
-async def test_someone_without_access_is_told_once_for_both_reactions(monkeypatch):
+async def test_someone_without_access_is_told_once_for_repeated_reactions(monkeypatch):
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE})
     session, _ = await room()
     session.guild.get_member = lambda uid: None
     for _ in range(2):
         await session.handle_consent_reaction(BOB, True)
-        await session.handle_pushtotalk_reaction(BOB, True)
     [text] = await told(session)
     assert "restricted" in text
     await session.cleanup()
@@ -118,66 +106,11 @@ async def test_a_removal_is_never_refused(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("one_question", [True, False])
-async def test_the_next_person_hears_when_to_try_again(one_question):
-    session, provider = await room()
-    if one_question:
-        await open_call(session, provider, ALICE)
-    else:
-        await call_by_word(session, provider, ALICE)
-    await session.handle_pushtotalk_reaction(BOB, True)
-    [text] = await told(session)
-    assert "has the mic" in text and "remove" in text
-    assert "answer" not in text and "quiet" not in text
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_a_takeover_before_the_answer_names_the_lost_question_and_new_speaker():
-    session, provider = await room()
-    session.guild.get_member = lambda uid: SimpleNamespace(
-        id=uid, display_name="Alice" if uid == ALICE else "Bob"
-    )
-    call = await open_call(session, provider, ALICE)
-    await ask(session, call, ALICE)
-    provider.may_close.clear()
-    try:
-        await session.handle_pushtotalk_reaction(BOB, True)
-        card = session.ui_manager.get_message_content
-        await wait_until(lambda: "capturing Bob" in card())
-        await session.handle_pushtotalk_reaction(BOB, False)
-        await wait_until(lambda: "Bob’s question is waiting" in card())
-    finally:
-        provider.may_close.set()
-    [text] = await told(session)
-    assert "Alice" in text and "took over before your answer" in text
-    assert "Ask again if needed." in text
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_the_wake_word_during_ones_own_answer_starts_a_call():
-    session, provider = await room(MANUAL_CAPS)
-    await session.handle_consent_reaction(ALICE, True)
-    token = session.consent_registry.snapshot.grants[ALICE].token
-    call = await open_call(session, provider, ALICE)
-
-    session.live.on_wake_detected(ALICE, token, 1)
-    assert not await told(session)  # Still recording: the word is part of it.
-    await ask(session, call, ALICE)
-    session.live.on_wake_detected(ALICE, token, 2)
-    await wait_until(lambda: provider.pending)
-    assert not await told(session)
-    assert session.live.runtime.status.consent_source == "wake_word"
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("local", [False, True])
 async def test_every_broken_card_keeps_the_privacy_text(local, monkeypatch):
     session, _ = await room()
     ui = session.ui_manager
-    session.ai_coordinator.provider_specs["openai"] = spec("openai")
+    session.ai_coordinator.provider_specs["openai-live"] = spec("openai-live")
     monkeypatch.setattr(
         Config, "ALLOWED_USER_IDS", frozenset({1}) if local else frozenset()
     )
@@ -261,11 +194,11 @@ async def test_the_card_is_edited_when_only_the_cause_changes():
     session.flags.control_link_down = True
     await shows("checking Discord reactions")
     session.deps.on_reader_stopped()
-    await session.handle_pushtotalk_reaction(ALICE, True)  # Same cause as the card.
+    click = Click(SimpleNamespace(id=ALICE, roles=[], bot=False))
+    await session.live.desk.join_clicked(click)
     session.flags.control_link_down = False
     await shows("can’t receive audio")
-    texts = await told(session)
-    assert any("Discord reconnects" in text for text in texts)
+    assert "Discord reconnects" in click.answer
     message.delete = AsyncMock()
     await session.cleanup()
 
@@ -274,8 +207,9 @@ async def test_the_card_is_edited_when_only_the_cause_changes():
 async def test_a_click_right_after_the_reader_died_names_the_reader():
     session, _ = await room()
     session.deps.on_reader_stopped()
-    await session.handle_pushtotalk_reaction(ALICE, True)
-    assert any("can’t receive" in t for t in await told(session))
+    click = Click(SimpleNamespace(id=ALICE, roles=[], bot=False))
+    await session.live.desk.join_clicked(click)
+    assert "can’t receive" in click.answer
     await session.cleanup()
 
 
@@ -300,19 +234,4 @@ async def test_an_ear_added_while_discord_was_unreachable_must_be_added_again():
     [text] = await told(session)
     assert EAR in text and "add it again" in text
     assert not session.consent_registry.snapshot.grants
-    await session.cleanup()
-
-
-@pytest.mark.asyncio
-async def test_the_card_does_not_ask_for_more_speech_after_the_release():
-    session, provider = await room(MANUAL_CAPS)
-    await session.handle_pushtotalk_reaction(ALICE, True)
-    await wait_until(lambda: provider.pending)
-    await session.wait_quiescent()
-    assert "capturing" in session.ui_manager.get_message_content()
-    await session.handle_pushtotalk_reaction(ALICE, False)
-    await session.wait_quiescent()
-    card = session.ui_manager.get_message_content()
-    assert "capturing" not in card and "question is waiting" in card
-    provider.resolve_all()
     await session.cleanup()

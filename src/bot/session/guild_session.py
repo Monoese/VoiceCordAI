@@ -352,7 +352,7 @@ class GuildSession:
                 self.notices.ignored(user_id, "ear", "access", member)
                 return
             self.consent_registry.grant(user_id)
-            self.links.reaction_seen(user_id, "wake_word")
+            self.links.reaction_seen(user_id)
             self._ensure_detector(user_id)
         else:
             self._revoke_sync(user_id)
@@ -364,15 +364,11 @@ class GuildSession:
         # Whoever pressed Join stays in the call: that is no reaction.
         if kind in (None, "consent"):
             self._revoke_sync(wake_only=True)
-        if kind in (None, "ptt"):
-            self.links.mics_cleared()
-            self.live.mics_off(tuple(self.live.lit_mics))
-            self.live.abort_all_push_to_talk()
         self.ui_manager.schedule_update()
         await self.ui_manager.restore_reactions()
 
     async def handle_status_message_deleted(self) -> bool:
-        """Fail closed immediately, including PTT and any stalled terminal write."""
+        """Fail closed immediately, including any stalled terminal write."""
         if self.flags.closed or self.flags.control_lost:
             return False
         self.fence.close_sync()
@@ -387,27 +383,6 @@ class GuildSession:
 
     def _ensure_detector(self, user_id: int) -> None:
         self.live.ensure_detector(user_id)
-
-    async def handle_pushtotalk_reaction(
-        self,
-        user_id: int,
-        added: bool,
-        member: discord.Member | discord.User | None = None,
-    ) -> None:
-        """One add is one press, also a refused one, until the reaction is removed."""
-        if self.flags.closed or self.flags.control_lost:
-            return
-        if added:
-            self.links.reaction_seen(user_id, "ptt")
-            if not self.live.mic_lit(user_id):
-                return
-            if why := context.refusal(self.flags, self.guild, user_id, member):
-                self.notices.ignored(user_id, "ptt", why, member)
-                return
-        else:  # A removal always counts.
-            self.links.mic_removed(user_id)
-            self.live.mics_off((user_id,))
-        self.live.handle_pushtotalk_reaction(user_id, added, member)
 
     async def handle_member_voice_update(
         self,

@@ -22,7 +22,6 @@ from discord.ext.voice_recv.buffer import HeapJitterBuffer
 from discord.ext.voice_recv.opus import PacketDecoder
 from discord.ext.voice_recv.rtp import RTPPacket
 from discord.voice_state import ConnectionFlowState, VoiceConnectionState
-
 from nacl.secret import Aead
 
 from src.audio import dave_adapter
@@ -488,7 +487,7 @@ def incoming(recv_client, encoded_tone):
 )
 def test_router_loses_only_missing_or_late_speech(incoming, arrivals, expected):
     sink, send = incoming
-    owner = sink.open_owner(identity(sink, sink.registry.issue_ptt_permit(7)))
+    owner = sink.open_owner(identity(sink, sink.registry.join_call(7)))
     for seq in arrivals:
         send(seq, expect_write=seq != arrivals[0] and (seq & 0xFFFF) in expected)
     for seq in range(arrivals[-1] + 1, arrivals[-1] + 6):
@@ -503,7 +502,7 @@ def test_router_loses_only_missing_or_late_speech(incoming, arrivals, expected):
 
 def test_late_decode_cannot_refill_a_stopped_reader(incoming, recv_client):
     sink, send = incoming
-    owner = sink.open_owner(identity(sink, sink.registry.issue_ptt_permit(7)))
+    owner = sink.open_owner(identity(sink, sink.registry.join_call(7)))
     send(1, expect_write=False)
     send(2)
     send(4)
@@ -531,14 +530,14 @@ def test_late_decode_cannot_refill_a_stopped_reader(incoming, recv_client):
 
 def test_grant_changes_while_speech_is_waiting_after_a_gap(incoming):
     sink, send = incoming
-    old = sink.open_owner(identity(sink, sink.registry.issue_ptt_permit(7)))
+    old = sink.open_owner(identity(sink, sink.registry.join_call(7)))
     send(1, expect_write=False)
     send(2)
     send(4)
     assert [p.seq for p in old.pending] == [1, 2]
 
-    sink.registry.revoke_ptt_permit_sync(7)
-    new = sink.open_owner(identity(sink, sink.registry.issue_ptt_permit(7)))
+    sink.registry.leave_call_sync(7)
+    new = sink.open_owner(identity(sink, sink.registry.join_call(7)))
     send(5, OPUS_SILENCE_FRAME)  # 4 is decoded now, under a different grant.
     send(6, OPUS_SILENCE_FRAME)
     assert not old.pending
@@ -562,7 +561,7 @@ def test_audio_from_before_a_permit_never_reaches_the_owner_queue(
     receive = recv_client.fake_connection.callbacks[0]
 
     def open_owner():
-        permit = registry.issue_ptt_permit(7)
+        permit = registry.join_call(7)
         return sink.open_owner(identity(sink, permit))
 
     if late_decrypt:

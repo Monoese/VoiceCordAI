@@ -29,6 +29,11 @@ _DEFAULT_ALLOWLIST = "PATH,HOME,USER,LOGNAME,SHELL,LANG,LC_ALL,LC_CTYPE,TERM,TMP
 _CREDENTIALS = {"DISCORD_TOKEN", "OPENAI_API_KEY", "GEMINI_API_KEY"}
 
 _REMOVED = (
+    "REACTION_TRIGGER_PTT",
+    "OPENAI_REALTIME_MODEL_NAME",
+    "OPENAI_REQUEST_TIMEOUT",
+    "GEMINI_REALTIME_MODEL_NAME",
+    "GEMINI_ENABLE_GOOGLE_SEARCH",
     "AUDIO_OUTPUT_BACKEND",
     "CHECK_LATEST_MODELS",
     "GEMINI_REQUEST_TIMEOUT",
@@ -266,7 +271,6 @@ class Config:
 
     # --- UI/UX Settings ---
     REACTION_GRANT_CONSENT: str = _name_env("REACTION_GRANT_CONSENT", "👂")
-    REACTION_TRIGGER_PTT: str = _name_env("REACTION_TRIGGER_PTT", "🎙️")
 
     # --- Access Control ---
     # Comma-separated Discord role and user IDs allowed to run commands and to
@@ -292,9 +296,6 @@ class Config:
     # 80 ms of 16 kHz mono s16 PCM: 2560 bytes = 1280 samples, the window
     # openWakeWord scores at a time.
     WAKE_WORD_CHUNK_SIZE: int = bytes_for_ms(16000, 1, 80)
-
-    # Most unplayed audio per stream. More is dropped, keeping a contiguous prefix.
-    AUDIO_PLAYBACK_MAX_BUFFERED_SECONDS: float = 300.0
 
     # --- Wake Word & VAD Settings ---
     # openWakeWord settings
@@ -344,22 +345,6 @@ class Config:
     LIVE_BARGE_FLUSH_MS: int = 200
     LIVE_BARGE_UNDUCK_MS: int = 300
 
-    # --- openai and gemini ---
-    OPENAI_REALTIME_MODEL_NAME: str = _name_env(
-        "OPENAI_REALTIME_MODEL_NAME", "gpt-realtime-2.1-mini"
-    )
-    # Bounded wait for the server to accept a finished push-to-talk question.
-    OPENAI_REQUEST_TIMEOUT: float = parse_positive_float_env(
-        "OPENAI_REQUEST_TIMEOUT", "10.0"
-    )
-    GEMINI_REALTIME_MODEL_NAME: str = _name_env(
-        "GEMINI_REALTIME_MODEL_NAME", "gemini-live-1"
-    )
-    # Off: Google's terms want its search suggestions shown to whoever asked, and
-    # nothing here shows them.
-    GEMINI_ENABLE_GOOGLE_SEARCH: bool = parse_bool_env(
-        "GEMINI_ENABLE_GOOGLE_SEARCH", False
-    )
     # --- Gemini Live Duplex Window Settings ---
     GEMINI_LIVE_MODEL: str = _name_env("GEMINI_LIVE_MODEL", "gemini-live-duplex-1")
     GEMINI_LIVE_VOICE: str = _name_env("GEMINI_LIVE_VOICE", "Kore")
@@ -511,7 +496,7 @@ class Config:
         if not cls.WAKE_WORD_MODEL_PATH.is_file():
             warnings.append(
                 "No model file at WAKE_WORD_MODEL_PATH. The wake word won't work. "
-                "Use Join or push-to-talk instead."
+                "Use Join instead."
             )
         budget_ms = cls.LIVE_START_TIMEOUT_S * 1000
         if cls.LIVE_PREROLL_MAX_MS < budget_ms:
@@ -549,11 +534,9 @@ class Config:
             raise ConfigurationError("COMMAND_PREFIX must not be blank.")
         if len(cls.COMMAND_PREFIX) > 32:  # It is all over the status card.
             raise ConfigurationError("COMMAND_PREFIX must have at most 32 characters.")
-        if cls.REACTION_GRANT_CONSENT.replace(
-            "\ufe0f", ""
-        ) == cls.REACTION_TRIGGER_PTT.replace("\ufe0f", ""):
+        if cls.REACTION_GRANT_CONSENT.replace("\ufe0f", "") == "🎙":
             raise ConfigurationError(
-                "REACTION_GRANT_CONSENT and REACTION_TRIGGER_PTT must be distinct."
+                "REACTION_GRANT_CONSENT cannot be the old microphone. Choose another emoji."
             )
 
         if cls.LIVE_SPEECH_EAGERNESS not in {"", "low", "medium", "high"}:

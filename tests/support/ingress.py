@@ -1,4 +1,4 @@
-"""Shared helpers for VoiceIngress / OwnerStreamPump tests."""
+"""Shared helpers for VoiceIngress / CallMixer tests."""
 
 from __future__ import annotations
 

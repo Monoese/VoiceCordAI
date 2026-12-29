@@ -39,7 +39,7 @@ from src.bot.session.live_call import (
     ToolFailed,
     WakeWord,
 )
-from src.bot.session.live_policy import LiveWindowState
+from src.bot.session.call_settings import LiveWindowState
 from src.bot.session.notices import (
     DEAFENED,
     RECEIPT_S,
@@ -117,13 +117,8 @@ def cannot_join(
 EARLIER_CLICK = "That was an earlier click. Check the card for current mics."
 
 
-def stop_text(
-    deps: SessionDeps, user_id: int, ended: bool, opted_out: bool, *, turn: bool = False
-) -> str:
-    if turn:
-        text = "Your turn ended." if ended else "You have no turn to end."
-    else:
-        text = "Your mic is out of the call." if ended else "You’re not in the call."
+def stop_text(deps: SessionDeps, user_id: int, ended: bool, opted_out: bool) -> str:
+    text = "Your mic is out of the call." if ended else "You’re not in the call."
     if user_id in deps.consent.snapshot.grants:
         text += f" Remove {Config.REACTION_GRANT_CONSENT} to turn off “{wake_word_name()}” too."
     if opted_out:
