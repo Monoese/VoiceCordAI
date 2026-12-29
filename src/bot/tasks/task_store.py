@@ -171,7 +171,7 @@ class Saved:
         )
         if self.deleting:
             check(
-                bool(re.fullmatch("[0-9]{1,20}:[0-9]{1,20}", self.deleting))
+                bool(re.fullmatch("[0-9]{1,20}:[0-9]{1,20}(:inputs)?", self.deleting))
                 and not self.kept
                 and not self.continuable
                 and self.phase == "settled"

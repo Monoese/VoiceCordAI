@@ -17,6 +17,7 @@ import pytest
 import pytest_asyncio
 
 from src.bot.tasks import task_store, task_retention
+from src.bot.tasks.task_materials import Materials
 from src.bot.tasks.task_retention import Expiry
 from tests.support.sessions import wait_until
 from tests.support.settings import OfflineGuild
@@ -450,6 +451,44 @@ def expiry(host, advance=task_store.WEEK + 60):
     clock.wall = lambda: start + advance
     clock.steady = lambda: float(advance)
     return clock
+
+
+@pytest.mark.parametrize("case", ["ok", "download_failed", "crash"])
+async def test_expiry_with_materials(host, monkeypatch, case):
+    attachment = AsyncMock(size=1)
+    attachment.read.return_value = b"" if case == "download_failed" else b"x"
+    materials = Materials(host.room.text.id, b"data", (), (("file", attachment),))
+    assert host.board.submit(
+        "id",
+        "Review",
+        fresh_speech=True,
+        channel=host.room.text,
+        by=host.user,
+        materials=materials,
+    )[0]
+    await host.board.wait_settled()
+    root = host.path / "jobs" / host.saved.job_id
+    inputs = root / "inputs"
+    assert inputs.is_dir() and bool(list(inputs.iterdir())) == (
+        case != "download_failed"
+    )
+    assert host.saved.success == (case != "download_failed")
+    if case == "crash":
+
+        def crash(*args):
+            shutil.rmtree(inputs)
+            then = time.time() + task_store.WEEK
+            os.utime(root, (then, then))
+            raise OSError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(task_retention, "purge", crash)
+            await expiry(host).scan()
+        assert host.saved.deleting and not inputs.exists()
+        await host.close()
+        await host.boot()
+    await expiry(host).scan()
+    assert not root.exists() and not host.store.saved
 
 
 async def test_expiry_keeps_roots_outside_targets_and_counter(host):

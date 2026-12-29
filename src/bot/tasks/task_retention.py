@@ -76,16 +76,18 @@ def _identity(fd: int) -> str:
 
 def _due(fd: int, job: Saved, now: float) -> bool:
     entries = set(os.listdir(fd))
-    check(
-        entries <= {"work", "session"}
-        if job.deleting
-        else entries == {"work", "session"}
-    )
+    expected = {"work", "session"}
+    if job.deleting.endswith(":inputs") or (not job.deleting and "inputs" in entries):
+        expected.add("inputs")
+    check(entries <= expected if job.deleting else entries == expected)
     modified = os.fstat(fd).st_mtime
     if modified > now:
         return False
-    # Removing one of the two top-level directories advances the root mtime.
-    latest = max(job.used, modified if len(entries) == 2 else 0)
+    # A missing top-level directory means our own deletion advanced root mtime.
+    latest = max(job.used, modified if entries == expected else 0)
+    if "inputs" in entries:
+        with directory(fd, "inputs"):
+            pass
     if "work" in entries:
         with directory(fd, "work"):
             pass
@@ -115,7 +117,7 @@ def inspect_task(
     check(mount_id(fd) == mount_id(store.fd))
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if job.deleting:
-        check(_identity(fd) == job.deleting)
+        check(_identity(fd) == job.deleting.removesuffix(":inputs"))
     check(job.job_id in os.listdir(store.fd))
     if not _due(fd, job, now):
         return None
@@ -127,7 +129,7 @@ def inspect_task(
 
 def purge(store: TaskStore, fd: int, job: Saved, now: float) -> None:
     _same_root(store)
-    check(job.deleting == _identity(fd) and not job.kept)
+    check(job.deleting.removesuffix(":inputs") == _identity(fd) and not job.kept)
     check(os.path.samestat(os.fstat(fd), _entry(store.fd, job.job_id)))
     check(job.job_id in os.listdir(store.fd) and _due(fd, job, now))
     _tree(fd, remove=True)
@@ -221,6 +223,8 @@ class Expiry:
                 return
             if not job.deleting:
                 identity = await disk(_identity, fd)
+                if "inputs" in await disk(os.listdir, fd):
+                    identity += ":inputs"
                 job = await self.store.mark(job, identity)
             self.retire(job)
             await disk(purge, self.store, fd, job, now)
