@@ -16,7 +16,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, NamedTuple
 
 from src.ai_services.events import (
@@ -25,6 +25,7 @@ from src.ai_services.events import (
     History,
     ControlEvent,
     DelegationFinishedEvent,
+    DelegationSearchEvent,
     DelegationStartedEvent,
     SharedCall,
     ToolBatchRequestedEvent,
@@ -55,7 +56,7 @@ from src.audio.contracts import (
 )
 from src.bot.session.announcements import Announcement, Announcements
 from src.bot.session.call_roster import CallRoster, Person, Way
-from src.bot.session.call_turns import Answer, CallTurns
+from src.bot.session.call_turns import Answer, CallTurns, Progress
 from src.bot.session.conversation_memory import Conversation, ConversationMemory
 from src.bot.session.live_policy import LiveWindowSettings, LiveWindowState
 from src.bot.session.open_errors import classify_open_error
@@ -75,7 +76,7 @@ TROUBLE_AFTER_S = 1.0  # An error that ends the call does so sooner than this.
 BLAME_WITHIN_S = 10.0  # A later end has another cause.
 RETRY_DELAYS_S = (1.0, 2.0, 4.0)
 STABLE_S = 30.0
-WAIT_FOR_QUIET_S = 15.0
+PROGRESS_INTERVAL_S = 2.0
 ANSWER_GAP_S = 3.0
 VISIT_S = 60.0
 RENEW_BY_S = 2.0  # Stop waiting for quiet this far ahead of a known expiry.
@@ -181,6 +182,7 @@ class CallStatus:
     window_epoch: int
     reconnecting: bool = False
     announcing: bool = False
+    progress: Progress | None = None
 
 
 @dataclass(slots=True, eq=False)
@@ -305,6 +307,7 @@ class LiveCall:
         news.on_ear_off = self._check_visit
         news.on_background = self._background
         self._last_status: CallStatus | None = None
+        self._next_progress = 0.0
         self._roster = CallRoster(
             word_idle_s=self.settings.idle_timeout_s,
             button_idle_s=self.settings.button_idle_s,
@@ -362,6 +365,9 @@ class LiveCall:
                 or any(p.connected for p in self._roster)
             ),
             announcing=self._visit is not None,
+            progress=self._conn.turns.progress(self._clock())
+            if active and self._conn
+            else None,
         )
 
     def hears(self, user_id: int) -> bool:
@@ -960,10 +966,14 @@ class LiveCall:
             case DelegationStartedEvent():
                 questions = self._board.open_questions() if self._board else {}
                 conn.turns.start(event, self._clock(), questions)
+            case DelegationSearchEvent():
+                conn.turns.search(event)
+                self._emit_status()
             case DelegationFinishedEvent():
                 if event.status == "failed" and self._roster:
                     self._notify(ToolFailed())
                 conn.turns.finish(event)
+                self._emit_status()
             case ToolBatchRequestedEvent():
                 if isinstance(session, TaskWindowSession):
                     self._tools(conn, session, event)
@@ -1213,7 +1223,6 @@ class LiveCall:
             )
 
         def ready() -> bool:
-            now = self._clock()
             if (
                 self._conn is not conn
                 or conn.state is not LiveWindowState.ACTIVE
@@ -1221,7 +1230,6 @@ class LiveCall:
                 or item.ticket.conversation is not conn.conversation
                 or not self._may_visit()
                 or conn.turns.busy
-                or not (quiet() or now - item.ready_at >= WAIT_FOR_QUIET_S)
                 or self._output.snapshot().speech_state != "idle"
             ):
                 return False
@@ -1453,6 +1461,19 @@ class LiveCall:
         while self._notices:
             self._tell(self._on_notice, self._notices.popleft())
         if (status := self.status) != self._last_status:
+            # The ticker retries from live state. Never hold a roster change or
+            # the end of work behind a cosmetic switch between activity labels.
+            previous = self._last_status
+            if status.progress:
+                now = self._clock()
+                if (
+                    previous
+                    and previous.progress
+                    and now < self._next_progress
+                    and replace(previous, progress=status.progress) == status
+                ):
+                    return
+                self._next_progress = now + PROGRESS_INTERVAL_S
             self._last_status = status
             self._tell(self._on_status_change, status)
 

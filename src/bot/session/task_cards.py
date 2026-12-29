@@ -15,7 +15,8 @@ import discord
 from src.ai_services.harness.pi_rpc import Delivery
 from src.bot.session.announcements import BACKGROUND, Ticket
 from src.bot.session.context import SessionDeps
-from src.bot.session.notices import RECEIPT_S, clip, discord_length
+from src.bot.session.display_links import clip_links
+from src.bot.session.notices import RECEIPT_S, discord_length
 from src.config.config import Config
 from src.core.tasks import RESULT_LINE_BYTES
 from src.utils.logger import get_logger
@@ -67,9 +68,9 @@ def visible(text: str) -> str:
 
 def clip_markdown(text: str, limit: int) -> str:
     """Keep complete spans. Reserve a closing fence before Discord's footer."""
-    preview = clip(text, limit)
+    preview = clip_links(text, limit)
     if preview.count("```") % 2:
-        preview = clip(text, limit - 4)
+        preview = clip_links(text, limit - 4)
         if preview.count("```") % 2:
             preview += "\n```"
     return preview

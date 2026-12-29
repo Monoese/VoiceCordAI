@@ -14,6 +14,7 @@ import pytest_asyncio
 from src.ai_services.events import (
     AttemptCancelSignal,
     DelegationFinishedEvent,
+    DelegationSearchEvent,
     WindowStartedEvent,
     ToolBatchRequestedEvent,
     ToolCall,
@@ -435,18 +436,126 @@ async def test_constant_talk_does_not_starve_a_result_or_lose_the_next_request(
     job.finish()
     await room.session.board.wait_settled()
     await room.talk(frames=40)
-    for _ in range(14):
-        await room.talk(ALICE, frames=50)
-        room.call.tick()
-        await room.settle()
-        assert not call.announcements
     await room.talk(ALICE, frames=50)
     room.call.tick()
     await room.settle()
     assert len(call.announcements) == 1 and "Done" in call.announcements[0]
+    news = room.session.deps.news
+    ticket = news.expect(room.session.conversation_memory.current)
+    ticket.result("Another result")
+    news.close(ticket)
+    for _ in range(20):
+        await room.talk(ALICE, frames=50)
+        room.call.tick()
+        await room.settle()
+        assert len(call.announcements) == 1
+    await room.talk(frames=40)
+    # This start could be Alice's answer, not the commentary. Even a long
+    # playback must not unblock a second result or use up Alice's speech.
+    output = room.session.audio_playback_manager
+    output.state = "playing"
+    await room.let(12)
+    output.state = "idle"
+    await room.let(5)
+    assert len(call.announcements) == 1
     call.request("second", "Read notes")
+    call.answered("second")
     await room.settle()
     assert "posting card" in call.replies[-1]
+    output.state = "playing"
+    await room.let(1)
+    output.state = "idle"
+    await room.let(1)
+    assert call.announcements[1:] == ["Another result"]
+
+
+async def test_leave_then_rejoin_cannot_authorize_a_result_waiting_to_write(
+    room, local
+):
+    call, job = local
+    call.may_announce.clear()
+    await _finish(room, job)
+    await room.talk(ALICE, frames=30)
+    await room.let(0.5)
+    await room.click(ALICE, "Leave")
+    await room.click(ALICE)
+    call.may_announce.set()
+    await room.let(2)
+    assert not any(s.announcements for s in room.vendor.sessions)
+
+
+async def test_short_delegation_never_edits_the_card(room):
+    await room.click(ALICE)
+    call = room.vendor.sessions[-1]
+    before = room.cards[-1].edit.await_count
+    call.request("fast")
+    await room.let(1.99)
+    call.answered("fast")
+    await room.let(1)
+    assert room.cards[-1].edit.await_count == before
+
+
+@pytest.mark.parametrize("end", ["success", "failed", "expired", "disconnect"])
+async def test_only_current_activity_on_the_card_until_work_ends(room, end):
+    await room.click(ALICE)
+    call = room.vendor.sessions[-1]
+    call.request("private")
+    await room.let(2)
+    assert "Checking…" in room.card and "private" not in room.card
+    card = room.cards[-1]
+    before = card.edit.await_count
+    call.request("second")
+    for searching in (True, False, True):
+        call.events(DelegationSearchEvent(call.window_epoch, 1, "second", searching))
+        await room.settle()
+    assert card.edit.await_count == before
+    # Neither a mic nor a consent update should have to wait for the throttle.
+    await room.click(BOB)
+    assert "Bob" in room.listed and "Searching the web…" in room.card
+    await room.ear(CAROL)
+    await room.settle()
+    assert "Carol" in room.card
+    call.answered("private")
+    await room.settle()
+    assert "Searching the web…" in room.card and "Checking…" not in room.card
+    if end == "disconnect":
+        call.hang_up("disconnect")
+    elif end == "failed":
+        call.events(
+            DelegationFinishedEvent(call.window_epoch, 1, "second", None, "failed")
+        )
+    elif end == "expired":
+        await room.let(room.call.settings.delegation_max_wait_s)
+        assert "second" in call.finished
+    else:
+        call.events(DelegationSearchEvent(call.window_epoch, 1, "second", False))
+        await room.let(2)
+        assert "Checking…" in room.card and "Searching the web…" not in room.card
+        call.answered("second")
+    await room.settle()
+    assert "Searching the web…" not in room.card and "Checking…" not in room.card
+
+
+async def test_a_rate_limited_activity_edit_is_never_the_last_after_disconnect(room):
+    await room.click(ALICE)
+    call = room.vendor.sessions[-1]
+    card = room.cards[-1]
+    edit = card.edit.side_effect
+    release = asyncio.Event()
+
+    async def delayed(**kwargs):
+        await release.wait()
+        await edit(**kwargs)
+
+    card.edit.side_effect = delayed
+    call.request("slow")
+    await room.let(2)
+    assert "Checking…" in card.edit.await_args.kwargs["content"]
+    call.hang_up("disconnect")
+    await room.settle()
+    release.set()
+    await room.settle()
+    assert "Checking…" not in room.card and "Reconnecting" in room.card
 
 
 async def test_lost_access_in_the_mix_refuses_new_work_not_the_original_job(
@@ -873,7 +982,7 @@ async def test_a_question_and_result_share_the_ticket_not_the_attempt(
     await room.let(11)
     prompt = (
         "The agent working on task 1 needs an answer from the people in this call. "
-        'Don\'t answer it yourself. Ask them now: "Which file? [redacted]" '
+        'Don\'t answer it yourself. Ask them: "Which file? [redacted]" '
         "When somebody answers, delegate, so that the backend sends the answer with tell_task."
     )
     assert visit.announcements == ([prompt] if answer == "after" else [])
@@ -928,7 +1037,7 @@ async def test_question_retry_keeps_quoted_data_and_only_local_voice_gets_instru
     if cloud:
         assert spoken == line
     else:
-        assert 'Ask them now: "Which \\"file\\"? ' in spoken
+        assert 'Ask them: "Which \\"file\\"? ' in spoken
         assert '…" When somebody answers' in spoken and spoken.endswith("tell_task.")
     assert history.lines[-1].text == line
 

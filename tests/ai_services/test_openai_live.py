@@ -18,6 +18,7 @@ from pydantic import TypeAdapter
 from src.ai_services.events import (
     ContinuityMessage,
     DelegationFinishedEvent,
+    DelegationSearchEvent,
     DelegationStartedEvent,
     ToolBatchRequestedEvent,
     ToolCall,
@@ -30,12 +31,14 @@ from src.ai_services.events import (
     WindowStartedEvent,
 )
 from src.ai_services.interface import LiveProvider, LiveWindowSession
-from src.ai_services.group_prompt import VOICE
 from src.ai_services.local_tools import LOCAL_TOOLS, RUN_LOCAL_TASK, SHOW_TEXT
 from src.ai_services.providers.openai_live.provider import (
     OpenAILiveProvider,
 )
 from src.ai_services.providers.openai_live.config import (
+    BACKEND,
+    SOURCES,
+    WHEN_TO_SAY,
     compute_safety_identifier,
     effective_instructions,
 )
@@ -58,7 +61,8 @@ DELEGATION = {
     "responses": {
         "model": "gpt-6-luna",
         "tools": [SHOW_TEXT, {"type": "web_search"}],
-        "instructions": VOICE
+        "instructions": BACKEND
+        + SOURCES
         + "\nA typed message to the assistant is a request like a spoken one.",
         "parallel_tool_calls": True,
         "reasoning": {"effort": "low"},
@@ -132,7 +136,7 @@ async def test_local_wire_and_privacy(window, search, caplog):
         assert name in backend["instructions"] and name in params["instructions"]
     assert "typed message to the assistant" in backend["instructions"]
     assert "self-contained" in backend["instructions"]
-    assert "several people" in backend["instructions"]
+    assert "Several people" in backend["instructions"]
     assert "asked the assistant" in backend["instructions"]
     assert ("- Web search:" in params["instructions"]) is search
     assert "- run_task: give a task to Pi" in params["instructions"]
@@ -254,10 +258,10 @@ async def test_announcement_is_independent_and_preserves_links_and_punctuation(w
     assert frame.pop("event_id")
     assert frame == {
         "type": "session.commentary.append",
-        "content": content,
+        "content": WHEN_TO_SAY + content,
         "delegation_id": None,
     }
-    assert window.server.frames[2]["content"] == "查" * 399 + "…"
+    assert window.server.frames[2]["content"] == WHEN_TO_SAY + "查" * 399 + "…"
 
 
 @pytest.mark.asyncio
@@ -666,6 +670,49 @@ async def test_shutdown_suppresses_callbacks_and_releases_opening_socket(window)
     assert not window.events
     assert window.types == ["session.start", "session.close"]
     assert window.provider._client.is_closed()
+
+
+@pytest.mark.asyncio
+async def test_nested_parallel_searches_reveal_only_activity(window, caplog):
+    await window.open()
+    server = window.server
+    await server.send(
+        {
+            "type": "session.delegation.created",
+            "delegation": {"id": "d", "target": "responses", "response_id": "r"},
+        }
+    )
+    for item, state in (
+        ("a", "searching"),
+        ("b", "searching"),
+        ("a", "completed"),
+        ("b", "completed"),
+    ):
+        await server.send(
+            {
+                "type": "response.event",
+                "event": {
+                    "type": "response.web_search_call." + state,
+                    "response_id": "r",
+                    "item_id": item,
+                    "query": "SECRETMARKER",
+                },
+            }
+        )
+    await server.send(
+        {
+            "type": "response.event",
+            "delegation_id": "d",
+            "event": {"type": "response.completed", "response": {"id": "r"}},
+        }
+    )
+    await window.wait_for(DelegationFinishedEvent)
+    assert window.of_type(DelegationSearchEvent) == [
+        DelegationSearchEvent(45, 1, "d", True),
+        DelegationSearchEvent(45, 1, "d", False),
+    ]
+    assert "SECRETMARKER" not in repr(window.events) + caplog.text
+    assert not window.of_type(ToolBatchRequestedEvent)
 
 
 @pytest.mark.asyncio

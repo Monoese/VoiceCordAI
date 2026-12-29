@@ -46,8 +46,13 @@ def how_to_lines() -> str:
 
 def status_lines(card: CallCard, model: str) -> str:
     status = card.status
+    activity = ""
+    if status and status.progress:
+        activity = (
+            "\nSearching the web…" if status.progress == "searching" else "\nChecking…"
+        )
     if status and status.announcing:
-        return f"🔊 **{model} · Pi update** · no mics sent. This connection can cost money."
+        return f"🔊 **{model} · Pi update** · no mics sent. This connection can cost money.{activity}"
     if not status or not status.people:
         if status and status.state is LiveWindowState.CLOSING:
             return f"**{model} · ending the call…**"
@@ -68,4 +73,4 @@ def status_lines(card: CallCard, model: str) -> str:
         + (" (connecting)" if not p.connected and label == "Mics in the call" else "")
         for p in status.people
     )
-    return f"{heading}\n**{label}:** {join_names(names, PEOPLE_BUDGET)}"
+    return f"{heading}\n**{label}:** {join_names(names, PEOPLE_BUDGET)}{activity}"

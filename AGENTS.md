@@ -117,6 +117,8 @@ new branch of a listener.
 - All models can `show_text` in the status channel. A pending post survives an
   individual departure while others remain, not the connection ending.
   Acknowledge only after Discord accepts; keep a scrubbed preview in history.
+  Keep inline web sources whole; never post automatically for voice searches.
+  After 2 s show only delegation activity on the card, never a query or tool data.
 
 ## Local tasks
 
@@ -129,8 +131,8 @@ new branch of a listener.
   card without mentions. Never resend a possibly delivered reply.
 - One `TaskBoard` per session. Answer tools immediately. Shared `CallTurns`
   checks fresh speech once per delegation since last acceptance, even without
-  a pause. Each playback start settles the oldest answer; a refusal drops
-  only its own.
+  a pause. Playback starts settle answers in order; a refusal drops only its own.
+  When speech overlaps commentary, allow for the speaker’s own answer first.
 - Tell the `openai-live` front model each backend tool it has (`effective_instructions`):
   it sees no tool list, and history can come from a call with other tools.
   Mirror verified text actions silently to that local call only, never as speech.
@@ -157,9 +159,9 @@ new branch of a listener.
   lines for 120 s. Join or the wake word adds a listener; silence and lost links
   do not remove them. Leave, `/hangup` or losing the exact ear a listener depends
   on opts them out. Clear, moving and disconnect forget all tickets.
-  Only `openai-live` can announce, once, after gateway verification. Wait for
-  quiet for 15 s, then let the model pick a gap. Never send over a pending or
-  playing answer. For a minute, refusing a repeat from the model
+  Only `openai-live` can announce, once, after gateway verification. Let the model
+  pick a pause. Never send over a pending or playing answer. For a minute,
+  refusing a repeat from the model
   also gives that line, only to the same conversation, unless the task changed.
 - With access, cancel until Pi settles. Jobs outlive calls, withdrawal, lost
   links and model or mode changes. Never retry work Pi may have received.

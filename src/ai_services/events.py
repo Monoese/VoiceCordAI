@@ -199,6 +199,16 @@ class DelegationStartedEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class DelegationSearchEvent:
+    """Only the activity, never a query or result."""
+
+    window_epoch: int
+    socket_epoch: int
+    delegation_id: str
+    searching: bool
+
+
+@dataclass(frozen=True, slots=True)
 class DelegationFinishedEvent:
     window_epoch: int
     socket_epoch: int
@@ -278,6 +288,7 @@ ControlEvent = (
     WindowStartedEvent
     | TranscriptDeltaEvent
     | DelegationStartedEvent
+    | DelegationSearchEvent
     | DelegationFinishedEvent
     | ToolBatchRequestedEvent
     | UsageUpdatedEvent

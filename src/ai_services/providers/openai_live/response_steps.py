@@ -8,6 +8,7 @@ from typing import Any
 from src.ai_services.events import (
     ControlEventSink,
     DelegationFinishedEvent,
+    DelegationSearchEvent,
     ToolBatchRequestedEvent,
     ToolCall,
     ToolOutput,
@@ -31,6 +32,7 @@ class _Step:
     calls: dict[str, tuple[int, ToolCall]] = field(default_factory=dict)
     positions: dict[int, str] = field(default_factory=dict)
     batch_id: str | None = None
+    searches: set[str | int] = field(default_factory=set)
     claimed: bool = False
     awaiting_continuation: bool = False
     started_at: float = field(default_factory=time.monotonic)
@@ -185,6 +187,32 @@ class ResponseSteps:
             self._finish(None, "failed", code="unmatched_tool")
         return bool(ids)
 
+    def _search(self, key: str, step: _Step, payload: dict[str, Any]) -> None:
+        """One response may search in parallel, then continue with another tool."""
+        was_searching = bool(step.searches)
+        kind = payload["type"]
+        if kind == "response.completed":
+            step.searches.clear()
+        else:
+            item = payload.get("item")
+            if kind == "response.output_item.done":
+                if not isinstance(item, dict) or item.get("type") != "web_search_call":
+                    return
+                identifier = item.get("id")
+            else:
+                identifier = payload.get("item_id")
+            if not isinstance(identifier, str):
+                index = payload.get("output_index")
+                identifier = index if type(index) is int else -1
+            if kind == "response.web_search_call.searching":
+                if len(step.searches) < 32:
+                    step.searches.add(identifier)
+            else:
+                step.searches.discard(identifier)
+                step.searches.discard(-1)
+        if was_searching != bool(step.searches):
+            self.emit(DelegationSearchEvent(*self.epochs, key, bool(step.searches)))
+
     def receive(self, key: str | None, payload: dict[str, Any]) -> bool:
         kind = payload.get("type")
         response = payload.get("response", {})
@@ -233,11 +261,18 @@ class ResponseSteps:
             self._finish(key, kind.removeprefix("response."))
         elif step.batch_id:
             return True
+        elif kind in {
+            "response.web_search_call.searching",
+            "response.web_search_call.completed",
+        }:
+            self._search(key, step, payload)
         elif kind == "response.output_item.done":
+            self._search(key, step, payload)
             if not self._add(step, payload.get("item"), payload.get("output_index")):
                 self._finish(key, "failed")
                 return False
         elif kind == "response.completed":
+            self._search(key, step, payload)
             output = response.get("output", [])
             if not isinstance(output, list) or not all(
                 self._add(step, item, i) for i, item in enumerate(output)

@@ -43,7 +43,7 @@ from src.core.tasks import RESULT_LINE_BYTES
 from src.exceptions import AIConnectionError
 from src.utils.logger import get_logger
 
-from .config import OPENAI_LIVE_CAPABILITIES, OpenAILiveSettings
+from .config import OPENAI_LIVE_CAPABILITIES, WHEN_TO_SAY, OpenAILiveSettings
 
 logger = get_logger(__name__)
 
@@ -360,7 +360,7 @@ class OpenAILiveWindowSession:
                 return False
             self._commentary_count += 1
             await self._conn.session.commentary.append(
-                content=text,
+                content=WHEN_TO_SAY + text,
                 delegation_id=None,
                 event_id=f"{self._commentary_prefix}{self._commentary_count}",
             )

@@ -516,7 +516,7 @@ async def test_a_late_function_does_not_use_the_next_speakers_words():
         assert list(tasks.done) == ["a", "b"]
 
 
-async def test_results_wait_for_speech_an_owed_answer_and_playback_then_take_turns():
+async def test_results_wait_for_an_owed_answer_and_playback_then_take_turns():
     tasks = Tasks()
     async with call(tasks=tasks) as h:
         session = await h.joined(ALICE, BOB, way="word")
@@ -528,13 +528,9 @@ async def test_results_wait_for_speech_an_owed_answer_and_playback_then_take_tur
         tasks.done["b"]("Done.")
         await h.let(5)
         assert not session.announcements  # The acknowledgement is still owed.
-        session.answered("one")
-        h.speak(BOB, frames=20)
-        await h.settle()
-        await h.let(5)
-        assert not session.announcements
         h.output.state = "playing"
-        await h.talk()
+        session.answered("one")
+        await h.talk(BOB)
         await h.let(5)
         assert not session.announcements
         h.output.state = "idle"
@@ -549,9 +545,7 @@ async def test_results_wait_for_speech_an_owed_answer_and_playback_then_take_tur
 
 
 @pytest.mark.parametrize("interrupt", ["speech", "search", "playback", "link"])
-async def test_an_announcement_rechecks_for_speech_or_an_answer_before_writing(
-    interrupt,
-):
+async def test_an_announcement_rechecks_the_call_and_speech_credit_at_write(interrupt):
     tasks = Tasks()
     async with call(tasks=tasks) as h:
         session = await h.joined(ALICE)
@@ -572,6 +566,11 @@ async def test_an_announcement_rechecks_for_speech_or_an_answer_before_writing(
         await h.settle()
         session.may_announce.set()
         await h.settle()
+        if interrupt == "speech":
+            assert session.announcements == ["Ready"]
+            session.request("more", "b")
+            assert "b" in tasks.done
+            return
         assert not session.announcements
         if interrupt == "link":
             assert h.people == {ALICE} and session.open

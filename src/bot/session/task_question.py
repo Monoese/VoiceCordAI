@@ -132,7 +132,7 @@ class Question(discord.ui.View):
             Line("assistant", line),
             local_prompt=quoted_line(
                 f"The agent working on task {self.number} needs an answer from the people "
-                "in this call. Don't answer it yourself. Ask them now: ",
+                "in this call. Don't answer it yourself. Ask them: ",
                 self.text,
                 " When somebody answers, delegate, so that the backend sends the answer with tell_task.",
             ),

@@ -14,7 +14,8 @@ from src.ai_services.events import ToolCall, ToolOutput
 from src.ai_services.local_tools import NOT_AVAILABLE, parse_display
 from src.bot.session.context import SessionDeps
 from src.bot.session.conversation_memory import Conversation
-from src.bot.session.task_cards import message_parts, scrub
+from src.bot.session.display_links import clip_links, display_links
+from src.bot.session.task_cards import message_parts, scrub, visible
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -59,8 +60,10 @@ class TextChannel:
         self._recent.append(now)
         try:
             async with asyncio.timeout(POST_TIMEOUT_S) as deadline:
-                title = " ".join(scrub(title).split())[:120]
-                body = scrub(body)
+                title = clip_links(
+                    " ".join(visible(display_links(title, scrub)).split()), 120
+                )
+                body = visible(display_links(body, scrub))
                 header = f"**Voice AI · {title}**\n"
                 content, file = message_parts(header, body, "details.txt")
                 if not current():
@@ -82,7 +85,8 @@ class TextChannel:
         task = asyncio.current_task()
         if deadline.expired() or not current() or (task and task.cancelling()):
             return FAILED
-        record(f"{shown} ({title}): {' '.join(body.split())[:200]}")
+        preview = clip_links(" ".join(body.split()), 200)
+        record(f"{shown} ({title}): {preview}")
         return shown + "."
 
 

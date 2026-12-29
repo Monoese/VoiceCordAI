@@ -16,6 +16,7 @@ from google.genai.interactions import APIWebSocketError, InteractionWebSocketCon
 
 from openai.resources.live.live import AsyncLiveSessionThinkingResource
 
+from src.ai_services.providers.openai_live.config import WHEN_TO_SAY
 from src.ai_services.registry import PROVIDERS
 from src.bot.session.task_board import TaskBoard
 from src.bot.session import show_text
@@ -213,6 +214,75 @@ async def test_displays_do_not_need_speech_but_share_a_limit_across_calls(monkey
         assert bot.text.send.await_count == 4
 
 
+async def test_web_sources_are_inline_scrubbed_and_clickable_in_post_and_preview(
+    monkeypatch,
+):
+    async with stack(OpenAILive, "press", monkeypatch) as bot:
+        await bot.open()
+        bot.text.send = AsyncMock()
+        good = "[Site](https://example.org/news?year=2026&month=5)"
+        marker = "\ue200cite\ue202turn1\ue202turn2\ue201"
+        bad = "[secret](https://example.org/?token=secret)"
+        await bot.model.request_text(
+            False,
+            title="News\ue200cite\ue202turn3\ue201",
+            text=f"First.{marker} {bad}{good}\n" + "🐙" * 1300,
+        )
+        await wait_until(lambda: bot.model.outputs)
+        sent = bot.text.send.await_args
+        assert sent.kwargs["suppress_embeds"]
+        attached = sent.kwargs["file"].fp.getvalue().decode()
+        (line,) = bot.session.conversation_memory.current.lines
+        for text in (sent.args[0], attached, line.text):
+            assert f"First. [redacted]{good}" in text
+            assert "secret" not in text and "\ue200" not in text and "turn" not in text
+
+
+async def test_display_drops_unsafe_destinations_and_never_displays_a_false_host(
+    monkeypatch,
+):
+    async with stack(OpenAILive, "press", monkeypatch) as bot:
+        await bot.open()
+        bot.text.send = AsyncMock()
+        await bot.model.request_text(
+            False,
+            title="[fake.org](https://real.org)",
+            text=(
+                "[fake.org](http://real.org/page) [Topic](https://real.org/Foo_(bar)) "
+                "[FTP](ftp://bad.org) [local](file:///private) [relative](//bad.org) "
+                "[nested [label]](ftp://bad.org) [fake.org\\]](https://real.org) "
+                "[masked](https://fake.org@bad.org) [slash](https://fake.org\\@bad.org) "
+                "[spoof](https://fake.org\u202ebad.org)"
+            ),
+        )
+        await wait_until(lambda: bot.model.outputs)
+        sent = bot.text.send.await_args.args[0]
+        assert "[real.org](https://real.org)" in sent
+        assert "[real.org](http://real.org/page)" in sent
+        assert "[Topic](https://real.org/Foo_%28bar%29)" in sent
+        assert all(word not in sent for word in ("fake", "bad.org", "file:", "ftp:"))
+
+
+async def test_no_partial_markdown_link_in_any_display_cut(monkeypatch):
+    denied = discord.Forbidden(
+        SimpleNamespace(status=403, reason="Forbidden"), "denied"
+    )
+    async with stack(OpenAILive, "press", monkeypatch) as bot:
+        await bot.open()
+        bot.text.send = AsyncMock(side_effect=[denied, None])
+        source = "[Site](https://example.org/article)"
+        body = "🐙" * 95 + source
+        body += "x" * (440 - 190 - len(source)) + source
+        body += "x" * (1920 - 440 - len(source)) + source + "x" * 120
+        await bot.model.request_text(False, title="Report", text=body)
+        await wait_until(lambda: bot.model.outputs)
+        first, retry = bot.text.send.await_args_list
+        (line,) = bot.session.conversation_memory.current.lines
+        for count, text in enumerate((line.text, first.args[0], retry.args[0])):
+            assert text.count(source) == count
+            assert "[Site" not in text.replace(source, "")
+
+
 async def test_invalid_text_requests_do_not_post_or_use_up_the_limit(monkeypatch):
     async with stack(OpenAILive, "press", monkeypatch) as bot:
         await bot.open()
@@ -361,7 +431,7 @@ async def test_repeated_request_starts_one_job_that_outlives_the_speakers_mic(
                 f["content"]
                 for f in server.frames
                 if f["type"] == "session.commentary.append"
-            ] == [result.text]
+            ] == [WHEN_TO_SAY + result.text]
             assert "Done" in result.text
             assert "accepted=1 refused=1" in caplog.text
             assert (

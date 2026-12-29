@@ -104,6 +104,21 @@ def test_the_live_model_is_told_exactly_what_its_backend_can_do(mode, search):
     told = effective_instructions(settings)
     backend = build_delegation_param(settings)["responses"]
     tools = backend["tools"]
+    assert "Behind you works a backend" in told
+    interruption = told.split("Interruption policy:\n")[1].split("\n\n")[0]
+    assert "Task commentary is never urgent, and" in interruption
+    assert "only once they have clearly finished" in interruption
+    assert ("only get a short note" in told) is (mode == "local")
+    instructions = backend["instructions"]
+    assert (
+        "You are the backend" in instructions
+        and "Speak the short version" not in instructions
+    )
+    assert "A fact that fits in a sentence or two needs no post." in instructions
+    assert ("source as a Markdown link with the full address" in instructions) is search
+    assert ("Never use citation markers there." in instructions) is search
+    assert ("Don't post or repeat them" in instructions) is (mode == "local")
+    assert "relay the tool's reply and any result" not in instructions
     assert ("even if the answer is one word" in told) is (mode == "local")
     assert ("put the question to the people" in told) is (mode == "local")
     assert ("People also give Pi tasks in text" in told) is (mode == "local")

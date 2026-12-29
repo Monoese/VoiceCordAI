@@ -50,6 +50,31 @@ def test_announcement_gets_ten_seconds_from_delivery():
     assert not turns.busy
 
 
+def test_only_new_voice_extends_the_commentary_wait():
+    turns = CallTurns(0.2)
+    due = turns.announce(0, quiet=True)
+    turns.announced(due, 0, sent=True)
+    for second in range(1, 21):
+        turns.heard(1000)
+        turns.observe(second, playing=False)
+        assert turns.busy
+    turns.observe(29.9, playing=False)
+    assert turns.busy
+    turns.observe(30, playing=False)
+    assert not turns.busy and start(turns, "question").fresh
+
+
+def test_a_long_answer_to_a_crossing_say_leaves_room_for_commentary():
+    turns = CallTurns(0.2)
+    turns.announce(0, quiet=True)
+    typed = turns.typed(1, playing=False, token=object())
+    turns.settle(typed, accepted=True)
+    turns.observe(2, playing=True)
+    turns.observe(21, playing=False)
+    turns.observe(30, playing=False)
+    assert turns.busy and start(turns, "typed").fresh
+
+
 def test_overlapping_deadlines_expire_independently():
     turns = CallTurns(0.2)
     turns.expect(0, playing=False)
