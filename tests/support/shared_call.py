@@ -261,6 +261,7 @@ class CallHarness:
         self,
         *,
         provider=None,
+        output=None,
         board=None,
         text_channel=None,
         deps=None,
@@ -270,7 +271,7 @@ class CallHarness:
         self.memory = deps.memory if deps else ConversationMemory()
         self.clock = deps.news.clock if deps else FakeClock()
         self.news = deps.news if deps else Announcements(self.consent, self.clock)
-        self.output = FakeOutput()
+        self.output = output or FakeOutput()
         self.vendor = Vendor(self.consent)
         self.present = {ALICE, BOB, CAROL}
         self.link_ok = True

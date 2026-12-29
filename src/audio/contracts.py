@@ -67,13 +67,11 @@ class CallChunk:
         return replace(self, voices=kept, speaking=self.speaking - {token})
 
 
-@dataclass(frozen=True)
-class OwnerVadChanged:
-    """Monotonic VAD transition for the active window owner."""
-
-    identity: CaptureIdentity
-    speaking: bool
-    observed_at: float
+@dataclass(slots=True)
+class PlaybackStats:
+    max_queued_ms: float = 0
+    dropped_ms: float = 0
+    skipped_silence_ms: float = 0
 
 
 @runtime_checkable
@@ -101,13 +99,11 @@ class OutputPort(Protocol):
 
     def overlay_cue(self, cue_name: str) -> bool: ...
 
-    def reset_owner_vad(self) -> None: ...
+    def take_playback_stats(self) -> PlaybackStats: ...
 
     def is_playing_cue(self) -> bool: ...
 
     def prewarm_cue(self, cue_name: str) -> None: ...
-
-    def on_owner_vad(self, event: OwnerVadChanged) -> None: ...
 
     def snapshot(self) -> OutputStateSnapshot: ...
 

@@ -35,8 +35,6 @@ class ProviderCapabilities(NamedTuple):
 
     input_format: tuple[int, int]
     output_format: tuple[int, int]
-    # Either detect overlapping speech locally or let the model give way.
-    interruption_signal: Literal["none", "model"]
     announces_results: bool = False
     typed_input: bool = False
     pi_tools: bool = False

@@ -340,10 +340,6 @@ class Config:
     LIVE_PREROLL_MAX_MS: int = parse_positive_int_env(
         "LIVE_PREROLL_MAX_MS", "10000", max_value=10000
     )
-    # Interruption: duck playback, then drop it if the owner keeps talking.
-    LIVE_BARGE_MIN_SPEECH_MS: int = 120
-    LIVE_BARGE_FLUSH_MS: int = 200
-    LIVE_BARGE_UNDUCK_MS: int = 300
 
     # --- Gemini Live Duplex Window Settings ---
     GEMINI_LIVE_MODEL: str = _name_env("GEMINI_LIVE_MODEL", "gemini-live-duplex-1")

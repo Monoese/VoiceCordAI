@@ -27,7 +27,6 @@ from tests.support.providers import openai_live_settings, spec
 LIVE_CAPABILITIES = ProviderCapabilities(
     input_format=(24000, 1),
     output_format=(24000, 1),
-    interruption_signal="none",
 )
 
 

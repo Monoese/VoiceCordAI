@@ -18,7 +18,7 @@ from src.ai_services.providers.openai_live.config import (
 )
 from src.audio.contracts import (
     OutputStateSnapshot,
-    OwnerVadChanged,
+    PlaybackStats,
     PlaybackStreamHandle,
 )
 from src.core.consent import ConsentRegistry
@@ -50,7 +50,6 @@ class FakeOutput:
         self.flushes = 0
         self.active_handle: PlaybackStreamHandle | None = None
         self.flushed: list[PlaybackStreamHandle | None] = []
-        self.vad: list[OwnerVadChanged] = []
 
     def begin(self, stream_id, response_format):  # pragma: no cover
         raise NotImplementedError
@@ -61,8 +60,8 @@ class FakeOutput:
     def end_stream(self, handle) -> None:  # pragma: no cover
         pass
 
-    def reset_owner_vad(self) -> None:
-        pass
+    def take_playback_stats(self) -> PlaybackStats:
+        return PlaybackStats()
 
     def flush(self, handle=None) -> None:
         self.flushes += 1
@@ -80,9 +79,6 @@ class FakeOutput:
 
     def prewarm_cue(self, cue_name: str) -> None:  # pragma: no cover
         pass
-
-    def on_owner_vad(self, event: OwnerVadChanged) -> None:
-        self.vad.append(event)
 
     def snapshot(self) -> OutputStateSnapshot:
         return OutputStateSnapshot(

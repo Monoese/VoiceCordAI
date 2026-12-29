@@ -544,6 +544,28 @@ async def test_results_wait_for_an_owed_answer_and_playback_then_take_turns():
         assert "c" not in tasks.done
 
 
+async def test_announcement_does_not_spend_the_first_40ms_after_a_pause():
+    tasks = Tasks()
+    async with call(tasks=tasks) as h:
+        session = await h.joined(ALICE)
+        ticket = h.news.expect(h.memory.current)
+        session.may_announce.clear()
+        ticket.result("Ready")
+        await h.let(5)
+        token = h.consent.snapshot.calls[ALICE].token
+        chunk = CallChunk(((token, VOICE[0]),), len(VOICE[0]), frozenset({token}))
+        h.mixer.chunks.push(chunk)
+        await h.settle()
+        session.may_announce.set()
+        await h.settle()
+        assert session.announcements == ["Ready"]
+        for _ in range(4):
+            h.mixer.chunks.push(chunk)
+        await h.settle()
+        session.request("more", "exactly 200 ms")
+        assert "exactly 200 ms" in tasks.done
+
+
 @pytest.mark.parametrize("interrupt", ["speech", "search", "playback", "link"])
 async def test_an_announcement_rechecks_the_call_and_speech_credit_at_write(interrupt):
     tasks = Tasks()

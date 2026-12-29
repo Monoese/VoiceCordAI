@@ -92,6 +92,9 @@ new branch of a listener.
 - No local call duration cap. Bound silence, unanswered questions and pending
   delegations; tell people when the vendor ends a turn at its limit.
   `/hangup` works without access.
+- Never reduce or discard playback because someone speaks. Keep the 2 s
+  queue limit, long-pause catch-up and explicit vendor interruptions.
+  Log queue durations once per connection, including silent ones.
 - Only `LiveCall._send` pushes audio. Check exact grants under `publication_lock`.
 - Keep the same card and 👂 grants across provider and task-mode changes.
   Stage off-lock, recheck the voice epoch and finish promotion even if cancelled.

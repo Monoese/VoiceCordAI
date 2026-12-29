@@ -21,13 +21,8 @@ import numpy as np
 import pytest
 
 from src.audio import output as output_mod
-from src.audio.contracts import (
-    CaptureIdentity,
-    OutputPort,
-    OwnerVadChanged,
-)
+from src.audio.contracts import OutputPort
 from src.audio.output import (
-    DUCK_GAIN,
     FLUSH_FADE_SAMPLES,
     FRAME_BYTES,
     FRAME_SAMPLES,
@@ -37,6 +32,7 @@ from src.audio.output import (
 )
 from src.audio.processing import AudioFormat, RealtimeAudioProcessor
 from src.config.config import Config
+from tests.support.shared_call import ALICE, CallHarness
 
 RATE_24K = AudioFormat(24000, 1, 2)
 BIG = 1 << 40  # Effectively unbounded Turn budget for source-level tests.
@@ -223,11 +219,6 @@ def st(value: int, ms: float) -> bytes:
 
 def frames_of(data: bytes) -> np.ndarray:
     return np.frombuffer(data, dtype="<i2").reshape(-1, 2).astype(np.int64)
-
-
-def vad(speaking: bool, at: float) -> OwnerVadChanged:
-    ident = CaptureIdentity(1, 7, "wake_word", 1, at, 0)
-    return OwnerVadChanged(identity=ident, speaking=speaking, observed_at=at)
 
 
 def drive(loop: FakeLoop, vc: FakeVoiceClient, frames: int) -> list[bytes]:
@@ -551,7 +542,8 @@ def test_live_overflow_caps_depth_and_drops_oldest(ctrl, vc):
     for i in range(110):  # 2.2 s of 20 ms speech chunks, nothing read.
         ctrl.enqueue(h, st(1000 + i, 20))
     assert ctrl.snapshot().queued_ms == pytest.approx(2000)
-    assert ctrl.source.discarded_ms(h.token) == (0, 200)
+    stats = ctrl.take_playback_stats()
+    assert (stats.skipped_silence_ms, stats.dropped_ms) == (0, 200)
     first = frames_of(ctrl.source.read())
     assert first[100, 0] == 1010  # Oldest 10 chunks dropped, newest kept.
 
@@ -583,8 +575,11 @@ def test_live_backlog_shortens_long_pauses_but_keeps_all_speech(ctrl, vc, chunk_
     pause = heard[(heard > 0) & (heard < 60)]
     assert 200 <= len(pause) // per_ms <= 200 + chunk_ms
     assert pause[0] == 1 and pause[-1] == 1000 // chunk_ms  # Both edges survive.
-    skipped, dropped = ctrl.source.discarded_ms(h.token)
-    assert (skipped, dropped) == (1000 - len(pause) // per_ms, 0)
+    stats = ctrl.take_playback_stats()
+    assert (stats.skipped_silence_ms, stats.dropped_ms) == (
+        1000 - len(pause) // per_ms,
+        0,
+    )
 
 
 def test_shortened_pause_of_uneven_chunks_never_eats_speech(ctrl, vc):
@@ -608,7 +603,8 @@ def test_live_silence_is_not_skipped_without_a_backlog(ctrl, vc, loop):
         ctrl.enqueue(h, pcm_const(0, 20))
         vc.pump(1)
         loop.advance(0.02)
-    assert ctrl.source.discarded_ms(h.token) == (0, 0)
+    stats = ctrl.take_playback_stats()
+    assert (stats.skipped_silence_ms, stats.dropped_ms) == (0, 0)
 
 
 def test_live_speech_counts_as_audible_until_the_backlog_has_played(ctrl, vc, loop):
@@ -624,235 +620,45 @@ def test_live_speech_counts_as_audible_until_the_backlog_has_played(ctrl, vc, lo
     assert ctrl.snapshot().speech_state == "idle"
 
 
-# --------------------------------------------------------------------------- 8. Live barge-in
-def _live_playing(ctrl, vc, loop, ms=200):
-    h = ctrl.begin("live", (48000, 2))
-    ctrl.enqueue(h, st(20000, ms))
-    assert ctrl.state == "playing"
-    return h
+@pytest.mark.asyncio
+async def test_talking_over_a_reply_changes_neither_volume_nor_duration(ctrl, vc, loop):
+    h = CallHarness(output=ctrl)
+    try:
+        await h.joined(ALICE)
+        h.clock.now = loop.now
+        handle = ctrl.begin("answer", (48000, 2))
+        reply = st(20000, 1000)
+        ctrl.enqueue(handle, reply)
+        h.speak(ALICE, frames=40)
+        await h.settle()
+        assert h.session.voices == {ALICE}
+        assert b"".join(drive(loop, vc, 50)) == reply
+    finally:
+        await h.close()
 
 
-def test_short_vad_blip_does_not_duck(ctrl, vc, loop):
-    _live_playing(ctrl, vc, loop)
-    ctrl.on_owner_vad(vad(True, loop.now))
-    loop.advance(0.1)
-    ctrl.on_owner_vad(vad(False, loop.now))
-    loop.advance(0.5)
-    assert not ctrl.ducked
-    assert ctrl.source.gain_target == 1.0
-
-
-@pytest.mark.parametrize("stream_exists", [True, False])
-def test_an_answer_that_starts_while_the_owner_talks_is_cut_too(
-    ctrl, vc, loop, stream_exists
-):
-    h = ctrl.begin("live", (48000, 2))
-    ctrl.on_owner_vad(vad(True, loop.now))
-    loop.advance(1)
-    if not stream_exists:
-        h = ctrl.begin("next", (48000, 2))
-    ctrl.enqueue(h, st(20000, 2000))
-    loop.advance(0.13)
-    assert ctrl.ducked
-    loop.advance(0.21)
-    assert ctrl.barge_flushes == 1 and ctrl.snapshot().queued_ms == 0
-    # They are still talking, and the model starts once more.
-    ctrl.enqueue(h, st(20000, 2000))
-    loop.advance(0.35)
-    assert ctrl.barge_flushes == 2
-    ctrl.on_owner_vad(vad(False, loop.now))
-    ctrl.enqueue(h, st(20000, 2000))
-    loop.advance(1)
-    assert not ctrl.ducked and ctrl.barge_flushes == 2
-
-
-@pytest.mark.parametrize("before", [0.06, 1.07])
-def test_the_end_of_a_question_does_not_duck_the_answer(ctrl, vc, loop, before):
-    """The end of speech is noticed late, when the answer may already play."""
-    h = ctrl.begin("live", (48000, 2))
-    ctrl.on_owner_vad(vad(True, loop.now))
-    loop.advance(before)
-    ctrl.enqueue(h, st(20000, 2000))
-    loop.advance(0.1)
-    ctrl.on_owner_vad(vad(False, loop.now))
-    assert not ctrl.ducked and ctrl.source.gain_target == 1.0
-    loop.advance(0.5)
-    assert not ctrl.ducked
-
-
-def test_silence_before_an_answer_does_not_count_as_talking_over_it(ctrl, vc, loop):
-    h = ctrl.begin("live", (48000, 2))
-    ctrl.on_owner_vad(vad(True, loop.now))
-    ctrl.enqueue(h, st(0, 200))
-    for _ in range(9):
-        vc.pump()
-        loop.advance(0.02)
-    ctrl.enqueue(h, st(20000, 600))
-    loop.advance(0.05)
-    ctrl.on_owner_vad(vad(False, loop.now))
-    assert not ctrl.ducked
-    ctrl.on_owner_vad(vad(True, loop.now))
-    loop.advance(0.13)
-    assert ctrl.ducked
-
-
-def test_nothing_is_timed_while_the_owner_talks_and_nothing_plays(ctrl, vc, loop):
-    h = _live_playing(ctrl, vc, loop)
-    ctrl.on_owner_vad(vad(True, loop.now))
-    ctrl.flush(h)
-    loop.advance(0.5)
-    assert not loop.armed
-
-
-def test_sustained_speech_ducks_minus_12db_with_5ms_ramp(ctrl, vc, loop):
-    _live_playing(ctrl, vc, loop)
-    ctrl.on_owner_vad(vad(True, loop.now))
-    loop.advance(0.119)
-    assert not ctrl.ducked
-    loop.advance(0.002)
-    assert ctrl.ducked
-    assert ctrl.source.gain_target == pytest.approx(10 ** (-12 / 20))
-    assert DUCK_GAIN == pytest.approx(0.25119, abs=1e-5)
-    frame = frames_of(vc.pump(1)[0])[:, 0]
-    assert frame[0] < 20000 and frame[0] > 19000  # Ramp starts from unity...
-    assert np.all(np.diff(frame[:240]) <= 0)
-    assert frame[239] == round(20000 * DUCK_GAIN)  # ...reaches -12 dB at 240 samples.
-    assert np.all(frame[240:] == round(20000 * DUCK_GAIN))
-    assert np.max(np.abs(np.diff(frame))) <= 20000 * (1 - DUCK_GAIN) / 240 + 1
-
-
-def test_no_delta_for_200ms_after_duck_fade_flushes_but_keeps_live_handle(
-    ctrl, vc, loop
-):
-    h = _live_playing(ctrl, vc, loop, ms=600)
-    ctrl.on_owner_vad(vad(True, loop.now))
-    loop.advance(0.121)  # Duck.
-    duck_at = loop.now
-    vc.pump(1)
-    loop.advance(0.19)
-    assert ctrl.barge_flushes == 0
-    loop.advance(0.02)  # 200 ms after max(duck_at, last_delta_at).
-    assert loop.now - duck_at >= 0.2
-    assert ctrl.barge_flushes == 1
-    assert ctrl.snapshot().queued_ms == 0
-    assert not ctrl.ducked and ctrl.source.gain_target == 1.0
-
-    fade = frames_of(vc.pump(1)[0])[:, 0]
-    assert abs(int(fade[0])) <= round(20000 * DUCK_GAIN)  # Continues from ducked level.
-    assert np.all(fade[FLUSH_FADE_SAMPLES:] == 0)
-
-    # Same Live handle still plays the next server delta at full gain.
-    assert ctrl.snapshot().active_handle == h
-    ctrl.enqueue(h, st(20000, 60))
-    assert ctrl.state == "playing"
-    frames = [frames_of(f)[:, 0] for f in vc.pump(3)]
-    assert frames[-1][500] == 20000
-
-
-def _stream(ctrl, vc, loop, handle, value, seconds):
-    for _ in range(round(seconds * 10)):
-        ctrl.enqueue(handle, st(value, 100))
-        vc.pump(5)
-        loop.advance(0.1)
-
-
-@pytest.mark.parametrize("spoken_over_s", [0, 0.5])
-def test_interruption_flushes_backlog_although_the_model_streams_silence(
-    ctrl, vc, loop, spoken_over_s
-):
-    h = _live_playing(ctrl, vc, loop, ms=1500)
-    ctrl.on_owner_vad(vad(True, loop.now))
-    _stream(ctrl, vc, loop, h, 20000, spoken_over_s)
-    ctrl.enqueue(h, st(20000, 200))
-    _stream(ctrl, vc, loop, h, 0, 0.5)
-    assert ctrl.barge_flushes == 1
-    assert ctrl.snapshot().queued_ms <= 200
-    _stream(ctrl, vc, loop, h, 0, 0.8)
-    assert ctrl.snapshot().speech_state == "idle"
-    # The whole answer that follows is queued again, up to the normal limit.
-    ctrl.enqueue(h, st(20000, 1500))
-    assert ctrl.snapshot().queued_ms >= 1500
-
-
-def test_brief_interjection_keeps_the_queued_reply(ctrl, vc, loop):
-    """Long enough to duck, too short to mean "stop"."""
-    h = _live_playing(ctrl, vc, loop, ms=1500)
-    ctrl.on_owner_vad(vad(True, loop.now))
-    loop.advance(0.2)
-    assert ctrl.ducked
-    ctrl.on_owner_vad(vad(False, loop.now))
-    _stream(ctrl, vc, loop, h, 0, 1.0)
-    assert not ctrl.ducked and ctrl.barge_flushes == 0
-    assert ctrl.source.discarded_ms(h.token)[1] == 0
-    assert ctrl.source.delivered_frames(h.token) == 1000 * 48
-
-
-def test_talking_over_a_reply_drops_only_the_stale_backlog(ctrl, vc, loop):
-    h = _live_playing(ctrl, vc, loop, ms=1500)
-    ctrl.on_owner_vad(vad(True, loop.now))
-    _stream(ctrl, vc, loop, h, 15000, 1.0)
-    assert ctrl.ducked and ctrl.barge_flushes == 0
-    assert ctrl.snapshot().queued_ms <= 300
-    ctrl.on_owner_vad(vad(False, loop.now))
-    loop.advance(0.5)
-    assert not ctrl.ducked
-    for _ in range(12):
-        ctrl.enqueue(h, st(15000, 100))
-    assert ctrl.snapshot().queued_ms >= 1200
-
-
-def test_owner_keeps_reply_ducked_across_a_pause_in_it(ctrl, vc, loop):
-    h = _live_playing(ctrl, vc, loop, ms=100)
-    ctrl.on_owner_vad(vad(True, loop.now))
-    _stream(ctrl, vc, loop, h, 20000, 0.3)
-    _stream(ctrl, vc, loop, h, 0, 0.6)
-    assert ctrl.ducked and ctrl.barge_flushes == 0
-
-
-def test_continuous_deltas_keep_duck_at_least_300ms_then_unduck(ctrl, vc, loop):
-    h = _live_playing(ctrl, vc, loop, ms=100)
-    ctrl.on_owner_vad(vad(True, loop.now))
-    loop.advance(0.121)
-    duck_at = loop.now
-    assert ctrl.ducked
-    for _ in range(10):  # 400 ms of deltas while owner speaks.
-        ctrl.enqueue(h, st(20000, 40))
-        vc.pump(2)
-        loop.advance(0.04)
-    assert ctrl.ducked and ctrl.barge_flushes == 0
-    ctrl.on_owner_vad(vad(False, loop.now))  # >300 ms since duck: un-duck now.
-    loop.advance(0.0)
-    assert not ctrl.ducked
-    assert ctrl.source.gain_target == 1.0
-    assert loop.now - duck_at >= 0.3
-
-    # Owner stops early: un-duck waits for the 300 ms minimum.
-    ctrl.on_owner_vad(vad(True, loop.now))
-    loop.advance(0.121)
-    duck_at = loop.now
-    ctrl.enqueue(h, st(20000, 40))
-    ctrl.on_owner_vad(vad(False, loop.now))
-    for _ in range(4):
-        ctrl.enqueue(h, st(20000, 40))
-        vc.pump(2)
-        loop.advance(0.04)
-        if loop.now - duck_at < 0.3:
-            assert ctrl.ducked
-    loop.advance(0.2)
-    assert not ctrl.ducked and ctrl.barge_flushes == 0
-    # Un-duck ramps smoothly back to unity.
-    ctrl.enqueue(h, st(20000, 60))
-    levels = np.concatenate([frames_of(f)[:, 0] for f in vc.pump(3)])
-    assert levels[-1] == 20000
-    assert np.max(np.abs(np.diff(levels))) <= 20000 * (1 - DUCK_GAIN) / 240 + 1
-
-
-def test_stale_barge_timers_are_noops_after_flush(ctrl, vc, loop):
-    h = _live_playing(ctrl, vc, loop)
-    ctrl.on_owner_vad(vad(True, loop.now))
-    ctrl.flush(h)  # Window closed before the duck timer fires.
-    loop.advance(1.0)
-    assert not ctrl.ducked and ctrl.barge_flushes == 0
+@pytest.mark.asyncio
+async def test_one_queue_report_per_connection_even_silent(ctrl, caplog):
+    caplog.set_level("INFO")
+    h = CallHarness(output=ctrl)
+    try:
+        await h.joined(ALICE)
+        handle = ctrl.begin("first", (48000, 2))
+        ctrl.enqueue(handle, st(1000, 2300))
+        ctrl.flush(handle)  # Vendor interruption, not a new connection.
+        second = ctrl.begin("next", (24000, 1))
+        ctrl.enqueue(second, pcm_const(1000, 400))
+        for _ in range(6):
+            ctrl.enqueue(second, pcm_const(0, 100))
+        h.session.hang_up("disconnect")
+        await h.let(1)
+        assert len(h.vendor.sessions) == 2
+    finally:
+        await h.close()
+    assert [r.message for r in caplog.records if r.message.startswith("Playback ")] == [
+        "Playback max_queued_ms=2000 dropped_ms=300 skipped_silence_ms=400",
+        "Playback max_queued_ms=0 dropped_ms=0 skipped_silence_ms=0",
+    ]
 
 
 # --------------------------------------------------------------------------- cues
@@ -907,7 +713,9 @@ async def test_real_loop_thread_notifications(guild, vc):
     assert vc.calls == ["play", "pause", "stop_playing"]
 
 
-def test_b3_same_stream_enqueue_during_empty_read_preserves_next_drain(guild, vc, loop):
+def test_b3_same_stream_enqueue_during_empty_read_preserves_next_drain(
+    guild, vc, loop, monkeypatch
+):
     """B3 regression: enqueuing on the active handle while an empty read is mid-DSP must not lose the next drain."""
     ctrl = OutputController(guild, loop=loop)
     ctrl.start()
@@ -918,16 +726,14 @@ def test_b3_same_stream_enqueue_during_empty_read_preserves_next_drain(guild, vc
     vc.pump(3)
     assert ctrl.snapshot().queued_ms == 0
 
-    orig_gain = ctrl._source._gain_curve
-    injected = {"done": False}
+    original = np.rint
 
-    def _hook_gain(*args, **kwargs):
-        if not injected["done"]:
-            injected["done"] = True
-            ctrl.enqueue(h, pcm_60ms)
-        return orig_gain(*args, **kwargs)
+    def inject(*args, **kwargs):
+        monkeypatch.setattr(np, "rint", original)
+        ctrl.enqueue(h, pcm_60ms)
+        return original(*args, **kwargs)
 
-    ctrl._source._gain_curve = _hook_gain  # type: ignore[method-assign]
+    monkeypatch.setattr(np, "rint", inject)
     vc.pump(1)  # Empty read sees concurrent enqueue before commit.
     loop.run_pending()
     vc.pump(4)  # Consume the second 60 ms + trailing empty read.
@@ -935,28 +741,6 @@ def test_b3_same_stream_enqueue_during_empty_read_preserves_next_drain(guild, vc
     assert ctrl.snapshot().state == "idle"
     assert vc.calls == ["play", "pause"]
     assert ctrl.source.delivered_frames(h.token) == 120 * 48
-
-
-def test_nb2_reset_owner_vad_allows_first_barge_in_on_new_window(guild, vc, loop):
-    """NB2 regression: reset_owner_vad clears latched speaking state across window boundaries."""
-    ctrl = OutputController(guild, loop=loop)
-    ctrl.start()
-    ident1 = CaptureIdentity(1, 42, "wake_word", 1, loop.time(), 0)
-    ctrl.on_owner_vad(OwnerVadChanged(ident1, True, loop.time()))
-    # Window ends without a falling VAD edge from the pump.
-    ctrl.reset_owner_vad()
-
-    h = ctrl.begin("live-2", (24000, 1))
-    pcm_400ms = (np.ones(24000 * 400 // 1000, dtype=np.int16) * 2000).tobytes()
-    ctrl.enqueue(h, pcm_400ms)
-    loop.advance(0.1)
-    vc.pump(1)
-    assert ctrl.snapshot().state == "playing"
-
-    ident2 = CaptureIdentity(1, 42, "wake_word", 1, loop.time(), 1)
-    ctrl.on_owner_vad(OwnerVadChanged(ident2, True, loop.time()))
-    loop.advance((Config.LIVE_BARGE_MIN_SPEECH_MS + 40) / 1000.0)
-    assert ctrl._ducked is True
 
 
 def cache_cue(ctrl: OutputController, name: str, pcm: bytes) -> None:

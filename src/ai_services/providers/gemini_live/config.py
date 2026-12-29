@@ -21,7 +21,6 @@ TOOL_WAIT_S = 15.0
 GEMINI_LIVE_CAPABILITIES = ProviderCapabilities(
     input_format=(16000, 1),
     output_format=(24000, 1),
-    interruption_signal="model",
     typed_input=True,
 )
 API_VERSION = "v1beta"

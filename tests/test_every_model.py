@@ -169,23 +169,22 @@ async def test_hanging_up_ends_the_call_and_keeps_the_history(
         assert "a question" in bot.model.told
 
 
-async def test_the_speaker_can_cut_an_answer_short(model, trigger, monkeypatch):
+async def test_only_the_model_can_cut_an_answer_short(model, trigger, monkeypatch):
     async with stack(model, trigger, monkeypatch) as bot:
         await bot.open()
         bot.pace = 0.02
-        await bot.ask("first question", "a long answer", seconds=4)
+        await bot.ask("first question", "a long answer", seconds=1.2)
         async with bot.talking():
-            if model is GeminiLive:
-                # It gives way by itself, says nothing, and must not be cut off.
-                await asyncio.sleep(0.5)
-                assert not await bot.silent() and bot.active
-                return
             async with asyncio.timeout(3):
                 while not await bot.silent():
                     pass
-        assert bot.played < 80  # Of 200 frames.
+        assert bot.played in (60, 61)  # 60 full frames and possibly a fade.
         assert bot.active and not bot.notices
-        await bot.ask("second question")
+        await bot.ask("second question", seconds=1.2)
+        if model is GeminiLive:
+            await bot.model.interrupted()
+            await asyncio.sleep(0.1)
+            assert await bot.silent() and bot.active and bot.played < 80
 
 
 async def test_stopping_ends_the_listening_at_once_and_keeps_what_was_said(

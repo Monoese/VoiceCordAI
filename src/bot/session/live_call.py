@@ -52,7 +52,6 @@ from src.audio.contracts import (
     CallChunk,
     CaptureIdentity,
     OutputPort,
-    OwnerVadChanged,
 )
 from src.bot.session.announcements import Announcement, Announcements
 from src.bot.session.call_roster import CallRoster, Person, Way
@@ -446,7 +445,7 @@ class LiveCall:
             else:
                 self._keep(chunk)
                 sent = True
-        self._note_speech(speaking, now)
+        self._anybody_speaks = bool(speaking)
         if not sent:
             self._replace("error", CallFailed("stalled", True))
 
@@ -479,23 +478,11 @@ class LiveCall:
             conn.turns.heard(CHUNK_MS)
         return True
 
-    def _note_speech(self, speaking: set[int], now: float) -> None:
-        """Somebody in the call begins or stops to speak: interrupts the AI."""
-        if self._anybody_speaks == bool(speaking):
-            return
-        self._anybody_speaks = bool(speaking)
-        if self.provider.capabilities.interruption_signal != "none":
-            return
-        identity = next(iter(self._identities.values()), None)
-        if identity is not None:
-            self._output.on_owner_vad(OwnerVadChanged(identity, bool(speaking), now))
-
     def _forget_speech(self) -> None:
         self._kept.clear()
         self._lost_speech = False
         self._anybody_speaks = False
         self._roster.forget_speech()
-        self._output.reset_owner_vad()
 
     # =============================================================== people
     def join(
@@ -922,6 +909,13 @@ class LiveCall:
             return
         if self._visit and self._visit.conn is conn:
             self._end_visit("error")
+        stats = self._output.take_playback_stats()
+        logger.info(
+            "Playback max_queued_ms=%.0f dropped_ms=%.0f skipped_silence_ms=%.0f",
+            stats.max_queued_ms,
+            stats.dropped_ms,
+            stats.skipped_silence_ms,
+        )
         asked = conn.closing
         self._conn = None
         if asked:
@@ -1343,7 +1337,6 @@ class LiveCall:
             self._kept.clear()
             capture.mixer.forget_sync(target_rate=rate)
             self._anybody_speaks = False
-            self._output.reset_owner_vad()
         self.provider = provider
 
     def provider_ready(self) -> None:
