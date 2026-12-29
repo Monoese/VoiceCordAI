@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import threading
+from typing import TYPE_CHECKING
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from src.bot.session.conversation_memory import Conversation, ConversationMemory, Line
 from src.core.consent import ConsentGrant, ConsentRegistry
 from src.utils.logger import get_logger
+
+if TYPE_CHECKING:
+    from src.bot.tasks.task_question import Question
 
 logger = get_logger(__name__)
 KEEP_S = 120.0
@@ -76,15 +80,15 @@ class Ticket:
         self,
         line: Line,
         *,
-        question_prompt: Callable[[bool], str] | None = None,
-        needed: Callable[[], bool] | None = None,
+        question: Question | None = None,
+        connection: object | None = None,
     ) -> Announcement:
         item = Announcement(
             line,
             self,
             self.news.clock(),
-            question_prompt=question_prompt,
-            needed=needed,
+            question=question,
+            connection=connection,
         )
         self.news.offer(item)
         return item
@@ -97,8 +101,8 @@ class Announcement:
     ready_at: float
     tried: bool = False
     claimed: bool = False
-    question_prompt: Callable[[bool], str] | None = None
-    needed: Callable[[], bool] | None = None
+    question: Question | None = None
+    connection: object | None = None  # Reminders may not open or extend a visit.
 
 
 class Announcements:
@@ -125,6 +129,11 @@ class Announcements:
     def close(self, ticket: Ticket) -> None:
         # The result still carries its ticket until delivery ends.
         self._jobs.discard(ticket)
+
+    def disconnected(self, connection: object) -> None:
+        for item in tuple(self._items):
+            if item.connection is connection:
+                self.done(item, "disconnected")
 
     def retire(self, number: int) -> None:
         for item in tuple(self._items):
@@ -178,7 +187,7 @@ class Announcements:
             item in self._items
             and not item.ticket.conversation.forgotten
             and self.clock() - item.ready_at < KEEP_S
-            and (item.needed is None or item.needed())
+            and (item.question is None or item.question.needed(item))
         )
 
     @property
@@ -205,6 +214,8 @@ class Announcements:
     def done(self, item: Announcement, outcome: str) -> None:
         if item in self._items:
             self._items.remove(item)
+            if item.question and item.question.item is item:
+                item.question.item = None
             self._report(item, outcome)
             if not self._items and self.on_empty:
                 self.on_empty()

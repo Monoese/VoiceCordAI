@@ -2,6 +2,8 @@
 
 import json
 import re
+import unicodedata
+from typing import TypedDict
 
 LEAVE_CALL = {
     "type": "function",
@@ -158,19 +160,60 @@ def parse_display(raw: str) -> tuple[str, str]:
     return data["title"], data["text"]
 
 
-def parse_pi_input(dialog: dict) -> tuple[str, dict[str, str]]:
+class PiArgs(TypedDict, total=False):
+    question: str
+    options: list[str]
+    name: str
+    caption: str
+
+
+class InvalidOptions(ValueError):
+    pass
+
+
+def _options(raw: object) -> list[str]:
+    if not isinstance(raw, list) or not 2 <= len(raw) <= 4:
+        raise InvalidOptions
+    options = []
+    seen = {"other", "other...", "skip"}
+    for value in raw:
+        if (
+            not isinstance(value, str)
+            or len(value.encode("utf-16-le", errors="surrogatepass")) > 160
+            or any(
+                unicodedata.category(c).startswith("C") or c in "\u2028\u2029"
+                for c in value
+            )
+        ):
+            raise InvalidOptions
+        value = unicodedata.normalize("NFC", value.strip())
+        key = unicodedata.normalize("NFKC", value).casefold()
+        if not key or key in seen or len(value.encode("utf-16-le")) > 160:
+            raise InvalidOptions
+        seen.add(key)
+        options.append(value)
+    return options
+
+
+def parse_pi_input(dialog: dict) -> tuple[str, PiArgs]:
     title = dialog.get("title")
     raw = dialog.get("placeholder")
     if not isinstance(raw, str):
         raise ValueError("Missing arguments")
     data = _object(raw, 16384)
     if title == "voicecordai:discord_ask":
-        return "discord_ask", _arguments(data, question=1500)
+        options = _options(data.pop("options")) if "options" in data else []
+        question = _arguments(data, question=1500)["question"]
+        args = PiArgs(question=question)
+        if options:
+            args["options"] = options
+        return "discord_ask", args
     if title == "voicecordai:discord_send_file":
         if data.get("caption") == "":
             del data["caption"]
         limits = {"caption": 300} if "caption" in data else {}
-        return "discord_send_file", _arguments(data, name=255, **limits)
+        _arguments(data, name=255, **limits)
+        return "discord_send_file", PiArgs(**data)
     raise ValueError("Unknown tool")
 
 

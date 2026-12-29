@@ -483,12 +483,17 @@ def answer(via: str):
     async def drive(server: Server) -> None:
         await server.task()
         job = await server.session.board.runner.started()
-        request = job.tool(question="Which color?")
+        request = job.tool(
+            question="Which color?",
+            **({"options": ["Use blue", "Red"]} if via == "option" else {}),
+        )
         await wait_until(lambda: len(server.room.tasks) == 2)
         question = server.room.tasks[-1]
         click = task_click(server)
         if via == "reply":
             await server.event("on_message", task_reply(server, question.id))
+        elif via == "option":
+            await click.press(question, "1")
         elif via == "skip":
             await click.press(question, "Skip")
             assert "did not answer" in await request
@@ -619,6 +624,7 @@ INPUTS: dict[str, Input] = {
     "on_message (a task question)": Input(answer("reply")),
     "Question.answer": Input(answer("open")),
     "Question.skip": Input(answer("skip")),
+    "Choice": Input(answer("option")),
     "AnswerModal": Input(answer("submit")),
     "/settings": Input(command("settings")),
     "PiForm": Input(settings_action("Pi")),
@@ -724,6 +730,11 @@ def inputs_in_the_source() -> set[str]:
             found.update(f"/{command.name}" for command in cog.__cog_commands__)
             for name, _ in cog.__cog_listeners__:
                 found.update(_reactions(name))
+    found.update(
+        button.__name__
+        for button in _subclasses(discord.ui.Button)
+        if button.__module__.startswith("src.") and "callback" in vars(button)
+    )
     # Also a modal, which has no method per field: its name alone then has to be listed.
     for view in _subclasses(discord.ui.View, discord.ui.LayoutView, discord.ui.Modal):
         if view.__module__.startswith("src."):

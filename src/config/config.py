@@ -274,6 +274,7 @@ class Config:
     # --- Audio Cue Paths ---
     AUDIO_CUE_LIVE_START: Path = BASE_DIR / "assets/audio_cues/live_start.wav"
     AUDIO_CUE_LIVE_FAIL: Path = BASE_DIR / "assets/audio_cues/live_fail.wav"
+    AUDIO_CUE_TASK_ASK: Path = BASE_DIR / "assets/audio_cues/task_ask.wav"
     AUDIO_CUE_LIVE_END: Path = BASE_DIR / "assets/audio_cues/live_end.wav"
 
     # --- Audio Processing Settings ---

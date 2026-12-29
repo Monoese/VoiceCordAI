@@ -16,6 +16,7 @@ from src.ai_services.harness.pi_workspace import PiInputs, MemoryLost
 from src.ai_services.events import ToolCall
 from src.ai_services.local_tools import (
     NOT_AVAILABLE,
+    PiArgs,
     parse_cancel,
     parse_read,
     parse_task,
@@ -35,6 +36,7 @@ from src.bot.tasks.task_cards import (
     APPROVAL_MINUTES,
     BoardCard,
     TaskNote,
+    scrub,
     stopping,
     task_channel,
 )
@@ -185,7 +187,8 @@ class TaskBoard:
             if view := self._sleep.views.get(key.split(":")[2]):
                 if await view.dispatch(key, interaction):
                     return
-        await expired(interaction, key)
+        closed = bool(interaction.message and interaction.message.id in self._questions)
+        await expired(interaction, closed=closed)
 
     def attach(
         self, link: Announcements, memory: ConversationMemory, ui: SessionUIManager
@@ -406,6 +409,14 @@ class TaskBoard:
                 else f"https://discord.com/channels/{saved.guild_id}/{saved.channel}/{saved.card}"
             )
         return links
+
+    def remind(
+        self, link: Announcements, connection: object, playing: str | None
+    ) -> None:
+        if self._news is link and not self._sleep.closed:
+            for job in self._jobs.values():
+                if (question := job.question) and question.question_id != playing:
+                    question.announce(connection)
 
     def targets(self) -> Targets:
         """Snapshot at delegation, not at tool delivery."""
@@ -1022,12 +1033,11 @@ class TaskBoard:
         job.result = "The owner declined."
         return "Rejected."
 
-    async def _request(
-        self, job: Job, tool: str, args: dict[str, str]
-    ) -> str | DialogAnswer:
+    async def _request(self, job: Job, tool: str, args: PiArgs) -> str | DialogAnswer:
         if not job.alive or not job.card:
             return "Task ended."
         if tool == "discord_send_file":
+            assert "name" in args
             result = await job.send_file(
                 args["name"], self._file_limit(), args.get("caption", "")
             )
@@ -1050,6 +1060,11 @@ class TaskBoard:
                 skip=text is None,
             ).text
 
+        assert "question" in args
+        options = args.get("options", [])
+        if any(refusal(o, prompt=False) or scrub(o) != o for o in options):
+            return "Unsafe option. Remove secrets, hidden characters or code fences."
+
         job.questions += 1
         question = job.question = Question(
             job.ref,
@@ -1061,6 +1076,7 @@ class TaskBoard:
             lambda by: self._owner_allows(job, by.id) and self.access.allowed((by.id,)),
             submit,
             job.view.owner_id is not None,
+            options,
         )
         timer = asyncio.get_running_loop().call_at(question.deadline, question.close)
         try:
@@ -1072,7 +1088,13 @@ class TaskBoard:
                 return "Could not post the question."
             job.view.route.changed(question.message)
             job.view.progress("Waiting for an answer", question=question.message)
-            answer = await question.wait_for_answer()
+            assert job.handle
+            with job.handle.pause_for_answer(question.deadline):
+                try:
+                    async with asyncio.timeout_at(question.deadline):
+                        answer = await question.wait_for_answer()
+                except TimeoutError:
+                    return SKIP
             if answer is None:
                 return SKIP
             job.answered = True

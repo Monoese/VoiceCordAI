@@ -984,6 +984,7 @@ class OutputController:
             "live_start": Config.AUDIO_CUE_LIVE_START,
             "live_end": Config.AUDIO_CUE_LIVE_END,
             "live_fail": Config.AUDIO_CUE_LIVE_FAIL,
+            "task_ask": Config.AUDIO_CUE_TASK_ASK,
         }.get(cue_name)
         return path if path is not None and path.exists() else None
 

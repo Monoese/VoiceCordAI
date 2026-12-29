@@ -60,10 +60,12 @@ def scrub(text: str, *, limit: int = 12_000) -> str:
 
 
 def quoted_line(
-    head: str, text: str, tail: str = "", *, limit: int = RESULT_LINE_BYTES
+    head: str, text: str, tail: str = "", *, limit: int | None = RESULT_LINE_BYTES
 ) -> str:
     """Keep the public text quoted, even when clipping multibyte data."""
     data = json.dumps(" ".join(text.split()), ensure_ascii=False)[1:-1]
+    if limit is None:
+        return f'{head}"{data}"{tail}'
     room = limit - len((head + tail).encode()) - 2
     if len(data.encode()) > room:
         data = data.encode()[: room - 3].decode(errors="ignore").rstrip("\\") + "…"

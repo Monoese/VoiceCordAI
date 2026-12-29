@@ -114,6 +114,29 @@ async def host(tmp_path, monkeypatch):
         await room.close()
 
 
+async def test_restart_expires_all_question_actions_without_replay(host):
+    host.board.runner = runner(host.path, "board_pause")
+    assert host.board.submit(
+        "q",
+        "Count the files\n*literally*",
+        fresh_speech=True,
+        channel=host.room.text,
+        by=host.user,
+    )[0]
+    await wait_until(lambda: host.board.targets()[1].question)
+    message = host.room.tasks[-1]
+    keys = [item.custom_id for item in message.view.children]
+    assert len(keys) == 4
+    await host.close()
+    await host.boot()
+    for key in keys:
+        click = task_click(host)
+        click.message = message
+        await host.board.dispatch_button(key, click)
+        assert "expired" in click.answer
+    assert not host.board.jobs() and not host.board.sleeping()
+
+
 async def test_restart_keep_stop_and_reopen(host):
     h = host
     await h.submit()

@@ -176,6 +176,8 @@ for line in sys.stdin.buffer:
         ack(cmd, "started")
         emit("tool_execution_start", toolName="MARKER")
         emit("tool_execution_end", result="MARKER")
+        if scenario == "pause":
+            dialog(raw='{"question":"Which?","options":["A","B"]}')
         if scenario == "dialogs":
             dialog()
             dialog("bad", raw='{"question":"a","question":"b"}')
@@ -310,6 +312,9 @@ for line in sys.stdin.buffer:
             ack(cmd, "queued")
         finish()
     elif kind == "extension_ui_response":
+        if scenario == "pause":
+            record("answered:" + cmd["value"])
+            continue
         if scenario == "dialogs":
             if cmd["id"] in {"bad", "unknown", "wrong", "large", "editor"}:
                 assert cmd["cancelled"]

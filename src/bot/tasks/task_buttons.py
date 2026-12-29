@@ -16,12 +16,8 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-async def expired(interaction: discord.Interaction, key: str) -> None:
-    text = (
-        "That question is closed."
-        if key.split(":")[1] in ("answer", "skip")
-        else "That task button has expired."
-    )
+async def expired(interaction: discord.Interaction, *, closed: bool = False) -> None:
+    text = "That question is closed." if closed else "That task button has expired."
     await interaction.response.send_message(
         text, ephemeral=True, delete_after=RECEIPT_S
     )
@@ -29,7 +25,7 @@ async def expired(interaction: discord.Interaction, key: str) -> None:
 
 class TaskButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"task:(?:Run|Reject|Cancel|answer|skip|continue|keep|stop):[a-zA-Z0-9_-]{1,12}:[0-9]{1,2}:[0-9a-f]{32}(?::[1-5])?",
+    template=r"task:(?:Run|Reject|Cancel|answer|skip|option[1-4]|continue|keep|stop):[a-zA-Z0-9_-]{1,12}:[0-9]{1,2}:[0-9a-f]{32}(?::[1-5])?",
 ):
     @property
     def label(self) -> str | None:
@@ -55,7 +51,7 @@ class TaskButton(
             if cog:
                 await cog.task_button(self.custom_id, interaction)
             else:
-                await expired(interaction, self.custom_id)
+                await expired(interaction)
         except Exception as exc:
             log_unexpected(logger, "Task button unavailable", exc=exc)
 

@@ -472,7 +472,7 @@ class VoiceCog(commands.Cog):
         if interaction.guild_id and (board := self._boards.get(interaction.guild_id)):
             await board.dispatch_button(key, interaction)
         else:
-            await expired(interaction, key)
+            await expired(interaction)
 
     def board_for(self, guild_id: int) -> TaskBoard:
         if self._closing:
@@ -1742,7 +1742,7 @@ class VoiceCog(commands.Cog):
 无需连接语音：`/task 安排六人晚餐`。本服务器有使用权的人都能通过文字或语音看到任务。不要发送秘密。
 消息右键 → Apps → **Give to Pi**，或开头 @我 加要求（回复时带上原消息）。仅新建和续做可附文件。
 在任务帖子里，开头 @我 可以修改、回答或续做。普通聊天不会发给 Pi。编辑或删除不会撤回。
-任务进行中，回复任务卡、修改记录或发 `/tell 3 改成素食` 就能修改。有问题时，这算作回答，也可以直接回复问题或点 **Answer publicly**。
+任务进行中，回复任务卡、修改记录或发 `/tell 3 改成素食` 就能修改。有问题时，这算作回答，也可回复问题、点选项或 **Answer publicly**。
 任务完成后，点 **Continue**、用 `/tell` 或在 OpenAI Live 里直接说就能接着做。Pi 还能用之前的文件和对话。只回复消息不会重启任务。
 语音对话只在内存。任务文件和 Pi 记忆在 bot 电脑上从最后使用起保留 7 天。点 **Keep** 一直保留，**Stop keeping** 后重新计时。
 `/cancel` 或对 OpenAI Live 说“停掉任务 3”，`/cancel all` 全部停止。即使没人说话，OpenAI Live 也可能回来播报。
@@ -1768,7 +1768,7 @@ Wake detection is local, even in calls. Try “{word}, stop listening to me” o
 `/task Plan dinner for six` works without voice. Anyone with access on this server can see tasks in voice or text. No secrets.
 Apps → **Give to Pi** or start with @me + a request. Reply to include a message. Files: new tasks and follow-ups only.
 In task threads start with @me to change, answer or continue. Chat is ignored. Edits and deletions don't undo input.
-Reply to the card or change note, or use `/tell 3 Make it vegan` to change a task or answer an open question. Or reply to the question or use **Answer publicly**.
+Reply to the card or change note, or use `/tell 3 Make it vegan` to change a task or answer an open question. Or reply to the question, pick an option or use **Answer publicly**.
 To reuse files and memory, ask OpenAI Live, use `/tell` or press **Continue**. A reply alone won’t restart work.
 Voice history stays in RAM. Task files and Pi memory stay on the bot’s computer for 7 days after use. **Keep** saves indefinitely; **Stop keeping** restarts 7 days.
 `/cancel` or tell OpenAI Live “stop task 3” · `/cancel all` stop all

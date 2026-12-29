@@ -217,7 +217,10 @@ new branch of a listener.
   Pi once. Only an exact user echo and a matching queued reply mean "read".
 - Pi's two tools use RPC input dialogs. Never await replies or handlers in the
   reader. `/tell` and card replies answer the job’s one open question. Modal,
-  Skip and question replies target exactly that question.
+  Skip, numbered choices and question replies target exactly that question.
+  Validate choices at RPC and before display; submit the public choice text.
+  Run discord_ask sequentially. Pause only for verified public waits (30 min
+  each); never extend the budget for posting or overrun.
   A thread input is its own public record: take its original text, not edits.
   React ✅ only for a confirmed change; a written answer is sent, not read.
   Otherwise verify a public note before answering, independently of changes.
@@ -233,7 +236,10 @@ new branch of a listener.
   do not remove them. Leave, `/hangup` or losing the exact ear a listener depends
   on opts them out. Drop pending lines on clear, move or detach; only clear
   preserves the audience for future events.
-  Only `openai-live` can announce, once, after gateway verification. Let the model
+  Only `openai-live` can announce after gateway verification. Send each line
+  once. For an unanswered question only, build a new connection-only reminder
+  on a new permit’s first connection. At most three writes total, 60 s apart;
+  cue at the write, no extra history or visits. Let the model
   pick a pause. Never send over a pending or playing answer. For a minute,
   refusing a repeat from the model
   also gives that line, only to the same conversation, unless the task changed.

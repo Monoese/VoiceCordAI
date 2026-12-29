@@ -305,11 +305,13 @@ class CallDesk:
 
         outcome.add_done_callback(answer)
 
-    def _sound(self, cue: Participant | Literal["end", "fail"]) -> None:
+    def _sound(self, cue: Participant | Literal["end", "fail", "question"]) -> None:
         if cue == "end":
             self._end_pending = True
             if self._flags.voice_ok and self._deps.voice.is_connected():
                 self.voice_restored()
+        elif cue == "question":
+            self._cue("task_ask")
         elif cue == "fail":
             self._cue("live_fail")
         elif not self._flags.deafened and not self._cue() and cue.way == "word":

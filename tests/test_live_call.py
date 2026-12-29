@@ -495,6 +495,9 @@ class Tasks:
 
     admission = object()
 
+    def remind(self, link, connection, playing):
+        assert link is self.h.news
+
     def refresh(self, link, *, keep_audience):
         assert link is self.h.news
 

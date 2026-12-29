@@ -207,7 +207,9 @@ class Job:
                 for note in self.changes
             ),
             self._summary(),
-            self.question.text if self.question and self.question.open else "",
+            self.question.text + self.question.choices()
+            if self.question and self.question.open
+            else "",
             self.view.follow_up,
         )
 

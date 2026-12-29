@@ -808,6 +808,7 @@ def test_overlay_cue_requires_cached_cue(guild, vc, loop):
         Config.AUDIO_CUE_LIVE_START,
         Config.AUDIO_CUE_LIVE_END,
         Config.AUDIO_CUE_LIVE_FAIL,
+        Config.AUDIO_CUE_TASK_ASK,
     ],
 )
 def test_bundled_live_cues_are_short_pcm(path):

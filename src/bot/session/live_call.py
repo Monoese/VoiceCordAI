@@ -225,6 +225,7 @@ class _Connection:
     # Ending a stay invalidates pending messages, even from a listener without a mic.
     typists: dict[int, object] = field(default_factory=dict)
     writing: Announcement | None = None
+    last_question: str | None = None
     opening_notes: list[str] = field(default_factory=list, repr=False)
 
     def stop_typing(self, user_id: int) -> None:
@@ -286,7 +287,8 @@ class LiveCall:
         on_capture_lost: Callable[[int], None] | None = None,
         on_join: Callable[[int], None] | None = None,
         on_voice_leave: Callable[[int, CloseReason], object] | None = None,
-        on_sound: Callable[[Participant | Literal["end", "fail"]], None] | None = None,
+        on_sound: Callable[[Participant | Literal["end", "fail", "question"]], None]
+        | None = None,
         board: TaskBoard | None = None,
         admission: object | None = None,
         text_channel: TextChannel | None = None,
@@ -652,11 +654,23 @@ class LiveCall:
             self._ever_active = True
         if reconnecting:
             self._loop.call_soon(self._ready, tuple(self._roster), self._conn)
+        new = any(not person.connected for person in self._roster)
         for person in self._roster:
             if not person.connected and not reconnecting:
                 self._loop.call_soon(self._ready, (person,), self._conn)
             person.connected = True
             self._resolve(person.user_id)
+        conn = self._conn
+        if (
+            new
+            and conn
+            and self._board
+            and self.provider.capabilities.announces_results
+        ):
+            playing = self._output.snapshot().speech_state != "idle"
+            self._board.remind(
+                self._news, conn.signal, conn.last_question if playing else None
+            )
 
     def _ready(self, people: tuple[Person, ...], conn: _Connection | None) -> None:
         if self._conn is conn:
@@ -995,6 +1009,7 @@ class LiveCall:
         begun = conn.closing
         conn.close_reason = conn.close_reason or reason
         conn.quarantine = quarantine
+        self._news.disconnected(conn.signal)
         conn.turns.waits.clear()
         conn.posts.cancel()
         if conn.session is None:
@@ -1062,6 +1077,7 @@ class LiveCall:
             stats.skipped_silence_ms,
         )
         asked = conn.closing
+        self._news.disconnected(conn.signal)
         self._conn = None
         if asked:
             self._ensure_connection()
@@ -1413,7 +1429,7 @@ class LiveCall:
         if not self._may_visit():
             return None
         while item := self._news.peek():
-            if not item.tried and self._audience(item):
+            if item.connection is None and not item.tried and self._audience(item):
                 item.tried = True
                 return _Visit(item, self._clock(), conn)
             self._news.done(item, "nobody there")
@@ -1475,6 +1491,7 @@ class LiveCall:
                 self._conn is not conn
                 or conn.state is not LiveWindowState.ACTIVE
                 or not self._news.valid(item)
+                or (item.connection is not None and item.connection is not conn.signal)
                 or item.ticket.conversation is not conn.conversation
                 or not self._may_visit()
                 or conn.turns.busy
@@ -1487,13 +1504,35 @@ class LiveCall:
                 self._may_hear(p.user_id) for p in self._roster
             )
 
+        def prompt() -> str:
+            if not item.question:
+                return item.line.text
+            # A job can ask after switching to a call without tell_task.
+            voice = bool(
+                self.provider.capabilities.pi_tools
+                and self._board
+                and self._board.voice_enabled(self._news, self._admission)
+            )
+            return item.question.prompt(voice, visiting=not self._roster)
+
         due: Answer | None = None
 
         def before_write() -> bool:
             nonlocal due
-            if conn.writing is not item or not ready():
+            if (
+                due is not None
+                or conn.writing is not item
+                or not ready()
+                or text != prompt()
+            ):
                 return False
             due = conn.turns.announce(self._clock(), quiet=quiet())
+            conn.last_question = None
+            if item.question:
+                item.question.written()
+                conn.last_question = item.question.question_id
+                if self._board and self._board.settings.current.LIVE_READY_CUE:
+                    self._tell(self._on_sound, "question")
             return True
 
         async def send() -> None:
@@ -1501,18 +1540,6 @@ class LiveCall:
             sent = None
             try:
                 async with asyncio.timeout(3):
-                    # A job can ask after switching to a call without tell_task.
-                    text = item.line.text
-                    if item.question_prompt:
-                        text = item.question_prompt(
-                            bool(
-                                self.provider.capabilities.pi_tools
-                                and self._board
-                                and self._board.voice_enabled(
-                                    self._news, self._admission
-                                )
-                            )
-                        )
                     sent = await session.announce(text, can_publish=before_write)
             finally:
                 conn.writing = None
@@ -1523,12 +1550,13 @@ class LiveCall:
                         visit.quiet_since = self._clock()
                     else:
                         self._end_visit("error")
-                elif sent is False:
+                elif sent is False and (due is None or not item.question):
                     self._news.give_back(item)
                 else:
                     self._news.done(item, "sent" if sent else "unknown")
 
         if ready() and self._news.take(item):
+            text = prompt()
             conn.writing = item
             self._spawn(send(), "call-announce")
 
@@ -1653,6 +1681,8 @@ class LiveCall:
         speaking = self._output.snapshot().speech_state != "idle"
         if conn:
             conn.turns.observe(now, speaking)
+            if not conn.turns.commentary:
+                conn.last_question = None
         paused = (
             self.state is not LiveWindowState.ACTIVE
             or conn is None

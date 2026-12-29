@@ -1,6 +1,7 @@
 """Controllable tasks, Discord cards and a real GuildSession for offline contracts."""
 
 import asyncio
+from contextlib import nullcontext
 import secrets
 import sys
 from pathlib import Path
@@ -59,6 +60,8 @@ class FakeHandle:
         assert self.streaming and self.can_send()
         self.changes.append(text)
         return await self.delivery()
+
+    pause_for_answer = staticmethod(lambda _: nullcontext())
 
     def tool(self, tool="discord_ask", **args):
         async def respond():

@@ -313,9 +313,19 @@ async def test_late_voice_cleanup_and_question_retirement_are_link_local(monkeyp
         next_room = await Room.open(monkeypatch, rejoin=s.room)
         try:
             await next_room.click(ALICE)
-            assert not old.pending and not next_room.session.deps.news.pending
+            # The lost line never crosses sessions. The new grant gets its own,
+            # connection-only reminder, even before the old cleanup finishes.
+            current = next_room.session.deps.news
+            reminder = current.peek()
+            assert not old.pending and reminder and reminder is not line
+            assert (
+                reminder.connection is not None and reminder.ticket is not line.ticket
+            )
+            old.done(line, "late")
+            assert current.valid(reminder)
             await s.event("on_message", task_reply(s, card.id))
             assert await ask == "Use blue"
+            assert not current.pending
             job.finish()
             await board.wait_settled()
             assert next_room.session.deps.news.pending and not old.pending

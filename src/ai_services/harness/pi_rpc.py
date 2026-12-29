@@ -8,7 +8,8 @@ import secrets
 import signal
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -16,7 +17,7 @@ from typing import Literal
 
 from src.ai_services.harness.pi_workspace import MemoryLost, PiInputs, PiWorkspace
 from src.ai_services.interface import PublishCheck
-from src.ai_services.local_tools import parse_pi_input
+from src.ai_services.local_tools import InvalidOptions, PiArgs, parse_pi_input
 from src.config.config import Config
 from src.core.tasks import (
     MEMORY_LOST,
@@ -37,7 +38,7 @@ class DialogAnswer:
     delivered: Callable[[bool], None]
 
 
-type RequestHandler = Callable[[str, dict[str, str]], Awaitable[str | DialogAnswer]]
+type RequestHandler = Callable[[str, PiArgs], Awaitable[str | DialogAnswer]]
 MAX_RECORD = 8 * 1024 * 1024
 ACK_TIMEOUT_S = 15.0
 _NOT_STARTED = "The task did not start. Please retry. / 任务没有开始，请重试。"
@@ -260,6 +261,7 @@ class PiProcess:
         self._on_request = on_request
         self._on_progress = on_progress
         self._dialogs: dict[str, asyncio.Task[None]] = {}
+        self._budget: asyncio.Timeout | None = None
         self._seen: set[str] = set()
         self._loop = asyncio.get_running_loop()
         self._state_id = secrets.token_hex(16)
@@ -504,6 +506,8 @@ class PiProcess:
         if self.streaming and data["method"] == "input":
             try:
                 request = parse_pi_input(data)
+            except InvalidOptions:
+                request = "Use 2–4 distinct single-line options of at most 80 characters, not Other or Skip."
             except ValueError:
                 pass
         task = asyncio.create_task(self._respond(key, request))
@@ -511,7 +515,7 @@ class PiProcess:
         task.add_done_callback(lambda _: self._dialogs.pop(key))
 
     async def _respond(
-        self, key: str, request: tuple[str, dict[str, str]] | None
+        self, key: str, request: tuple[str, PiArgs] | str | None
     ) -> None:
         answer = None
         sent = False
@@ -520,7 +524,9 @@ class PiProcess:
                 "type": "extension_ui_response",
                 "id": key,
             }
-            if request and self.streaming and self._on_request:
+            if isinstance(request, str):
+                response["value"] = request
+            elif request and self.streaming and self._on_request:
                 answer = await self._on_request(*request)
                 response["value"] = (
                     answer.text if isinstance(answer, DialogAnswer) else answer
@@ -620,6 +626,40 @@ class PiProcess:
                 self._done.set()
                 self._cancel_dialogs()
 
+    @contextmanager
+    def pause_for_answer(self, deadline: float) -> Iterator[None]:
+        """Only the verified public wait is free, never network overrun."""
+        budget = self._budget
+        end = budget.when() if budget else None
+        now = self._loop.time()
+        if (
+            not budget
+            or end is None
+            or end <= now
+            or deadline <= now
+            or not self.streaming
+        ):
+            yield
+            return
+        remaining = end - now
+        budget.reschedule(None)
+
+        def resume() -> None:
+            if (
+                self._budget is budget
+                and not budget.expired()
+                and budget.when() is None
+            ):
+                budget.reschedule(min(deadline, self._loop.time()) + remaining)
+
+        # A Discord write can take time to unwind after its own cancellation.
+        alarm = self._loop.call_at(deadline, resume)
+        try:
+            yield
+        finally:
+            alarm.cancel()
+            resume()
+
     async def run(self) -> TaskResult:
         if self._spawn or self._reaper:
             raise RuntimeError("Job already consumed")
@@ -628,7 +668,8 @@ class PiProcess:
         self._began = self._loop.time()
         self._spawn = asyncio.create_task(self._start())
         try:
-            async with asyncio.timeout(self.launch.timeout_s):
+            async with asyncio.timeout(self.launch.timeout_s) as budget:
+                self._budget = budget
                 await asyncio.shield(self._spawn)
                 await self._check_memory()
                 if not self._aborted.is_set() and await self._prompt():
@@ -662,6 +703,8 @@ class PiProcess:
             return self._unfinished(timed_out=True)
         except (OSError, ValueError):
             self._outcome = "transport_error"
+        finally:
+            self._budget = None
         if not self._settled:
             if not self._aborted.is_set() and not self._outcome:
                 self._outcome = "eof"

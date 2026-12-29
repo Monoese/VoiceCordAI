@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from math import inf
 from collections.abc import Callable
 from typing import Any
 
@@ -11,7 +12,12 @@ from src.bot.session.announcements import Announcement, Updates
 from src.bot.tasks.task_buttons import TaskView
 from src.bot.tasks.task_route import TaskRoute
 from src.bot.session.conversation_memory import Line
-from src.bot.session.notices import RECEIPT_S
+from src.bot.session.notices import (
+    RECEIPT_S,
+    discord_length,
+    escape_inline,
+    wake_word_name,
+)
 from src.bot.tasks.task_cards import (
     TaskNote,
     clip_markdown,
@@ -19,11 +25,12 @@ from src.bot.tasks.task_cards import (
     scrub,
     visible,
 )
+from src.core.tasks import RESULT_LINE_BYTES
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
 logger = get_logger(__name__)
-WAIT_S = 600.0
+WAIT_S = 1800.0
 CLOSED = "That question is closed."
 SKIP = "The person did not answer. Decide yourself or finish without it."
 
@@ -50,6 +57,16 @@ class AnswerModal(discord.ui.Modal, title="Answer publicly"):
         log_unexpected(logger, "Task answer unavailable", exc=error)
 
 
+class Choice(discord.ui.Button):
+    def __init__(self, question: "Question", key: str, index: int, text: str):
+        super().__init__(label=str(index), row=0, custom_id=f"task:option{index}:{key}")
+        self.question = question
+        self.text = text
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self.question.respond(interaction, self.text)
+
+
 class Question(TaskView):
     def __init__(
         self,
@@ -62,6 +79,7 @@ class Question(TaskView):
         may_answer: Callable[[discord.Member | discord.User], bool],
         submit: Callable[[discord.Interaction, str | None], str],
         owner_only: bool,
+        options: list[str],
     ):
         super().__init__(timeout=None)
         self.owner_only = owner_only
@@ -72,6 +90,15 @@ class Question(TaskView):
         self.access = route.access
         self.answer.custom_id = f"task:answer:{question_id}"
         self.skip.custom_id = f"task:skip:{question_id}"
+        self.options = tuple(options)
+        if options:
+            self.clear_items()
+            for index, option in enumerate(options, 1):
+                self.add_item(Choice(self, question_id, index, option))
+            self.answer.label = "Other…"
+            self.answer.row = self.skip.row = 1
+            self.add_item(self.answer)
+            self.add_item(self.skip)
         self.dynamic()
         self.alive = alive
         self.may_answer = may_answer
@@ -79,6 +106,9 @@ class Question(TaskView):
         self.deadline = asyncio.get_running_loop().time() + WAIT_S
         self.message: discord.Message | None = None
         self.item: Announcement | None = None
+        self.question_id = question_id
+        self.writes = 0
+        self.last_write = -inf
         self.note: TaskNote | None = None
         self.ready = asyncio.Event()
         self.closed = False
@@ -108,8 +138,17 @@ class Question(TaskView):
             return False
         note.stage = "posted"
         self.note = note
+        self._retire_line()
         self.ready.set()
         return True
+
+    def choices(self, *, escape: bool = False) -> str:
+        lines = []
+        for index, text in enumerate(self.options, 1):
+            if escape:
+                text = escape_inline(text)
+            lines.append(f"\n{index}. {text}")
+        return "".join(lines)
 
     async def post(self, notify: int | None) -> bool:
         if not self.text or not self.alive():
@@ -122,8 +161,11 @@ class Question(TaskView):
             header = f"<@{notify}> " + header
             mentions.users = [discord.Object(id=notify)]
         footer = f"\n{audience}: answer publicly by <t:{deadline}:t> or skip and let Pi decide."
-        self.text = clip_markdown(self.text, 2000 - len(header + footer))
-        content = header + self.text + footer
+        choices = self.choices(escape=True)
+        self.text = clip_markdown(
+            self.text, 2000 - discord_length(header + choices + footer)
+        )
+        content = header + self.text + choices + footer
         try:
             async with asyncio.timeout(5):
                 self.message = await self.route.send(
@@ -137,36 +179,65 @@ class Question(TaskView):
             log_unexpected(logger, "Task question failed", exc=exc)
             return False
 
-    def _prompt(self, by_voice: bool) -> str:
+    def prompt(self, by_voice: bool, *, visiting: bool) -> str:
+        head = f"Task {self.number} asks: "
         if self.owner_only:
-            return quoted_line(
-                f"Task {self.number} asks: ",
-                self.text,
-                " Say that only the bot owner can answer in Discord. Wait for them; do not ask for a spoken answer.",
+            tail = " Say that only the bot owner can answer in Discord. Wait for them; do not ask for a spoken answer."
+        elif not by_voice:
+            tail = " Ask them to answer on Discord, not by voice."
+        else:
+            head = (
+                f"The agent working on task {self.number} needs an answer from the people "
+                "in this call. Don't answer it yourself. Ask them: "
             )
-        if not by_voice:
-            return quoted_line(
-                f"Task {self.number} asks: ",
-                self.text,
-                " Ask them to answer on Discord, not by voice.",
+            wake = (
+                f" Tell them to say {wake_word_name()} to answer." if visiting else ""
             )
-        return quoted_line(
-            f"The agent working on task {self.number} needs an answer from the people "
-            "in this call. Don't answer it yourself. Ask them: ",
-            self.text,
-            " When somebody answers, delegate, so that the backend sends the answer with tell_task.",
+            tail = (
+                wake
+                + " When somebody answers, delegate, so that the backend sends the answer with tell_task."
+            )
+        if self.options:
+            full = quoted_line(head, self.text + self.choices(), tail, limit=None)
+            if len(full.encode()) <= RESULT_LINE_BYTES:
+                return full
+            if by_voice and not self.owner_only:
+                tail = " Ask them to choose on Discord."
+        return quoted_line(head, self.text, tail)
+
+    def needed(self, item: Announcement) -> bool:
+        return (
+            self.item is item
+            and self.open
+            and self.note is None
+            and self.updates.ticket is item.ticket
         )
+
+    def written(self) -> None:
+        assert self.item
+        self.writes += 1
+        self.last_write = self.item.ticket.news.clock()
+
+    def announce(self, connection: object | None = None) -> None:
+        ticket = self.updates.ticket
+        if not ticket or not self.open or self.note or self.writes >= 3:
+            return
+        if ticket.news.clock() - self.last_write < 60:
+            return
+        if self.item and self.item.ticket.news.valid(self.item):
+            return
+        self._retire_line()
+        line = quoted_line(f"Task {self.number} asks: ", self.text + self.choices())
+        if connection is None:
+            ticket.conversation.note(line)
+        if ticket.audience:
+            self.item = ticket.say(
+                Line("assistant", line), question=self, connection=connection
+            )
 
     async def wait_for_answer(self) -> TaskNote | None:
         assert self.message
-        line = quoted_line(f"Task {self.number} asks: ", self.text)
-        if ticket := self.updates.ticket:
-            ticket.conversation.note(line)
-            self.item = ticket.say(
-                Line("assistant", line),
-                question_prompt=self._prompt,
-                needed=lambda: self.open and self.note is None,
-            )
+        self.announce()
         while self.open:
             await self.ready.wait()
             if not self.open:
@@ -184,7 +255,6 @@ class Question(TaskView):
                         note.record(self.updates.ticket, self.number, answer=True)
                         self.note = None
                         return note
-            self._retire_line()  # Reopen for answers, not for another announcement.
             self.note = None
             await self._not_sent(note)
         return None
@@ -214,7 +284,7 @@ class Question(TaskView):
             if self.message:
                 async with asyncio.timeout(3):
                     await self.message.edit(
-                        content=f"**Pi · Task {self.number} · Question closed**\n{self.text}",
+                        content=f"**Pi · Task {self.number} · Question closed**\n{self.text}{self.choices(escape=True)}",
                         view=None,
                         allowed_mentions=discord.AllowedMentions.none(),
                     )

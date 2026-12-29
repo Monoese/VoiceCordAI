@@ -1066,7 +1066,7 @@ async def test_a_question_and_result_share_the_ticket_not_the_attempt(
     prompt = (
         "The agent working on task 1 needs an answer from the people in this call. "
         'Don\'t answer it yourself. Ask them: "Which file? [redacted]" '
-        "When somebody answers, delegate, so that the backend sends the answer with tell_task."
+        "Tell them to say Alexa to answer. When somebody answers, delegate, so that the backend sends the answer with tell_task."
     )
     assert visit.announcements == ([prompt] if answer == "after" else [])
     assert line in room.session.conversation_memory.current.lines
@@ -1126,6 +1126,156 @@ async def test_question_retry_keeps_quoted_data_and_only_local_voice_gets_instru
         assert 'Ask them: "Which \\"file\\"? ' in spoken
         assert '…" When somebody answers' in spoken and spoken.endswith("tell_task.")
     assert history.lines[-1].text == line
+
+
+async def test_join_adopting_a_question_does_not_need_another_wake(room, waiting):
+    waiting.tool(question="Choose", options=["Blue", "Black"])
+    await room.settle()
+    await room.let(1)
+    visit = room.vendor.sessions[-1]
+    visit.may_announce.clear()
+    await room.let(1)
+    await room.click(BOB)
+    visit.may_announce.set()
+    await room.settle()
+    await room.let(2)
+    (spoken,) = visit.announcements
+    assert "Blue" in spoken and "Alexa" not in spoken
+    assert room.cues.count("task_ask") == 1
+
+
+async def test_join_during_question_playback_merges_instead_of_repeating(room, local):
+    call, job = local
+    job.tool(question="Which?")
+    await room.settle()
+    await room.let(1)
+    output = room.session.audio_playback_manager
+    output.state = "playing"
+    await room.let(61)
+    await room.click(BOB)
+    output.state = "idle"
+    await room.let(1)
+    assert len(call.announcements) == 1 and not room.session.deps.news.pending
+
+
+async def test_question_only_repeats_on_new_connected_permits(room, local):
+    call, job = local
+    job.tool(question="Which?", options=["Blue", "Green"])
+    await room.settle()
+    await room.let(1)
+    assert len(call.announcements) == 1
+    spoken = call.announcements[0]
+    assert "Blue" in spoken and "Green" in spoken and "Alexa" not in spoken
+    await room.let(59)
+    await room.click(BOB)
+    await room.let(1)
+    await room.click(BOB)
+    await room.let(1)
+    assert len(call.announcements) == 1
+    for times in (2, 3, 3):
+        await room.click(BOB, "Leave")
+        await room.click(BOB)
+        await room.let(1)
+        assert call.announcements == [spoken] * times
+        assert room.cues.count("task_ask") == times
+        await room.let(60)
+    history = room.session.conversation_memory.current.lines
+    assert sum("asks:" in line.text for line in history) == 1
+
+
+@pytest.mark.parametrize("case", ["answer", "last", "drop", "switch"])
+async def test_queued_reminder_cannot_visit_or_follow_a_connection(room, local, case):
+    call, job = local
+    pending = job.tool(question="Which?")
+    board = room.session.board
+    await room.settle()
+    await room.let(1)
+    await room.let(61)
+    call.may_announce.clear()
+    await room.click(BOB)
+    await room.let(1)
+    news = room.session.deps.news
+    try:
+        assert news.pending
+        if case == "answer":
+            assert board.tell(1, "One", by=room.people[ALICE], source_id=1).accepted
+            assert not news.pending and await pending == "One"
+        elif case == "last":
+            await room.click(BOB, "Leave")
+            # Silence keeps Alice on the audience list but permits no reminder visit.
+            assert room.call.stop_user(ALICE, "idle")
+            assert not news.pending
+        elif case == "drop":
+            call.hang_up("disconnect")
+        else:
+            await room.session.switcher.set_brain(room.ctx, "cloud")
+    finally:
+        call.may_announce.set()
+    await room.settle()
+    await room.let(4)
+    await room.let(3)
+    assert not news.pending and not room.call.status.announcing
+    assert sum(len(c.announcements) for v in room.vendors for c in v.sessions) == 1
+    if case == "last":
+        assert len(room.vendor.sessions) == 1
+
+
+@pytest.mark.parametrize("cue", ["off", "fail", "on"])
+async def test_question_cue_is_best_effort_even_after_uncertain_write(
+    room, local, monkeypatch, cue
+):
+    call, job = local
+    monkeypatch.setattr(Scenario, "LIVE_READY_CUE", cue != "off")
+    seen = []
+
+    def overlay(sound):
+        seen.append(sound)
+        if cue == "fail":
+            raise ValueError("hidden")
+        return True
+
+    room.session.audio_playback_manager.overlay_cue = overlay
+    announced = call.announce
+
+    async def unknown(text, *, can_publish):
+        assert await announced(text, can_publish=can_publish)
+        raise TimeoutError
+
+    call.announce = unknown
+    job.tool(question="Which?" + "中" * 500, options=["a" * 80, "b" * 80])
+    await room.settle()
+    await room.let(1)
+    await room.let(4)
+    (spoken,) = call.announcements
+    assert "Which?" in spoken and "Discord" in spoken and "aaaa" not in spoken
+    assert len(spoken.encode()) <= RESULT_LINE_BYTES
+    assert seen == ([] if cue == "off" else ["task_ask"])
+    await room.click(BOB)
+    await room.let(11)
+    assert len(call.announcements) == 1
+
+
+async def test_missed_first_announcement_does_not_spend_a_write(room, local):
+    _, job = local
+    await room.click(ALICE, "Leave")
+    job.tool(question="Which?")
+    await room.settle()
+    await room.let(3)
+    assert not room.vendor.connected
+    room.vendor.may_open.clear()
+    click = await room.click(BOB)
+    assert not room.session.deps.news.pending
+    room.vendor.may_open.set()
+    await click.task
+    await room.let(1)
+    call = room.vendor.sessions[-1]
+    for times in (1, 2, 3):
+        if times > 1:
+            await room.let(60)
+            await room.click(ALICE)
+            await room.let(1)
+            await room.click(ALICE, "Leave")
+        assert len(call.announcements) == times
 
 
 async def test_two_results_share_one_visit_with_fresh_timers(room, local):

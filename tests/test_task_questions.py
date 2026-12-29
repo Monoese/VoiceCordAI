@@ -733,6 +733,196 @@ async def test_a_late_discord_post_cannot_revive_a_question(
         )
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        None,
+        [],
+        ["Only"],
+        ["a"] * 5,
+        ["X", "x "],
+        ["Other…", "blue"],
+        ["skip", "ok"],
+        ["one", "🐈" * 41],
+        ["x", "y\n"],
+        ["x", "\u202e"],
+        ["x", 1],
+        ["x", "\u200b"],
+        ["x", "\u0958" * 41],
+        ["x", "  "],
+        ["y", "x\u2028z"],
+    ],
+)
+async def test_malformed_options_never_reach_the_board(options):
+    from src.ai_services.local_tools import parse_pi_input
+
+    with pytest.raises(ValueError):
+        parse_pi_input(
+            dict(
+                title="voicecordai:discord_ask",
+                placeholder=json.dumps(dict(question="Which?", options=options)),
+            )
+        )
+
+
+@pytest.mark.parametrize("bad", ["sk-" + "b" * 30, "token=PRIVATE", "@everyone```"])
+async def test_options_never_send_or_show_credentials(server, bad):
+    await server.task()
+    job = await server.session.board.runner.started()
+    pending = job.tool(question="Which?", options=["ok", bad])
+    await server.settle()
+    assert pending.done() and "option" in (await pending).lower()
+    assert len(server.room.tasks) == 1
+
+
+@pytest.mark.parametrize("winner", ["option", "voice", "text"])
+async def test_options_share_one_claim_even_at_close(server, winner):
+    await server.task()
+    job = await server.session.board.runner.started()
+    options = ["**One** @everyone", "🐈" * 40, "B", "C"]
+    pending = job.tool(question="Pick", options=options)
+    board = server.session.board
+    await wait_until(lambda: board.targets()[1].question)
+    msg = server.room.tasks[-1]
+    assert (
+        "\\*" in msg.content
+        and "@everyone" not in msg.content
+        and options[1] in msg.content
+    )
+    assert options[0] in tool(server).text
+    assert [b.label for b in msg.view.children] == [
+        "1",
+        "2",
+        "3",
+        "4",
+        "Other…",
+        "Skip",
+    ]
+    assert len(msg.view.to_components()) == 2
+    modal = task_click(server)
+    await modal.press(msg, "Other…")
+    assert modal.response.send_modal.called
+    key = msg.view.children[0].custom_id
+    click = task_click(server, uid=BOB)
+    click.message = msg
+
+    def voice():
+        return tool(server, "tell_task", key="answer", text="voice").accepted
+
+    def text():
+        return board.tell(
+            1, "text", by=server.room.people[ALICE], source_id=930
+        ).accepted
+
+    if winner == "voice":
+        assert voice()
+    elif winner == "text":
+        assert text()
+    await board.dispatch_button(key, click)
+    assert ("queued" in click.answer) == (winner == "option")
+    if winner != "text":
+        assert not text()
+    if winner != "voice":
+        assert not voice()
+    assert await pending == (options[0] if winner == "option" else winner)
+    late = task_click(server, 951)
+    late.message = msg
+    await board.dispatch_button(key, late)
+    assert "closed" in late.answer and not job.changes
+
+
+async def test_options_deadline_and_stale_buttons(server):
+    assert task_question.WAIT_S == 1800
+    await server.task()
+    job = await server.session.board.runner.started()
+    pending = job.tool(
+        question="🐈" * 1450, options=["界" * 79 + str(i) for i in range(4)]
+    )
+    board = server.session.board
+    await wait_until(lambda: board.targets()[1].question)
+    msg = server.room.tasks[-1]
+    assert (
+        "界" * 79 + "3" in msg.content and len(msg.content.encode("utf-16-le")) <= 4000
+    )
+    button = msg.view.children[0]
+    wrong = task_click(server, 951)
+    wrong.message = server.room.tasks[0]
+    await board.dispatch_button(button.custom_id, wrong)
+    assert "closed" in wrong.answer and not pending.done()
+    msg.view.close()
+    late = task_click(server, 952)
+    await late.press(msg, "1")
+    assert "closed" in late.answer and await pending == task_question.SKIP
+
+
+@pytest.mark.parametrize("why", ["answer", "deadline", "cancel", "shutdown", "post"])
+async def test_public_question_pauses_only_the_remaining_rpc_budget(
+    server, tmp_path, why, monkeypatch
+):
+    from dataclasses import replace
+    from tests.support.fake_runner import runner
+
+    trace = tmp_path / "trace"
+    board = server.session.board
+    board.runner = rpc = runner(tmp_path, "board_pause")
+    rpc.launch = replace(rpc.launch, timeout_s=0.75)
+    if why == "deadline":
+        monkeypatch.setattr(task_question, "WAIT_S", 0.12)
+    posted = asyncio.Event()
+    release = asyncio.Event()
+    post = task_question.Question.post
+
+    async def slow(self, notify):
+        posted.set()
+        if why == "post":
+            await release.wait()
+        if why == "answer":
+            await asyncio.sleep(0.35)
+        return await post(self, notify)
+
+    monkeypatch.setattr(task_question.Question, "post", slow)
+    assert board.submit("rpc", "Count the files\n*literally*", fresh_speech=True)[0]
+    try:
+        await asyncio.wait_for(posted.wait(), 2)
+        if why != "post":
+            await wait_until(lambda: board.targets()[1].question)
+            msg = server.room.tasks[-1]
+            if why == "answer":
+                await asyncio.sleep(0.85)
+                assert board.jobs() and msg.view
+                await task_click(server).press(msg, "2")
+            elif why == "deadline":
+
+                async def blocked(*args, **kwargs):
+                    if "Late" in args[0]:
+                        await release.wait()
+                    return await server.room.post(*args, **kwargs)
+
+                msg.reply.side_effect = blocked
+                assert tool(server, "tell_task", text="Late").accepted
+            elif why == "cancel":
+                assert board.cancel(1, server.room.people[ALICE])
+            else:
+                board.close_sync()
+        if why == "answer":
+            (process,) = rpc.jobs
+            await wait_until(lambda: process.ended, limit_s=0.62)
+        await asyncio.wait_for(board.wait_settled(), 2)
+        if why in ("answer", "deadline", "post"):
+            assert "timed out" in server.room.tasks[-1].content
+            log = trace.read_text()
+            if why == "post":
+                assert "answered:" not in log
+            else:
+                assert (
+                    "answered:" + ("B" if why == "answer" else task_question.SKIP)
+                    in log
+                )
+        assert not rpc.jobs
+    finally:
+        release.set()
+
+
 async def test_deadline_skips_without_an_answer_and_frees_the_slot(server, monkeypatch):
     monkeypatch.setattr(task_question, "WAIT_S", 0.15)
     await server.task()
