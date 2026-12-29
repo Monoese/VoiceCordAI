@@ -29,6 +29,7 @@ from src.bot.session.live_call import CallStatus, Participant
 from src.bot.session.call_settings import LiveWindowState
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState, BotStateEnum
+from tests.support.settings import Scenario
 from src.config.config import Config
 from src.core.consent import ConsentRegistry
 from src.core.tasks import RESULT_LINE_BYTES, TaskResult
@@ -57,7 +58,7 @@ async def local(room, monkeypatch, request):
     """Switch a real session to local work. Only Pi itself is a stand-in."""
     session = room.session
     room.clock.now = time.monotonic()
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
     monkeypatch.setattr(session.board, "preflight", AsyncMock(return_value=object()))
     monkeypatch.setattr(task_board, "PiSupervisor", FakeRunner)
     old = room.cards[-1]
@@ -247,7 +248,7 @@ async def test_say_rechecks_the_sender_and_call_at_the_write(room, monkeypatch, 
             await room.leave_voice(ALICE)
             await room.leave_voice(ALICE, back=True)
         case "lost_access":
-            monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+            monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {BOB})
         case "gateway":
             session.links.gateway_lost()
         case "presence":
@@ -560,7 +561,7 @@ async def test_lost_access_in_the_mix_refuses_new_work_not_the_original_job(
     await room.click(BOB)
     await room.talk(frames=40)
     await room.talk(BOB, frames=24)
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE}))
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset({ALICE}))
     call.request("two", "New notes")
     await room.settle()
     assert "not available" in call.replies[-1]
@@ -578,8 +579,8 @@ async def test_role_loss_fences_kept_audio_and_does_not_remove_the_ear(
 ):
     session = room.session
     role = SimpleNamespace(id=7)
-    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {7})
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+    monkeypatch.setattr(Scenario, "ALLOWED_ROLE_IDS", {7})
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {BOB})
     room.people[ALICE].roles = [role]
     await room.ear(ALICE)
     await room.say_alexa(ALICE)
@@ -631,9 +632,9 @@ async def test_revocation_invalidates_inflight_delegation_even_after_regrant(
     else:
         assert "Sent" in await room.call.say(BOB, "More")
     call.request("started")
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE})
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE})
     room.session.live.recheck_access()
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE, BOB})
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE, BOB})
     call.request("started", "Late", batch="later")
     call.request("after", "No new speech")
     await room.settle()
@@ -688,7 +689,7 @@ async def test_replacement_knows_the_task_started_without_saying_it(room, local)
 
 async def _time_out(room):
     await room.talk(frames=40)
-    await room.let(Config.LIVE_BUTTON_IDLE_SECONDS + 2)
+    await room.let(Scenario.LIVE_BUTTON_IDLE_SECONDS + 2)
     await room.session.wait_quiescent()
     assert not room.inside and not room.vendor.connected
     room.session.notices.send_notice.reset_mock()
@@ -849,7 +850,7 @@ async def test_only_the_last_eligible_listener_ends_a_visit(
         await room.click(ALICE, "Leave")
     await room.let(1)
     assert visit.open and visit.announcements
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE})
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE})
     room.call.tick()
     assert not visit.open
 
@@ -859,7 +860,7 @@ async def test_timed_out_without_access_can_still_opt_out(
     room, waiting, monkeypatch, how
 ):
     await room.ear(ALICE, False)
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {BOB})
     if how != "access":
         room.session.flags.switching_provider = how == "switching"
         bot = await command_bot(session=room.session)
@@ -868,7 +869,7 @@ async def test_timed_out_without_access_can_still_opt_out(
         )
         assert "opted out of spoken updates" in answer.await_args.args[0]
         room.session.flags.switching_provider = False
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE, BOB})
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE, BOB})
     await _finish(room, waiting)
     await room.let(2)
     assert len(room.vendor.sessions) == 1
@@ -1346,7 +1347,7 @@ async def test_automatic_write_rechecks_discord_even_in_a_normal_call(
     if issue == "gateway":
         session.links.gateway_lost()
     elif issue == "access":
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {BOB})
     else:
         me.voice = None if issue == "unknown" else SimpleNamespace(mute=True)
     call.may_announce.set()
@@ -1358,7 +1359,7 @@ async def test_automatic_write_rechecks_discord_even_in_a_normal_call(
         session.ui_manager.standby_message = message
         await session.reconcile_after_gateway_reset()
     me.voice = SimpleNamespace(mute=False)
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE, BOB})
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE, BOB})
     if issue == "access":
         assert not room.inside and not call.open
         await room.click(ALICE)
@@ -1609,7 +1610,7 @@ async def test_join_says_in_private_why_it_does_nothing(
     elif trouble == "elsewhere":
         del room.channel.voice_states[ALICE]
     elif trouble == "stranger":
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {BOB})
     else:
         setattr(flags, trouble, True)
     assert why in (await room.click(ALICE)).answer
@@ -1755,7 +1756,7 @@ async def test_voice_leave_requires_one_fresh_speaker_and_one_matching_delegatio
         session.hang_up("disconnect")
         await room.let(1)
     if case == "role":
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {BOB})
     if case == "ok":
         await room.let(9)  # Eight seconds constrain the snapshot, not its use.
     leave_request(
@@ -1904,7 +1905,7 @@ async def test_the_ear_ends_a_call_by_word_but_not_one_by_button(room, cleared):
 
 
 async def test_losing_a_role_blocks_join_but_not_leave(room, monkeypatch):
-    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {42})
+    monkeypatch.setattr(Scenario, "ALLOWED_ROLE_IDS", {42})
     room.people[ALICE].roles = [SimpleNamespace(id=42)]
     await room.click(ALICE)
     room.people[ALICE].roles.clear()
@@ -2433,7 +2434,7 @@ async def test_switch_gates_old_jobs_before_unhealthy_capture_teardown(room, loc
 async def test_cloud_reconnects_and_discloses_old_work_through_its_announcement(
     room, local, monkeypatch
 ):
-    monkeypatch.setattr(Config, "TASK_CARD_CHANNEL", None)
+    monkeypatch.setattr(Scenario, "TASK_CARD_CHANNEL", None)
     old, job = local
     await room.session.switcher.set_brain(room.ctx, "cloud")
     await room.settle()
@@ -2463,11 +2464,11 @@ async def test_a_deleted_card_ends_everything_at_once(room):
 
 @pytest.mark.parametrize("name", PROVIDERS)
 async def test_the_card_of_a_shared_call_is_plain_and_fits(name, monkeypatch):
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {1})
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {1})
     monkeypatch.setattr(Config, "COMMAND_PREFIX", "😀" * 32)
     monkeypatch.setattr(Config, "WAKE_WORD_MODEL_PATH", Path("🤝" * 32 + "_abc.onnx"))
-    monkeypatch.setattr(Config, "TASK_CARD_CHANNEL", 10**19)
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    monkeypatch.setattr(Scenario, "TASK_CARD_CHANNEL", 10**19)
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
     model = PROVIDERS[name]
     consent = ConsentRegistry()
     state = BotState(consent)
@@ -2796,11 +2797,11 @@ async def test_typing_is_not_advertised_or_sent_on_gemini(room):
 
 
 @pytest.mark.parametrize("cloud", [False, True])
-async def test_only_an_owner_can_answer_by_text_even_on_a_voice_connection(
+async def test_new_approval_does_not_change_a_round_already_running(
     room, local, monkeypatch, cloud
 ):
     call, job = local
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
     if cloud:
         await room.session.switcher.set_brain(room.ctx, "cloud")
         await room.settle()
@@ -2810,8 +2811,9 @@ async def test_only_an_owner_can_answer_by_text_even_on_a_voice_connection(
     await room.settle()
     await room.let(16)
     (prompt,) = call.announcements
-    assert "Which one?" in prompt and "bot owner" in prompt and "Discord" in prompt
-    assert "tell_task" not in prompt and "delegate" not in prompt
+    assert "Which one?" in prompt and "bot owner" not in prompt
+    assert ("tell_task" in prompt) is not cloud
+    assert ("Discord" in prompt) is cloud
 
 
 async def test_the_card_says_that_the_bot_is_deaf_until_it_is_not(room):
@@ -2881,7 +2883,7 @@ async def test_every_call_has_a_reminder_of_its_own_after_a_switch(room):
 async def test_whoever_is_in_the_call_may_hang_up_without_access(
     room, monkeypatch, menu
 ):
-    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {42})
+    monkeypatch.setattr(Scenario, "ALLOWED_ROLE_IDS", {42})
     for uid in (ALICE, BOB):
         room.people[uid].roles = [SimpleNamespace(id=42)]
         await room.click(uid)

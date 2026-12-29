@@ -484,6 +484,10 @@ async def test_every_request_for_a_tool_is_answered_once():
 
 class Tasks:
     def __init__(self):
+        from src.core.preferences import GuildSettings
+        from types import SimpleNamespace
+
+        self.settings = SimpleNamespace(current=GuildSettings())
         self.done = {}
 
     def targets(self):

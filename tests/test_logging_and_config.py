@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from discord.ext import commands
 
+from tests.support.settings import Scenario
 import main
 from src.ai_services import registry
 from src.bot.session.ai_service_coordinator import AIServiceCoordinator
@@ -60,7 +61,7 @@ def test_imports_do_not_configure_logging(tmp_path):
         import src.audio.wakeword
         import main
 
-        assert main.Config.AI_SERVICE_PROVIDER == "openai-live"
+        assert main.registry.default_provider() == "openai-live"
         assert main.Config.OPENAI_API_KEY is None
         assert not logging.getLogger().handlers
         # discord.py itself installs a NullHandler.
@@ -260,7 +261,7 @@ def test_invalid_duration(name, value):
     "setting",
     [
         {"LIVE_START_TIMEOUT_S": "abc"},
-        {"AI_SERVICE_PROVIDER": "nope"},
+        {"MEMBERS_INTENT": "nope"},
         {"DISCORD_TOKEN": ""},
     ],
     ids=lambda s: next(iter(s)),
@@ -365,6 +366,22 @@ def test_invalid_live_settings(name, value):
     )
 
 
+@pytest.mark.parametrize(
+    "roles,flag,expected", [("", "0", False), ("", "1", True), ("17", "0", True)]
+)
+def test_members_intent_at_import(roles, flag, expected):
+    run_python(
+        f"""
+        from src.config.config import Config
+        assert Config.MEMBERS_INTENT is {expected}
+        assert "ALLOWED_ROLE_IDS" not in vars(Config)
+    """,
+        Config.BASE_DIR,
+        ALLOWED_ROLE_IDS=roles,
+        MEMBERS_INTENT=flag,
+    )
+
+
 def test_system_instruction_default_and_override():
     check_services = """
         from src.config.config import Config
@@ -383,7 +400,7 @@ def test_system_instruction_default_and_override():
         assert "one to three sentences unless asked for more" in Config.SYSTEM_INSTRUCTION
         assert "briefly say you're checking" in Config.SYSTEM_INSTRUCTION
         assert "no markdown or lists" in Config.SYSTEM_INSTRUCTION
-        assert Config.LIVE_READY_CUE
+        assert "LIVE_READY_CUE" not in vars(Config)
         assert Config.LIVE_START_TIMEOUT_S == 5
         assert Config.LIVE_SPEECH_EAGERNESS == ""
         """,
@@ -393,7 +410,7 @@ def test_system_instruction_default_and_override():
         check_services
         + """
         assert Config.SYSTEM_INSTRUCTION == ""
-        assert not Config.LIVE_READY_CUE
+        assert "LIVE_READY_CUE" not in vars(Config)
         assert Config.LIVE_START_TIMEOUT_S == 7.5
         assert Config.LIVE_SPEECH_EAGERNESS == "high"
         """,
@@ -410,9 +427,7 @@ def test_blank_models_voices_and_reactions_use_defaults(blank):
     names = (
         "LIVE_MODEL",
         "LIVE_BACKEND_MODEL",
-        "LIVE_VOICE",
         "GEMINI_LIVE_MODEL",
-        "GEMINI_LIVE_VOICE",
         "PI_MODEL",
         "REACTION_GRANT_CONSENT",
     )
@@ -450,18 +465,17 @@ def test_blank_command_prefix_rejected(monkeypatch, prefix):
 
 
 def test_startup_warnings_for_missing_default_key(monkeypatch):
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Scenario, "AI_SERVICE_PROVIDER", "openai-live")
     monkeypatch.setattr(Config, "OPENAI_API_KEY", None)
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "x")
     monkeypatch.setattr(Config, "LIVE_START_TIMEOUT_S", 5)
     monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 5000)
-    (warning,) = registry.startup_warnings()
-    assert "OPENAI_API_KEY" in warning and "gemini-live" in warning
-    assert "x" not in warning
+    assert registry.default_provider() == "gemini-live"
+    assert registry.startup_warnings() == []
     assert Config.startup_warnings() == []
     monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 4999)
-    assert "LIVE_PREROLL_MAX_MS" in registry.startup_warnings()[1]
-    assert "ask again" in registry.startup_warnings()[1]
+    assert "LIVE_PREROLL_MAX_MS" in registry.startup_warnings()[0]
+    assert "ask again" in registry.startup_warnings()[0]
 
 
 @pytest.mark.parametrize("timeout", ["1500", "unused"])
@@ -505,7 +519,7 @@ def test_removed_settings_are_named_at_startup(monkeypatch):
 async def test_coordinator_config_error_names_env_var_without_secret(
     monkeypatch, caplog, initial
 ):
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Scenario, "AI_SERVICE_PROVIDER", "openai-live")
     monkeypatch.setattr(Config, "OPENAI_API_KEY", None)
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "secret-gem")
     factory = Mock(side_effect=ConfigurationError("API key is missing."))
@@ -524,7 +538,7 @@ async def test_coordinator_config_error_names_env_var_without_secret(
         )
     text = ctx.send.await_args.args[0]
     assert "OPENAI_API_KEY" in text and "ref" in text
-    assert ("AI_SERVICE_PROVIDER=gemini-live" if initial else "set gemini-live") in text
+    assert "set gemini-live" in text
     assert "secret-gem" not in text + caplog.text
     assert "ConfigurationError" in caplog.text
 
@@ -540,14 +554,14 @@ async def test_live_missing_key_offers_usable_provider(
 ):
     providers = registry.PROVIDERS
     key = providers[provider].key_env
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", provider)
+    monkeypatch.setattr(Scenario, "AI_SERVICE_PROVIDER", provider)
     monkeypatch.setattr(Config, key, None)
     monkeypatch.setattr(Config, providers[alternative].key_env, "dummy")
     coordinator = AIServiceCoordinator(BotState(), providers, bare_board(1))
     ctx = AsyncMock()
     if initial:
         assert not await coordinator.ensure_ready(ctx)
-        suggestion = f"AI_SERVICE_PROVIDER={alternative}"
+        suggestion = f"{Config.COMMAND_PREFIX}set {alternative}"
     else:
         assert await coordinator.prepare_candidate_provider(provider, ctx, True) is None
         suggestion = f"{Config.COMMAND_PREFIX}set {alternative}"

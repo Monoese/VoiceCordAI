@@ -17,16 +17,17 @@ from src.bot.session.call_card import duration
 from src.bot.session.provider_switcher import IN_PROGRESS
 from src.bot.tasks.task_cards import stopping
 from src.bot.tasks.task_board import TaskBoard, PI_UNAVAILABLE
-from src.bot.tasks.task_store import TaskStore, Saved
+from src.bot.tasks.task_store import TaskStore, Saved, MIGRATIONS
+from src.storage import Database, DatabaseBusy, joined
 from src.bot.tasks.task_retention import Expiry
 from src.bot.tasks.task_buttons import TaskButton, expired
 from src.ai_services.harness import PiLaunch
 from src.bot.tasks.task_sleep import pi_off
-from src.bot.session.context import current_access_policy
+from src.bot.settings import DENIED, GuildConfig, load
 from src.bot.session.guild_session import GuildSession
 from src.bot.session.notices import RECEIPT_S, receipt, wake_word_name, discord_length
 from src.config.config import Config
-from src.core.access import Action
+from src.core.preferences import GuildSettings
 from src.core.tasks import DELEGATION_MODES
 from src.exceptions import ConfigurationError, StateTransitionError
 from src.utils.logger import get_logger
@@ -192,7 +193,12 @@ class VoiceCog(commands.Cog):
         self._boards: dict[int, TaskBoard] = {}
         self._gateway_ready = False
         self._closing = False
-        self._default_launch: PiLaunch | None = None
+        self._database: Database | None = None
+        self._configs: dict[int, GuildConfig] = {}
+        self._initializing: asyncio.Task[None] | None = None
+        self._loaded = False
+        self._gateway_epoch = 0
+        self._launches: dict[int, PiLaunch] = {}
         self._store: TaskStore | None = None
         self._expiry: Expiry | None = None
         self._maintenance: asyncio.Task[None] | None = None
@@ -213,26 +219,91 @@ class VoiceCog(commands.Cog):
     async def cog_load(self) -> None:
         self.bot.add_dynamic_items(TaskButton)
         try:
-            paths = await asyncio.to_thread(Config.storage_paths)
-            self._store = await TaskStore.open(*paths)
+            data = await asyncio.to_thread(Config.data_path)
+            self._database = await Database.open(data, MIGRATIONS)
+        except DatabaseBusy:
+            raise ConfigurationError(
+                "Another bot is using this database. Stop it or choose another DATA_DIR."
+            ) from None
         except Exception as exc:
             log_unexpected(
                 logger,
-                "Pi unavailable: check host storage and other bot processes",
+                "Database unavailable; owner-only voice, Pi disabled. Check DATA_DIR.",
                 exc=exc,
             )
-            self._store = TaskStore(Config.PI_WORKDIR)
-        if self._store.valid and Config.DELEGATION_MODE == "local":
-            try:
-                self._default_launch = await TaskBoard.preflight()
-            except ConfigurationError:
-                logger.warning(
-                    "Pi unavailable at startup. Try /set local after fixing the host setup."
-                )
 
-        if self._store.valid:
-            self._expiry = Expiry(self._store, self._expired)
-            self._maintenance = asyncio.create_task(self._expiry.run())
+    def _config(self, gid: int) -> GuildConfig:
+        if gid not in self._configs:
+            self._configs[gid] = GuildConfig(
+                gid,
+                lambda id: self.bot.get_guild(id),
+                self.task_owner_id,
+                self._database if self._loaded else None,
+                changed=lambda old, new: self._published(gid, old, new),
+                stop_pi=lambda: self.board_for(gid).stop_admission(),
+            )
+        return self._configs[gid]
+
+    def _published(self, gid: int, old: GuildSettings, new: GuildSettings) -> None:
+        if board := self._boards.get(gid):
+            board.settings_changed(
+                old.TASK_APPROVAL != new.TASK_APPROVAL, old.ACCESS != new.ACCESS
+            )
+        if old.ACCESS != new.ACCESS:
+            if session := self._sessions.get(gid):
+                self._recheck_access(session.guild)
+            if (ctx := self._connecting.get(gid)) and not self._config(gid).allows(
+                ctx.author.id
+            ):
+                self._connecting.pop(gid, None)
+
+    async def _initialize(self, guilds: tuple[int, ...]) -> None:
+        self._store = TaskStore(Config.PI_WORKDIR)
+        db = self._database
+        if db:
+            try:
+                snapshots = await db.transaction(lambda conn: load(conn, guilds))
+            except Exception as exc:
+                log_unexpected(
+                    logger,
+                    "Settings unavailable; owner-only voice, Pi disabled.",
+                    exc=exc,
+                )
+                await db.aclose()
+                self._database = None
+            else:
+                for gid, snapshot in snapshots.items():
+                    config = self._config(gid)
+                    config.current, config.invalid = snapshot
+                    config.database = db
+                try:
+                    work = await asyncio.to_thread(Config.resolve_pi_workdir)
+                    self._store = await TaskStore.attach(work, db)
+                except Exception as exc:
+                    log_unexpected(
+                        logger,
+                        "Pi unavailable: check PI_WORKDIR and jobs lock",
+                        exc=exc,
+                    )
+        if self._store.valid and not self._closing:
+            local = [
+                gid
+                for gid, c in self._configs.items()
+                if c.current.DELEGATION_MODE == "local"
+            ]
+            if local:
+                try:
+                    launch = await TaskBoard.preflight()
+                except ConfigurationError:
+                    logger.warning(
+                        "Pi unavailable. Try /set local after fixing the host setup."
+                    )
+                else:
+                    self._launches = dict.fromkeys(local, launch)
+            if not self._closing:
+                self._expiry = Expiry(self._store, self._expired)
+                self._maintenance = asyncio.create_task(self._expiry.run())
+        self._loaded = True
 
     def _expired(self, saved: Saved) -> None:
         if board := self._boards.get(saved.guild_id):
@@ -249,14 +320,13 @@ class VoiceCog(commands.Cog):
             raise commands.CheckFailure()
         if guild_id not in self._boards:
             board = TaskBoard(
-                guild_id,
-                self.bot.get_guild,
+                self._config(guild_id),
                 None,
-                owner_id=self.task_owner_id,
                 ready=self._gateway_ready,
                 store=self._store,
             )
-            board.use(self._default_launch)
+            if launch := self._launches.pop(guild_id, None):
+                board.use(launch)
             self._boards[guild_id] = board
         return self._boards[guild_id]
 
@@ -341,6 +411,8 @@ class VoiceCog(commands.Cog):
                 except asyncio.CancelledError:
                     cancelled = True
             close.result()
+        if self._database:
+            await joined(asyncio.create_task(self._database.aclose()))
         if cancelled:
             raise asyncio.CancelledError
         logger.info("All active sessions cleaned up.")
@@ -730,7 +802,7 @@ class VoiceCog(commands.Cog):
         )
 
     async def _restore_tasks(self, guild: discord.Guild) -> None:
-        if self._closing or not self._store or guild.unavailable:
+        if self._closing or not self._loaded or not self._store or guild.unavailable:
             return
         board = self.board_for(guild.id)
         task = asyncio.create_task(board.restore())
@@ -1013,6 +1085,7 @@ class VoiceCog(commands.Cog):
             )
 
     def _gateway(self, ready: bool) -> None:
+        self._gateway_epoch += 1
         self._gateway_ready = ready
         for board in self._boards.values():
             board.access.gateway(ready)
@@ -1030,6 +1103,20 @@ class VoiceCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
+        if self._closing:
+            return
+        if not self._loaded:
+            epoch = self._gateway_epoch
+            if not self._initializing:
+                guilds = tuple(g.id for g in self.bot.guilds)
+                task = self._initializing = asyncio.create_task(
+                    self._initialize(guilds)
+                )
+                self._cleanup_tasks.add(task)
+                task.add_done_callback(self._cleanup_tasks.discard)
+            await joined(self._initializing)
+            if self._closing or epoch != self._gateway_epoch:
+                return
         for guild_id in tuple(self._boards):
             if self.bot.get_guild(guild_id) is None:
                 self._remove_board(guild_id)
@@ -1057,13 +1144,10 @@ class VoiceCog(commands.Cog):
     def _can_hang_up(self, ctx: commands.Context) -> bool:
         return self.session_for(ctx) is not None
 
-    @staticmethod
-    def _may_control(ctx: commands.Context) -> bool:
-        author = ctx.author
-        member = author if isinstance(author, discord.Member) else None
-        return current_access_policy().is_allowed(
-            member, Action.CONTROL, user_id=author.id
-        )
+    def _may_control(self, ctx: commands.Context) -> bool:
+        if not ctx.guild or self._closing or not self._loaded:
+            return False
+        return self._config(ctx.guild.id).allows(ctx.author.id)
 
     async def cog_after_invoke(self, ctx: commands.Context) -> None:
         # A connection or model change can lose the session while it waits.
@@ -1088,7 +1172,7 @@ class VoiceCog(commands.Cog):
         elif isinstance(error, commands.CheckFailure):
             if isinstance(ctx, MenuContext):
                 await ctx.send(
-                    "You don’t have access to that here.",
+                    DENIED,
                     ephemeral=True,
                     delete_after=RECEIPT_S,
                 )
@@ -1167,16 +1251,21 @@ class VoiceCog(commands.Cog):
         session = self.session_for(ctx)
         acknowledge = ctx.defer if isinstance(ctx, MenuContext) else None
         if not session:
-            if model is not None or tasks is None or ctx.guild is None:
-                await receipt(ctx, _connect_first())
-                return
+            assert ctx.guild
             board = self.board_for(ctx.guild.id)
-            error = await board.set_mode(tasks.lower(), acknowledge)
-            await receipt(
-                ctx,
-                error
-                or ("Pi on." if board.runner else "Pi off. Existing tasks continue."),
+            if model:
+                model = model.lower()
+                spec = self.provider_specs.get(model)
+                if not spec or not spec.is_usable():
+                    await receipt(ctx, "Choose an available model with `/set`.")
+                    return
+            error = await board.configure(
+                ctx.author.id, tasks.lower() if tasks else None, model, acknowledge
             )
+            text = "Pi on." if board.runner else "Pi off. Existing tasks continue."
+            if model:
+                text = f"Saved {model} for the next /connect. {text}"
+            await receipt(ctx, error or text)
             return
         try:
             if model is None:
@@ -1287,7 +1376,9 @@ class VoiceCog(commands.Cog):
         """Stop a task, or all tasks. Leave blank to choose."""
         assert ctx.guild
         board = self.board_for(ctx.guild.id)
-        if not (jobs := board.jobs()):
+        if not board.settings.allows(ctx.author.id, task=True):
+            await receipt(ctx, DENIED)
+        elif not (jobs := board.jobs()):
             await receipt(ctx, NO_TASKS)
         elif number is None:
             picker = CancelPicker(board)
@@ -1318,18 +1409,22 @@ class VoiceCog(commands.Cog):
         board = self.board_for(ctx.guild.id)
         spec = session.ai_coordinator.active_spec if session else None
         local = board.runner is not None
-        jobs = board.jobs()
-        wake = duration(Config.LIVE_WINDOW_IDLE_SECONDS)
+        settings = board.settings.current
+        tasks = board.settings.allows(ctx.author.id, task=True)
+        jobs = board.jobs() if tasks else ()
+        wake = duration(settings.LIVE_WINDOW_IDLE_SECONDS)
         word = wake_word_name()
-        timers = f"Silence: {duration(Config.LIVE_BUTTON_IDLE_SECONDS)} after Join · {wake} after {word}"
-        timers += f"\nWithout interaction: {duration(Config.LIVE_BUTTON_NO_REPLY_SECONDS)} after Join · {duration(Config.LIVE_NO_REPLY_SECONDS)} after {word}, then a 5s pause or 30s more."
+        timers = f"Silence: {duration(settings.LIVE_BUTTON_IDLE_SECONDS)} after Join · {wake} after {word}"
+        timers += f"\nWithout interaction: {duration(settings.LIVE_BUTTON_NO_REPLY_SECONDS)} after Join · {duration(settings.LIVE_NO_REPLY_SECONDS)} after {word}, then a 5s pause or 30s more."
         lines = (
             [f"{_controls(session) or spec.label} · shared call", timers]
             if session and spec
             else ["Voice disconnected."]
         )
+        if not board.settings.database and ctx.author.id == self.task_owner_id:
+            lines.append("Settings read-only. Check the host logs.")
         if local:
-            owner = Config.TASK_APPROVAL == "owner"
+            owner = settings.TASK_APPROVAL == "owner"
             if not owner or board.owner_known:
                 approval = "owner approval" if owner else "no approval"
                 updates = (
@@ -1350,7 +1445,7 @@ class VoiceCog(commands.Cog):
         if local or jobs:
             running = board.running_count
             lines.append(
-                f"{running} approved · {len(jobs) - running} awaiting approval · {Config.PI_MAX_JOBS_PER_GUILD} slots · {duration(Config.PI_JOB_TIMEOUT_S)} per job"
+                f"{running} approved · {len(jobs) - running} awaiting approval · {settings.PI_MAX_JOBS_PER_GUILD} slots · {duration(Config.PI_JOB_TIMEOUT_S)} per job"
             )
             for job in jobs:
                 if not job.card:
@@ -1368,7 +1463,7 @@ class VoiceCog(commands.Cog):
             )
         if self._store and self._store.large:
             lines.append("Pi task storage exceeds 10 GB.")
-        if sleeping := board.sleep_links():
+        if tasks and (sleeping := board.sleep_links()):
             numbers = ", ".join(f"[{n}]({url})" for n, url in sleeping.items())
             lines.append(
                 f"Can continue: {numbers}" + ("" if local else " · turn Pi on first")
@@ -1449,7 +1544,7 @@ class VoiceCog(commands.Cog):
 `/cancel` 选择要停止的任务，`/cancel all` 全部停止。即使没人说话，OpenAI Live 也可能回来播报。
 
 **影响所有人**
-用 `/set` 切换模型或开关 Pi，`/settings` 查看超时和任务。
+`/set` 为本服务器保存模型和 Pi 开关，`/settings` 查看超时和任务。
 `/clear` 只清对话，`/disconnect` 只离开语音。任务继续，仍可查询。重启会中断任务。
 
 **同意范围**
@@ -1474,7 +1569,7 @@ Voice history stays in RAM. Task files and Pi memory stay on the bot’s compute
 OpenAI Live may read updates to the room even after silence.
 
 **For everyone**
-`/set` model or Pi on/off · `/settings` timers and tasks
+`/set` saves this server’s model or Pi on/off · `/settings` timers and tasks
 `/clear` forget the conversation · `/disconnect` leave voice
 Tasks keep running and stay visible after either. Restarting the bot interrupts them.""")
         await ctx.send("\n".join(lines), suppress_embeds=True)

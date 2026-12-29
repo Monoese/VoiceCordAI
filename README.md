@@ -67,12 +67,11 @@ Create a file named `.env` there with your own values, and keep it private:
 ```dotenv
 DISCORD_TOKEN=your_discord_bot_token
 OPENAI_API_KEY=your_openai_api_key
-ALLOWED_USER_IDS=123456789012345678
 ```
 
-The last line is [your own Discord user ID](docs/hosting.md#discord); add friends with commas.
-Without it **everyone in the server can use the bot**, at your cost. For Gemini use
-`GEMINI_API_KEY=…` and `AI_SERVICE_PROVIDER=gemini-live` instead of the OpenAI line.
+For Gemini use `GEMINI_API_KEY=…` instead of the OpenAI line. Only the Discord application
+owner (team owner for a team) has access at first. Add friends in `/settings` on each
+server. The bot remembers the model and Pi switch you choose with `/set`.
 
 **Is Pi installed on this computer?** Then everyone you allow can turn it on and run commands
 there. Read [about Pi](docs/hosting.md#pi) before you add anyone.

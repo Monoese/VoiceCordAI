@@ -20,7 +20,6 @@ from src.bot.session.context import (
     SessionFlags,
     connection_issue,
     in_voice_channel,
-    may_interact,
     refusal,
 )
 from src.bot.session.show_text import TextChannel
@@ -111,7 +110,7 @@ def cannot_join(
 ) -> IgnoredReason | None:
     if flags.closed or flags.control_lost:
         return "ended"
-    if why := refusal(flags, deps.guild, user.id, user):
+    if why := refusal(flags, deps, user.id):
         return why
     return connection_issue(flags, deps.voice) or ("deaf" if flags.deafened else None)
 
@@ -162,7 +161,7 @@ class CallDesk:
             memory=deps.memory,
             news=deps.news,
             may_visit=self._may_visit,
-            has_access=lambda uid: may_interact(deps.guild, uid),
+            has_access=deps.coordinator.board.settings.allows,
             on_access_lost=lambda uid: stop_user(uid, "access"),
             is_member_present=lambda uid: in_voice_channel(deps.voice, uid),
             link_ok=self._link_ok,
@@ -262,7 +261,7 @@ class CallDesk:
         now = self._permit(user.id)
         if now is not permit and (now or outcome in ("joined", "again")):
             return EARLIER_CLICK
-        limit = duration(Config.LIVE_BUTTON_IDLE_SECONDS)
+        limit = duration(self.call.button_limit(user.id))
         if now is not None and self._flags.deafened:
             return DEAFENED
         if now is not None and not self.call.hears(user.id):
@@ -319,7 +318,7 @@ class CallDesk:
 
     def _cue(self, sound: str = "live_start") -> bool:
         """False if it should have played, and did not."""
-        if not Config.LIVE_READY_CUE or self._flags.closed or self._flags.control_lost:
+        if self._flags.closed or self._flags.control_lost:
             return True
         try:
             return self._deps.voice.audio_playback_manager.overlay_cue(sound)
@@ -378,12 +377,12 @@ class CallDesk:
         notices, spec = self._deps.notices, self._deps.coordinator.active_spec
         match notice:
             case PersonLeft(person, "no_reply") if person.way == "button":
-                limit = duration(Config.LIVE_BUTTON_NO_REPLY_SECONDS)
+                limit = duration(notice.no_reply_s)
                 notices.spawn_notice(
                     f"{escape_inline(person.name)}: you left after {limit} without interaction. **{JOIN}** to return."
                 )
             case PersonLeft(person, "idle") if person.way == "button":
-                limit = duration(Config.LIVE_BUTTON_IDLE_SECONDS)
+                limit = duration(notice.idle_s)
                 notices.spawn_notice(
                     f"{escape_inline(person.name)}: you left the call after {limit} of silence. **{JOIN}** to return."
                 )

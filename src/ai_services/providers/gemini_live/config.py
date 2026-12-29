@@ -10,7 +10,7 @@ from src.ai_services.group_prompt import (
 )
 from src.ai_services.local_tools import SHOW_TEXT, LEAVE_CALL
 from src.config.config import Config
-from src.core.preferences import SessionPreferences
+from src.core.preferences import SessionPreferences, GuildSettings
 from src.exceptions import ConfigurationError
 
 
@@ -34,7 +34,7 @@ class GeminiLiveSettings:
 
     api_key: str | None
     model: str
-    voice: str = "Kore"
+    voice: str = GuildSettings.GEMINI_LIVE_VOICE
     enable_google_search: bool = False
     preroll_max_ms: int = 10000
     start_timeout_s: float = 5.0
@@ -46,15 +46,16 @@ class GeminiLiveSettings:
 
     @classmethod
     def from_config(cls, preferences: SessionPreferences | None = None) -> Self:
+        guild = preferences.settings if preferences else GuildSettings()
         return cls(
             api_key=Config.GEMINI_API_KEY,
             model=Config.GEMINI_LIVE_MODEL,
-            voice=Config.GEMINI_LIVE_VOICE,
+            voice=guild.GEMINI_LIVE_VOICE,
             enable_google_search=Config.GEMINI_LIVE_ENABLE_GOOGLE_SEARCH,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
             instructions=with_group_rules(
-                Config.SYSTEM_INSTRUCTION,
+                guild.instructions(Config.SYSTEM_INSTRUCTION),
                 GEMINI_QUIET,
                 "You have no voice tools for Pi. Earlier tasks are context only. For local tasks, direct people to Discord.",
             ),

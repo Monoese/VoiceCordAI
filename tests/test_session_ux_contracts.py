@@ -14,6 +14,7 @@ from src.audio.output import OutputController
 from tests.support.sessions import session_with_board
 from src.bot.session.call_settings import LiveWindowState
 from src.bot.state import BotStateEnum
+from tests.support.settings import Scenario
 from src.config.config import Config
 from tests.support.ingress import write
 from tests.support.live_sessions import live_session, open_call, session_on_fakes
@@ -26,8 +27,8 @@ async def test_card_names_only_configured_companies_and_the_task_destination(
     monkeypatch,
 ):
     session, _ = await live_session()
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {1})
-    monkeypatch.setattr(Config, "TASK_CARD_CHANNEL", 123456)
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {1})
+    monkeypatch.setattr(Scenario, "TASK_CARD_CHANNEL", 123456)
     specs = session.ai_coordinator.provider_specs
     specs["openai-live"] = spec("openai-live", api_key=lambda: "offline")
     specs["gemini-live"] = spec("gemini-live", api_key=lambda: None)
@@ -46,7 +47,7 @@ async def test_card_names_only_configured_companies_and_the_task_destination(
 
 @pytest.mark.asyncio
 async def test_set_provider_keeps_one_status_message(monkeypatch):
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Scenario, "AI_SERVICE_PROVIDER", "openai-live")
 
     guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
     bot = MagicMock()
@@ -160,8 +161,8 @@ async def test_live_connect_creates_card_after_capture_and_ready_cue_and_card_co
     monkeypatch,
 ):
     """#30, #31, #32: capture starts before card create; ready cue plays once on ACTIVE if idle; card shows trigger & truthful close reason."""
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
-    monkeypatch.setattr(Config, "LIVE_READY_CUE", True)
+    monkeypatch.setattr(Scenario, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Scenario, "LIVE_READY_CUE", True)
 
     guild, voice_channel, text_channel, member, vc = make_guild_and_channel()
     bot = MagicMock(user=SimpleNamespace(id=9999))

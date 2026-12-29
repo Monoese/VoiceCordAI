@@ -3,7 +3,7 @@
 VoiceCordAI is a Python 3.13 Discord voice bot managed with `uv`. OpenAI and
 Gemini share one streaming pipeline. `openai-live` and `gemini-live` hold one call
 that everybody shares, mixed into one stream. Only `openai-live` can delegate to Pi by voice.
-Switch with `/set [model] [tasks]` (text: `/set local` or `/set cloud` for tasks).
+Switch and save per server with `/set [model] [tasks]` (text: `/set local` or `/set cloud` for tasks).
 The same commands and access checks serve Discord's `/` menu and text messages
 (`COMMAND_PREFIX`, default `/`). Only the hidden text alias `brain` is extra.
 Register once at login. Menu set, clear and disconnect are public from defer on;
@@ -15,7 +15,11 @@ minutes of connected time with people, and delete it on last exit.
 
 - `src/core/`: shared domain types including `ConsentRegistry` (sole consent
   ledger), `AccessPolicy`, task types.
-- Only `src/config/` reads the environment.
+- Only `src/config/` reads the environment. GuildSettings in core/preferences.py
+  declares all Discord settings; bot/settings.py owns validation, import and publication.
+  Import once on first full READY in the same transaction as its marker. One writer
+  per guild, compare only edited fields, join writes through publication.
+  Never start a second process on a busy database. Read failure: owner voice only, Pi off.
 - `src/audio/`: capture, wake word, playback. Keep inbound DAVE decryption and
   patches to `voice_recv` internals in `dave_adapter.py`.
 - `src/ai_services/`: provider managers. `registry.py` (`ProviderSpec`) defines
@@ -64,7 +68,8 @@ new branch of a listener.
   tasks go on. A shared call keeps its people and reconnects. A forgotten
   conversation ignores late writes.
 - Authorize audio by packet arrival, not callback time.
-- Role lists require Members intent. Recheck access from the current guild
+- Empty list = owner only. Open voice disables Pi; only the application or team
+  owner can manage remaining work. Role lists require Members intent. Recheck access from the current guild
   cache, never the original message. On loss stop just that caller, not
   their ear. Clear mixed speech and /say credit, including in-flight
   delegations. Recheck participants (including typists) at each Pi write;
@@ -134,7 +139,7 @@ new branch of a listener.
 - Local mode enables text tasks on every model. `ProviderSpec.local_tasks`
   means voice support; only a connection with Pi tools may use them.
   Only explicit tasks settings change admission. Cloud closes immediately; local
-  commits after preflight. Discard stale provider candidates. Failed voice
+  commits after preflight, storage and a final request and access check. Discard stale provider candidates. Failed voice
   updates do not roll back text. Bind tools and mirrors to link and admission.
   Off invalidates unopened prompts, changes and Continue forms, not started
   tasks or public answers to their questions.
@@ -155,7 +160,7 @@ new branch of a listener.
 - Tell the `openai-live` front model each backend tool it has (`effective_instructions`):
   it sees no tool list, and history can come from a call with other tools.
   Mirror verified text actions silently to that local call only, never as speech.
-- Require a user or role list. Pi runs unsandboxed with host privileges. Send
+- Require list mode. Freeze approval per round. Pi runs unsandboxed with host privileges. Send
   only the posted request, changes and answers, after any required owner approval.
   Allowlist the environment; never log task content, bot credentials or raw RPC.
 - `tell_task` needs the same speech and access as `run_task`. `read_task` needs

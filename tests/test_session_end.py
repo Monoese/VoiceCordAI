@@ -13,6 +13,7 @@ from src.bot.cogs import voice_cog
 from src.bot.cogs.voice_cog import VoiceCog
 from tests.support.sessions import session_with_board
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
+from tests.support.settings import Scenario
 from src.config.config import Config
 from src.exceptions import StateTransitionError
 from tests.support import probe
@@ -31,8 +32,8 @@ OWNER = SimpleNamespace(id=99, roles=[])
 
 @pytest.mark.parametrize("end", ["fence_control_lost", "fence_cleanup"])
 async def test_a_waiting_task_can_start_after_the_session_ends(end, monkeypatch):
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({OWNER.id}))
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset({OWNER.id}))
     session = await make_session(task_owner_id=OWNER.id)
     board, runner, cards = session.board, FakeRunner(), []
     board.runner = runner

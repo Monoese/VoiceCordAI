@@ -19,6 +19,7 @@ from src.bot.session.notices import escape_inline
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.session.voice_connection_manager import VoiceConnectionManager
 from src.bot.state import BotState, BotStateEnum
+from tests.support.settings import Scenario
 from src.config.config import Config
 from src.core.consent import ConsentRegistry
 from tests.support import probe
@@ -382,7 +383,7 @@ async def test_status_message_bounded_and_escaped(name):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", PROVIDERS)
 async def test_the_card_explains_every_model_in_plain_words(name, monkeypatch):
-    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {7})
+    monkeypatch.setattr(Scenario, "ALLOWED_ROLE_IDS", {7})
     model = PROVIDERS[name]
     state = BotState()
     await state.set_state(BotStateEnum.STANDBY)

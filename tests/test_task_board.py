@@ -18,13 +18,13 @@ from src.ai_services.harness.pi_workspace import PiWorkspace
 from src.bot.tasks import task_board
 from tests.support.sessions import attached_board
 from src.bot.tasks.task_cards import BoardCard, scrub
+from tests.support.settings import Scenario
 from src.config.config import Config
 from src.core.tasks import (
     OUTCOME_UNKNOWN,
     RESULT_LINE_BYTES,
     TaskResult,
 )
-from src.exceptions import ConfigurationError
 from tests.support.discord_payload import check_payload
 from tests.support.fake_runner import FakeRunner
 from tests.support.sessions import Click, make_session, wait_until
@@ -37,13 +37,13 @@ FRIEND = SimpleNamespace(id=42, roles=[SimpleNamespace(id=7)], display_name="Ali
 OTHER = SimpleNamespace(id=13, roles=[])
 
 
-async def test_approval_setting(monkeypatch):
-    assert Config.TASK_APPROVAL == "off"
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
-    Config.validate()
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "unknown")
-    with pytest.raises(ConfigurationError, match="TASK_APPROVAL"):
-        Config.validate()
+async def test_approval_setting():
+    from src.bot.settings import validate
+    from src.core.preferences import GuildSettings
+
+    assert GuildSettings.TASK_APPROVAL == "off"
+    assert validate("TASK_APPROVAL", "owner", 1)
+    assert not validate("TASK_APPROVAL", "unknown", 1)
 
 
 class Room:
@@ -164,8 +164,8 @@ class Room:
 
 @pytest_asyncio.fixture
 async def room(monkeypatch):
-    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", frozenset({7}))
-    monkeypatch.setattr(Config, "PI_MAX_JOBS_PER_GUILD", 3)
+    monkeypatch.setattr(Scenario, "ALLOWED_ROLE_IDS", frozenset({7}))
+    monkeypatch.setattr(Scenario, "PI_MAX_JOBS_PER_GUILD", 3)
     r = Room((await make_session()).deps)
     try:
         yield r
@@ -178,7 +178,7 @@ async def room(monkeypatch):
 async def test_only_posted_approved_tasks_can_be_read_or_changed(
     room, approval, monkeypatch
 ):
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({OWNER.id}))
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset({OWNER.id}))
     room.submit()
     assert "No such" in room.read()
     assert "No such" in room.tell()
@@ -207,7 +207,7 @@ async def test_only_posted_approved_tasks_can_be_read_or_changed(
 async def test_approval_then_a_change_and_cancel_in_the_same_turn(
     room, approval, monkeypatch
 ):
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({OWNER.id}))
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset({OWNER.id}))
     room.submit()
     card = await room.card()
     await Click(OWNER).press(card, "Run")
@@ -327,7 +327,7 @@ async def test_stop_during_note_post_fences_the_write(room, stop, monkeypatch):
     elif stop == "close":
         room.board.close_sync()
     elif stop == "access":
-        monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", frozenset({8}))
+        monkeypatch.setattr(Scenario, "ALLOWED_ROLE_IDS", frozenset({8}))
     elif stop == "clear":
         room.deps.memory.forget()
     else:
@@ -372,9 +372,8 @@ async def test_uncached_author_cannot_use_a_stale_role(room):
     room.members.clear()
     room.submit()
     job = await room.runner.started()
-    assert "queued" in room.tell()
-    await wait_until(lambda: room.notes or job.changes)
-    assert not job.changes and "Not sent" in room.notes[-1].content
+    assert "Not allowed" in room.tell()
+    assert not job.changes and not room.notes
 
 
 async def test_result_wins_while_changes_are_still_settling(room):
@@ -571,7 +570,7 @@ async def test_off_then_on_blocks_old_writes(room, stage, tmp_path):
 async def test_initialize_capture_does_not_overwrite_the_guild_mode(
     tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({42}))
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset({42}))
     session = await make_session()
     room = Room(session.deps)
     trace = tmp_path / "trace"
@@ -639,9 +638,9 @@ async def test_open_role_only_posts_before_running_and_reports_once(room):
 
 @pytest.mark.parametrize("problem", ["empty", "owner", "runner"])
 async def test_unavailable_never_opens(room, problem, monkeypatch):
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
     if problem == "empty":
-        monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", frozenset())
+        monkeypatch.setattr(Scenario, "ALLOWED_ROLE_IDS", frozenset())
     runner = None if problem == "runner" else room.runner
     owner = None if problem == "owner" else OWNER.id
     board = attached_board(room.deps, runner, owner_id=owner)
@@ -704,7 +703,7 @@ async def test_post_failure_is_final(room, failure, caplog):
 
 @pytest.fixture
 def approval(monkeypatch):
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
 
 
 @pytest.mark.parametrize(
@@ -846,8 +845,8 @@ async def test_cancel_during_start_obeys_access_and_waits_for_reaping(room, via)
 
 @pytest.mark.parametrize("mode", ["off", "owner"])
 async def test_last_slot_is_taken_before_posting(room, monkeypatch, mode):
-    monkeypatch.setattr(Config, "TASK_APPROVAL", mode)
-    monkeypatch.setattr(Config, "PI_MAX_JOBS_PER_GUILD", 1)
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", mode)
+    monkeypatch.setattr(Scenario, "PI_MAX_JOBS_PER_GUILD", 1)
     room.submit()
     assert "limit reached (1). Cancel one or wait." in room.submit("other", "b")
     msg = await room.card()

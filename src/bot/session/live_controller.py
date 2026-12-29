@@ -25,7 +25,6 @@ from src.bot.session.context import (
     SessionDeps,
     SessionFlags,
     in_voice_channel,
-    may_interact,
 )
 from src.bot.session.live_call import LiveCall
 from src.bot.session.notices import (
@@ -82,7 +81,7 @@ class LiveModeController:
         if self._flags.deafened:  # They said it before a moderator deafened me.
             self._deps.notices.ignored(user_id, "word", "deaf")
             return
-        if not may_interact(self._deps.guild, user_id):
+        if not self._deps.coordinator.board.settings.allows(user_id):
             self._deps.notices.ignored(user_id, "word", "access")
             return
         source = self._deps.consent.snapshot.scanner(user_id)
@@ -300,7 +299,7 @@ class LiveModeController:
             self.runtime.recheck_access()
         # An ear without a mic may have a wake word still being recognized.
         for uid in self._deps.consent.snapshot.grants:
-            if self.ingress and not may_interact(self._deps.guild, uid):
+            if self.ingress and not self._deps.coordinator.board.settings.allows(uid):
                 self.ingress.forget_wake(uid)
 
     def stop_user_sync(

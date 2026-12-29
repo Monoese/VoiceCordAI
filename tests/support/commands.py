@@ -11,9 +11,24 @@ from main import VoiceBot
 from src.bot.cogs.voice_cog import VoiceCog
 from tests.support import probe
 from tests.support.sessions import Click
+from tests.support.settings import OfflineGuild
 
 
 opened_bots = []
+
+
+class CommandCog(VoiceCog, name="VoiceCog"):
+    def attached(self):
+        self._loaded = True
+
+    def _config(self, gid):
+        if gid in self._boards:
+            return self._boards[gid].settings
+        if gid not in self._configs:
+            self._configs[gid] = OfflineGuild(
+                gid, lambda uid: self.bot.get_guild(uid), self.task_owner_id
+            )
+        return self._configs[gid]
 
 
 async def command_bot(providers=None, session=None):
@@ -24,11 +39,15 @@ async def command_bot(providers=None, session=None):
         allowed_mentions=discord.AllowedMentions.none(),
     )
     bot.dispatch = MagicMock()
-    cog = VoiceCog(bot, providers or {})
+    cog = CommandCog(bot, providers or {})
     if session:
         probe.register_session(cog, session)
     await bot.add_cog(cog)
     opened_bots.append(bot)
+    if session:
+        cog.attached()
+    elif not bot.guilds:
+        await cog.on_ready()
     return bot
 
 

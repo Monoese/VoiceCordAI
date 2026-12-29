@@ -31,6 +31,7 @@ from src.bot.session.notices import (
     wake_word_name,
 )
 from src.config.config import Config
+from src.core.preferences import GuildSettings
 from src.bot.state import BotState, BotStateEnum
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -56,6 +57,7 @@ class SessionUIManager:
         guild: discord.Guild,
         bot_state: BotState,
         *,
+        settings: Callable[[], GuildSettings] = GuildSettings,
         spec_lookup: Callable[[], ProviderSpec | None] = lambda: None,
         providers: Callable[[], Iterable[ProviderSpec]] = lambda: (),
         local_tasks_on: Callable[[], bool] = lambda: False,
@@ -63,6 +65,7 @@ class SessionUIManager:
         typed_input: Callable[[], bool] = lambda: False,
     ):
         self.guild = guild
+        self._settings = settings
         self._spec_lookup = spec_lookup
         self._providers = providers
         self._local_tasks_on = local_tasks_on
@@ -127,12 +130,12 @@ class SessionUIManager:
             scope = "Pi on" if local else "New Pi tasks off"
             approval = (
                 "with owner approval"
-                if Config.TASK_APPROVAL == "owner"
+                if self._settings().TASK_APPROVAL == "owner"
                 else "without approval"
             )
             destination = (
-                f"in <#{Config.TASK_CARD_CHANNEL}>"
-                if Config.TASK_CARD_CHANNEL
+                f"in <#{self._settings().TASK_CARD_CHANNEL}>"
+                if self._settings().TASK_CARD_CHANNEL
                 else "here for voice, in the command channel for text"
             )
             lines += (
@@ -183,9 +186,9 @@ class SessionUIManager:
         prefix = Config.COMMAND_PREFIX
         top = self._paused(model)
         if not top:
-            wait = "the tone" if Config.LIVE_READY_CUE else "🟢"
+            wait = "the tone" if self._settings().LIVE_READY_CUE else "🟢"
             wake = f"Add {ear}, say “{word}”, wait for {wait}."
-            silence = duration(Config.LIVE_WINDOW_IDLE_SECONDS)
+            silence = duration(self._settings().LIVE_WINDOW_IDLE_SECONDS)
             top = status_lines(self.call_card or CallCard(), model)
             top += f"\n{how_to_lines(self._typed_input())}\n{wake} You’re out after {silence} of silence."
         top += f"\nRemove {ear} to stop hands-free joining and calls started that way. "

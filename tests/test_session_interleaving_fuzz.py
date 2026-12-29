@@ -10,7 +10,7 @@ import pytest
 
 from src.ai_services.events import ToolBatchRequestedEvent, ToolOutput
 from src.audio.contracts import CallChunk
-from src.config.config import Config
+from tests.support.settings import Scenario
 from src.core.consent import ConsentRegistry
 from tests.ai_services.fake_live_server import FakeLiveWSServer
 from tests.support.live_windows import Window
@@ -36,7 +36,7 @@ class _StateTransitionLogCatcher(logging.Handler):
 
 async def _run_fuzz_seed(seed, monkeypatch):
     rng = random.Random(seed)
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset(PEOPLE))
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset(PEOPLE))
     room = await Room.open(monkeypatch)
     game = History(room, rng)
     catcher = _StateTransitionLogCatcher()

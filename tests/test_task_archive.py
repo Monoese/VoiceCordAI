@@ -19,10 +19,12 @@ import pytest_asyncio
 from src.bot.tasks import task_store, task_retention
 from src.bot.tasks.task_retention import Expiry
 from tests.support.sessions import wait_until
+from tests.support.settings import OfflineGuild
 from src.bot.tasks.task_board import TaskBoard
 from src.bot.tasks.task_store import TaskStore, MIGRATIONS
 from src.storage import Database
 from src.ai_services.harness.pi_workspace import PiWorkspace
+from tests.support.settings import Scenario
 from src.config.config import Config
 from tests.support.inputs import ALICE, task_click
 from tests.support.shared_room import Room
@@ -52,10 +54,8 @@ class Host:
 
     async def connect(self):
         board = TaskBoard(
-            1,
-            lambda _: self.guild,
+            OfflineGuild(1, lambda _: self.guild, 999),
             runner(self.path),
-            owner_id=ALICE,
             ready=True,
             clock=self.room.clock,
             store=self.store,
@@ -104,7 +104,7 @@ class Host:
 @pytest_asyncio.fixture
 async def host(tmp_path, monkeypatch):
     room = await Room.open(monkeypatch)
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE})
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE})
     h = Host(tmp_path, room)
     await h.boot()
     try:
@@ -181,7 +181,7 @@ async def test_numbers_lock_and_two_guilds(host):
     assert h.store.issue(1) == h.store.issue(2) == 2
 
 
-@pytest.mark.parametrize("bad", ["corrupt", "truncated", "new", "empty", "readonly"])
+@pytest.mark.parametrize("bad", ["corrupt", "truncated", "new", "readonly"])
 async def test_bad_archive_not_touched(host, bad, caplog):
     await host.submit()
     file = host.meta
@@ -190,8 +190,6 @@ async def test_bad_archive_not_touched(host, bad, caplog):
         file.write_bytes(b"MARKER" * 100)
     elif bad == "truncated":
         file.write_bytes(file.read_bytes()[:250])
-    elif bad == "empty":
-        file.write_bytes(b"")
     elif bad == "readonly":
         file.chmod(0o400)
     else:
@@ -201,6 +199,50 @@ async def test_bad_archive_not_touched(host, bad, caplog):
     with pytest.raises((ValueError, sqlite3.DatabaseError, OSError)):
         await TaskStore.open(host.path, file.parent)
     assert file.read_bytes() == before and "MARKER" not in caplog.text
+
+
+async def test_empty_database_before_first_migration(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    (data / "bot.db").touch(mode=0o600)
+    db = await Database.open(data, MIGRATIONS)
+    await db.aclose()
+    assert (data / "bot.db").stat().st_size > 0
+
+
+async def test_unlink_only_local_names(host):
+    import socket
+
+    await host.submit()
+    root = host.path / "jobs" / host.saved.job_id
+    work = root / "work"
+    original = host.path / "external"
+    original.write_text("safe")
+    (work / "copy").hardlink_to(original)
+    (session,) = (root / "session").iterdir()
+    other = host.path / "session-copy"
+    other.hardlink_to(session)
+    expected = session.read_bytes()
+    os.mkfifo(work / "pipe")
+    with socket.socket(socket.AF_UNIX) as sock:
+        fd = os.open(".", os.O_RDONLY)
+        try:
+            os.chdir(work)
+            sock.bind("socket")
+        finally:
+            os.fchdir(fd)
+            os.close(fd)
+        await expiry(host).scan()
+    assert not root.exists() and original.read_text() == "safe"
+    assert other.read_bytes() == expected
+
+
+@pytest.mark.parametrize("terminal", ["Rejected", "Not started"])
+async def test_unstarted_notice(host, terminal):
+    from dataclasses import replace
+
+    await host.submit()
+    assert "kept" not in replace(host.saved, terminal=terminal).notice
 
 
 async def test_migration_and_lock(tmp_path):
@@ -309,14 +351,14 @@ async def test_storage_paths_are_private_and_outside_jobs(host, monkeypatch, inv
     from src.exceptions import ConfigurationError
 
     with pytest.raises((ConfigurationError, ValueError, OSError)):
-        await TaskStore.open(*Config.storage_paths())
+        await TaskStore.open(Config.resolve_pi_workdir(), Config.data_path())
 
 
 async def test_keep_requires_live_access_and_a_committed_write(host, monkeypatch):
     await host.submit()
     result = host.room.tasks[-1]
     with monkeypatch.context() as patch:
-        patch.setattr(Config, "ALLOWED_USER_IDS", {900})
+        patch.setattr(Scenario, "ALLOWED_USER_IDS", {900})
         assert "Not allowed" in (await host.press(result, "Keep")).answer
 
     def full(db, data):
@@ -339,7 +381,7 @@ async def test_cog_restores_in_cloud_without_executable_and_no_replay(
     from main import VoiceBot
 
     monkeypatch.setattr(Config, "PI_COMMAND", "does-not-exist")
-    monkeypatch.setattr(Config, "DELEGATION_MODE", "cloud")
+    monkeypatch.setattr(Scenario, "DELEGATION_MODE", "cloud")
     monkeypatch.setattr(VoiceBot, "guilds", [host.guild])
     bot = await command_bot()
     bot.get_guild = lambda gid: host.guild
@@ -425,7 +467,7 @@ async def test_expiry_keeps_roots_outside_targets_and_counter(host):
         "session_mtime",
         "future",
         "unexpected",
-        "hardlink",
+        "session_pipe",
         "session_link",
         "record_changed",
         "wrong_owner",
@@ -455,8 +497,9 @@ async def test_ambiguous_expiry_is_not_a_deletion(host, case, monkeypatch):
         os.utime(root if case == "root_mtime" else file, (when, when))
     elif case == "unexpected":
         (root / "other").write_text("owner")
-    elif case == "hardlink":
-        (outside / "mine").hardlink_to(file)
+    elif case == "session_pipe":
+        file.unlink()
+        os.mkfifo(file)
     elif case == "session_link":
         file.rename(outside / "mine")
         file.symlink_to(outside / "mine")

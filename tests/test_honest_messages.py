@@ -7,7 +7,7 @@ import discord
 import pytest
 
 from src.bot.session.call_settings import LiveWindowState
-from src.config.config import Config
+from tests.support.settings import Scenario
 from tests.support.commands import command_bot, text_command
 from tests.support.live_harness import LIVE_CAPS
 from tests.support.live_sessions import EAR, Card, live_session
@@ -83,7 +83,7 @@ async def test_an_ear_during_a_switch_counts_but_does_not_start_a_call():
 
 @pytest.mark.asyncio
 async def test_someone_without_access_is_told_once_for_repeated_reactions(monkeypatch):
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE})
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE})
     session, _ = await room()
     session.guild.get_member = lambda uid: None
     for _ in range(2):
@@ -97,7 +97,7 @@ async def test_someone_without_access_is_told_once_for_repeated_reactions(monkey
 async def test_a_removal_is_never_refused(monkeypatch):
     session, _ = await room()
     await session.handle_consent_reaction(ALICE, True)
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {BOB})
     switching(session)
     await session.handle_consent_reaction(ALICE, False)
     assert not session.consent_registry.snapshot.grants
@@ -112,9 +112,9 @@ async def test_every_broken_card_keeps_the_privacy_text(local, monkeypatch):
     ui = session.ui_manager
     session.ai_coordinator.provider_specs["openai-live"] = spec("openai-live")
     monkeypatch.setattr(
-        Config, "ALLOWED_USER_IDS", frozenset({1}) if local else frozenset()
+        Scenario, "ALLOWED_USER_IDS", frozenset({1}) if local else frozenset()
     )
-    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", frozenset())
+    monkeypatch.setattr(Scenario, "ALLOWED_ROLE_IDS", frozenset())
     session.board.runner = object() if local else None
 
     async def card():
@@ -158,6 +158,7 @@ async def test_a_stage_channel_is_refused_before_anything_starts():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("connected", [True, False])
 async def test_cancel_without_a_task_says_so(connected, monkeypatch):
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE})
     session, _ = await room()
     bot = await command_bot(session=session if connected else None)
     alice = SimpleNamespace(id=ALICE)
@@ -168,7 +169,7 @@ async def test_cancel_without_a_task_says_so(connected, monkeypatch):
         and sent.await_args.kwargs["delete_after"] == 60
     )
     # The prefix may belong to another bot, so outsiders get no reply.
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {BOB})
     sent = await text_command(bot, session.guild, alice, "cancel")
     sent.assert_not_awaited()
     await session.cleanup()

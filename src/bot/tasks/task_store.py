@@ -67,6 +67,7 @@ MIGRATIONS = (
            CHECK(deleting='' OR (phase='settled' AND NOT kept AND NOT continuable))""",
         "ALTER TABLE counters ADD COLUMN checked INTEGER NOT NULL DEFAULT 0 CHECK(checked>=0)",
     ),
+    None,  # v4: settings.load on the first complete READY, even with zero guilds.
 )
 
 
@@ -136,6 +137,8 @@ class Saved:
                 if self.kept
                 else f"Files and memory are kept until <t:{self.used + WEEK}:D>"
             )
+        if not self.round and self.terminal in {"Rejected", "Not started"}:
+            return self.job_id
         return f"{self.job_id} · " + (
             "Kept on the host" if self.kept else "kept on the host for 7 days"
         )
@@ -286,6 +289,7 @@ class TaskStore:
         self.fd = -1
         self.database: Database
         self.valid = False
+        self.owns_database = False
         self.saved: dict[str, Saved] = {}
         self.busy = Reservations()
         self.next: dict[int, int] = {}
@@ -293,13 +297,24 @@ class TaskStore:
 
     @classmethod
     async def open(cls, root: Path, data: Path) -> TaskStore:
-        store = cls(root)
         check(not data.is_relative_to(root / "jobs"))
+        database = await Database.open(data, MIGRATIONS)
+        try:
+            store = await cls.attach(root, database)
+        except BaseException:
+            await database.aclose()
+            raise
+        store.owns_database = True
+        return store
+
+    @classmethod
+    async def attach(cls, root: Path, database: Database) -> TaskStore:
+        store = cls(root)
+        store.database = database
         try:
             await disk(store._lock)
-            store.database = await Database.open(data, MIGRATIONS)
+            await database.transaction(store._load)
             store.valid = True
-            await store.database.transaction(store._load)
         except BaseException:
             await store.aclose()
             raise
@@ -432,8 +447,9 @@ class TaskStore:
 
     async def aclose(self) -> None:
         try:
-            if self.valid:
-                self.valid = False
+            self.valid = False
+            if self.owns_database:
+                self.owns_database = False
                 await self.database.aclose()
         finally:
             if self.fd >= 0:

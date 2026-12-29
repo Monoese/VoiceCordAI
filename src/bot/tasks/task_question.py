@@ -19,7 +19,6 @@ from src.bot.tasks.task_cards import (
     scrub,
     visible,
 )
-from src.config.config import Config
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
 
@@ -62,8 +61,10 @@ class Question(TaskView):
         alive: Callable[[], bool],
         may_answer: Callable[[discord.Member | discord.User], bool],
         submit: Callable[[discord.Interaction, str | None], str],
+        owner_only: bool,
     ):
         super().__init__(timeout=None)
+        self.owner_only = owner_only
         self.number = number
         self.text = visible(scrub(text)).strip()[:1500]
         self.updates = updates
@@ -113,9 +114,7 @@ class Question(TaskView):
     async def post(self, notify: int | None) -> bool:
         if not self.text or not self.alive():
             return False
-        audience = (
-            "Bot owner" if Config.TASK_APPROVAL == "owner" else "Anyone with access"
-        )
+        audience = "Bot owner" if self.owner_only else "Anyone with access"
         deadline = int(time.time() + self.deadline - asyncio.get_running_loop().time())
         header = f"**Pi · Task {self.number} · Question**\n"
         mentions = discord.AllowedMentions.none()
@@ -139,7 +138,7 @@ class Question(TaskView):
             return False
 
     def _prompt(self, by_voice: bool) -> str:
-        if Config.TASK_APPROVAL == "owner":
+        if self.owner_only:
             return quoted_line(
                 f"Task {self.number} asks: ",
                 self.text,

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from src.ai_services.events import ToolBatchRequestedEvent, ToolCall
 from src.bot.session.call_settings import LiveWindowState
+from tests.support.settings import Scenario
 from src.config.config import Config
 from tests.support.fake_runner import FakeRunner
 from tests.support.shared_call import ALICE, BOB, CAROL
@@ -216,7 +217,7 @@ class History:
     def check(self) -> None:
         room = self.room
         snap = room.session.consent_registry.snapshot
-        assert len(room.session.board.jobs()) <= Config.PI_MAX_JOBS_PER_GUILD
+        assert len(room.session.board.jobs()) <= Scenario.PI_MAX_JOBS_PER_GUILD
         assert all(not job.abort for job in self.runner.jobs)
         assert set(snap.calls) == room.inside
         assert set(snap.grants) <= self.lit

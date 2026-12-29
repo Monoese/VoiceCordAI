@@ -7,7 +7,7 @@ import discord
 import pytest
 import pytest_asyncio
 
-from src.config.config import Config
+from tests.support.settings import Scenario
 from tests.support.commands import Menu, text_command
 from tests.support.inputs import ALICE, BOB, Server, task_click
 from tests.support.sessions import wait_until
@@ -187,7 +187,7 @@ async def test_definite_failure_falls_back_unknown_does_not_resend(s, case):
 @pytest.mark.parametrize("source", ["owner", "typed", "voice"])
 async def test_mentions_and_current_question_only(s, monkeypatch, source):
     if source == "owner":
-        monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+        monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
     if source == "voice":
         assert s.board.submit("z", "Work", fresh_speech=True)[0]
     else:
@@ -257,7 +257,7 @@ async def test_follow_up_verifies_request_before_new_approval_and_rejects_old_bu
 ):
     job, card, t = await start(s)
     await finish(s, job)
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
     send_post = t.send.side_effect
 
     async def changed(content, **kw):

@@ -6,7 +6,7 @@ from collections.abc import Callable, Coroutine
 from enum import Enum
 from typing import Any
 
-from src.config.config import Config
+from src.ai_services.registry import default_provider
 from src.core.consent import ConsentRegistry
 from src.exceptions import StateTransitionError
 from src.utils.logger import get_logger
@@ -42,10 +42,12 @@ class BotState:
     Consent lives only in the shared `ConsentRegistry`.
     """
 
-    def __init__(self, consent: ConsentRegistry | None = None) -> None:
+    def __init__(
+        self, consent: ConsentRegistry | None = None, *, provider: str | None = None
+    ) -> None:
         self._consent = consent if consent is not None else ConsentRegistry()
         self._state = BotStateEnum.IDLE
-        self._active_ai_provider_name = Config.AI_SERVICE_PROVIDER
+        self._active_ai_provider_name = provider or default_provider()
         self._listeners: list[Callable[[], Coroutine[Any, Any, None]]] = []
         self._listener_tasks: set[asyncio.Task] = set()
 

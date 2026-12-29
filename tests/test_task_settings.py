@@ -8,7 +8,6 @@ from src.ai_services.registry import (
     OPENAI_LIVE,
     default_preferences,
     resolve_preferences,
-    startup_warnings,
     validate_selected_provider,
 )
 from src.ai_services.harness import PiLaunch
@@ -21,8 +20,9 @@ from src.exceptions import ConfigurationError
 
 
 def test_capabilities_and_modes(monkeypatch):
-    assert config.DELEGATION_MODES == DELEGATION_MODES
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({7}))
+    from src.core.preferences import SETTINGS
+
+    assert SETTINGS["DELEGATION_MODE"].metadata["choices"] == DELEGATION_MODES
     prefs = SessionPreferences(OPENAI_LIVE.name, "local")
     # A visit to a model without local tools does not forget our preference.
     for model in (OPENAI_LIVE, GEMINI_LIVE):
@@ -32,24 +32,11 @@ def test_capabilities_and_modes(monkeypatch):
         assert resolve_preferences(model, prefs, "local") == switched
 
 
-def test_local_on_every_model(monkeypatch):
-    monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({7}))
-    for model in (OPENAI_LIVE, GEMINI_LIVE):
-        monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", model.name)
-        local = default_preferences(model).delegation_mode == "local"
-        warned = any("DELEGATION_MODE=local" in text for text in startup_warnings())
-        assert local and not warned
-
-
-def test_all_models_need_local_settings(monkeypatch):
-    monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset())
-    Config.validate()
-    with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
-        validate_selected_provider(GEMINI_LIVE.name)
-    with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
-        validate_selected_provider(OPENAI_LIVE.name)
+def test_default_does_not_enable_pi_or_validate_host(monkeypatch):
+    monkeypatch.setattr(Config, "PI_COMMAND", "invalid!")
+    for spec in (GEMINI_LIVE, OPENAI_LIVE):
+        validate_selected_provider(spec.name)
+        assert default_preferences(spec).delegation_mode == "cloud"
 
 
 def test_vad_aggressiveness(monkeypatch):
@@ -59,7 +46,9 @@ def test_vad_aggressiveness(monkeypatch):
 
 def test_task_defaults():
     assert Config.PI_JOB_TIMEOUT_S == 1800
-    assert Config.PI_MAX_JOBS_PER_GUILD == 3
+    from src.core.preferences import GuildSettings
+
+    assert GuildSettings.PI_MAX_JOBS_PER_GUILD == 3
 
 
 @pytest.mark.parametrize(
@@ -78,10 +67,8 @@ def test_task_defaults():
 def test_rejects_invalid_settings(monkeypatch, key, value):
     monkeypatch.setattr(Config, key, value)
     Config.validate()  # cloud ignores Pi settings, including inherited PI_MODEL
-    monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({42}))
     with pytest.raises(ConfigurationError, match=key) as error:
-        validate_selected_provider(OPENAI_LIVE.name)
+        Config.validate_local_tasks()
     assert "secret" not in str(error.value)
 
 
@@ -125,22 +112,13 @@ def test_launch_isolation(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_local_requires_an_access_list(monkeypatch):
-    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", frozenset())
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset())
-    monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
-    prefs = SessionPreferences(OPENAI_LIVE.name, "local")
-    with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
-        validate_selected_provider(OPENAI_LIVE.name)
-    with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
-        resolve_preferences(OPENAI_LIVE, prefs, None)
-    with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
-        await TaskBoard.preflight()
+async def test_local_checks_host_separately_from_each_guild(monkeypatch):
+    monkeypatch.setattr(Config, "PI_COMMAND", sys.executable)
+    assert await TaskBoard.preflight()
 
 
 @pytest.mark.asyncio
 async def test_the_log_names_the_pi_setting_and_discord_does_not(monkeypatch, caplog):
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({1}))
     monkeypatch.setattr(Config, "PI_COMMAND", "no-such-program")
     with pytest.raises(ConfigurationError) as raised:
         await TaskBoard.preflight()

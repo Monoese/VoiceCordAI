@@ -1,4 +1,4 @@
-"""Role/user access policy: parsing, open-by-default rules and every enforcement gate."""
+"""Role/user access policy: parsing, owner-by-default rules and every enforcement gate."""
 
 import logging
 from types import SimpleNamespace
@@ -10,7 +10,9 @@ from discord.ext import commands
 
 import main as main_module
 from src.bot.cogs.voice_cog import VoiceCog
-from src.bot.session.context import current_access_policy, may_interact
+from src.bot.settings import GuildConfig
+from tests.support.settings import OfflineGuild
+from tests.support.settings import Scenario
 from src.config.config import Config, parse_id_set_env
 from src.core.access import AccessPolicy, Action
 from src.exceptions import ConfigurationError
@@ -34,8 +36,8 @@ def member(user_id: int, *role_ids: int) -> SimpleNamespace:
 
 
 def restrict(monkeypatch, *, roles=(), users=()) -> None:
-    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", frozenset(roles))
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset(users))
+    monkeypatch.setattr(Scenario, "ALLOWED_ROLE_IDS", frozenset(roles))
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset(users))
 
 
 # --- parse_id_set_env --------------------------------------------------------
@@ -73,15 +75,10 @@ def test_parse_id_set_rejects_bad_entries_and_names_the_variable(monkeypatch, ra
         parse_id_set_env("VCAI_TEST_IDS")
 
 
-def test_config_allow_lists_default_to_unrestricted():
-    assert Config.ALLOWED_ROLE_IDS == frozenset()
-    assert Config.ALLOWED_USER_IDS == frozenset()
-    assert current_access_policy().is_restricted is False
-
-
-def test_current_policy_reads_config_at_call_time(monkeypatch):
-    restrict(monkeypatch, roles=[ROLE], users=[9])
-    assert current_access_policy() == AccessPolicy(frozenset({ROLE}), frozenset({9}))
+def test_unconfigured_owner_only():
+    config = GuildConfig(1, lambda _: None, 99)
+    assert config.allows(99) and not config.allows(9)
+    assert not AccessPolicy().is_allowed(None, Action.CONTROL, user_id=9)
 
 
 # --- AccessPolicy -------------------------------------------------------------
@@ -89,7 +86,7 @@ def test_current_policy_reads_config_at_call_time(monkeypatch):
 
 @pytest.mark.parametrize("action", list(Action))
 def test_unrestricted_policy_allows_everyone(action):
-    policy = AccessPolicy()
+    policy = AccessPolicy(mode="open")
     assert not policy.is_restricted
     assert policy.is_allowed(None, action)
     assert policy.is_allowed(member(1), action, user_id=1)
@@ -122,12 +119,11 @@ def test_restricted_policy_fails_closed_without_a_member():
 def test_may_interact_resolves_uncached_members_from_the_guild(monkeypatch):
     restrict(monkeypatch, roles=[ROLE])
     cached = member(1, ROLE)
-    guild = SimpleNamespace(get_member=lambda uid: cached if uid == 1 else None)
-    assert may_interact(guild, 1)  # type: ignore[arg-type]
-    assert not may_interact(guild, 2)  # type: ignore[arg-type]
-    user = MagicMock(spec=discord.User)  # a User has no roles: look the member up
-    user.id = 1
-    assert may_interact(guild, 1, user)  # type: ignore[arg-type]
+    guild = SimpleNamespace(
+        unavailable=False, get_member=lambda uid: cached if uid == 1 else None
+    )
+    settings = OfflineGuild(1, lambda _: guild, None)
+    assert settings.allows(1) and not settings.allows(2)
 
 
 # --- Gate 1: commands ---------------------------------------------------------
@@ -150,23 +146,29 @@ def _discord_member(user_id: int, *role_ids: int) -> MagicMock:
 
 
 @pytest.mark.asyncio
-async def test_cog_check_is_open_when_unconfigured():
+async def test_cog_check_before_ready_fails_closed():
     cog = VoiceCog(MagicMock(), {})
-    assert await cog.cog_check(_ctx(_discord_member(1)))
+    assert not await cog.cog_check(_ctx(_discord_member(1)))
 
 
 @pytest.mark.asyncio
-async def test_cog_check_enforces_roles_and_user_ids(monkeypatch):
+async def test_cog_check_enforces_cached_roles_and_user_ids(monkeypatch):
     restrict(monkeypatch, roles=[ROLE], users=[9])
-    cog = VoiceCog(MagicMock(), {})
-    assert await cog.cog_check(_ctx(_discord_member(1, ROLE)))
-    assert not await cog.cog_check(_ctx(_discord_member(1, OTHER_ROLE)))
-    assert await cog.cog_check(_ctx(_discord_member(9)))
-    dm_user = MagicMock(spec=discord.User)
-    dm_user.id = 9
-    assert await cog.cog_check(_ctx(dm_user))
-    dm_user.id = 1
-    assert not await cog.cog_check(_ctx(dm_user))
+    bot = await command_bot()
+    guild = SimpleNamespace(
+        unavailable=False, get_member=lambda _: _discord_member(1, ROLE)
+    )
+    bot.get_guild = lambda _: guild
+    cog = bot.get_cog("VoiceCog")
+    ctx = _ctx(_discord_member(1, OTHER_ROLE))
+    ctx.guild = guild
+    guild.id = 1
+    assert await cog.cog_check(ctx)
+    guild.get_member = lambda _: _discord_member(1, OTHER_ROLE)
+    ctx.author = _discord_member(1, ROLE)
+    assert not await cog.cog_check(ctx)
+    ctx.author = _discord_member(9)
+    assert await cog.cog_check(ctx)
 
 
 @pytest.mark.asyncio
@@ -187,11 +189,13 @@ async def test_cog_check_enforces_roles_and_user_ids(monkeypatch):
 async def test_every_command_checks_access_by_text_and_menu(monkeypatch, name):
     restrict(monkeypatch, roles=[ROLE])
     bot = await command_bot()
-    guild = MagicMock(id=1)
+    guild = MagicMock(id=1, unavailable=False)
+    bot.get_guild = lambda _: guild
     options = {"model": "example"} if name == "set" else {}
     for allowed in [False, True]:
         user = _discord_member(1, ROLE if allowed else OTHER_ROLE)
         user.voice = None
+        guild.get_member.return_value = user
         sent = await text_command(bot, guild, user, name, " ".join(options.values()))
         if name == "brain":
             assert (sent.await_count == 1) is allowed
@@ -269,9 +273,9 @@ async def test_reactions_from_unauthorized_users_are_ignored(monkeypatch):
 @pytest.mark.asyncio
 async def test_reactions_from_authorized_users_pass(monkeypatch):
     restrict(monkeypatch, roles=[ROLE], users=[3])
-    session = await _reaction_session({})
+    session = await _reaction_session({2: member(2, ROLE)})
     handler = session.interaction_handler
-    # Role from the gateway payload's member; user 3 is uncached but allow-listed.
+    # Role from the current cache; user 3 is uncached but allow-listed.
     await handler.handle_raw_reaction(
         raw(2, Config.REACTION_GRANT_CONSENT, member(2, ROLE)), True
     )
@@ -313,6 +317,7 @@ async def test_next_reaction_uses_current_roles_even_with_a_cached_member(monkey
         await react(raw(2, Config.REACTION_GRANT_CONSENT, member(2, ROLE)), True)
         session.notices.ignored = MagicMock()
         denied = member(2)
+        session.guild.get_member = lambda _: denied
         await react(raw(2, Config.REACTION_GRANT_CONSENT, denied), True)
         session.notices.ignored.assert_called_once_with(2, "ear", "access", denied)
         assert not session.consent_registry.snapshot.calls

@@ -18,7 +18,7 @@ from src.ai_services.local_tools import (
 )
 from src.config.config import Config
 from src.core.tasks import DelegationMode
-from src.core.preferences import SessionPreferences
+from src.core.preferences import SessionPreferences, GuildSettings
 from src.exceptions import ConfigurationError
 
 
@@ -63,20 +63,23 @@ class OpenAILiveSettings:
 
     @classmethod
     def from_config(cls, preferences: SessionPreferences | None = None) -> Self:
+        guild = preferences.settings if preferences else GuildSettings()
         mode = preferences.delegation_mode if preferences else "cloud"
         return cls(
             delegation_mode=mode,
-            owner_approval=Config.TASK_APPROVAL == "owner",
+            owner_approval=guild.TASK_APPROVAL == "owner",
             api_key=Config.OPENAI_API_KEY,
             model=Config.LIVE_MODEL,
             speech_eagerness=Config.LIVE_SPEECH_EAGERNESS,
-            voice=Config.LIVE_VOICE,
+            voice=guild.LIVE_VOICE,
             backend_model=Config.LIVE_BACKEND_MODEL,
             backend_reasoning_effort=Config.LIVE_BACKEND_REASONING_EFFORT,
-            enable_web_search=Config.LIVE_ENABLE_WEB_SEARCH,
+            enable_web_search=guild.LIVE_ENABLE_WEB_SEARCH,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
-            instructions=with_group_rules(Config.SYSTEM_INSTRUCTION),
+            instructions=with_group_rules(
+                guild.instructions(Config.SYSTEM_INSTRUCTION)
+            ),
         )
 
     def validate(self) -> None:

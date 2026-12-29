@@ -37,7 +37,7 @@ async def test_the_card_says_when_a_switch_keeps_people_from_speaking(server):
         adding.clear()
         added.clear()
         ui.refresh_controls = refresh_slow
-        ctx = SimpleNamespace(send=AsyncMock())
+        ctx = SimpleNamespace(send=AsyncMock(), author=server.room.ctx.author)
         switch = asyncio.create_task(session.set_provider(ctx, "gemini-live"))
         await asyncio.wait_for(adding.wait(), 2)
         card = ui.get_message_content()

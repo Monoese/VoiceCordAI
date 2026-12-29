@@ -11,6 +11,7 @@ from src.ai_services.harness import PiLaunch, PiSupervisor
 from src.ai_services.registry import PROVIDERS
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.state import BotStateEnum
+from tests.support.settings import Scenario
 from src.config.config import Config
 from src.core.preferences import SessionPreferences
 from tests.support import probe
@@ -42,7 +43,9 @@ async def test_set_both_or_tasks_only_and_find_the_same_controls(monkeypatch):
         await menu.invoke(
             server.bot, server.guild, "set", model="openai-live", tasks="local"
         )
-        assert coord.preferences == SessionPreferences("openai-live", "local")
+        assert coord.preferences == SessionPreferences(
+            "openai-live", "local", coord.voice_settings
+        )
         session.board.preflight.assert_awaited_once()
         assert "Pi on" in menu.answer
         menu.response.defer.assert_awaited_once_with(ephemeral=False)
@@ -57,7 +60,9 @@ async def test_set_both_or_tasks_only_and_find_the_same_controls(monkeypatch):
             )
             reply = await text_command(server.bot, server.guild, user, name, args)
             assert reply.await_count == 1
-            assert coord.preferences == SessionPreferences("openai-live", expected)
+            assert coord.preferences == SessionPreferences(
+                "openai-live", expected, coord.voice_settings
+            )
         for name in ("help", "settings", "connect", "brain"):
             sent = await text_command(server.bot, server.guild, user, name)
             assert sent.await_count == 1 and card.jump_url in sent.await_args.args[0]
@@ -184,7 +189,7 @@ async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch
     monkeypatch.setattr(Config, "PI_WORKDIR", tmp_path)
     monkeypatch.setattr(Config, "OPENAI_API_KEY", "SECRETMARKER")
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "SECRETMARKER")
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Scenario, "AI_SERVICE_PROVIDER", "openai-live")
     h = TaskHarness(local=False)
     other = TaskHarness(local=False)
     s = h.session
@@ -202,7 +207,8 @@ async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch
         await s.switcher.set_brain(ctx, "local")
         assert "Pi unavailable" in ctx.send.await_args.args[0]
         assert coord.preferences.delegation_mode == "cloud"
-        monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", frozenset({7}))
+        h.member.roles = [SimpleNamespace(id=7)]
+        monkeypatch.setattr(Scenario, "ALLOWED_ROLE_IDS", frozenset({7}))
         monkeypatch.setattr(Config, "PI_AGENT_DIR", tmp_path)
         monkeypatch.setattr(Config, "PI_CLEAN_CONTEXT", True)
         await s.switcher.set_brain(ctx, "local")
@@ -210,7 +216,7 @@ async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch
         assert s.board.runner
         assert (
             other.session.ai_coordinator.preferences.delegation_mode
-            == Config.DELEGATION_MODE
+            == Scenario.DELEGATION_MODE
             == "cloud"
         )
         assert 42 in h.consent.snapshot.grants
@@ -341,13 +347,13 @@ async def test_two_people_can_stop_each_others_tasks(menu, monkeypatch):
         (select,) = picker.await_args.kwargs["view"].children
         assert [item.value for item in select.options] == ["1", "2", "all"]
         assert not any(item.description for item in select.options)
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {42})
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {42})
         denied = await text_command(bot, h.session.guild, bob, "cancel", "1")
         denied.assert_not_awaited()
         monkeypatch.setattr(type(select), "values", ["2"])
         await select.callback(Click(bob))
         assert not any(job.abort for job in h.runner.jobs)
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {42, 43})
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {42, 43})
         if menu:
             request = Menu(bob)
             await request.invoke(bot, h.session.guild, "cancel", number=1)
@@ -375,7 +381,7 @@ async def test_two_people_can_stop_each_others_tasks(menu, monkeypatch):
 
 @pytest.mark.parametrize("owner", ["off", "team", "user", "unknown"])
 async def test_setup_uses_only_the_application_or_team_owner(monkeypatch, owner):
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "off" if owner == "off" else "owner")
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "off" if owner == "off" else "owner")
     bot = await command_bot()
     bot.tree.sync = AsyncMock()
     bot.application_info = AsyncMock()
@@ -386,7 +392,7 @@ async def test_setup_uses_only_the_application_or_team_owner(monkeypatch, owner)
     monkeypatch.setattr(type(bot), "application", None if owner == "unknown" else app)
     await bot.setup_hook()
     cog = bot.get_cog("VoiceCog")
-    assert cog.task_owner_id == {"team": 24, "user": 42}.get(owner)
+    assert cog.task_owner_id == {"team": 24, "user": 42, "off": 42}.get(owner)
     bot.application_info.assert_not_awaited()
     bot.tree.sync.assert_awaited_once()
 
@@ -512,9 +518,9 @@ async def test_task_outside_voice_names_the_author_only_on_the_card(
             display_name="Private*Name",
             roles=[SimpleNamespace(id=7)],
         )
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
-        monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {7})
-        monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {BOB})
+        monkeypatch.setattr(Scenario, "ALLOWED_ROLE_IDS", {7})
+        monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
         text = "PrivateRequest\nUse all files"
         if menu:
             command = Menu(user)
@@ -566,7 +572,7 @@ async def test_task_outside_voice_names_the_author_only_on_the_card(
 
 @pytest.mark.parametrize("issue", ["switch", "cloud", "budget", "access", "changed"])
 async def test_typed_tasks_are_gated_before_pi(monkeypatch, issue):
-    server = await Server.open(monkeypatch)
+    server = await Server.open(monkeypatch, owner=BOB)
     try:
         session, room = server.session, server.room
         if issue == "cloud":
@@ -584,14 +590,14 @@ async def test_typed_tasks_are_gated_before_pi(monkeypatch, issue):
 
             room.text.send.side_effect = changed
         if issue == "access":
-            monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+            monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
         menu = Menu(user)
         await menu.invoke(server.bot, server.guild, "task", request="X" * 1900)
         await room.settle()
         if issue == "access":
             assert "approval" in menu.answer
-            monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
-            await Click(user).press(room.tasks[0], "Run")
+            monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {BOB})
+            await Click(room.people[BOB]).press(room.tasks[0], "Run")
             await room.settle()
             assert "Not started**\nAccess changed." in room.tasks[-1].content
         elif issue == "switch":
@@ -615,7 +621,7 @@ async def test_typed_tasks_are_gated_before_pi(monkeypatch, issue):
 
 
 async def test_task_rechecks_access_at_the_prompt_write(monkeypatch, tmp_path):
-    server = await Server.open(monkeypatch)
+    server = await Server.open(monkeypatch, owner=BOB)
     try:
         session = server.session
         assert session.board.runner
@@ -630,7 +636,7 @@ async def test_task_rechecks_access_at_the_prompt_write(monkeypatch, tmp_path):
 
         async def revoke_after_spawn(*args, **kwargs):
             child = await spawn(*args, **kwargs)
-            monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+            monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {BOB})
             return child
 
         monkeypatch.setattr(loop, "subprocess_exec", revoke_after_spawn)
@@ -647,7 +653,7 @@ async def test_task_replayed_after_a_rejection_is_not_posted_again(monkeypatch):
     try:
         session = server.session
         assert session.board.runner
-        monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+        monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
         user = server.room.people[ALICE]
         ctx = SimpleNamespace(
             guild=server.guild,
@@ -703,7 +709,7 @@ async def test_lookup_and_change_need_everyones_access_but_only_change_spends_sp
             await server.room.click(who)
         await server.room.talk(ALICE, frames=60)
         window = server.room.vendor.sessions[-1]
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE}))
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset({ALICE}))
         await server.calls_a_tool("read_task")
         await server.calls_a_tool("tell_task", number=1, text="No")
         assert "not available" in window.replies[0]

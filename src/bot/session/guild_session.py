@@ -62,11 +62,15 @@ class GuildSession:
         # Set by the cog: a completed reconnect ends the lost-voice deadline.
         self.on_voice_restored: Callable[[], None] = lambda: None
 
-        self.bot_state = BotState(consent=self.consent_registry)
+        self.bot_state = BotState(
+            consent=self.consent_registry,
+            provider=board.settings.current.AI_SERVICE_PROVIDER,
+        )
         self.ui_manager = SessionUIManager(
             self.guild,
             self.bot_state,
             spec_lookup=lambda: self.ai_coordinator.active_spec,
+            settings=lambda: board.settings.current,
             local_tasks_on=lambda: board.runner is not None,
             voice_current=lambda: self.ai_coordinator.voice_current,
             typed_input=lambda: bool(
@@ -353,7 +357,7 @@ class GuildSession:
         if flags.closed or flags.control_lost:
             return
         if added:
-            if not context.may_interact(self.guild, user_id, member):
+            if not self.board.settings.allows(user_id):
                 self.notices.ignored(user_id, "ear", "access", member)
                 return
             self.consent_registry.grant(user_id)

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 
-from src.config.config import Config
+from tests.support.settings import Scenario
 from tests.support.commands import Menu, command_bot, text_command
 from tests.support.ingress import write
 from tests.support.shared_call import ALICE, BOB
@@ -90,7 +90,7 @@ async def test_a_new_detector_ignores_what_arrived_before_it(room):
 async def test_whoever_only_added_the_ear_may_hang_up_without_access(
     room, monkeypatch, menu
 ):
-    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {42})
+    monkeypatch.setattr(Scenario, "ALLOWED_ROLE_IDS", {42})
     room.people[ALICE].roles = [SimpleNamespace(id=42)]
     recognized = await room.said_alexa(ALICE)
     room.people[ALICE].roles = []
@@ -111,7 +111,7 @@ async def test_whoever_only_added_the_ear_may_hang_up_without_access(
 
 
 async def test_the_word_of_somebody_who_lost_access_calls_nobody(room, monkeypatch):
-    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {42})
+    monkeypatch.setattr(Scenario, "ALLOWED_ROLE_IDS", {42})
     for uid in (ALICE, BOB):
         room.people[uid].roles = [SimpleNamespace(id=42)]
     await room.click(BOB)

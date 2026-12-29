@@ -9,6 +9,7 @@ import pytest
 
 from src.ai_services.events import ToolCall
 from src.bot.tasks import task_access, task_board
+from tests.support.settings import Scenario
 from src.config.config import Config
 from tests.support.commands import Menu, command_bot, text_command
 from tests.support.fake_runner import FakeRunner
@@ -27,7 +28,7 @@ async def test_commands_before_first_connect(monkeypatch):
     bot = await command_bot()
     bot.get_guild = lambda _id: guild
     cog = bot.get_cog("VoiceCog")
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE}))
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset({ALICE}))
     monkeypatch.setattr(Config, "validate_local_tasks", lambda: None)
     monkeypatch.setattr(task_board.PiLaunch, "from_config", lambda: object())
 
@@ -45,7 +46,7 @@ async def test_commands_before_first_connect(monkeypatch):
             sent = await text_command(bot, guild, user, name, args)
             return sent.await_args.args[0]
 
-        assert "connect" in await command("set", "openai-live local")
+        assert "available model" in await command("set", "openai-live local")
         assert "Pi off" in await command("settings")
         assert "Pi on" in await command("set", "local")
         menu = Menu(user)
@@ -78,7 +79,7 @@ async def test_all_three_states_across_voice_loss_and_guild_loss(monkeypatch, en
         await board.wait_settled()
         await server.task("Work")
         running = await board.runner.started()
-        monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+        monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
         assert board.submit("approval", "Pending", fresh_speech=True)[0]
         await wait_until(lambda: len(server.room.tasks) == 4)
         card = server.room.tasks[-1]
@@ -157,7 +158,7 @@ async def test_picker_only_stops_its_snapshot_after_disconnect(monkeypatch):
 @pytest.mark.parametrize("kind", ["prompt", "change", "answer"])
 @pytest.mark.parametrize("resume", ["allowed", "revoked", "timeout", "stop"])
 async def test_gateway_falls_during_publication_or_start(monkeypatch, kind, resume):
-    s = await Server.open(monkeypatch)
+    s = await Server.open(monkeypatch, owner=999)
     board = s.session.board
     room = s.room
     user = room.people[ALICE]
@@ -195,7 +196,7 @@ async def test_gateway_falls_during_publication_or_start(monkeypatch, kind, resu
             assert job.closed and not job.changes
             return
         if resume == "revoked":
-            monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({999}))
+            monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset({999}))
         if resume != "timeout":
             await s.event("on_resumed")
         if kind == "prompt":
@@ -275,7 +276,7 @@ async def test_only_use_the_requested_task_channel(monkeypatch, destination):
         source.send = AsyncMock(side_effect=s.room.post)
         chosen.send = AsyncMock(side_effect=s.room.post)
         if destination != "command":
-            monkeypatch.setattr(Config, "TASK_CARD_CHANNEL", 999)
+            monkeypatch.setattr(Scenario, "TASK_CARD_CHANNEL", 999)
             s.guild.get_channel_or_thread = lambda n: chosen if n == 999 else None
             if destination == "wrong_guild":
                 chosen.guild = SimpleNamespace(id=9999)
@@ -428,7 +429,7 @@ async def test_model_only_change_during_an_earlier_pi_preflight(monkeypatch):
 
 
 async def test_new_ready_uses_replacement_role_cache_at_the_prompt(monkeypatch):
-    s = await Server.open(monkeypatch)
+    s = await Server.open(monkeypatch, owner=999)
     board = s.session.board
     try:
         board.runner.configure = lambda job: job.start.clear()
@@ -436,8 +437,8 @@ async def test_new_ready_uses_replacement_role_cache_at_the_prompt(monkeypatch):
         await wait_until(lambda: board.runner.jobs)
         job = board.runner.jobs[0]
         await s.event("on_disconnect")
-        monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", {17})
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", set())
+        monkeypatch.setattr(Scenario, "ALLOWED_ROLE_IDS", {17})
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", set())
         s.room.people[ALICE].roles = [SimpleNamespace(id=17)]
         s.guild = SimpleNamespace(**vars(s.guild))
         s.guild.get_member = lambda uid: SimpleNamespace(id=uid, roles=[])

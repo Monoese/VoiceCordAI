@@ -8,7 +8,7 @@ import pytest
 import pytest_asyncio
 
 from src.bot.cogs.voice_cog import VoiceCog
-from src.config.config import Config
+from tests.support.settings import Scenario
 from tests.support import probe
 from tests.support.commands import Menu, command_bot, text_command
 from tests.support.sessions import wait_until
@@ -223,7 +223,7 @@ async def test_an_earlier_set_does_not_undo_a_later_one(room):
 async def test_task_and_model_changes_share_one_order(room, monkeypatch):
     bot = await command_bot(room.session.ai_coordinator.provider_specs, room.session)
     room.session.board.runner = MagicMock()
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE}))
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset({ALICE}))
     menu = SlowMenu(room.people[ALICE])
     earlier = await start(room, bot, menu, "set", tasks="cloud")
     await room.session.set_provider(room.ctx, "gemini-live")

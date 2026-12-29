@@ -19,7 +19,7 @@ from src.ai_services.events import (
 )
 from src.ai_services.harness import PiLaunch, PiSupervisor
 from src.bot.tasks import task_cards, task_question
-from src.config.config import Config
+from tests.support.settings import Scenario
 from tests.support.commands import Menu
 from tests.support.inputs import ALICE, BOB, Server, task_click, task_reply
 from tests.support.sessions import wait_until
@@ -61,15 +61,15 @@ async def test_approval_rechecks_a_non_listener_who_used_say(
     server, monkeypatch, restored
 ):
     room = server.room
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
     await room.click(ALICE)
     assert "Sent" in await room.call.say(BOB, "Take notes")
     await server.calls_a_tool("run_task", text="Notes")
     card = room.tasks[-1]
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE})
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE})
     server.session.live.recheck_access()
     if restored:
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE, BOB})
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE, BOB})
     await task_click(server).press(card, "Run")
     await server.settle()
     board = server.session.board
@@ -446,7 +446,7 @@ async def test_private_task_request_needs_a_public_card_before_voice(
     await room.click(BOB)
     await room.leave_voice(ALICE)
     if rejected:
-        monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+        monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
     else:
         room.text.send.side_effect = PermissionError
     await Menu(room.people[ALICE]).invoke(
@@ -645,17 +645,15 @@ async def test_unverified_or_revoked_answer_reopens_the_same_question(
     if failure == "clear":
         assert tool(server, "tell_task", text="MARKER").accepted
     else:
-        assert board.tell(
-            1, "MARKER", by=server.room.people[ALICE], source_id=3
-        ).accepted
+        assert board.tell(1, "MARKER", by=server.room.people[BOB], source_id=3).accepted
     if failure == "before":
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE})
     await wait_until(lambda: question.reply.called)
     assert not pending.done()
     if failure == "clear":
         await server.command("clear")
     elif failure == "access":
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {BOB})
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE})
     release.set()
     await server.settle()
     if failure == "clear":
@@ -671,7 +669,7 @@ async def test_unverified_or_revoked_answer_reopens_the_same_question(
     )
     if failure == "before":
         assert question.reply.await_count == 1
-    assert board.tell(1, "Green", by=server.room.people[BOB], source_id=4).accepted
+    assert board.tell(1, "Green", by=server.room.people[ALICE], source_id=4).accepted
     assert await pending == "Green"
     assert "MARKER" not in caplog.text and not job.changes
 
@@ -748,11 +746,13 @@ async def test_deadline_skips_without_an_answer_and_frees_the_slot(server, monke
 
 
 async def test_every_answer_needs_owner_access_and_visible_text(server, monkeypatch):
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
     card = await server.task()
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "off")
     await task_click(server).press(card, "Run")
     job = await server.session.board.runner.started()
     pending, question = await ask(server, job)
+    assert "Bot owner" in question.content
     denied = task_click(server, uid=BOB)
     await denied.press(question, "Answer publicly")
     assert denied.answer == "Not allowed." and not denied.response.send_modal.called

@@ -18,6 +18,7 @@ from src.ai_services.registry import PROVIDERS
 from src.bot.cogs.voice_cog import VoiceCog
 from src.bot.session.guild_session import GuildSession
 from tests.support.sessions import session_with_board
+from tests.support.settings import Scenario
 from src.config.config import Config
 from src.exceptions import StateTransitionError
 from tests.support import probe
@@ -34,6 +35,7 @@ def session_mock():
     mock.notices = MagicMock()
     mock.board = MagicMock(running_count=0)
     mock.board.jobs.return_value = ()
+    mock.board.settings.current = Scenario
     mock.voice_connection = MagicMock()
     return mock
 
@@ -82,7 +84,7 @@ async def test_settings_show_profile_only_when_pi_is_used(mode):
 @pytest.mark.asyncio
 async def test_settings_show_approval_and_job_limit(monkeypatch):
     cog, session, ctx = _in_session("local")
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
     session.board.owner_known = False
     await cog.settings_command.callback(cog, ctx)
     assert "15 min after Join · 30s after Alexa" in ctx.send.await_args.args[0]
@@ -446,7 +448,7 @@ class TestVoiceCogCommands:
         )
 
         mock_ctx.send.assert_awaited_once()
-        assert "connect" in mock_ctx.send.await_args.args[0]
+        assert "available model" in mock_ctx.send.await_args.args[0]
 
     @pytest.mark.asyncio
     async def test_set_provider_command_success(self, voice_cog, mock_ctx):

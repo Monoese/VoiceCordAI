@@ -47,7 +47,7 @@ provider_specs = PROVIDERS
 class VoiceBot(commands.Bot):
     async def setup_hook(self) -> None:
         cog = self.get_cog("VoiceCog")
-        if isinstance(cog, VoiceCog) and Config.TASK_APPROVAL == "owner":
+        if isinstance(cog, VoiceCog):
             if app := self.application:
                 cog.task_owner_id = app.team.owner_id if app.team else app.owner.id
         # Once after login, before the gateway supplies guilds. One global
@@ -71,7 +71,7 @@ class VoiceBot(commands.Bot):
 def bot_intents() -> discord.Intents:
     intents = discord.Intents.default()
     intents.message_content = True
-    intents.members = bool(Config.ALLOWED_ROLE_IDS)
+    intents.members = Config.MEMBERS_INTENT
     return intents
 
 
@@ -153,7 +153,7 @@ async def main() -> None:
     """
     configure_logging()
     # Missing keys are only warnings: another provider may be usable.
-    registry.validate_selected_provider(Config.AI_SERVICE_PROVIDER)
+    registry.validate_selected_provider(registry.default_provider())
     for warning in registry.startup_warnings():
         logger.warning(warning)
     registry.load_usable_providers()
@@ -212,7 +212,7 @@ def run() -> None:
         problem = "Discord rejected DISCORD_TOKEN."
     except discord.PrivilegedIntentsRequired:
         required = "Message Content Intent"
-        if Config.ALLOWED_ROLE_IDS:
+        if Config.MEMBERS_INTENT:
             required += " and Server Members Intent"
         problem = f"Enable {required} for this bot in the Discord Developer Portal."
     except Exception as exc:

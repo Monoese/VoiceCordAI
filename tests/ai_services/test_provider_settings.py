@@ -61,10 +61,15 @@ def test_from_config_reads_config_at_call_time(monkeypatch):
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "g-new")
     monkeypatch.setattr(Config, "GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", False)
     monkeypatch.setattr(Config, "LIVE_MODEL", "gpt-live-new")
-    monkeypatch.setattr(Config, "GEMINI_LIVE_VOICE", "Puck")
+    from src.core.preferences import GuildSettings, SessionPreferences
+
     assert OpenAILiveSettings.from_config().api_key == "o-new"
     assert OpenAILiveSettings.from_config().model == "gpt-live-new"
-    gemini = GeminiLiveSettings.from_config()
+    gemini = GeminiLiveSettings.from_config(
+        SessionPreferences(
+            "gemini-live", settings=GuildSettings(GEMINI_LIVE_VOICE="Puck")
+        )
+    )
     assert (gemini.api_key, gemini.voice) == ("g-new", "Puck")
     assert not gemini.enable_google_search
 

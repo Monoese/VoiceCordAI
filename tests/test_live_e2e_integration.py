@@ -17,7 +17,7 @@ from src.bot.cogs.voice_cog import VoiceCog
 from tests.support.sessions import session_with_board
 from src.bot.session.call_settings import LiveWindowState
 from src.bot.state import BotStateEnum
-from src.config.config import Config
+from tests.support.settings import Scenario
 from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
 from tests.ai_services.fake_live_server import FakeLiveWSServer
 from tests.support.live_sessions import session_on_fakes
@@ -72,7 +72,7 @@ async def test_voice_cog_hangup_command_routes_to_session():
 @pytest.mark.asyncio
 async def test_b1_a_switch_and_back_keeps_a_working_voice_reader(monkeypatch):
     """B1 regression: a switch uses real VoiceConnectionManager.stop_listening + start_listening."""
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Scenario, "AI_SERVICE_PROVIDER", "openai-live")
 
     guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
     bot = MagicMock()
@@ -113,7 +113,7 @@ async def test_b1_a_switch_and_back_keeps_a_working_voice_reader(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_b3_consent_reaction_during_handoff(monkeypatch):
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Scenario, "AI_SERVICE_PROVIDER", "openai-live")
 
     guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
     bot = MagicMock()
@@ -162,7 +162,7 @@ async def test_b3_consent_reaction_during_handoff(monkeypatch):
 async def test_cross_vendor_live_switch_keeps_consent_and_the_conversation(
     monkeypatch,
 ):
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Scenario, "AI_SERVICE_PROVIDER", "openai-live")
 
     guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
     bot = MagicMock()
@@ -282,7 +282,7 @@ async def test_cross_vendor_live_switch_keeps_consent_and_the_conversation(
 async def test_degraded_live_vendor_switch_keeps_consent(
     monkeypatch,
 ):
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Scenario, "AI_SERVICE_PROVIDER", "openai-live")
 
     guild, voice_channel, text_channel, member, vc = _make_guild_and_channel()
     bot = MagicMock()

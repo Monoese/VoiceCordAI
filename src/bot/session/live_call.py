@@ -142,6 +142,8 @@ class Participant(NamedTuple):
 class PersonLeft(NamedTuple):
     person: Participant
     reason: CloseReason
+    idle_s: float
+    no_reply_s: float
 
 
 class CallFailed(NamedTuple):
@@ -542,7 +544,13 @@ class LiveCall:
                     return self._answer("denied" if stale else "no_capture")
                 self._identities[user_id] = identity
             way: Way = "word" if word else "button"
-            self._roster.join(user_id, name, way, self._clock())
+            self._roster.join(
+                user_id,
+                name,
+                way,
+                self._clock(),
+                self._board.settings.current if self._board else None,
+            )
             self._news.joined(user_id, word.ear_token if word else None)
             self._tell(self._on_join, user_id)
             # Adopt only after the lane and permit are both ours. An unsent
@@ -563,6 +571,10 @@ class LiveCall:
         self._emit_status()
         return outcome
 
+    def button_limit(self, uid: int) -> float:
+        person = self._roster.get(uid)
+        return person.idle_s if person else self.settings.button_idle_s
+
     def wake_in_call(self, uid: int, token: int, arrival_at: float | None) -> None:
         """A call-only detection cannot grant an ear, join or splice pre-roll."""
         permit = self._consent.snapshot.calls.get(uid)
@@ -570,7 +582,13 @@ class LiveCall:
         if not permit or permit.token != token or not person:
             return
         now = self._clock()
-        person.restart(now)
+        self._roster.join(
+            uid,
+            person.name,
+            person.way,
+            now,
+            self._board.settings.current if self._board else None,
+        )
         conn = self._conn
         if conn and not conn.closing and arrival_at is not None:
             conn.turns.wake(uid, token, now, arrival_at)
@@ -643,8 +661,10 @@ class LiveCall:
     def _ready(self, people: tuple[Person, ...], conn: _Connection | None) -> None:
         if self._conn is conn:
             for person in people:
-                if self._roster.get(person.user_id) is person and self.hears(
-                    person.user_id
+                if (
+                    person.cue
+                    and self._roster.get(person.user_id) is person
+                    and self.hears(person.user_id)
                 ):
                     self._tell(self._on_sound, _participant(person, True))
                     break
@@ -702,13 +722,17 @@ class LiveCall:
             self.reminder = None
             self._tries, self._retry_at = 0, None
             self._forget_speech()
-            self._close(reason)
+            self._close(reason, cue=bool(person and person.cue))
             self._connected_s = 0
             if self._capture is not None:
                 self._capture.mixer.set_running(False)
         self._resolve(user_id, "left" if reason in _ON_PURPOSE else "failed")
         if person is not None and person.connected:
-            self._notify(PersonLeft(_participant(person, True), reason))
+            self._notify(
+                PersonLeft(
+                    _participant(person, True), reason, person.idle_s, person.no_reply_s
+                )
+            )
         self._emit_status()
 
     # =========================================================== connection
@@ -950,13 +974,18 @@ class LiveCall:
         if self._conn is conn and (self._roster or self._visit):
             self._fail(CallFailed(category, False))
 
-    def _close(self, reason: CloseReason, *, quarantine: bool = False) -> None:
+    def _close(
+        self, reason: CloseReason, *, quarantine: bool = False, cue: bool | None = None
+    ) -> None:
         """End the connection. People who are still in get a new one.
 
         On one that closes already, `quarantine` still makes it the hard way.
         """
         if self._billing_since is not None:
-            self._loop.call_soon(self._tell, self._on_sound, "end")
+            if cue is None:
+                cue = any(p.cue for p in self._roster)
+            if cue:
+                self._loop.call_soon(self._tell, self._on_sound, "end")
             self._connected_s += self._clock() - self._billing_since
             self._billing_since = None
         self._output.flush()
@@ -1043,7 +1072,7 @@ class LiveCall:
         if self._visit:
             self._end_visit("error")
             return
-        if self._roster and not self._ever_active:
+        if not self._ever_active and any(p.cue for p in self._roster):
             self._loop.call_soon(self._tell, self._on_sound, "fail")
         tries = self._tries
         self._everybody_leaves("error")

@@ -32,18 +32,16 @@ class MemberLike(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class AccessPolicy:
-    """Allow-lists of Discord role and user IDs. Both empty means unrestricted.
-
-    Every action currently shares the same allow-lists; `Action` is passed so
-    per-action rules can be added without touching call sites.
-    """
+    """An empty list grants nobody. Public access must be explicit."""
 
     allowed_role_ids: frozenset[int] = frozenset()
     allowed_user_ids: frozenset[int] = frozenset()
 
+    mode: str = "list"
+
     @property
     def is_restricted(self) -> bool:
-        return bool(self.allowed_role_ids or self.allowed_user_ids)
+        return self.mode != "open"
 
     def is_allowed(
         self,

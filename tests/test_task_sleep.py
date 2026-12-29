@@ -20,7 +20,7 @@ from src.ai_services.harness import PiLaunch, PiSupervisor
 from src.ai_services.harness.pi_workspace import PiWorkspace
 from src.bot.cogs.voice_cog import CancelPicker
 from src.bot.tasks import task_board, task_sleep
-from src.config.config import Config
+from tests.support.settings import Scenario
 from src.core.tasks import OUTCOME_UNKNOWN, TaskResult
 from tests.support.commands import text_command
 from tests.support.fake_runner import FakeRunner, runner
@@ -112,7 +112,7 @@ async def test_turning_pi_off_invalidates_open_forms_and_restores_pending_sleepe
     workspace = await sleep(server)
     result = server.room.tasks[-1]
     form = await modal(server, result)
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
     assert tell(server).accepted
     await wait_until(lambda: len(server.room.tasks) == 4)
     board.use(None)
@@ -137,7 +137,7 @@ async def test_continue_reuses_the_card_with_one_slot_and_result_per_round(
 ):
     s = server
     board = s.session.board
-    monkeypatch.setattr(Config, "PI_MAX_JOBS_PER_GUILD", 1)
+    monkeypatch.setattr(Scenario, "PI_MAX_JOBS_PER_GUILD", 1)
     workspace = await sleep(s)
     card, result = s.room.tasks
     assert (
@@ -242,14 +242,14 @@ async def test_a_follow_up_that_never_started_restores_the_original(
     if via == "card":
         s.room.tasks[0].reply.side_effect = OSError
     elif via in ("reject", "approval_timeout", "access"):
-        monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+        monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
         if via == "approval_timeout":
             monkeypatch.setattr(task_board, "APPROVAL_SECONDS", 0)
     assert tell(s).accepted
     if via in ("reject", "access"):
         await wait_until(lambda: len(s.room.tasks) == 4)
         if via == "access":
-            monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE})
+            monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE})
         await task_click(s).press(
             s.room.tasks[0], "Reject" if via == "reject" else "Run"
         )
@@ -272,7 +272,7 @@ async def test_voice_follow_up_needs_new_owner_approval_and_a_verified_card(
     s = server
     board = s.session.board
     await sleep(s)
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
     assert "approval" in voice(s, board.targets()).text
     await wait_until(lambda: len(s.room.tasks) == 4)
     approval = s.room.tasks[0]
@@ -294,7 +294,7 @@ async def test_only_board_close_fences_both_sides_of_the_wake(
     result = s.room.tasks[-1]
     snapshot = board.targets()
     if when in {"posted", "approved"}:
-        monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+        monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
     if when != "before":
         assert tell(s).accepted
         if when in {"posted", "approved"}:
@@ -435,7 +435,7 @@ async def test_voice_writes_recheck_every_original_participant(
                 await s.room.click(BOB, "Leave")
             else:
                 ids = {ALICE} if on_post == "revoke" else set()
-                monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset(ids))
+                monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset(ids))
             posted.set()
         return message
 
@@ -513,7 +513,7 @@ async def test_repeat_hidden_only_during_reservation_without_replaying_audio(
         return board.submit(key, "Sea", fresh_speech=True)[1]
 
     assert old.line.text in repeat("before")
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
     assert tell(s).accepted and not news.valid(old)
     assert old.line.text not in repeat("pending")
     await wait_until(lambda: len(s.room.tasks) == 4)
@@ -534,9 +534,9 @@ async def test_repeat_of_a_newer_same_key_survives_another_tasks_restoration(
     await sleep(s)
     assert board.submit("two", "Desert", fresh_speech=True)[0]
     await finish(s)
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
     assert tell(s).accepted
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "off")
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "off")
     assert tell(s, 102, number=2, text="Sea").accepted
     job = await board.runner.started()
     job.finish()
@@ -658,7 +658,7 @@ async def test_workspace_has_one_owner_on_each_exit(
 
         async def change(*args, **kwargs):
             result = await spawn(*args, **kwargs)
-            monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {ALICE})
+            monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {ALICE})
             return result
 
         monkeypatch.setattr(loop, "subprocess_exec", change)

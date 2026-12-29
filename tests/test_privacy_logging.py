@@ -23,6 +23,7 @@ from src.bot.session.ai_service_coordinator import AIServiceCoordinator
 from tests.support.sessions import bare_board
 from src.bot.session.session_ui_manager import SessionUIManager
 from src.bot.state import BotState
+from tests.support.settings import Scenario
 from src.config.config import Config
 from src.core.tasks import TaskResult
 from src.exceptions import ConfigurationError
@@ -258,8 +259,8 @@ def test_a_problem_only_a_person_can_fix_has_its_own_exit_status(
 
 @pytest.mark.parametrize("roles", [frozenset(), frozenset({7})])
 def test_members_intent_only_for_role_deployments(monkeypatch, caplog, roles):
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({123}))
-    monkeypatch.setattr(Config, "ALLOWED_ROLE_IDS", roles)
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset({123}))
+    monkeypatch.setattr(Config, "MEMBERS_INTENT", bool(roles))
     intents = main.bot_intents()
     assert intents.members is bool(roles)
     assert intents.message_content

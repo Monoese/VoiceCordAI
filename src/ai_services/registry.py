@@ -153,11 +153,12 @@ def validate_selected_provider(
     spec.validate(default_preferences(spec))
 
 
+def default_provider(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> str:
+    return next(iter(usable_provider_names(specs)), OPENAI_LIVE.name)
+
+
 def default_preferences(spec: ProviderSpec) -> SessionPreferences:
-    configured = SessionPreferences(
-        spec.name, parse_delegation_mode(Config.DELEGATION_MODE)
-    )
-    return resolve_preferences(spec, configured, None)
+    return SessionPreferences(spec.name)
 
 
 def resolve_preferences(
@@ -171,18 +172,18 @@ def resolve_preferences(
     )
     if mode == "local":
         Config.validate_local_tasks()
-    return SessionPreferences(spec.name, mode)
+    return SessionPreferences(spec.name, mode, current.settings)
 
 
 def startup_warnings(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> list[str]:
     """Missing-key warning for the default provider first, then `Config` warnings."""
     warnings = []
-    provider = Config.AI_SERVICE_PROVIDER
+    provider = default_provider(specs)
     spec = specs.get(provider)
     usable = usable_provider_names(specs)
     if spec is not None and provider not in usable:
         warnings.append(
-            f"AI_SERVICE_PROVIDER={provider} needs {spec.key_env}, "
+            f"{provider} needs {spec.key_env}, "
             f"which is not set. {Config.COMMAND_PREFIX}connect will fail. "
             f"Usable providers: {', '.join(usable) or 'none'}."
         )

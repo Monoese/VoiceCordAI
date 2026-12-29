@@ -22,8 +22,10 @@ no_connection_needed = pytest.mark.parametrize(
 
 
 @pytest_asyncio.fixture
-async def shared(monkeypatch):
-    server = await Server.open(monkeypatch)
+async def shared(monkeypatch, what):
+    server = await Server.open(
+        monkeypatch, owner=ALICE if what.startswith("BoardCard.") else 999
+    )
     yield server
     await server.close()
 

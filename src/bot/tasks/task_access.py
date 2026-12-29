@@ -5,23 +5,21 @@ from collections.abc import Callable
 
 import discord
 
-from src.bot.session.context import current_access_policy, may_interact
+from src.bot.settings import GuildConfig
 
 GATEWAY_WAIT_S = 60.0
 
 
 class TaskAccess:
-    def __init__(
-        self, guild_id: int, lookup: Callable[[int], discord.Guild | None], ready: bool
-    ) -> None:
-        self.guild_id = guild_id
-        self._lookup = lookup
+    def __init__(self, settings: GuildConfig, ready: bool) -> None:
+        self.settings = settings
+        self.guild_id = settings.guild_id
         self._ready = ready
         self._changed = asyncio.Event()
 
     @property
     def guild(self) -> discord.Guild | None:
-        return self._lookup(self.guild_id)
+        return self.settings.lookup(self.guild_id)
 
     def gateway(self, ready: bool) -> None:
         self._ready = ready
@@ -38,9 +36,7 @@ class TaskAccess:
     def allowed(self, users: tuple[int, ...]) -> bool:
         guild = self.guild
         return bool(
-            guild
-            and current_access_policy().is_restricted
-            and all(may_interact(guild, uid) for uid in users)
+            guild and all(self.settings.allows(uid, task=True) for uid in users)
         )
 
     async def wait(self, needed: Callable[[], bool]) -> bool:

@@ -55,14 +55,9 @@ def _tree(fd: int, *, remove: bool) -> None:
                     os.rmdir(name, dir_fd=fd)
             finally:
                 os.close(child)
-        else:
-            check(
-                (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode))
-                and info.st_nlink == 1
-            )
-            if remove:
-                check(os.path.samestat(info, _entry(fd, name)))
-                os.unlink(name, dir_fd=fd)
+        elif remove:
+            check(os.path.samestat(info, _entry(fd, name)))
+            os.unlink(name, dir_fd=fd)
 
 
 def _same_root(store: TaskStore) -> None:
@@ -101,7 +96,7 @@ def _due(fd: int, job: Saved, now: float) -> bool:
             for name in files:
                 check(name.endswith("_" + job.job_id + ".jsonl"))
                 info = _entry(session, name)
-                check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+                check(stat.S_ISREG(info.st_mode))
                 latest = max(latest, info.st_mtime)
     return latest + WEEK <= now
 

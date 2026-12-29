@@ -90,7 +90,9 @@ class ProviderSwitcher:
         acknowledge: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         name = self._deps.bot_state.active_ai_provider_name
-        await self.set_provider(ctx, name, mode, acknowledge=acknowledge)
+        await self.set_provider(
+            ctx, name, mode, acknowledge=acknowledge, save_model=False
+        )
 
     async def set_provider(
         self,
@@ -98,6 +100,7 @@ class ProviderSwitcher:
         provider_name: str,
         mode: str | None = None,
         *,
+        save_model: bool = True,
         acknowledge: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Stage a candidate off-lock and promote only into the same voice session.
@@ -128,15 +131,19 @@ class ProviderSwitcher:
         self._newest_request = request = object()
         voice_epoch = self._flags.voice_epoch
         admission = self._board.admission
+        if error := await self._board.configure(
+            ctx.author.id,
+            preferences.delegation_mode if mode is not None else None,
+            provider_name if save_model and spec.is_usable() else None,
+            acknowledge,
+            lambda: self._newest_request is request,
+        ):
+            await receipt(ctx, error)
+            return
         if mode is not None:
-            if error := await self._board.set_mode(
-                preferences.delegation_mode, acknowledge
-            ):
-                await receipt(ctx, error)
-                return
             admission = self._board.admission
-        elif acknowledge is not None:
-            await acknowledge()
+            # Approval can change during Pi preflight. Stage from the published rules.
+            preferences = resolve_preferences(spec, coord.preferences, None)
 
         ticket = object()
         refused = None
@@ -183,7 +190,9 @@ class ProviderSwitcher:
                 async with self._deps.lock:
                     if self._flags.closed or self._flags.control_lost:
                         return
-                    if admission is not self._board.admission:
+                    if not self._board.settings.allows(ctx.author.id):
+                        cancel_reason = "access changed"
+                    elif admission is not self._board.admission:
                         cancel_reason = "the Pi setting changed"
                     elif (
                         not self._flags.voice_ok or not self._deps.voice.is_connected()

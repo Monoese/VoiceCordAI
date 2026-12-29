@@ -5,9 +5,15 @@ import re
 import sys
 from pathlib import Path
 
+from src.core.preferences import SETTINGS
+
 # Before src.config is imported: drop every setting this shell happens to have.
 _CONFIG_SOURCE = Path(__file__).parents[1] / "src/config/config.py"
-for _name in set(re.findall(r'"([A-Z][A-Z0-9_]+)"', _CONFIG_SOURCE.read_text())):
+for _name in (
+    set(re.findall(r'"([A-Z][A-Z0-9_]+)"', _CONFIG_SOURCE.read_text()))
+    | SETTINGS.keys()
+    | {"ALLOWED_ROLE_IDS", "ALLOWED_USER_IDS"}
+):
     if _name not in ("HOME", "PATH"):
         os.environ.pop(_name, None)
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
@@ -25,9 +31,18 @@ _CONFIG_SNAPSHOT = {k: v for k, v in vars(Config).items() if k.isupper()}
 @pytest.fixture(autouse=True)
 def _restore_config(tmp_path):
     """Undo direct `Config.X = ...` writes that bypass monkeypatch."""
+    from tests.support.settings import Scenario
+
+    scenario = vars(Scenario).copy()
+    Config.MEMBERS_INTENT = True
     Config.PI_WORKDIR = tmp_path
     Config.DATA_DIR = tmp_path / "data"
     yield
+    for key in set(vars(Scenario)) - set(scenario):
+        delattr(Scenario, key)
+    for key, value in scenario.items():
+        if key.isupper():
+            setattr(Scenario, key, value)
     for key in [k for k in vars(Config) if k.isupper() and k not in _CONFIG_SNAPSHOT]:
         delattr(Config, key)
     for key, value in _CONFIG_SNAPSHOT.items():

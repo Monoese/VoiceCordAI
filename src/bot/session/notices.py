@@ -198,7 +198,7 @@ class SessionNotices:
     def why(trigger: Trigger, reason: IgnoredReason) -> str:
         again = retry(trigger)
         return {
-            "access": "That control is restricted here.",
+            "access": "That control is restricted here. Ask the bot owner to add you with /settings.",
             "switching": f"After the switch, {again}.",
             "control": f"When Discord reconnects, {again}.",
             "voice": f"When Discord reconnects, {again}.",

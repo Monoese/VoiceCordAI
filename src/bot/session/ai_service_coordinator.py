@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+from dataclasses import replace
 from collections.abc import Mapping
 
 from discord.ext import commands
@@ -51,6 +52,7 @@ class AIServiceCoordinator:
         self.provider_specs = provider_specs
         self.guild_id = board.access.guild_id
         self.board = board
+        self.voice_settings = board.settings.current
         self.manager_admission = board.admission
         self.active_ai_service_manager: LiveProvider | None = None
 
@@ -59,6 +61,10 @@ class AIServiceCoordinator:
         return SessionPreferences(
             self.bot_state.active_ai_provider_name,
             self.board.mode,
+            replace(
+                self.voice_settings,
+                TASK_APPROVAL=self.board.settings.current.TASK_APPROVAL,
+            ),
         )
 
     @property
@@ -109,7 +115,7 @@ class AIServiceCoordinator:
         """Create the default provider if there is none. Nothing connects yet."""
         if self.active_ai_service_manager is not None:
             return True
-        name = Config.AI_SERVICE_PROVIDER
+        name = self.board.settings.current.AI_SERVICE_PROVIDER
         if not await self._create_and_set_manager(name, ctx):
             return False
         manager = self.active_ai_service_manager
@@ -137,7 +143,6 @@ class AIServiceCoordinator:
         self,
         provider_name: str,
         exc: ConfigurationError,
-        initial: bool,
     ) -> str:
         spec = self.provider_specs.get(provider_name)
         if spec is not None and not spec.is_usable():
@@ -154,10 +159,7 @@ class AIServiceCoordinator:
             None,
         )
         if alternative:
-            if initial:
-                problem += f" Or set `AI_SERVICE_PROVIDER={alternative}` in `.env` and restart."
-            else:
-                problem += f" Or use `{Config.COMMAND_PREFIX}set {alternative}`."
+            problem += f" Or use `{Config.COMMAND_PREFIX}set {alternative}`."
         return problem
 
     async def _report_failure(
@@ -170,6 +172,12 @@ class AIServiceCoordinator:
     ) -> None:
         reference = secrets.token_hex(4)
         prefix = "" if initial or self.voice_current else VOICE_UNCHANGED + " "
+        if (
+            not initial
+            and self.board.settings.current.AI_SERVICE_PROVIDER == provider_name
+            and self.bot_state.active_ai_provider_name != provider_name
+        ):
+            prefix += f"Saved {provider_name} for /connect. Still using {self.bot_state.active_ai_provider_name}. "
         if isinstance(exc, ConfigurationError):
             logger.error(
                 "AI configuration failed guild=%s provider=%s ref=%s: %s",
@@ -178,7 +186,7 @@ class AIServiceCoordinator:
                 reference,
                 type(exc).__name__,
             )
-            problem = self._config_error_text(provider_name, exc, initial)
+            problem = self._config_error_text(provider_name, exc)
             await receipt(ctx, f"{prefix}{problem} (ref `{reference}`)")
             return
         # Provider exceptions may contain credentials or user content.
@@ -198,7 +206,7 @@ class AIServiceCoordinator:
         """Creates and sets the AI service manager instance."""
         try:
             spec = self.provider_specs[provider_name]
-            preferences = SessionPreferences(provider_name, self.board.mode)
+            preferences = replace(self.preferences, provider_name=provider_name)
             spec.validate(preferences)
             manager_instance = spec.create(preferences)
             self.manager_admission = self.board.admission
@@ -225,7 +233,9 @@ class AIServiceCoordinator:
         preferences: SessionPreferences | None = None,
     ) -> LiveProvider | None:
         """Build a candidate without disturbing the active provider."""
-        preferences = preferences or SessionPreferences(provider_name, self.board.mode)
+        preferences = preferences or replace(
+            self.preferences, provider_name=provider_name
+        )
         if not is_voice_connected:
             await receipt(
                 ctx,

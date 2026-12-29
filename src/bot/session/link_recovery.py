@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Literal
 
 import discord
 
-from src.bot.session.context import in_voice_channel, may_interact
+from src.bot.session.context import in_voice_channel
 from src.bot.state import BotStateEnum
 from src.config.config import Config
 from src.utils.logger import get_logger
@@ -231,9 +231,9 @@ class LinkRecovery:
         return True
 
     def _missed(self, user_id: int) -> None:
-        if in_voice_channel(self._deps.voice, user_id) and may_interact(
-            self._deps.guild, user_id
-        ):
+        if in_voice_channel(
+            self._deps.voice, user_id
+        ) and self._deps.coordinator.board.settings.allows(user_id):
             self._deps.notices.ignored(user_id, "ear", "missed")
 
     async def _fail_closed(self, before: ConsentSnapshot, read: _Read) -> bool:

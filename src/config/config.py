@@ -23,7 +23,6 @@ from src.exceptions import ConfigurationError
 _PRE_DOTENV_ENV = dict(os.environ)
 load_dotenv()
 
-DELEGATION_MODES = ("cloud", "local")
 _DEFAULT_WORKDIR = "~/.voicecordai/pi-work"
 _DEFAULT_ALLOWLIST = "PATH,HOME,USER,LOGNAME,SHELL,LANG,LC_ALL,LC_CTYPE,TERM,TMPDIR,XDG_CONFIG_HOME,XDG_DATA_HOME,XDG_CACHE_HOME"
 
@@ -139,13 +138,12 @@ def parse_int_range_env(name: str, default: int, *, lo: int, hi: int) -> int:
     raise ConfigurationError(f"{name} must be an integer between {lo} and {hi}.")
 
 
-def _card_channel() -> int | None:
-    value = os.getenv("TASK_CARD_CHANNEL", "").strip()
-    if not value:
-        return None
-    if not re.fullmatch("[0-9]{1,20}", value) or not 0 < int(value) < 2**64:
-        raise ConfigurationError("TASK_CARD_CHANNEL must be a positive Discord ID.")
-    return int(value)
+def legacy_names(names: set[str]) -> list[str]:
+    return sorted(names.intersection(os.environ))
+
+
+def legacy_value(name: str) -> str:
+    return os.environ[name].strip()
 
 
 _pi_errors: list[str] = []
@@ -187,10 +185,14 @@ def parse_id_set_env(name: str) -> frozenset[int]:
     ids: set[int] = set()
     for item in raw.split(","):
         token = item.strip()
-        if not (token.isascii() and token.isdigit()) or int(token) <= 0:
+        if (
+            not (token.isascii() and token.isdigit())
+            or len(token) > 20
+            or not 0 < int(token) < 2**64
+        ):
             raise ConfigurationError(
                 f"{name} must be a comma-separated list of positive integer "
-                f"Discord IDs; invalid entry {token!r}."
+                f"Discord IDs."
             )
         ids.add(int(token))
     return frozenset(ids)
@@ -238,10 +240,6 @@ class Config:
     # --- Core Bot Settings ---
     DISCORD_TOKEN: str | None = os.getenv("DISCORD_TOKEN")
     COMMAND_PREFIX: str = os.getenv("COMMAND_PREFIX", "/")  # Prefix for bot commands
-    AI_SERVICE_PROVIDER: str = os.getenv("AI_SERVICE_PROVIDER", "openai-live").lower()
-
-    DELEGATION_MODE = os.getenv("DELEGATION_MODE", "cloud").strip().lower()
-    TASK_APPROVAL = os.getenv("TASK_APPROVAL", "off").strip().lower()
     PI_COMMAND = os.getenv("PI_COMMAND", "pi")
     PI_MODEL = _name_env("PI_MODEL", "")
     PI_WORKDIR = _local_setting(_workdir, Path())
@@ -254,14 +252,10 @@ class Config:
         key.strip()
         for key in os.getenv("PI_ENV_ALLOWLIST", _DEFAULT_ALLOWLIST).split(",")
     )
-    PI_MAX_JOBS_PER_GUILD = _local_setting(
-        lambda: parse_int_range_env("PI_MAX_JOBS_PER_GUILD", 3, lo=1, hi=4), 3
-    )
     PI_JOB_TIMEOUT_S = _local_setting(
         lambda: parse_positive_float_env("PI_JOB_TIMEOUT_S", "1800", max_value=1800),
         1800.0,
     )
-    TASK_CARD_CHANNEL = _card_channel()
 
     # --- Voice & Connection Settings ---
     # Leave the voice channel after it has had no human members for this long.
@@ -273,10 +267,9 @@ class Config:
     REACTION_GRANT_CONSENT: str = _name_env("REACTION_GRANT_CONSENT", "👂")
 
     # --- Access Control ---
-    # Comma-separated Discord role and user IDs allowed to run commands and to
-    # interact by voice. Both empty (the default) leaves the bot open to everyone.
-    ALLOWED_ROLE_IDS: frozenset[int] = parse_id_set_env("ALLOWED_ROLE_IDS")
-    ALLOWED_USER_IDS: frozenset[int] = parse_id_set_env("ALLOWED_USER_IDS")
+    MEMBERS_INTENT = parse_bool_env("MEMBERS_INTENT", False) or bool(
+        os.getenv("ALLOWED_ROLE_IDS", "").strip()
+    )
 
     # --- Audio Cue Paths ---
     AUDIO_CUE_LIVE_START: Path = BASE_DIR / "assets/audio_cues/live_start.wav"
@@ -317,29 +310,14 @@ class Config:
     SYSTEM_INSTRUCTION: str = os.getenv(
         "SYSTEM_INSTRUCTION", _DEFAULT_SYSTEM_INSTRUCTION
     ).strip()
-    LIVE_READY_CUE: bool = parse_bool_env("LIVE_READY_CUE", True)
     LIVE_START_TIMEOUT_S: float = parse_positive_float_env(
         "LIVE_START_TIMEOUT_S", "5", max_value=15.0
     )
     LIVE_MODEL: str = _name_env("LIVE_MODEL", "gpt-live-1.2")
     LIVE_SPEECH_EAGERNESS: str = os.getenv("LIVE_SPEECH_EAGERNESS", "").strip().lower()
-    LIVE_VOICE: str = _name_env("LIVE_VOICE", "marin")
     LIVE_BACKEND_MODEL: str = _name_env("LIVE_BACKEND_MODEL", "gpt-6-luna")
     LIVE_BACKEND_REASONING_EFFORT: str = (
         os.getenv("LIVE_BACKEND_REASONING_EFFORT", "low").strip().lower()
-    )
-    LIVE_ENABLE_WEB_SEARCH: bool = parse_bool_env("LIVE_ENABLE_WEB_SEARCH", True)
-    LIVE_WINDOW_IDLE_SECONDS: float = parse_positive_float_env(
-        "LIVE_WINDOW_IDLE_SECONDS", "30", max_value=300.0
-    )
-    LIVE_BUTTON_IDLE_SECONDS: float = parse_positive_float_env(
-        "LIVE_BUTTON_IDLE_SECONDS", "900", max_value=7200.0
-    )
-    LIVE_NO_REPLY_SECONDS: float = parse_positive_float_env(
-        "LIVE_NO_REPLY_SECONDS", "60", max_value=300.0
-    )
-    LIVE_BUTTON_NO_REPLY_SECONDS: float = parse_positive_float_env(
-        "LIVE_BUTTON_NO_REPLY_SECONDS", "1800", max_value=7200.0
     )
     LIVE_DELEGATION_MAX_WAIT_S: float = parse_positive_float_env(
         "LIVE_DELEGATION_MAX_WAIT_S", "120", max_value=600.0
@@ -350,7 +328,6 @@ class Config:
 
     # --- Gemini Live Duplex Window Settings ---
     GEMINI_LIVE_MODEL: str = _name_env("GEMINI_LIVE_MODEL", "gemini-live-duplex-1")
-    GEMINI_LIVE_VOICE: str = _name_env("GEMINI_LIVE_VOICE", "Kore")
     GEMINI_LIVE_ENABLE_GOOGLE_SEARCH: bool = parse_bool_env(
         "GEMINI_LIVE_ENABLE_GOOGLE_SEARCH", False
     )
@@ -371,10 +348,6 @@ class Config:
 
     @classmethod
     def validate_local_tasks(cls) -> None:
-        if not (cls.ALLOWED_USER_IDS or cls.ALLOWED_ROLE_IDS):
-            raise ConfigurationError(
-                "Local tasks require ALLOWED_USER_IDS or ALLOWED_ROLE_IDS."
-            )
         cls._validate_pi()
 
     @classmethod
@@ -485,7 +458,7 @@ class Config:
         return Path(exe), cls.resolve_pi_workdir()
 
     @classmethod
-    def storage_paths(cls) -> tuple[Path, Path]:
+    def data_path(cls) -> Path:
         base = cls.BASE_DIR.resolve()
         data = cls.DATA_DIR.resolve()
         if (
@@ -493,11 +466,16 @@ class Config:
             or cls.DATA_DIR.is_symlink()
             or data.is_relative_to(base)
             or base.is_relative_to(data)
-            or data.is_relative_to(cls.PI_WORKDIR.resolve() / "jobs")
             or os.path.lexists(data / ".env")
         ):
             raise ConfigurationError("Invalid DATA_DIR")
-        return cls.resolve_pi_workdir(), data
+        try:
+            jobs = cls.PI_WORKDIR.resolve() / "jobs"
+        except (ValueError, RuntimeError, OSError):
+            jobs = None
+        if jobs and data.is_relative_to(jobs):
+            raise ConfigurationError("DATA_DIR must be outside jobs.")
+        return data
 
     @classmethod
     def resolve_pi_workdir(cls) -> Path:
@@ -565,10 +543,6 @@ class Config:
         Raises:
             ConfigurationError: If a required configuration is missing or invalid.
         """
-        if cls.DELEGATION_MODE not in DELEGATION_MODES:
-            raise ConfigurationError("DELEGATION_MODE must be cloud or local.")
-        if cls.TASK_APPROVAL not in ("off", "owner"):
-            raise ConfigurationError("TASK_APPROVAL must be off or owner.")
         if not cls.DISCORD_TOKEN:
             raise ConfigurationError(
                 "DISCORD_TOKEN environment variable not set or empty."
@@ -587,9 +561,6 @@ class Config:
             raise ConfigurationError(
                 "LIVE_SPEECH_EAGERNESS must be empty, low, medium or high."
             )
-
-        # AI_SERVICE_PROVIDER, and what local tasks need if it can have them, are
-        # validated by src.ai_services.registry (validate_selected_provider) at startup.
 
         # Validate logging configuration
         parse_log_level("LOG_LEVEL", cls.LOG_LEVEL)

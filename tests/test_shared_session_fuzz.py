@@ -14,7 +14,8 @@ from types import SimpleNamespace
 from main import VoiceBot
 from tests.support.task_threads import message, threads
 
-from src.config.config import Config
+from tests.support.settings import Scenario
+from tests.support import probe
 from tests.support.shared_history import PEOPLE, OPERATIONS, History, card_of
 from tests.support.shared_room import Room
 from tests.support.commands import command_bot, text_command
@@ -25,7 +26,7 @@ START = int(os.environ.get("VCAI_FUZZ_START", "0"))
 
 async def run(seed: int, monkeypatch) -> None:
     rng = random.Random(seed)
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset(PEOPLE))
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset(PEOPLE))
     continuing = seed % 8 == 0
     model = "openai-live" if continuing else rng.choice(["openai-live", "gemini-live"])
     room = await Room.open(monkeypatch, model)
@@ -94,7 +95,6 @@ async def run(seed: int, monkeypatch) -> None:
                 await history.settled()
                 board = room.session.board
                 active = [j for j in history.runner.jobs if j.streaming]
-                bot = await command_bot(session=room.session)
                 await text_command(
                     bot, room.session.guild, room.people[uid], "disconnect"
                 )
@@ -108,6 +108,7 @@ async def run(seed: int, monkeypatch) -> None:
                 room = history.room = await Room.open(
                     monkeypatch, rng.choice(["openai-live", "gemini-live"]), rejoin=room
                 )
+                probe.register_session(cog, room.session)
                 room.tasks = tasks
                 threads(room, fail=failed, existing=created)
                 history.lit.clear()
@@ -129,6 +130,8 @@ async def run(seed: int, monkeypatch) -> None:
     except BaseException as exc:
         exc.add_note(f"seed={seed} after {done}")
         raise
+    finally:
+        await bot.remove_cog("VoiceCog")
 
 
 @pytest.mark.asyncio

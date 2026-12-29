@@ -23,7 +23,7 @@ from src.bot.session.live_call import CallFailed
 from src.bot.session.call_settings import LiveWindowState as S
 from src.bot.session.show_text import TextChannel
 from tests.support.sessions import attached_board
-from src.config.config import Config
+from tests.support.settings import Scenario
 from tests.support.fake_runner import FakeRunner
 from tests.support.live_harness import FakeClock
 from tests.support.sessions import make_session, wait_until
@@ -361,7 +361,7 @@ async def test_no_retry_for_uncertain_send_or_forbidden_plain_text(
 
 
 async def local_tasks(monkeypatch, *, send=None):
-    monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
+    monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
     deps = (await make_session(clock=FakeClock())).deps
 
     async def post(content, **kwargs):

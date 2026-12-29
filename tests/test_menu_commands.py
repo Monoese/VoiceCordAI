@@ -9,7 +9,7 @@ import pytest
 
 import main
 from src.bot.cogs import voice_cog
-from src.config.config import Config
+from tests.support.settings import Scenario
 from src.core.tasks import DELEGATION_MODES
 from tests.support.commands import Menu, command_bot, text_command
 from tests.support.live_sessions import live_session, open_call, session_on_fakes
@@ -197,7 +197,7 @@ async def test_menu_descriptions_modes_and_only_usable_models():
 async def test_slow_connect_finishes_privately_and_posts_a_channel_card_only_on_success(
     monkeypatch, works
 ):
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "openai-live")
+    monkeypatch.setattr(Scenario, "AI_SERVICE_PROVIDER", "openai-live")
     bot = await command_bot()
     guild, _, text, member, _ = make_guild_and_channel()
     text.guild = guild
@@ -293,7 +293,7 @@ async def test_hangup_is_personal_even_after_losing_access(monkeypatch, menu):
     try:
         assert "not in the call" in await hangup(2)
         assert not call.gated
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", {2})
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", {2})
         assert "mic is out" in await hangup(1)
         assert call.gated
     finally:

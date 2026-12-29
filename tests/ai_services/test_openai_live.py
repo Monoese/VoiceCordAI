@@ -50,7 +50,6 @@ from src.ai_services.providers.openai_live.response_steps import ResponseSteps
 from src.ai_services.providers.window_provider import WindowOpenCancelledError
 from src.audio.contracts import PlaybackStreamHandle
 from src.exceptions import AIConnectionError, ConfigurationError
-from src.config.config import Config
 from src.core.preferences import SessionPreferences
 from src.ai_services.providers.openai_live.config import (
     OpenAILiveSettings,
@@ -124,9 +123,10 @@ async def test_omitted_store_preserves_requested_off(window):
 
 
 def test_owner_policy_reaches_front_backend_and_tool_description(monkeypatch):
-    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    from src.core.preferences import GuildSettings
+
     settings = OpenAILiveSettings.from_config(
-        SessionPreferences("openai-live", "local")
+        SessionPreferences("openai-live", "local", GuildSettings(TASK_APPROVAL="owner"))
     )
     front = effective_instructions(settings)
     backend = build_delegation_param(settings)["responses"]

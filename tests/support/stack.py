@@ -15,6 +15,7 @@ import numpy as np
 from src.audio import wakeword
 from tests.support.sessions import session_with_board
 from src.bot.session.call_settings import LiveWindowState
+from tests.support.settings import Scenario
 from src.config.config import Config
 from tests.ai_services.fake_gemini_live_server import FakeGeminiLiveServer
 from tests.ai_services.fake_live_server import FakeLiveWSServer
@@ -378,11 +379,13 @@ async def stack(model_class, trigger, monkeypatch, **config):
         **config,
     }
     for name, value in settings.items():
-        monkeypatch.setattr(Config, name, value)
+        monkeypatch.setattr(
+            Scenario if hasattr(Scenario, name) else Config, name, value
+        )
     monkeypatch.setattr(wakeword, "WakeWordModel", HearsTheVoice)
     async with model_class.Server() as server:
         bot = Stack(model_class(server), trigger)
-        if Config.DELEGATION_MODE == "local":
+        if Scenario.DELEGATION_MODE == "local":
             bot.session.board.use(await bot.session.board.preflight())
         player = asyncio.create_task(bot.player())
         try:

@@ -6,13 +6,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from src.bot.session.guild_session import GuildSession
+from tests.support.settings import OfflineGuild
 from src.bot.tasks.task_board import TaskBoard
 from src.bot.state import BotStateEnum
 from tests.support.live_harness import FakeOutput, FakeProvider
 
 
 def bare_board(guild_id):
-    return TaskBoard(guild_id, lambda _: None, None, owner_id=None, ready=False)
+    return TaskBoard(OfflineGuild(guild_id, lambda _: None, None), None, ready=False)
 
 
 def session_with_board(
@@ -21,10 +22,8 @@ def session_with_board(
     guild.unavailable = False
     bot.get_guild = MagicMock(return_value=guild)
     board = TaskBoard(
-        guild.id,
-        lambda gid: bot.get_guild(gid),
+        OfflineGuild(guild.id, lambda gid: bot.get_guild(gid), task_owner_id),
         None,
-        owner_id=task_owner_id,
         ready=True,
         clock=clock,
     )
@@ -33,10 +32,8 @@ def session_with_board(
 
 def attached_board(deps, runner, *, owner_id):
     board = TaskBoard(
-        deps.guild.id,
-        deps.bot.get_guild,
+        OfflineGuild(deps.guild.id, deps.bot.get_guild, owner_id),
         runner,
-        owner_id=owner_id,
         ready=True,
         clock=deps.news.clock,
     )

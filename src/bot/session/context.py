@@ -9,8 +9,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import discord
 
-from src.config.config import Config
-from src.core.access import AccessPolicy, Action
 
 if TYPE_CHECKING:
     from discord.ext import commands
@@ -109,37 +107,10 @@ def in_voice_channel(
     return user_id in channel.voice_states
 
 
-def current_access_policy() -> AccessPolicy:
-    """Build the policy from Config at check time, so it never goes stale."""
-    return AccessPolicy(
-        frozenset(Config.ALLOWED_ROLE_IDS), frozenset(Config.ALLOWED_USER_IDS)
-    )
-
-
-def may_interact(
-    guild: discord.Guild,
-    user_id: int,
-    member: discord.Member | discord.User | None = None,
-) -> bool:
-    """True if `user_id` may grant consent or be captured.
-
-    Fails closed when the policy is restricted and the member is not cached.
-    """
-    policy = current_access_policy()
-    if not policy.is_restricted:
-        return True
-    if member is None or isinstance(member, discord.User):
-        member = guild.get_member(user_id)
-    return policy.is_allowed(member, Action.INTERACT, user_id=user_id)
-
-
 def refusal(
-    flags: SessionFlags,
-    guild: discord.Guild,
-    user_id: int,
-    member: discord.Member | discord.User | None = None,
+    flags: SessionFlags, deps: SessionDeps, user_id: int
 ) -> Literal["access", "switching"] | None:
     """Why a new call or press is refused. An ear alone starts neither."""
-    if not may_interact(guild, user_id, member):
+    if not deps.coordinator.board.settings.allows(user_id):
         return "access"
     return "switching" if flags.switching_provider else None

@@ -8,7 +8,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-type Migrations = tuple[tuple[str, ...], ...]
+type Migrations = tuple[tuple[str, ...] | None, ...]
 
 
 async def joined[T](work: asyncio.Future[T]) -> T:
@@ -22,6 +22,10 @@ async def joined[T](work: asyncio.Future[T]) -> T:
         work.exception()
         raise asyncio.CancelledError
     return work.result()
+
+
+class DatabaseBusy(sqlite3.OperationalError):
+    pass
 
 
 class Database:
@@ -39,8 +43,13 @@ class Database:
         database = cls()
         try:
             await database._submit(lambda: database._open(folder, migrations))
-        except BaseException:
+        except BaseException as exc:
             await database.aclose()
+            if isinstance(exc, sqlite3.OperationalError) and exc.sqlite_errorcode in (
+                sqlite3.SQLITE_BUSY,
+                sqlite3.SQLITE_LOCKED,
+            ):
+                raise DatabaseBusy from None
             raise
         return database
 
@@ -65,10 +74,9 @@ class Database:
                 or info.st_uid != os.getuid()
                 or info.st_nlink != 1
                 or stat.S_IMODE(info.st_mode) != 0o600
-                or not info.st_size
             ):
                 raise PermissionError from None
-            new = False
+            new = not info.st_size
         else:
             os.close(fd)
             new = True
@@ -87,10 +95,12 @@ class Database:
             raise ValueError("Invalid database")
         if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
             raise ValueError("Unexpected journal mode")
-        db.commit()
-        for i, statements in enumerate(migrations[version:], version + 1):
-            db.execute("BEGIN EXCLUSIVE")
-            with db:
+        with db:
+            for i, statements in enumerate(migrations[version:], version + 1):
+                if (
+                    statements is None
+                ):  # A migration that needs the complete guild list.
+                    break
                 for statement in statements:
                     db.execute(statement)
                 db.execute(f"PRAGMA user_version={i}")

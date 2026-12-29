@@ -127,10 +127,12 @@ def stopping(number: int) -> str:
     return f"Stopping task {number}. This won’t undo earlier actions."
 
 
-def task_channel(guild: discord.Guild, source: discord.abc.Messageable | None):
-    if Config.TASK_CARD_CHANNEL is None:
+def task_channel(
+    guild: discord.Guild, source: discord.abc.Messageable | None, channel_id: int | None
+):
+    if channel_id is None:
         return source
-    channel = guild.get_channel_or_thread(Config.TASK_CARD_CHANNEL)
+    channel = guild.get_channel_or_thread(channel_id)
     if isinstance(channel, discord.abc.Messageable) and channel.guild.id == guild.id:
         return channel
     return None

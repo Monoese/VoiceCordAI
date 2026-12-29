@@ -29,6 +29,7 @@ from src.ai_services.events import (
 )
 from src.audio.wakeword import WakeWordPool
 from src.bot.cogs.voice_cog import CancelPicker
+from tests.support.settings import Scenario
 from src.config.config import Config
 from tests.support.commands import command_bot, text_command
 from tests.support.fake_runner import FakeRunner
@@ -46,15 +47,15 @@ class Server:
     """A cog with one session. Alice does something; Bob and Carol are there too."""
 
     @classmethod
-    async def open(cls, monkeypatch) -> Server:
+    async def open(cls, monkeypatch, *, owner=ALICE) -> Server:
         server = cls()
-        server.room = room = await Room.open(monkeypatch, owner=ALICE, tasks=True)
+        server.room = room = await Room.open(monkeypatch, owner=owner, tasks=True)
         server.session = session = room.session
         session.guild.get_channel_or_thread = lambda _: room.text
         room.text.fetch_message = AsyncMock(side_effect=server.fetch_card)
         # Task commands need a list of trusted people, and a host for the tasks.
-        monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset(room.people))
-        monkeypatch.setattr(Config, "TASK_APPROVAL", "off")
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset(room.people))
+        monkeypatch.setattr(Scenario, "TASK_APPROVAL", "off")
         session.board.runner = FakeRunner()
         monkeypatch.setattr(VoiceBot, "user", SimpleNamespace(id=BOT))
         server.guild = session.guild  # What discord.py has in its cache.
@@ -201,7 +202,7 @@ async def cancel_task(server: Server, number="1") -> None:
 def lose_access(event):
     async def drive(s):
         member = SimpleNamespace(guild=s.guild, id=ALICE)
-        with patch.object(Config, "ALLOWED_USER_IDS", frozenset({BOB})):
+        with patch.object(Scenario, "ALLOWED_USER_IDS", frozenset({BOB})):
             if event == "on_member_update":
                 await s.event(event, member, member)
             else:
@@ -276,7 +277,7 @@ async def press_leave(server: Server) -> None:
 def press_on_task(label: str, *, approval: bool):
     async def drive(server: Server) -> None:
         if approval:
-            Config.TASK_APPROVAL = "owner"  # `Server.open` puts it back.
+            Scenario.TASK_APPROVAL = "owner"  # `Server.open` puts it back.
             card = await server.task()
         else:
             card = await server.task()

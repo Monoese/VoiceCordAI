@@ -105,12 +105,13 @@ def test_validate_selected_provider_rejects_unknown_name():
 
 @pytest.mark.parametrize("provider", PROVIDERS)
 def test_missing_key_warns_at_startup_and_blocks_live_readiness(monkeypatch, provider):
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", provider)
     monkeypatch.setattr(Config, "OPENAI_API_KEY", None)
     monkeypatch.setattr(Config, "GEMINI_API_KEY", None)
     validate_selected_provider(provider)
     selected = PROVIDERS[provider]
-    assert selected.key_env in registry.startup_warnings()[0]
+    assert (
+        PROVIDERS[registry.default_provider()].key_env in registry.startup_warnings()[0]
+    )
     with pytest.raises(ConfigurationError, match="API key is missing"):
         selected.create()
 
@@ -123,16 +124,12 @@ def test_invalid_live_model_fails_at_startup_even_without_key(monkeypatch):
 
 
 def test_startup_warnings_never_contain_key_values(monkeypatch):
-    monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", "gemini-live")
     monkeypatch.setattr(Config, "OPENAI_API_KEY", "sk-SECRET-openai")
     monkeypatch.setattr(Config, "GEMINI_API_KEY", None)
     monkeypatch.setattr(Config, "LIVE_PREROLL_MAX_MS", 1)
     warnings = registry.startup_warnings()
-    assert warnings[0].startswith(
-        "AI_SERVICE_PROVIDER=gemini-live needs GEMINI_API_KEY"
-    )
-    assert "Usable providers: openai-live." in warnings[0]
-    assert "LIVE_PREROLL_MAX_MS" in warnings[1]
+    assert registry.default_provider() == "openai-live"
+    assert "LIVE_PREROLL_MAX_MS" in warnings[0]
     assert not any("SECRET" in warning for warning in warnings)
 
     monkeypatch.setattr(Config, "GEMINI_API_KEY", "g-SECRET")
