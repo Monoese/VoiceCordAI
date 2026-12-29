@@ -115,7 +115,7 @@ class GuildSession:
             self.board,
             request_end=self._request_end,
         )
-        self.switcher = ProviderSwitcher(self.deps, self.flags, self.live)
+        self.switcher = ProviderSwitcher(self.deps, self.flags, self.live, self.board)
         self.interaction_handler = InteractionHandler(
             guild.id, bot, self.ui_manager, self
         )

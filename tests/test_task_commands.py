@@ -220,7 +220,7 @@ async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch
             "cloud" in ctx.send.await_args.args[0]
             and "local" in ctx.send.await_args.args[0]
         )
-        # An unsupported model pauses local admission, not the job or preference.
+        # Changing the voice tools must not replace the runner.
         s.ui_manager.standby_message = SimpleNamespace(
             channel=h.channel,
             delete=AsyncMock(),
@@ -230,15 +230,20 @@ async def test_mode_change_preserves_consent_and_isolation(tmp_path, monkeypatch
         assert s.board.submit("job", "Compare", fresh_speech=True)[0]
         job = await h.runner.started()
         await s.switcher.set_provider(ctx, "gemini-live", "local")
-        assert "doesn’t support Pi" in ctx.send.await_args.args[0]
-        assert coord.preferences.provider_name == "openai-live"
-        await s.switcher.set_provider(ctx, "gemini-live")
-        assert "Pi paused" in ctx.send.await_args.args[0]
-        assert not coord.active_pi_launch
+        assert (
+            "Pi on" in ctx.send.await_args.args[0]
+            and "/task" in ctx.send.await_args.args[0]
+        )
+        assert coord.preferences.provider_name == "gemini-live"
+        assert coord.active_pi_launch and s.board.runner is h.runner
+        assert "**Pi on**" in s.ui_manager.get_message_content()
         await s.switcher.set_brain(ctx, "local")
-        assert "doesn’t support Pi" in ctx.send.await_args.args[0]
+        assert "Pi on" in ctx.send.await_args.args[0]
         await cog.settings_command.callback(cog, ctx)
-        assert "Pi paused" in ctx.send.await_args.args[0]
+        assert (
+            "/task" in ctx.send.await_args.args[0]
+            and "spoken" not in ctx.send.await_args.args[0]
+        )
         await s.switcher.set_provider(ctx, "openai-live")
         assert coord.active_pi_launch
         await cog.brain_command.callback(cog, ctx)
@@ -579,14 +584,17 @@ async def test_typed_tasks_are_gated_before_pi(monkeypatch, issue):
             await Click(user).press(room.tasks[0], "Run")
             await room.settle()
             assert "Not started**\nAccess changed." in room.tasks[-1].content
+        elif issue == "switch":
+            assert "posting card" in menu.answer
+            (await session.board.runner.started()).finish()
+            await session.board.wait_settled()
+            return
         elif issue == "changed":
             assert "posting card" in menu.answer
             room.tasks[0].reply.assert_not_called()
         else:
             assert not room.tasks and not session.conversation_memory.current.lines
-            assert {"cloud": "/set local", "switch": "switch", "budget": "Shorten"}[
-                issue
-            ] in menu.answer
+            assert {"cloud": "/set local", "budget": "Shorten"}[issue] in menu.answer
         assert not session.board.runner.jobs and not session.board.jobs()
     finally:
         await server.close()

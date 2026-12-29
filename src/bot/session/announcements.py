@@ -42,11 +42,15 @@ class Ticket:
         self,
         line: Line,
         *,
-        local_prompt: str | None = None,
+        question_prompt: Callable[[bool], str] | None = None,
         needed: Callable[[], bool] | None = None,
     ) -> Announcement:
         item = Announcement(
-            line, self, self.news.clock(), local_prompt=local_prompt, needed=needed
+            line,
+            self,
+            self.news.clock(),
+            question_prompt=question_prompt,
+            needed=needed,
         )
         self.news.offer(item)
         return item
@@ -59,7 +63,7 @@ class Announcement:
     ready_at: float
     tried: bool = False
     claimed: bool = False
-    local_prompt: str | None = None
+    question_prompt: Callable[[bool], str] | None = None
     needed: Callable[[], bool] | None = None
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,18 +25,27 @@ from tests.support.providers import spec
 from tests.support.sessions import Click
 from tests.support.sessions import make_guild_and_channel as _make_guild_and_channel
 from tests.support.sessions import wait_until as _wait_until
-from tests.support.stack import VOICE, GeminiLive, receive, stack
+from tests.support.stack import USER, VOICE, GeminiLive, receive, stack
 
 
 @pytest.mark.asyncio
-async def test_a_model_without_local_tasks_keeps_its_shared_call_cloud_only(
-    monkeypatch,
-):
-    async with stack(GeminiLive, "join", monkeypatch, DELEGATION_MODE="local") as bot:
+async def test_gemini_can_start_with_text_pi(monkeypatch, tmp_path):
+    async with stack(
+        GeminiLive,
+        "join",
+        monkeypatch,
+        DELEGATION_MODE="local",
+        ALLOWED_USER_IDS={USER},
+        PI_COMMAND=sys.executable,
+        PI_WORKDIR=tmp_path,
+    ) as bot:
         await bot.open()
-        assert "**Pi off**" in bot.session.ui_manager.get_message_content()
-        assert bot.session.board.runner is None
-        assert bot.session.ai_coordinator.preferences.delegation_mode == "cloud"
+        card = bot.session.ui_manager.get_message_content()
+        assert "**Pi on**" in card and "/task" in card and "not voice" in card
+        assert bot.session.board.runner is not None
+        coord = bot.session.ai_coordinator
+        assert coord.preferences.delegation_mode == "local"
+        assert not coord.active_ai_service_manager.capabilities.pi_tools
 
 
 @pytest.mark.asyncio

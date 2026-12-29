@@ -9,7 +9,6 @@ import discord
 from discord.ext import commands
 
 from src.ai_services.events import CloseReason
-from src.ai_services.harness import PiSupervisor
 from src.ai_services.interface import LiveProvider
 from src.audio.call_mixer import CallMixer
 from src.audio.ingress import VoiceIngress
@@ -216,8 +215,6 @@ class LiveModeController:
             and self._flags.reader_ok
             and self.desk.call.has_capture
         ):
-            launch = self._deps.coordinator.active_pi_launch
-            self._board.runner = PiSupervisor(launch) if launch else None
             self.desk.call.change_provider(provider)
             return True
         if self.desk is not None:
@@ -232,8 +229,6 @@ class LiveModeController:
         self._deps.voice.audio_playback_manager.start()
         for cue in ("live_start", "live_end"):
             self._deps.voice.audio_playback_manager.prewarm_cue(cue)
-        launch = self._deps.coordinator.active_pi_launch
-        self._board.runner = PiSupervisor(launch) if launch else None
         self.desk = CallDesk(
             self._deps,
             self._flags,

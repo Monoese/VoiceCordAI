@@ -1014,7 +1014,7 @@ class LiveCall:
                     targets=wait.targets if wait else {},
                     voice_users=tuple(self._consent.snapshot.calls),
                 )
-                if allowed and self._board
+                if allowed and self.provider.capabilities.pi_tools and self._board
                 else TaskDecision(NOT_AVAILABLE)
             )
             if decision.spends_speech and wait:
@@ -1143,6 +1143,7 @@ class LiveCall:
                 and not conn.closing
                 and not self._stopping
                 and conversation is self._memory.current
+                and self.provider.capabilities.pi_tools
                 and self._board is not None
                 and self._board.runner is not None
             )
@@ -1256,8 +1257,14 @@ class LiveCall:
                 async with asyncio.timeout(3):
                     # A job can ask after switching to a call without tell_task.
                     text = item.line.text
-                    if item.local_prompt and self._board and self._board.runner:
-                        text = item.local_prompt
+                    if item.question_prompt:
+                        text = item.question_prompt(
+                            bool(
+                                self.provider.capabilities.pi_tools
+                                and self._board
+                                and self._board.runner
+                            )
+                        )
                     sent = await session.announce(text, can_publish=before_write)
             finally:
                 conn.writing = None

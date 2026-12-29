@@ -22,7 +22,7 @@ from src.ai_services.events import (
 )
 from src.ai_services.registry import PROVIDERS
 from src.audio.contracts import CallChunk
-from src.bot.session import link_recovery, live_controller, provider_switcher
+from src.bot.session import link_recovery, provider_switcher, task_board
 from src.bot.session.call_card import CallCard
 from src.bot.session.live_call import CallStatus, Participant
 from src.bot.session.call_settings import LiveWindowState
@@ -67,7 +67,7 @@ async def local(room, monkeypatch, request):
             )
         ),
     )
-    monkeypatch.setattr(live_controller, "PiSupervisor", lambda _: FakeRunner())
+    monkeypatch.setattr(task_board, "PiSupervisor", lambda _: FakeRunner())
     old = room.cards[-1]
     await room.ear(ALICE)
     notice = await room.command(
@@ -1038,7 +1038,10 @@ async def test_question_retry_keeps_quoted_data_and_only_local_voice_gets_instru
     assert attempts == [spoken, spoken]
     assert len(spoken.encode()) <= RESULT_LINE_BYTES
     if cloud:
-        assert spoken == line
+        assert spoken.startswith('Task 1 asks: "Which \\"file\\"? ')
+        assert (
+            '…" Ask them to answer on Discord' in spoken and "tell_task" not in spoken
+        )
     else:
         assert 'Ask them: "Which \\"file\\"? ' in spoken
         assert '…" When somebody answers' in spoken and spoken.endswith("tell_task.")
@@ -2093,6 +2096,26 @@ async def test_unready_replacement_leaves_the_call_untouched(room):
     assert "Finish the current call" not in room.ctx.send.await_args.args[0]
     await room.talk(ALICE)
     assert current.open and current.voices == {ALICE} and room.inside == {ALICE}
+
+
+async def test_switch_gates_old_jobs_before_unhealthy_capture_teardown(room, local):
+    old, job = local
+    session = room.session
+    session.flags.reader_ok = False
+    original = session.bot_state.set_active_ai_provider_name
+
+    async def notify(name):
+        assert not old.open and not session.board.runner
+        assert not session.board.tell(
+            1, "More", by=room.people[ALICE], source_id=99
+        ).accepted
+        assert not job.abort
+        await original(name)
+
+    session.bot_state.set_active_ai_provider_name = notify
+    await session.switcher.set_brain(room.ctx, "cloud")
+    assert not job.abort
+    job.finish()
 
 
 async def test_cloud_reconnects_and_discloses_old_work_through_its_announcement(

@@ -55,7 +55,11 @@ class GeminiLiveSettings:
             enable_google_search=Config.GEMINI_LIVE_ENABLE_GOOGLE_SEARCH,
             preroll_max_ms=Config.LIVE_PREROLL_MAX_MS,
             start_timeout_s=Config.LIVE_START_TIMEOUT_S,
-            instructions=with_group_rules(Config.SYSTEM_INSTRUCTION, GEMINI_QUIET),
+            instructions=with_group_rules(
+                Config.SYSTEM_INSTRUCTION,
+                GEMINI_QUIET,
+                "You have no voice tools for Pi. Earlier tasks are context only. For local tasks, direct people to Discord.",
+            ),
         )
 
     def validate(self) -> None:

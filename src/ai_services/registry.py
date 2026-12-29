@@ -118,9 +118,6 @@ PROVIDERS: Mapping[str, ProviderSpec] = MappingProxyType(
 )
 
 
-NO_LOCAL_TASKS = "This model doesn’t support Pi."
-
-
 def usable_provider_names(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> list[str]:
     """Providers whose API key is set, in registry order."""
     return [name for name, spec in specs.items() if spec.is_usable()]
@@ -170,12 +167,8 @@ def resolve_preferences(
     mode = (
         parse_delegation_mode(requested_mode)
         if requested_mode is not None
-        else current.requested_mode
+        else current.delegation_mode
     )
-    if mode == "local" and not spec.local_tasks:
-        if requested_mode is not None:
-            raise ConfigurationError(NO_LOCAL_TASKS)
-        return SessionPreferences(spec.name, mode, local_supported=False)
     if mode == "local":
         Config.validate_local_tasks()
     return SessionPreferences(spec.name, mode)
@@ -192,14 +185,6 @@ def startup_warnings(specs: Mapping[str, ProviderSpec] = PROVIDERS) -> list[str]
             f"AI_SERVICE_PROVIDER={provider} needs {spec.key_env}, "
             f"which is not set. {Config.COMMAND_PREFIX}connect will fail. "
             f"Usable providers: {', '.join(usable) or 'none'}."
-        )
-    if (
-        spec is not None
-        and not spec.local_tasks
-        and parse_delegation_mode(Config.DELEGATION_MODE) == "local"
-    ):
-        warnings.append(
-            f"DELEGATION_MODE=local has no effect on {provider}: {NO_LOCAL_TASKS}"
         )
     warnings.extend(Config.startup_warnings())
     return warnings

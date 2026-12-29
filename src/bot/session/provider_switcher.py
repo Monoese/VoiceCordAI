@@ -8,13 +8,13 @@ from collections.abc import Awaitable, Callable
 from discord.ext import commands
 
 from src.ai_services.interface import LiveProvider
+from src.bot.session.task_board import TaskBoard
 from src.bot.session.context import SessionDeps, SessionFlags
 from src.bot.session.live_controller import LiveModeController
 from src.bot.session.notices import RECONNECTING, reader_notice, receipt
 from src.bot.session.ai_service_coordinator import PI_UNAVAILABLE, model_line
 from src.config.config import Config
 from src.ai_services.registry import (
-    NO_LOCAL_TASKS,
     resolve_preferences,
     usable_provider_names,
 )
@@ -37,10 +37,12 @@ class ProviderSwitcher:
         deps: SessionDeps,
         flags: SessionFlags,
         live: LiveModeController,
+        board: TaskBoard,
     ) -> None:
         self._deps = deps
         self._flags = flags
         self._live = live
+        self._board = board
         # Reserved for the whole of one `/set` (staging through Phase 2), so a
         # concurrent `/set` is refused instead of racing the first one.
         self._switch_ticket: object | None = None
@@ -75,6 +77,9 @@ class ProviderSwitcher:
         if self._flags.closed or not await self._live.start_live_mode(provider):
             await receipt(ctx, "I couldn’t start listening.")
             return False
+        if self._flags.closed:
+            return False
+        self._board.use(self._deps.coordinator.active_pi_launch)
         self._deps.restore_detectors()
         return True
 
@@ -111,11 +116,9 @@ class ProviderSwitcher:
         try:
             preferences = resolve_preferences(spec, coord.preferences, mode)
         except ConfigurationError:
-            asked = mode or coord.preferences.requested_mode
+            asked = mode or coord.preferences.delegation_mode
             if asked.strip().lower() != "local":
                 text = "Choose `cloud` (Pi off) or `local` (Pi on)."
-            elif not spec.local_tasks:
-                text = NO_LOCAL_TASKS
             else:
                 text = PI_UNAVAILABLE
             await receipt(ctx, text)
@@ -178,11 +181,15 @@ class ProviderSwitcher:
                     else:
                         in_call = bool(self._deps.consent.snapshot.calls)
                         self._flags.switching_provider = True
-                        dispose = await coord.promote_candidate_provider(
+                        dispose = coord.promote_candidate_provider(
                             provider_name, candidate, preferences, launch
                         )
-                        promoted = True
+                        self._board.use(launch)
                         continued = self._live.change_provider(candidate)
+                        promoted = True
+                        await self._deps.bot_state.set_active_ai_provider_name(
+                            provider_name
+                        )
                         await self._deps.reconcile_under_lock()
             finally:
                 if promoted:

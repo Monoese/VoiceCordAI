@@ -30,11 +30,10 @@ person or role and choose **Copy ID**.
 | `/set` | How you talk | Web search | Pi |
 | --- | --- | --- | --- |
 | `openai-live` (default) | one shared call | on | yes, and it can say results aloud |
-| `gemini-live` | one shared call | off | no |
+| `gemini-live` | one shared call | off | by text, not voice |
 
 `AI_SERVICE_PROVIDER` chooses the one to start with. You can switch to every model whose
-API key is set. With only a Gemini key, Pi is unavailable, even if
-`DELEGATION_MODE=local`. If upgrading from `openai` or `gemini`, choose a shared
+API key is set. Text tasks work with either model. If upgrading from `openai` or `gemini`, choose a shared
 model explicitly: who is heard and how the call is billed have changed.
 
 - `openai-live` uses a second model (`LIVE_BACKEND_MODEL`) to search and to write
@@ -106,7 +105,9 @@ somebody is on the access list, everyone on it can turn Pi on.
    application (or of its team) presses **Run**, also for each follow-up. Only the owner
    can change a running task or answer Pi, and must be on the access list for that.
    Everyone on the list can cancel.
-4. Turn it on with `/set local`, or for every start with `DELEGATION_MODE=local`.
+4. Turn it on with `/set` (tasks: Pi on), or for every start with `DELEGATION_MODE=local`.
+   Turning it off stops new tasks, continuations and changes. Started tasks can still
+   ask questions; answer those in Discord.
 
 Good to know:
 

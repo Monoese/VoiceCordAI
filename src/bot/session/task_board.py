@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 import discord
 
-from src.ai_services.harness.pi_rpc import PiJob, PiSupervisor
+from src.ai_services.harness.pi_rpc import PiJob, PiLaunch, PiSupervisor
 from src.ai_services.events import ToolCall
 from src.ai_services.local_tools import (
     NOT_AVAILABLE,
@@ -88,6 +88,8 @@ class TaskBoard:
         self._thread = threading.get_ident()
         self._deps = deps
         self.runner = runner
+        self._launch: PiLaunch | None = None
+        self._admission = object()
         self._owner_id = owner_id
         self._jobs: dict[int, Job] = {}
         self._sleep = TaskSleep(deps.news.clock, self._press)
@@ -101,6 +103,20 @@ class TaskBoard:
         self.idle_since = 0.0
         self._idle = asyncio.Event()
         self._idle.set()
+
+    def use(self, launch: PiLaunch | None) -> None:
+        """Commit admission with the provider. Started jobs own their processes."""
+        if self._sleep.closed:
+            return
+        if launch is not None:
+            if launch != self._launch:
+                self.runner = PiSupervisor(launch)
+            self._launch = launch
+        elif self.runner is not None:
+            self.runner = self._launch = None
+            self._admission = object()
+            for job in self._jobs.values():
+                job.stop_unstarted()
 
     @property
     def owner_known(self) -> bool:
@@ -162,7 +178,11 @@ class TaskBoard:
         if isinstance(target, str):
             return target
 
+        admission = self._admission
+
         def proceed(submission: discord.Interaction, text: str) -> str:
+            if admission is not self._admission:
+                return CHANGED if self.runner else pi_off()
             return self.tell(
                 number, text, by=submission.user, source_id=submission.id, target=target
             ).text
@@ -319,9 +339,10 @@ class TaskBoard:
         opened = question.message.id if question and question.message else None
         if question_id is not None and opened != question_id:
             return TaskDecision(CLOSED)
+        admission = self._admission
+        if not question and not self.runner:
+            return TaskDecision(pi_off())
         if sleeper and not self._sleep.closed:
-            if not self.runner:
-                return TaskDecision(pi_off())
             if sleeper.ready_at > self._deps.news.clock():
                 return TaskDecision(JUST_SETTLED)
             if sleeper.record.conversation is not self._deps.memory.current:
@@ -353,7 +374,8 @@ class TaskBoard:
 
         def allowed() -> bool:
             return (
-                (conversation is None or not conversation.forgotten)
+                (question is not None or admission is self._admission)
+                and (conversation is None or not conversation.forgotten)
                 and self._owner_allows(by)
                 and self._allowed(by, voice_users)
             )
@@ -524,7 +546,7 @@ class TaskBoard:
             self._finished(worker)
 
         worker = self._loop.create_task(
-            self._run(job, channel, self.runner, by, voice_users)
+            self._run(job, channel, self.runner, by, voice_users, self._admission)
         )
         self._work.add(worker)
         worker.add_done_callback(settle)
@@ -642,19 +664,23 @@ class TaskBoard:
         runner: PiSupervisor,
         by: discord.Member | discord.User | None,
         voice_users: tuple[int, ...],
+        admission: object,
     ) -> None:
         def allowed() -> bool:
             return (
-                not job.previous or not job.ticket.conversation.forgotten
+                admission is self._admission
+                and (not job.previous or not job.ticket.conversation.forgotten)
             ) and self._allowed(by, voice_users)
 
-        if job.result:
+        if job.result or admission is not self._admission:
             return
         await job.view.publish(channel)
         job.card = job.view.message
+        if job.result:
+            return
         if job.approved:
             job.note_accepted()
-        elif not job.result:
+        else:
             try:
                 async with asyncio.timeout(APPROVAL_SECONDS):
                     await job.decision.wait()

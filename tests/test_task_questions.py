@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import discord
 import pytest
@@ -49,6 +49,41 @@ def tool(server, name="read_task", key="one", **args):
     call = ToolCall(key, name, json.dumps(dict(number=1, **args)))
     board = server.session.board
     return board.submit_tool(call, fresh_speech=True, targets=board.targets())
+
+
+async def test_gemini_local_allows_text_but_no_forged_pi_tools(server, monkeypatch):
+    from src.ai_services.local_tools import NOT_AVAILABLE
+
+    s = server.session
+    monkeypatch.setattr(s.ai_coordinator, "preflight", AsyncMock(return_value=object()))
+    await s.set_provider(server.room.ctx, "gemini-live", "local")
+    await server.command("task", "Compare")
+    job = await s.board.runner.started()
+    await server.room.click(ALICE)
+    await server.room.talk(ALICE, frames=24)
+    call = server.room.vendor.sessions[-1]
+    await server.calls_a_tool("read_task", number=1)
+    await server.calls_a_tool("tell_task", number=1, text="More")
+    await server.calls_a_tool("run_task", text="Another")
+    assert call.replies == [NOT_AVAILABLE] * 3 and not job.changes
+    assert not call.notes
+
+
+@pytest.mark.parametrize("skip", [False, True])
+async def test_turning_off_still_allows_answers_and_cancel(server, skip):
+    board = server.session.board
+    await server.task()
+    job = await board.runner.started()
+    board.use(None)
+    pending, question = await ask(server, job)
+    if skip:
+        await task_click(server).press(question, "Skip")
+    else:
+        await server.command("tell", "1 Use blue")
+    assert await asyncio.wait_for(pending, 1) == (
+        task_question.SKIP if skip else "Use blue"
+    )
+    assert board.cancel(1, server.room.people[ALICE])
 
 
 @pytest.mark.parametrize("change", ["tell", "reply"])
@@ -119,7 +154,7 @@ async def test_silent_note_rechecks_the_connection_without_retrying(server, even
     elif event == "replace":
         call.hang_up("disconnect")
     else:
-        session.board.runner = None
+        session.board.use(None)
     release.set()
     await room.let(2)
     await server.settle()
@@ -127,9 +162,8 @@ async def test_silent_note_rechecks_the_connection_without_retrying(server, even
     if event == "cloud":
         assert call.open
         await server.command("tell", "1 Use yellow")
-        await wait_until(lambda: len(job.changes) == 2)
         await server.settle()
-        assert not call.notes
+        assert not call.notes and len(job.changes) == 1
     else:
         new = room.vendor.sessions[-1]
         assert new is not call

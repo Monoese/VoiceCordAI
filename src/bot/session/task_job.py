@@ -326,6 +326,15 @@ class Job:
             return "has a question"
         return "working" if self.alive else "accepted"
 
+    def stop_unstarted(self) -> None:
+        if self.result or self.prompted:
+            return
+        self.terminal = "Not started"
+        self.result = "Pi was turned off."
+        self.decision.set()
+        if self.handle:
+            self.handle.abort_sync()
+
     def cancel(self, message: str) -> None:
         if self.result or (self.handle and self.handle.ended):
             return
@@ -346,9 +355,7 @@ class Job:
     ) -> None:
         def can_send() -> bool:
             # Once started, changes require their own author's access.
-            return not self.result and (
-                bool(self.handle and self.handle.streaming) or allowed()
-            )
+            return not self.result and (self.prompted or allowed())
 
         self.handle = runner.reserve(
             self.request,

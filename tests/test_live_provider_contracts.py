@@ -117,7 +117,7 @@ async def test_coordinator_supports_non_persistent_live_provider():
     assert isinstance(candidate, FakeLiveProvider)
     assert candidate.validated is True
 
-    old = await coord.promote_candidate_provider("openai-live", candidate)
+    old = coord.promote_candidate_provider("openai-live", candidate)
     await coord.dispose_manager(old)
     assert state.active_ai_provider_name == "openai-live"
 

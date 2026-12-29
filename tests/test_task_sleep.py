@@ -85,6 +85,33 @@ async def submit(s, form, key, uid=ALICE):
     return click.answer
 
 
+async def test_turning_pi_off_invalidates_open_forms_and_restores_pending_sleeper(
+    server, monkeypatch
+):
+    board = server.session.board
+    workspace = await sleep(server)
+    result = server.room.tasks[-1]
+    form = await modal(server, result)
+    monkeypatch.setattr(Config, "TASK_APPROVAL", "owner")
+    assert tell(server).accepted
+    await wait_until(lambda: len(server.room.tasks) == 3)
+    board.use(None)
+    await board.wait_settled()
+    assert board.sleeping() == (1,) and not workspace.deleted
+    assert "Not started" in server.room.tasks[-1].content
+    assert "Pi was turned off" in server.room.tasks[-1].content
+    server.room.clock.advance(3)
+    click = task_click(server)
+    await click.press(result, "Continue")
+    assert "Turn on Pi" in click.answer
+    board.use(object())
+    assert "posting" not in await submit(server, form, 102)
+    assert not board.jobs()
+    board.close_sync()
+    board.use(object())
+    assert not tell(server, 103).accepted
+
+
 async def test_continue_uses_one_new_slot_card_and_result_per_round(
     server, monkeypatch
 ):

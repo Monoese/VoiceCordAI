@@ -38,6 +38,7 @@ class ProviderCapabilities(NamedTuple):
     interruption_signal: Literal["none", "model"]
     announces_results: bool = False
     typed_input: bool = False
+    pi_tools: bool = False
 
 
 @dataclass(frozen=True, slots=True)

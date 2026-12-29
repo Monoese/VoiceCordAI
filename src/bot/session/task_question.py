@@ -124,18 +124,27 @@ class Question(discord.ui.View):
             log_unexpected(logger, "Task question failed", exc=exc)
             return False
 
+    def _prompt(self, by_voice: bool) -> str:
+        if not by_voice:
+            return quoted_line(
+                f"Task {self.number} asks: ",
+                self.text,
+                " Ask them to answer on Discord, not by voice.",
+            )
+        return quoted_line(
+            f"The agent working on task {self.number} needs an answer from the people "
+            "in this call. Don't answer it yourself. Ask them: ",
+            self.text,
+            " When somebody answers, delegate, so that the backend sends the answer with tell_task.",
+        )
+
     async def wait_for_answer(self) -> str | None:
         assert self.message
         line = quoted_line(f"Task {self.number} asks: ", self.text)
         self.ticket.conversation.note(line)
         self.item = self.ticket.say(
             Line("assistant", line),
-            local_prompt=quoted_line(
-                f"The agent working on task {self.number} needs an answer from the people "
-                "in this call. Don't answer it yourself. Ask them: ",
-                self.text,
-                " When somebody answers, delegate, so that the backend sends the answer with tell_task.",
-            ),
+            question_prompt=self._prompt,
             needed=lambda: self.open and self.note is None,
         )
         while self.open:

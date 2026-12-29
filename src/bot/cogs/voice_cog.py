@@ -19,8 +19,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from src.ai_services.registry import NO_LOCAL_TASKS, ProviderSpec, removed_provider_hint
-from src.bot.session.ai_service_coordinator import PI_PAUSED
+from src.ai_services.registry import ProviderSpec, removed_provider_hint
 from src.bot.session.call_card import duration
 from src.bot.session.provider_switcher import IN_PROGRESS
 from src.bot.session.task_cards import stopping
@@ -1020,7 +1019,8 @@ class VoiceCog(commands.Cog):
     ) -> list[app_commands.Choice[str]]:
         return [
             app_commands.Choice(
-                name=f"{s.name} · shared call" + ("" if s.local_tasks else " · no Pi"),
+                name=f"{s.name} · shared call"
+                + ("" if s.local_tasks else " · Pi by text"),
                 value=s.name,
             )
             for s in self.provider_specs.values()
@@ -1037,12 +1037,8 @@ class VoiceCog(commands.Cog):
     async def task_command(self, ctx: commands.Context, *, request: str) -> None:
         """Give Pi a public task during a session, even outside voice."""
         session = self.session_for(ctx)
-        if not session or not (spec := session.ai_coordinator.active_spec):
+        if not session or not session.ai_coordinator.active_spec:
             reply = _connect_first()
-        elif session.flags.switching_provider:
-            reply = IN_PROGRESS
-        elif not spec.local_tasks:
-            reply = NO_LOCAL_TASKS
         elif session.ai_coordinator.preferences.delegation_mode == "cloud":
             reply = f"Pi is off. Use `{Config.COMMAND_PREFIX}set local` to let Pi run host commands."
         else:
@@ -1131,11 +1127,16 @@ class VoiceCog(commands.Cog):
             owner = Config.TASK_APPROVAL == "owner"
             if coord.active_pi_launch and (not owner or session.board.owner_known):
                 approval = "owner approval" if owner else "no approval"
-                lines.append(f"Pi on · {approval} · updates may be spoken")
+                updates = (
+                    "updates may be spoken"
+                    if spec.local_tasks
+                    else f"use `{Config.COMMAND_PREFIX}task` · check task cards"
+                )
+                lines.append(f"Pi on · {approval} · {updates}")
             else:
                 lines.append("Pi unavailable")
         else:
-            lines.append("Pi off" if coord.preferences.local_supported else PI_PAUSED)
+            lines.append("Pi off")
         if local or jobs:
             running = session.board.running_count
             lines.append(
@@ -1219,7 +1220,7 @@ class VoiceCog(commands.Cog):
 **Pi** · 启用后可用，任务公开
 会话期间不在语音频道也能用 `/task 安排六人晚餐`。
 任务进行中，回复任务卡或发 `/tell 3 改成素食` 就能修改。有问题时，这算作回答，也可以点 **Answer publicly**。
-任务完成后，点 **Continue**、用 `/tell` 或直接说就能接着做。Pi 还能用之前的文件和对话。只回复消息不会重启任务。
+任务完成后，点 **Continue**、用 `/tell` 或在 OpenAI Live 里直接说就能接着做。Pi 还能用之前的文件和对话。只回复消息不会重启任务。
 `/cancel` 停止任务。离开不会停止任务。即使没人说话，OpenAI Live 也可能回来播报。
 
 **影响所有人**
@@ -1240,7 +1241,7 @@ Hands-free: add {ear}, then say “{word}”. Remove {ear} to stop wake listenin
 **Pi** · public tasks when enabled
 `/task Plan dinner for six` works outside voice during a session.
 While it runs, reply to the card or use `/tell 3 Make it vegan` to change it. An open question takes that as an answer. Or use **Answer publicly**.
-After it finishes, ask aloud, use `/tell` or press **Continue** to keep working with the same files and memory. A reply alone won’t start work.
+After it finishes, ask OpenAI Live aloud, use `/tell` or press **Continue** to keep working with the same files and memory. A reply alone won’t start work.
 `/cancel` stops a task. Leaving doesn’t.
 OpenAI Live may read updates to the room even after silence.
 

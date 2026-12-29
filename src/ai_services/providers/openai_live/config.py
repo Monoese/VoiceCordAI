@@ -21,6 +21,7 @@ OPENAI_LIVE_CAPABILITIES = ProviderCapabilities(
     output_format=(24000, 1),
     interruption_signal="none",
     announces_results=True,
+    pi_tools=True,
     typed_input=True,
 )
 

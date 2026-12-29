@@ -26,30 +26,28 @@ def test_capabilities_and_modes(monkeypatch):
     prefs = SessionPreferences(OPENAI_LIVE.name, "local")
     # A visit to a model without local tools does not forget our preference.
     for model in (OPENAI_LIVE, GEMINI_LIVE):
-        mode = "cloud" if model is GEMINI_LIVE else "local"
         switched = resolve_preferences(model, prefs, None)
-        assert switched.delegation_mode == mode
+        assert switched.delegation_mode == "local"
         assert resolve_preferences(OPENAI_LIVE, switched, None) == prefs
-        if mode == "cloud":
-            with pytest.raises(ConfigurationError, match="doesn’t support Pi"):
-                resolve_preferences(model, prefs, "local")
+        assert resolve_preferences(model, prefs, "local") == switched
 
 
-def test_only_models_without_the_tool_warn_and_ignore_the_configured_mode(monkeypatch):
+def test_local_on_every_model(monkeypatch):
     monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({7}))
     for model in (OPENAI_LIVE, GEMINI_LIVE):
         monkeypatch.setattr(Config, "AI_SERVICE_PROVIDER", model.name)
         local = default_preferences(model).delegation_mode == "local"
         warned = any("DELEGATION_MODE=local" in text for text in startup_warnings())
-        assert local is (model is not GEMINI_LIVE) and warned is not local
+        assert local and not warned
 
 
-def test_only_a_model_that_can_have_local_tasks_needs_their_settings(monkeypatch):
+def test_all_models_need_local_settings(monkeypatch):
     monkeypatch.setattr(Config, "DELEGATION_MODE", "local")
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset())
     Config.validate()
-    validate_selected_provider(GEMINI_LIVE.name)
+    with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
+        validate_selected_provider(GEMINI_LIVE.name)
     with pytest.raises(ConfigurationError, match="ALLOWED_USER_IDS"):
         validate_selected_provider(OPENAI_LIVE.name)
 

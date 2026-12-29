@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from src.audio.ingress import ScanQueue
-from src.bot.session import call_desk, live_controller
+from src.bot.session import call_desk, live_controller, task_board
 from src.bot.session.live_call import LiveCall
 from src.config.config import Config
 from tests.support.discord_payload import check_payload
@@ -120,7 +120,7 @@ class Room:
         room.ctx = SimpleNamespace(send=AsyncMock(), channel=room.text, author=None)
         coord.active_ai_service_manager = room.vendor_of(name)
         if tasks:
-            monkeypatch.setattr(live_controller, "PiSupervisor", lambda _: FakeRunner())
+            monkeypatch.setattr(task_board, "PiSupervisor", lambda _: FakeRunner())
             coord.active_pi_launch = MagicMock()
         room.seq = 0
         room.lit = {EAR: set()}  # The reactions on the card.

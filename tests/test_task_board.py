@@ -495,7 +495,49 @@ async def test_task_number_is_a_positive_integer(room, number):
     assert not job.changes
 
 
-async def test_start_live_mode_connects_pi_then_cloud_stops_new_admissions(
+@pytest.mark.parametrize("stage", ["publish", "spawn", "change"])
+async def test_off_then_on_blocks_old_writes(room, stage, tmp_path):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args, **kw):
+        entered.set()
+        await release.wait()
+        return await (room.note if stage == "change" else room.post)(*args, **kw)
+
+    if stage == "publish":
+        room.channel.send.side_effect = delayed
+    if stage == "spawn":
+        room.runner.configure = lambda job: job.start.clear()
+    room.submit()
+    if stage == "spawn":
+        await room.card()
+        await room.runner.jobs[0].spawned.wait()
+    else:
+        if stage == "change":
+            await room.runner.started()
+            room.cards[0].reply.side_effect = delayed
+            assert "queued" in room.tell()
+        await entered.wait()
+    room.board.use(None)
+    room.board.use(PiLaunch(("unused",), tmp_path, {}, "vendor/model"))
+    release.set()
+    if stage == "change":
+        await wait_until(lambda: room.notes and room.notes[0].edit.called)
+        job = room.runner.jobs[0]
+        assert not job.abort and not job.changes
+        job.finish()
+    await room.board.wait_settled()
+    if stage != "change":
+        assert "Not started" in room.replies[0].content
+        assert "Pi was turned off" in room.replies[0].content
+        assert not any(job.prompted for job in room.runner.jobs)
+        if stage == "publish":
+            assert not any(
+                "accepted" in line.text for line in room.deps.memory.current.lines
+            )
+
+
+async def test_initialize_capture_connects_pi_then_cloud_stops_new_admissions(
     tmp_path, monkeypatch
 ):
     monkeypatch.setattr(Config, "ALLOWED_USER_IDS", frozenset({42}))
@@ -510,7 +552,7 @@ async def test_start_live_mode_connects_pi_then_cloud_stops_new_admissions(
         "vendor/model",
     )
     try:
-        assert await session.live.start_live_mode(coord.active_ai_service_manager)
+        assert await session.switcher.initialize_capture(None)
         assert session.board.submit(
             "a", "Count the files\n*literally*", fresh_speech=True
         )[0]
@@ -518,7 +560,7 @@ async def test_start_live_mode_connects_pi_then_cloud_stops_new_admissions(
         assert "好了" in room.replies[0].content
         await session.live.teardown_live_mode()
         coord.active_pi_launch = None
-        assert await session.live.start_live_mode(coord.active_ai_service_manager)
+        assert await session.switcher.initialize_capture(None)
         assert (
             "unavailable"
             in session.board.submit("b", "Another task", fresh_speech=True)[1]

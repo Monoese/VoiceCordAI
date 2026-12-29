@@ -30,8 +30,8 @@ Pi is an optional [coding agent](docs/hosting.md#pi) on the computer that runs t
 `/help` has the rest, `/help zh` in Chinese. All commands are in Discord's `/` menu
 and also work as chat messages.
 
-Both `openai-live` (the default) and `gemini-live` share one call. Only
-`openai-live` can delegate tasks to Pi.
+Both `openai-live` (the default) and `gemini-live` share one call.
+Both support Pi by text. Only `openai-live` can give Pi tasks by voice.
 
 ## What to know before you join
 

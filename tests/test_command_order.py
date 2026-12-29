@@ -231,7 +231,7 @@ async def test_task_and_model_changes_share_one_order(room, monkeypatch):
     menu.go.set()
     await earlier
     assert model(room) == "gemini-live" and "newer change" in menu.public
-    assert room.session.ai_coordinator.preferences.requested_mode == "local"
+    assert room.session.ai_coordinator.preferences.delegation_mode == "local"
 
 
 @pytest.mark.parametrize("args", ["nonsense", "openai-live nonsense"])

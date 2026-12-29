@@ -27,14 +27,17 @@ from src.utils.safe_log import log_unexpected
 logger = get_logger(__name__)
 
 
-PI_PAUSED = "Pi paused on this model · resumes on supported models."
 PI_UNAVAILABLE = "Pi unavailable. Check access and Pi setup on the host."
 
 
 def model_line(spec: ProviderSpec, preferences: SessionPreferences) -> str:
     enabled = "on" if preferences.delegation_mode == "local" else "off"
     text = f"{spec.label} · Pi {enabled}."
-    return text if preferences.local_supported else f"{text} {PI_PAUSED}"
+    if enabled == "on" and not spec.local_tasks:
+        return (
+            f"{text} No voice tasks on this model; use `{Config.COMMAND_PREFIX}task`."
+        )
+    return text
 
 
 class AIServiceCoordinator:
@@ -112,7 +115,7 @@ class AIServiceCoordinator:
             self.active_ai_service_manager = None
             return False
 
-    async def promote_candidate_provider(
+    def promote_candidate_provider(
         self,
         provider_name: str,
         candidate: LiveProvider,
@@ -124,7 +127,6 @@ class AIServiceCoordinator:
         self.active_ai_service_manager = candidate
         self.preferences = preferences or SessionPreferences(provider_name)
         self.active_pi_launch = launch
-        await self.bot_state.set_active_ai_provider_name(provider_name)
         return old
 
     def _config_error_text(
@@ -240,7 +242,7 @@ class AIServiceCoordinator:
             return None
         if (
             self.bot_state.active_ai_provider_name == provider_name
-            and preferences.requested_mode == self.preferences.requested_mode
+            and preferences.delegation_mode == self.preferences.delegation_mode
             and self.active_ai_service_manager is not None
             and self.bot_state.current_state != BotStateEnum.CONNECTION_ERROR
         ):

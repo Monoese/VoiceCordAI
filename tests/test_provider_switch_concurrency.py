@@ -605,7 +605,7 @@ async def test_a_card_that_could_not_be_finished_accepts_no_clicks(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "step", ["prepare_candidate_provider", "promote_candidate_provider"]
+    "step", ["prepare_candidate_provider", "set_active_ai_provider_name"]
 )
 async def test_agreeing_during_staging_counts_for_the_new_vendor(step):
     session, _provider = await live_session()
@@ -616,7 +616,12 @@ async def test_agreeing_during_staging_counts_for_the_new_vendor(step):
         }
     )
     consent = session.consent_registry
-    original = getattr(session.ai_coordinator, step)
+    target = (
+        session.ai_coordinator
+        if step == "prepare_candidate_provider"
+        else session.bot_state
+    )
+    original = getattr(target, step)
     clicks = []
 
     async def with_a_click(*args):
@@ -625,7 +630,7 @@ async def test_agreeing_during_staging_counts_for_the_new_vendor(step):
         await asyncio.wait({click}, timeout=0.05)  # It may need the session's lock.
         return await original(*args)
 
-    setattr(session.ai_coordinator, step, with_a_click)
+    setattr(target, step, with_a_click)
     await session.set_provider(_ctx(), "gemini-live")
     await asyncio.gather(*clicks)
     assert set(consent.snapshot.grants) == {1}

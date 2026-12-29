@@ -2,7 +2,7 @@
 
 VoiceCordAI is a Python 3.13 Discord voice bot managed with `uv`. OpenAI and
 Gemini share one streaming pipeline. `openai-live` and `gemini-live` hold one call
-that everybody shares, mixed into one stream. Only `openai-live` can delegate to Pi.
+that everybody shares, mixed into one stream. Only `openai-live` can delegate to Pi by voice.
 Switch with `/set [model] [tasks]` (text: `/set local` or `/set cloud` for tasks).
 The same commands and access checks serve Discord's `/` menu and text messages
 (`COMMAND_PREFIX`, default `/`). Only the hidden text alias `brain` is extra.
@@ -102,8 +102,11 @@ new branch of a listener.
 
 ## Local tasks
 
-- `ProviderSpec.local_tasks` determines whether `DELEGATION_MODE=local` can
-  enable Pi.
+- Local mode enables text tasks on every model. `ProviderSpec.local_tasks`
+  means voice support; only a connection with Pi tools may use them.
+  Commit `board.use` synchronously with promotion and gating the old call.
+  Off invalidates unopened prompts, changes and Continue forms, not started
+  tasks or public answers to their questions.
 - `/task` goes straight to the board in local mode, even outside voice.
   Name the author on the card, not in the request. Recheck access at the write.
   Reply once to the verified card on settlement. Allow a completion ping only

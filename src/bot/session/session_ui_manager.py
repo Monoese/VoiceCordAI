@@ -115,7 +115,7 @@ class SessionUIManager:
             f"you agree to share one conversation with everyone here, {companies or vendor} for this session, even after a switch. "
             f"Leaving stops your mic. Earlier words and task summaries stay until `{prefix}clear` or session end. Public posts stay.\n"
         )
-        local = bool(spec and spec.local_tasks and self._local_tasks_on())
+        local = self._local_tasks_on()
         running = self.has_work()
         if local or running:
             scope = "Pi on" if local else "New Pi tasks off"
@@ -140,6 +140,8 @@ class SessionUIManager:
             if spec and spec.local_tasks:
                 lines += "\nI may return after silence to read questions or results aloud without sending your mic. **Leave** opts you out. Tasks continue;"
             else:
+                if local:
+                    lines += f" Use `{prefix}task`, not voice."
                 lines += (
                     "\nCheck task cards for updates. Tasks continue after you leave;"
                 )

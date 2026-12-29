@@ -45,6 +45,9 @@ class OpenAILiveProvider(WindowProvider[OpenAILiveWindowSession]):
         super().__init__()
         # Frozen settings; nested containers are copied where they are handed out.
         self._config = service_config
+        self.capabilities = OPENAI_LIVE_CAPABILITIES._replace(
+            pi_tools=service_config.delegation_mode == "local"
+        )
         # Defer client construction so validate_ready can report missing credentials
         # as a ConfigurationError even if the process has no default API key.
         self._client: AsyncOpenAI | None = None
