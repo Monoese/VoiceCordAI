@@ -164,3 +164,4 @@ Develop and verify on `dev`. Merge to `main` only after local checks and CI
 Write commit titles in English, starting with a capital, in at most 72 characters.
 The body says why, what changed and what it affects, for a reader who knows nothing
 about the plan. Leave out phases, task codes and review rounds. One topic per commit.
+Commit each step once it is accepted, so that a large change is never one commit.
