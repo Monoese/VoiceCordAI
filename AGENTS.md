@@ -160,3 +160,7 @@ PYTHON_DOTENV_DISABLED=1 PYTHONDONTWRITEBYTECODE=1 DISCORD_TOKEN=test uv run --n
 
 Develop and verify on `dev`. Merge to `main` only after local checks and CI
 (`test`, `docker`) pass. Never commit `.env`, logs or scratch files.
+
+Write commit titles in English, starting with a capital, in at most 72 characters.
+The body says why, what changed and what it affects, for a reader who knows nothing
+about the plan. Leave out phases, task codes and review rounds. One topic per commit.
