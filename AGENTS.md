@@ -13,6 +13,18 @@ minutes of connected time with people, and delete it on last exit. Track cards a
 cost reminders by message ID; session/past_cards.py retires only verified pre-start
 messages from this bot, best effort.
 
+## Development guides
+
+Read the guides for the affected files and behaviors before editing.
+
+| Read | Files and behavior |
+| --- | --- |
+| [Shared call](docs/development/shared-call.md) | `src/audio/`, `src/bot/session/`, `src/ai_services/providers/`, wake words, playback, reconnects, `/say`, Give to AI |
+| [Local tasks](docs/development/local-tasks.md) | `src/bot/tasks/`, `src/ai_services/harness/`, `src/storage/`, Pi worktrees, `/task`, `/tell`, Continue, Give to Pi |
+| Both guides | `src/ai_services/local_tools.py`, `/set`, `/settings`, `/clear`, `/hangup`, access changes, gateway or guild outages and recovery, provider switching, voice delegation, task announcements and voice cancellation |
+
+For `voice_cog.py`, follow the command, button or event to the relevant guides.
+
 ## Where things live
 
 - `src/core/`: shared domain types including `ConsentRegistry` (sole consent
@@ -87,180 +99,19 @@ new branch of a listener.
   the card's reactions are re-read. Revoke only entries older than that read.
   READY replaces guild objects, ending the session. A join event precedes the
   voice handshake.
-- Shared call: a person is in it exactly as long as the ledger holds their "call"
-  permit, which "Alexa" binds to 👂 and Join does not.
-  Wake scanning is local, on 👂 when present, otherwise the exact call permit.
-  A source change replaces the detector, never the mic. Check queue identity,
-  serial and packet arrival: call → 👂 → call can reuse the same permit.
-  A call-only hit resets both timers and records evidence; it cannot open a mic.
-  Say or sound "joined" only once their voice reaches a connected call.
-  Buttons act on the call that exists when pressed. Answers say how it is when
-  sent. Everybody leaves for themselves, also without access. Never two connections.
-  Without people, only a visit to announce a result or question can connect. It sends silence,
-  never retries or renews, and ends by itself unless somebody joins.
-  On the first open only, retry a definite transient failure once after
-  confirmed cleanup with at least one original permit. No retry for an
-  ambiguous create or an overdue watchdog. This is not a reconnect.
-  A vendor drop keeps people, history and bounded unsent speech. Only `LiveCall` replaces the connection, at most three tries until
-  30 s of stable service. `/clear` forgets history and speech, not the retry
-  count. Renew near a known expiry after 3 s of quiet, or just before it if not.
-  A provider restart without a deadline is immediate. A Discord outage still
-  ends the call. `LiveCall` runs on the event loop only and its callbacks are
-  synchronous. `BotState` only says whether the session is connected.
-- Give to AI uses the clicker’s `/say` path. Bind before deferring, validate
-  the whole text with attribution, never read attachments.
-- `/say` requires typed input, access, presence and an active shared call
-  with people. It opens nothing. At the write recheck the exact connection, conversation
-  and sender's stop token, even without a mic. Queue its answer and credit
-  speech then; withdraw unconfirmed credit without undoing accepted jobs.
-  Only a confirmed, still current send enters history in write order and
-  restarts that person's timer. Never retry.
-- No local call duration cap. Per person, pause silence and no-interaction time
-  together while disconnected or awaiting / playing answers. Even continuous
-  side conversation hits the no-interaction hard limit. Only recent real
-  speakers get credit for delegation or 400 ms of audible reply, never updates.
-  Sound first admission, initial failure and last departure, not repeat wakes.
-  Bound silence, unanswered questions and pending
-  delegations; tell people when the vendor ends a turn at its limit.
-  `/hangup` works without access.
-- Never reduce or discard playback because someone speaks. Keep the 2 s
-  queue limit, long-pause catch-up and explicit vendor interruptions.
-  Log queue durations once per connection, including silent ones.
 - Only `LiveCall._send` pushes audio. Check exact grants under `publication_lock`.
 - Keep the same card and 👂 grants across provider and task-mode changes.
-  Stage off-lock, recheck the voice epoch and finish promotion even if cancelled.
-  Gate the old connection at once. Give its final transcript a bounded wait
-  before disposal; never open on the new provider before disposal finishes.
-  With healthy capture replace only the connection. Keep people, retry budget
-  and history, never PCM at a different rate. Otherwise end the call synchronously.
-- Both models can `leave_call` without Pi or access. Consume wakes at audible
-  reply start or delegation start (atomic function event for Gemini). Require
-  one caller in eight seconds, enough actual voiced packets after their wake,
-  and the same call permit and connection at execution. Only the matching
-  live delegation may spend that claim, once. Stop before sibling tools.
-- All models can `show_text` in the status channel. A pending post survives an
-  individual departure while others remain, not the connection ending.
-  Acknowledge only after Discord accepts; keep a scrubbed preview in history.
-  Keep inline web sources whole; never post automatically for voice searches.
-  After 2 s show only delegation activity on the card, never a query or tool data.
 
-## Local tasks
+## Pi access and task admission
 
-- Local mode enables text tasks on every model. `ProviderSpec.local_tasks`
-  means voice support; only a connection with Pi tools may use them.
-  Only explicit tasks settings change admission. Cloud closes immediately; local
-  commits after preflight, storage and a final request and access check. Discard stale provider candidates. Failed voice
-  updates do not roll back text. Bind tools and mirrors to link and admission.
-  Off invalidates unopened prompts, changes and Continue forms, not started
-  tasks or public answers to their questions.
-- `/task` goes straight to the board in local mode, even outside voice.
-  Name the author on the card, not in the request. Recheck access at the write.
-  Create a public thread on the verified card when possible. Use it for notes,
-  questions, files and results. Reopen archives; on definite failure reply to
-  the original card. Ping only the typed requester on completion and questions
-  (owner instead for questions in owner mode). Never guess a speaker.
-  Unconfirmed result: edit the
-  card without mentions. Never resend a possibly delivered reply. Carry
-  result truncation through every fallback; keep only a bounded summary
-  for the model and sleepers.
-- Answer tools immediately. Shared `CallTurns`
-  checks fresh speech once per delegation since last acceptance, even without
-  a pause. Playback starts settle answers in order; a refusal drops only its own.
-  When speech overlaps commentary, allow for the speaker’s own answer first.
-- Tell the `openai-live` front model each backend tool it has (`effective_instructions`):
-  it sees no tool list, and history can come from a call with other tools.
-  Mirror verified text actions silently to that local call only, never as speech.
-- Require list mode. Freeze approval per round. Pi runs unsandboxed with host privileges. Send
-  only the posted request, its materials, changes and answers, after any required owner approval.
-  Allowlist the environment; never log task content, bot credentials or raw RPC.
-- `tell_task` needs the same speech and access as `run_task`. `read_task` needs
-  access, not speech. Only posted, approved tasks on this server are visible:
-  active, continuable and the last 20 finished. Clear keeps accepted changes. People may still use `/tell` or reply to a task card or change note.
-  Recheck their access at the write. In owner mode changes must be typed by the owner.
-- Persistent records go only through `src/storage/`, off-loop, one private SQLite
-  database per bot. Lock jobs/ separately. Persist posting and the guild counter
-  together, running before prompt, stable outcome before results. Never replay.
-  Keep a pending attempt separate from the last stable round. Store scrubbed
-  previews, never raw input or voice history. Dynamic task buttons check guild,
-  message, job, attempt and question. Keep lasts indefinitely; Stop keeping resets
-  the 7 days after use. Failures retain files, not continuation rights.
-- PI_PROJECTS is host-only. Parse a leading #name on new typed requests only,
-  never materials or follow-ups. Voice uses a per-connection enum. Freeze and
-  display the project and base before approval. Serialize management Git by
-  common directory. Persist intent before add and verified identity before Pi.
-  Never delete project records, worktrees or branches, even partial ones.
-  Recheck registration, linked checkout, branch and session cwd before reuse.
-  A failed Git check blocks this attempt, not future retries. Preserve the
-  sleeper and Continue button on a certain non-send unless Pi memory is lost.
-  Only cwd moves; inputs, session and public work/ stay in jobs/<id>.
-- Only Expiry deletes ordinary jobs: hold the reservation and directory lease; require an
-  expired, idle, unkept SQLite record still identical at commit. Mark deleting
-  before unlinking beneath the jobs fd; resume only the same physical tree.
-  Never follow links, guess at orphaned files or delete through a clock jump.
-- A round is a Job. Only a complete, reaped round can sleep. Keep its unlocked
-  workspace (send only from `work/`, never `session/`), not a process or slot.
-  On wake verify the original session file and Pi's state before the prompt.
-  A follow-up reserves synchronously, reuses the original card and thread,
-  and gets fresh approval and limits. Verify the new request in public before
-  editing the card; Run must show that exact request. Use unique attempt IDs
-  and bind question actions to their message. Finish the final card edit
-  before allowing another round. Restore the sleeper only on a certain non-send, never
-  with lost memory. Only board close fences sleepers and unstarted follow-ups;
-  join all deletions. Voice teardown never closes the board.
-- Bind `tell_task` to round, running or asleep, and question at delegation.
-  Refuse for 3 s from settlement, measured at input.
-  Only `tell_task`, `/tell`, **Continue** and a leading bot mention in the
-  task thread may wake. Reject nested `/task`. Route commands, then exact
-  replies, then leading mentions. Never fall through from a task thread or a
-  handled reply to a new task. Elsewhere a mention may include a resolved
-  same-channel reply. Plain chat never reaches Pi.
-  Reject older messages on state changes and bound recent IDs.
-  Retire only this task’s pending result. Keep its history.
-- Give to Pi binds the opener, guild, channel, board and Pi admission at click.
-  Only the clicker or mention writer delegates, never the quoted author.
-  Treat messages and files as data. Freeze text, verify public requests,
-  attach message.txt only locally. Download only for approved new rounds
-  into inputs/<attempt>/ under lease before running. Discard unsent batches.
-  Never expose download URLs or input paths on the card.
-- Serialize up to ten changes per round. Verify each public note before steering
-  Pi once. Only an exact user echo and a matching queued reply mean "read".
-- Pi's two tools use RPC input dialogs. Never await replies or handlers in the
-  reader. `/tell` and card replies answer the job’s one open question. Modal,
-  Skip, numbered choices and question replies target exactly that question.
-  Validate choices at RPC and before display; submit the public choice text.
-  Run discord_ask sequentially. Pause only for verified public waits (30 min
-  each); never extend the budget for posting or overrun.
-  A thread input is its own public record: take its original text, not edits.
-  React ✅ only for a confirmed change; a written answer is sent, not read.
-  Otherwise verify a public note before answering, independently of changes.
-  Only registered commands win over replies. Reject a leading slash command
-  on new prompts (including follow-ups), not on prefixed changes or answers.
-  Use the result ticket for the question; retire its line when it closes.
-  Send only bounded regular files opened by name relative to the job descriptor,
-  without following links. Join all reads and dialogs before releasing the lease.
-- Bind `task_result_sink()` for each unsettled round at admission, voice attach
-  and clear. Never replay earlier events. Only verified cards get acceptance
-  notes and request labels on scrubbed first paragraphs. Keep up to eight
-  lines for 120 s. Join or the wake word adds a listener; silence and lost links
-  do not remove them. Leave, `/hangup` or losing the exact ear a listener depends
-  on opts them out. Drop pending lines on clear, move or detach; only clear
-  preserves the audience for future events.
-  Only `openai-live` can announce after gateway verification. Send each line
-  once. For an unanswered question only, build a new connection-only reminder
-  on a new permit’s first connection. At most three writes total, 60 s apart;
-  cue at the write, no extra history or visits. Let the model
-  pick a pause. Never send over a pending or playing answer. For a minute,
-  refusing a repeat from the model
-  also gives that line, only to the same conversation, unless the task changed.
-- Voice cancel needs a single write, unspent speech and the exact active round
-  and question at delegation, at least 3 s after admission or question closure.
-  It never wakes a sleeper. With access, cancel until Pi settles. Jobs outlive calls, withdrawal, lost
-  links and model or mode changes. Never retry work Pi may have received.
-- Disconnect and guild unavailability gate human input to Pi. Wait up to 60s
-  before a write for RESUMED, complete READY or guild availability; recheck
-  permissions from bot.get_guild without yielding before writing. Fence boards
-  on removal, absence at READY or unload; own and join `board.aclose()`.
-  Use `board.wait_settled()` in tests, not the session's short-work queue.
+- Local mode enables text tasks on every model. `ProviderSpec.local_tasks` means
+  voice support. Only a connection with Pi tools may use them. Only explicit task
+  settings change admission. Failed voice updates do not roll back text.
+- Require list mode. Freeze approval per round. Pi runs unsandboxed with host
+  privileges. Send only the posted request, its materials, changes and answers,
+  after any required owner approval. Allowlist the environment. Never log task
+  content, bot credentials or raw RPC.
+- Never retry work Pi may have received.
 
 ## Engineering boundaries
 
@@ -292,9 +143,10 @@ new branch of a listener.
   and shared-session runs into parallel parts.
 - In `tests/architecture/`, lower the private-access and `getattr` limits when
   their counts shrink. Never raise them to pass.
-- Each fact has one place: README (what it is, first call), `docs/hosting.md`
-  (hosting), `.env.example` (every setting), `/help` and the card (use), this file
-  (development). Change it there, in the same commit. Keep README under 100 lines.
+- Keep each fact in one place. README covers the project and first call, `docs/hosting.md`
+  covers hosting, `.env.example` lists settings, and `/help` and the card explain use.
+  Keep shared development rules here and details in the relevant guide. Update
+  the owning document in the same commit. Keep README under 100 lines.
 
 ```sh
 uv sync  # Once, with the development tools.

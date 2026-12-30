@@ -11,6 +11,10 @@ from src.config.config import Config
 ROOT = Path(__file__).resolve().parents[2]
 SETTING = r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+"
 DOCUMENTS = ("README.md", "docs/hosting.md")
+DEVELOPMENT_DOCS = tuple(
+    path.relative_to(ROOT).as_posix()
+    for path in sorted((ROOT / "docs/development").glob("*.md"))
+)
 
 
 def _text(name: str) -> str:
@@ -22,7 +26,7 @@ def _anchors(text: str) -> set[str]:
     return {re.sub(r"[^\w -]", "", t.lower()).replace(" ", "-") for t in titles}
 
 
-@pytest.mark.parametrize("name", [*DOCUMENTS, "AGENTS.md"])
+@pytest.mark.parametrize("name", [*DOCUMENTS, "AGENTS.md", *DEVELOPMENT_DOCS])
 def test_links_lead_somewhere(name):
     for link in re.findall(r"\]\(([^)]+)\)", _text(name)):
         if link.startswith("https://"):
