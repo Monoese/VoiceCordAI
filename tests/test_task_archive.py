@@ -10,7 +10,7 @@ import random
 import shutil
 import sys
 from contextlib import closing
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import discord
 import pytest
@@ -25,12 +25,14 @@ from src.bot.tasks.task_board import TaskBoard
 from src.bot.tasks.task_store import TaskStore, MIGRATIONS
 from src.storage import Database
 from src.ai_services.harness.pi_workspace import PiWorkspace
+from src.ai_services.harness.pi_projects import CHECK_HOST, Project, ProjectError
 from tests.support.settings import Scenario
 from src.config.config import Config
 from tests.support.inputs import ALICE, task_click
 from tests.support.shared_room import Room
 from tests.support.task_threads import threads
 from tests.support.fake_runner import runner
+from tests.support.projects import git, repository
 
 pytestmark = pytest.mark.asyncio
 
@@ -136,6 +138,394 @@ async def test_restart_expires_all_question_actions_without_replay(host):
         await host.board.dispatch_button(key, click)
         assert "expired" in click.answer
     assert not host.board.jobs() and not host.board.sleeping()
+
+
+@pytest_asyncio.fixture
+async def project_host(host, monkeypatch):
+    await host.close()
+    repo = repository(host.path / "中文 repo")
+    host.path = host.path / "pi"
+    host.path.mkdir(mode=0o700)
+    monkeypatch.setattr(Config, "PI_PROJECTS", f"app={repo},other={repo}")
+    await host.boot()
+    host.board.runner = runner(host.path, "project")
+    return host, repo
+
+
+async def test_project_round_restart_and_reuse(project_host):
+    host, repo = project_host
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "file").write_text("staged")
+    git(repo, "add", "file")
+    (repo / "file").write_text("private")
+    (repo / "untracked").write_text("owner")
+    original = git(repo, "status", "--porcelain")
+    index = (repo / ".git/index").read_bytes()
+    await host.submit("#app Review")
+    saved = host.saved
+    assert saved.project and saved.success and saved.continuable
+    assert saved.project.base == base
+    tree = host.path / saved.project.relative
+    assert (tree / "file").read_text() == "initial"
+    assert not (tree / "untracked").exists()
+    assert git(tree, "branch", "--show-current") == f"pi/1-{saved.job_id}"
+    result = host.room.tasks[-1]
+    assert [b.label for b in result.view.children] == ["Continue"]
+    assert "Kept on the host" in result.content and "7 days" not in result.content
+    assert saved.project.branch in result.content and "1 uncommitted" in result.content
+    assert saved.project.label in host.room.tasks[0].content
+    assert not any(str(host.path) in m.content for m in host.room.tasks)
+    assert saved.size >= sum(p.stat().st_size for p in tree.iterdir())
+    git(tree, "add", "added")
+    git(tree, "commit", "-qm", "task change")
+    await host.close()
+    await host.boot()
+    assert host.board.sleeping() == (1,)
+    host.board.runner = runner(host.path, "project")
+    assert host.board.tell(
+        1, "#other still here", by=host.user, source_id=992, channel=host.room.text
+    ).accepted
+    await host.board.wait_settled()
+    assert (
+        host.saved.success
+        and host.saved.round == 1
+        and host.saved.project == saved.project
+    )
+    await expiry(host).scan()
+    assert host.saved.project and tree.exists() and host.board.sleeping()
+    assert "1 new commits" in host.room.tasks[-1].content
+    assert (repo / ".git/index").read_bytes() == index
+    assert git(repo, "status", "--porcelain") == original
+    assert git(repo, "branch", "--show-current") == "main"
+    assert git(repo, "rev-parse", "HEAD") == base
+    assert (repo / "file").read_text() == "private"
+
+
+async def retry_project(host, saved):
+    assert host.saved == saved and host.board.sleeping() == (1,)
+    (memory,) = (host.path / "jobs" / saved.job_id / "session").iterdir()
+    history = memory.read_bytes()
+    assert b"Review" in history
+    host.room.clock.advance(4)
+    result = next(m for m in host.room.tasks if m.id == saved.result)
+    click = await host.press(result, "Continue")
+    modal = click.response.send_modal.await_args.args[0]
+    with patch.object(type(modal.text), "value", "#other still here"):
+        await modal.on_submit(task_click(host, 991))
+    await host.board.wait_settled()
+    assert (
+        host.saved.success
+        and host.saved.round == 1
+        and host.saved.project == saved.project
+    )
+    assert (
+        memory.read_bytes().startswith(history)
+        and b"#other still here" in memory.read_bytes()
+    )
+    assert (host.path / "trace").read_text().count("prompt") == 2
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "moved",
+        "link",
+        "branch",
+        "detached",
+        "missing_ref",
+        "locked",
+        "replacement",
+        "registration",
+        "cwd",
+        "missing_session",
+        "session_id",
+    ],
+)
+async def test_project_resume_requires_original_identity(
+    project_host, case, monkeypatch
+):
+    host, repo = project_host
+    await host.submit("#app Review")
+    saved = host.saved
+    assert saved.success
+    tree = host.path / saved.project.relative
+    if case in ("moved", "link"):
+        moved = tree.rename(host.path / "moved")
+        if case == "link":
+            tree.symlink_to(moved)
+    if case == "branch":
+        git(tree, "switch", "-c", "switched")
+    if case == "detached":
+        git(tree, "switch", "--detach")
+    if case == "missing_ref":
+        git(tree, "update-ref", "-d", "refs/heads/" + saved.project.branch)
+    if case == "locked":
+        git(repo, "worktree", "lock", str(tree))
+    if case == "replacement":
+        repo.rename(repo.with_name("moved"))
+        repository(repo)
+    if case == "registration":
+        other = repository(repo.with_name("another"))
+        await host.close()
+        monkeypatch.setattr(Config, "PI_PROJECTS", f"app={other}")
+        await host.boot()
+        host.board.runner = runner(host.path, "project")
+        assert saved == host.saved
+    if case in ("cwd", "session_id", "missing_session"):
+        (session,) = (host.path / "jobs" / saved.job_id / "session").iterdir()
+        if case == "missing_session":
+            session.unlink()
+        elif case == "session_id":
+            session.write_text(session.read_text().replace(saved.job_id, "other", 1))
+        else:
+            session.write_text(session.read_text().replace(str(tree), str(repo)))
+    assert host.tell().accepted
+    await host.board.wait_settled()
+    assert (host.path / "trace").read_text().count("prompt") == 1
+    if case in ("cwd", "session_id", "missing_session"):
+        assert not host.board.sleeping() and not host.saved.continuable
+    else:
+        assert host.board.sleeping() == (1,) and host.saved == saved
+        assert CHECK_HOST in host.room.tasks[0].content
+    if case == "moved":
+        assert not tree.exists()
+    await expiry(host).scan()
+    assert host.saved.project == saved.project
+    if case == "branch":
+        git(tree, "switch", saved.project.branch)
+        await retry_project(host, saved)
+    if case == "registration":
+        await host.close()
+        monkeypatch.setattr(Config, "PI_PROJECTS", f"app={repo}")
+        await host.boot()
+        host.board.runner = runner(host.path, "project")
+        await retry_project(host, saved)
+
+
+@pytest.mark.parametrize("stage", ["prepare", "before_prompt"])
+async def test_branch_changes_during_launch(project_host, monkeypatch, stage):
+    from tests.support.task_threads import message
+
+    host, _ = project_host
+    await host.submit("#app Review")
+    saved = host.saved
+    tree = host.path / saved.project.relative
+    save = host.store.save
+    prepare = PiWorkspace.prepare
+
+    async def switch_before_prompt(job):
+        await save(job)
+        if job.phase == "running":
+            await asyncio.to_thread(git, tree, "switch", "-c", "changed")
+
+    def switch_before_prepare(workspace):
+        git(tree, "switch", "-c", "changed")
+        return prepare(workspace)
+
+    with monkeypatch.context() as change:
+        if stage == "prepare":
+            change.setattr(PiWorkspace, "prepare", switch_before_prepare)
+        else:
+            change.setattr(host.store, "save", switch_before_prompt)
+        thread = host.guild.get_thread(saved.thread)
+        msg = message(host.room, thread, "<@99> Mountains", 753, uid=ALICE)
+        file = AsyncMock(spec=discord.Attachment, filename="notes", id=7, size=1)
+        file.read.return_value = b"x"
+        msg.attachments = [file]
+        assert host.board.mentioned(msg, "Mountains").accepted
+        await host.board.wait_settled()
+        file.read.assert_awaited_once()
+    assert git(tree, "branch", "--show-current") == "changed"
+    trace = (host.path / "trace").read_text()
+    assert trace.count("prompt") == 1 and trace.count("get_state") == int(
+        stage == "before_prompt"
+    )
+    assert not list((host.path / "jobs" / saved.job_id / "inputs").iterdir())
+    assert CHECK_HOST in host.room.tasks[0].content
+    git(tree, "switch", saved.project.branch)
+    await retry_project(host, saved)
+
+
+async def test_project_timeout_restores_continue_on_repaired_card(
+    project_host, monkeypatch
+):
+    import subprocess
+
+    host, _ = project_host
+    await host.submit("#app Review")
+    await host.close()
+    with closing(sqlite3.connect(host.meta)) as db:
+        db.execute("UPDATE tasks SET repair=1")
+        db.commit()
+    await host.boot()
+    host.board.runner = runner(host.path, "project")
+    saved = host.saved
+    assert saved.result == saved.card
+    communicate = subprocess.Popen.communicate
+
+    def timeout_once(child, *args, **kwargs):
+        if child.args[0] == "git":
+            monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
+            raise subprocess.TimeoutExpired(child.args, 15)
+        return communicate(child, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", timeout_once)
+    assert host.tell().accepted
+    await host.board.wait_settled()
+    assert (host.path / "trace").read_text().count("prompt") == 1
+    assert CHECK_HOST in host.room.tasks[0].content
+    await retry_project(host, saved)
+
+
+async def test_unknown_project_summary_preserves_continue(project_host, monkeypatch):
+    host, _ = project_host
+
+    def unavailable(*args):
+        raise ProjectError()
+
+    with monkeypatch.context() as change:
+        change.setattr(Project, "summary", unavailable)
+        await host.submit("#app Review")
+    assert "Worktree status unknown" in host.room.tasks[-1].content
+    await retry_project(host, host.saved)
+
+
+async def test_parallel_project_number_one_on_two_servers(project_host, monkeypatch):
+    host, repo = project_host
+    second = await Room.open(monkeypatch)
+    guild = second.session.guild
+    guild.id = 2
+    threads(second)
+    board = TaskBoard(
+        OfflineGuild(2, lambda _: guild, 999),
+        runner(host.path, "project"),
+        ready=True,
+        clock=second.clock,
+        store=host.store,
+    )
+    try:
+        await board.restore()
+        for room, target, name in (
+            (host.room, host.board, "app"),
+            (second, board, "other"),
+        ):
+            assert target.submit(
+                "same",
+                f"#{name} Review",
+                by=room.people[ALICE],
+                channel=room.text,
+                fresh_speech=True,
+            )[0]
+        await asyncio.gather(board.wait_settled(), host.board.wait_settled())
+        tasks = list(host.store.saved.values())
+        assert {s.guild_id for s in tasks} == {1, 2} and all(
+            s.success and s.number == 1 for s in tasks
+        )
+        assert len({s.project.branch for s in tasks}) == 2
+        assert git(repo, "branch", "--show-current") == "main"
+    finally:
+        await board.aclose()
+        await second.close()
+
+
+async def test_unconfirmed_add_preserves_partial_directory(project_host, monkeypatch):
+    import subprocess
+    from src.ai_services.harness.pi_projects import ProjectError
+
+    host, _ = project_host
+    original = subprocess.Popen
+
+    def interrupt(args, *a, **kw):
+        if "worktree" in args and "add" in args:
+            assert host.saved.project.tree == "?"
+            path = host.path / host.saved.project.relative
+            path.mkdir()
+            (path / "owner").write_text("keep")
+            raise ProjectError()
+        return original(args, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "Popen", interrupt)
+    await host.submit("#app Review")
+    await expiry(host).scan()
+    assert host.saved.terminal == "Interrupted"
+    card = host.room.tasks[0].content
+    assert "needs a look on the host" in card and host.saved.job_id in card
+    assert (host.path / host.saved.project.relative / "owner").read_text() == "keep"
+    assert not (host.path / "trace").exists()
+
+
+async def test_approval_freezes_project_commit_and_rejection_creates_nothing(
+    project_host, monkeypatch
+):
+    host, repo = project_host
+    monkeypatch.setattr(Scenario, "TASK_APPROVAL", "owner")
+    base = git(repo, "rev-parse", "HEAD")
+
+    def submit(name, mid):
+        return host.board.submit(
+            mid,
+            f"#{name} Review",
+            by=host.user,
+            channel=host.room.text,
+            fresh_speech=True,
+        )
+
+    assert submit("app", 1)[0]
+    assert not submit("app", 2)[0]
+    await wait_until(lambda: host.store.saved and host.saved.phase == "waiting")
+    card = host.room.tasks[0]
+    assert "#app" in card.content and base[:12] in card.content
+    assert not (host.path / "worktrees").exists()
+    (repo / "file").write_text("new")
+    git(repo, "commit", "-qam", "new commit")
+    click = task_click(host)
+    click.user = type("Owner", (), {"id": 999})()
+    click.message = card
+    await host.board.dispatch_button(card.view.run.custom_id, click)
+    await host.board.wait_settled()
+    assert host.saved.success and host.saved.project.base == base
+    assert (host.path / host.saved.project.relative / "file").read_text() == "initial"
+    assert submit("other", 3)[0]
+    await wait_until(
+        lambda: (
+            len(host.store.saved) == 2
+            and all(s.phase != "posting" for s in host.store.saved.values())
+        )
+    )
+    card = next(m for m in host.room.tasks if "Needs approval" in m.content)
+    click = task_click(host)
+    click.user = type("Owner", (), {"id": 999})()
+    click.message = card
+    await host.board.dispatch_button(card.view.reject.custom_id, click)
+    await host.board.wait_settled()
+    await expiry(host).scan()
+    assert len(host.store.saved) == 2 and not (host.path / "worktrees/other").exists()
+
+
+async def test_project_crash_after_add_never_replays_or_cleans(
+    project_host, monkeypatch
+):
+    host, repo = project_host
+    original = task_store.persist
+
+    def crash(db, job):
+        if job.project and len(job.project.tree) == 64:
+            raise OSError
+        original(db, job)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_store, "persist", crash)
+        await host.submit("#app Review")
+    assert host.saved.phase == "waiting" and host.saved.project.tree == "?"
+    tree = host.path / host.saved.project.relative
+    (tree / "owner").write_text("only copy")
+    await host.close()
+    await host.boot()
+    assert not host.board.sleeping() and host.saved.terminal == "Interrupted"
+    assert "needs a look on the host" in host.room.tasks[0].content
+    await expiry(host).scan()
+    assert host.saved.project.branch in git(repo, "branch", "--list")
+    assert (tree / "owner").read_text() == "only copy"
 
 
 async def test_restart_keep_stop_and_reopen(host):
@@ -267,6 +657,30 @@ async def test_unstarted_notice(host, terminal):
 
     await host.submit()
     assert "kept" not in replace(host.saved, terminal=terminal).notice
+
+
+async def test_project_migration_keeps_existing_sleeper(host):
+    from src.bot.settings import load
+
+    await host.submit()
+    old = host.saved
+    await host.close()
+    with closing(sqlite3.connect(host.meta)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("ALTER TABLE tasks DROP COLUMN project")
+        load(db, (1,))
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        db.commit()
+    await host.boot()
+    assert (
+        await host.store.database.run(
+            lambda db: db.execute("PRAGMA user_version").fetchone()[0]
+        )
+        == 5
+    )
+    assert (
+        host.saved == old and not host.saved.project and host.board.sleeping() == (1,)
+    )
 
 
 async def test_migration_and_lock(tmp_path):

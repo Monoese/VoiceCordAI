@@ -14,6 +14,10 @@ from src.ai_services.harness import PiLaunch, PiSupervisor, pi_rpc
 from src.ai_services.harness.pi_rpc import _frame
 from src.ai_services.harness.pi_rpc import PiJob
 from src.ai_services.harness.pi_workspace import PiWorkspace
+from src.ai_services.harness.pi_projects import Project, register
+from src.config.config import Config
+from tests.support.projects import repository
+from dataclasses import replace
 from src.core.tasks import NOT_STARTED, OUTCOME_UNKNOWN
 from tests.support.sessions import wait_until
 
@@ -474,11 +478,17 @@ async def test_real_pi(tmp_path):
         agent_dir=tmp_path / "agent",
         clean_context=True,
     )
+    await handshake(launch)
+
+
+async def handshake(launch, workspace=None):
+    request = PiJob(workspace, "never sent") if workspace else None
+    storage = workspace.prepare() if workspace else ("--no-session",)
     child = await asyncio.create_subprocess_exec(
-        *launch.argv,
-        "--no-session",
-        cwd=tmp_path,
-        env=launch.env,
+        *launch.arguments(request),
+        *storage,
+        cwd=workspace.cwd if workspace else launch.workdir,
+        env={**launch.env, "VCAI_PROJECT": "1"} if workspace else launch.env,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -491,6 +501,8 @@ async def test_real_pi(tmp_path):
                 item = json.loads(line)
                 if item.get("id") == "check":
                     assert item["success"] and item["command"] == "get_state"
+                    if workspace:
+                        assert item["data"]["sessionId"] == workspace.job_id
                     break
             else:
                 pytest.fail("No Pi handshake")
@@ -505,16 +517,38 @@ async def test_real_pi(tmp_path):
 @pytest.mark.skipif(
     os.getenv("VCAI_REAL_PI") != "1", reason="isolated Pi restart handshake"
 )
-async def test_real_pi_reopen(tmp_path):
+@pytest.mark.parametrize("in_project", [False, True])
+async def test_real_pi_reopen(tmp_path, in_project, monkeypatch):
     exe = shutil.which("pi")
     assert exe
     key = "0a9876543210"
+    if in_project:
+        repo = repository(tmp_path / "local repo")
+        tmp_path = tmp_path / "host"
+        tmp_path.mkdir()
+        monkeypatch.setattr(Config, "PI_PROJECTS", f"app={repo}")
+        Config.PROJECTS = register(tmp_path)
+    launch = PiLaunch(
+        (exe,),
+        tmp_path,
+        {"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        agent_dir=tmp_path / "agent",
+        clean_context=True,
+        timeout_s=15,
+    )
     first = PiWorkspace(tmp_path, key)
+    if in_project:
+        project = Project.plan("app", tmp_path, 1, key)
+        first.project = replace(project, tree="?").open(tmp_path, True)
     first.create()
-    first.release()
+    try:
+        if in_project:
+            await handshake(launch, first)
+    finally:
+        first.release()
     stamp = "2026-01-01T00:00:00.000Z"
     lines = [
-        dict(type="session", version=3, id=key, timestamp=stamp, cwd=str(first.work)),
+        dict(type="session", version=3, id=key, timestamp=stamp, cwd=str(first.cwd)),
         dict(
             type="message",
             id="abcde123",
@@ -530,16 +564,9 @@ async def test_real_pi_reopen(tmp_path):
     (first.session / f"2026-01-01T00-00-00-000Z_{key}.jsonl").write_text(
         "".join(json.dumps(line) + "\n" for line in lines)
     )
-    launch = PiLaunch(
-        (exe,),
-        tmp_path,
-        {"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
-        agent_dir=tmp_path / "agent",
-        clean_context=True,
-        timeout_s=15,
-    )
     runner = PiSupervisor(launch)
     reopened = PiWorkspace(tmp_path, key, reopen=True)
+    reopened.project = first.project
     checked = False
 
     async def refuse():

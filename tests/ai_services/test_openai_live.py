@@ -122,6 +122,42 @@ async def test_omitted_store_preserves_requested_off(window):
     assert result.finalized
 
 
+@pytest.mark.parametrize("owner", [False, True])
+def test_projects_are_per_connection_and_do_not_change_plain_prompts(owner):
+    from copy import deepcopy
+    from src.ai_services.local_tools import parse_task
+
+    plain = replace(
+        OpenAILiveSettings.from_config(), delegation_mode="local", owner_approval=owner
+    )
+    before = deepcopy(build_delegation_param(plain))
+    front = effective_instructions(plain)
+    assert "optional project" not in front
+    with pytest.raises(ValueError):
+        parse_task('{"text":"Test","project":"app"}')
+    scoped = replace(plain, projects=("app", "docs"))
+    backend = build_delegation_param(scoped)["responses"]
+    run = next(t for t in backend["tools"] if t["name"] == "run_task")
+    assert run["parameters"]["properties"]["project"]["enum"] == ["app", "docs"]
+    assert run["parameters"]["required"] == ["text"]
+    assert parse_task('{"text":"Test","project":"docs"}', scoped.projects) == (
+        "Test",
+        "docs",
+    )
+    for raw in (
+        '{"project":"unknown","text":"Test"}',
+        '{"project":"app","project":"docs","text":"Test"}',
+        '{"project":null,"text":"Test"}',
+    ):
+        with pytest.raises(ValueError):
+            parse_task(raw, scoped.projects)
+    for prompt in [effective_instructions(scoped), backend["instructions"]]:
+        assert "app, docs" in prompt and "ask first" in prompt
+    assert effective_instructions(plain) == front
+    assert build_delegation_param(plain) == before
+    assert "project" not in RUN_LOCAL_TASK["parameters"]["properties"]
+
+
 def test_owner_policy_reaches_front_backend_and_tool_description(monkeypatch):
     from src.core.preferences import GuildSettings
 

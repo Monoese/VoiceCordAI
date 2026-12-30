@@ -38,9 +38,11 @@ and also work as chat messages.
 
 Both `openai-live` (the default) and `gemini-live` share one call.
 Pi works by text even before `/connect`. Only `openai-live` also takes voice tasks.
-Tasks are shared across the server with everyone who has access. The bot keeps Pi files
+Tasks are shared across the server with everyone who has access. The bot keeps ordinary task files
 and memory on its computer for 7 days after use. **Keep** saves them indefinitely;
 **Stop keeping** restarts the 7 days. Restarting the bot interrupts active tasks.
+For [registered projects](docs/hosting.md#git-projects), each task gets its own Git
+worktree. These tasks never expire.
 
 ## What to know before you join
 

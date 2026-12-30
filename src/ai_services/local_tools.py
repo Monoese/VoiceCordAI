@@ -217,8 +217,18 @@ def parse_pi_input(dialog: dict) -> tuple[str, PiArgs]:
     raise ValueError("Unknown tool")
 
 
-def parse_task(raw: str) -> str:
-    return _arguments(_object(raw, 24000), text=1900)["text"]
+class UnknownProject(ValueError):
+    pass
+
+
+def parse_task(raw: str, projects: tuple[str, ...] = ()) -> tuple[str, str | None]:
+    data = _object(raw, 24000)
+    if projects and "project" in data:
+        args = _arguments(data, text=1900, project=32)
+        if args["project"] not in projects:
+            raise UnknownProject
+        return args["text"], args["project"]
+    return _arguments(data, text=1900)["text"], None
 
 
 def _number(data: dict) -> int:

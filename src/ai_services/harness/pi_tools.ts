@@ -33,7 +33,9 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "discord_send_file",
     label: "Send a file to Discord",
-    description: "Send one public attachment. Copy it to the task working directory first and give just its file name. Never send credentials. Do not repeat uncertain sends.",
+    description: process.env.VCAI_PROJECT === "1"
+      ? "Send one public attachment from the public files directory specified in the system prompt, not the worktree. Give just the file name. Never send credentials. Do not repeat uncertain sends."
+      : "Send one public attachment. Copy it to the task working directory first and give just its file name. Never send credentials. Do not repeat uncertain sends.",
     parameters: Type.Object({
       name: Type.String(),
       caption: Type.Optional(Type.String({ maxLength: 300 })),

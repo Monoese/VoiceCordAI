@@ -60,6 +60,7 @@ class OpenAILiveSettings:
     tools: tuple[Mapping[str, Any], ...] = ()
     delegation_mode: DelegationMode = "cloud"
     owner_approval: bool = False
+    projects: tuple[str, ...] = ()
 
     @classmethod
     def from_config(cls, preferences: SessionPreferences | None = None) -> Self:
@@ -67,6 +68,7 @@ class OpenAILiveSettings:
         mode = preferences.delegation_mode if preferences else "cloud"
         return cls(
             delegation_mode=mode,
+            projects=tuple(Config.PROJECTS),
             owner_approval=guild.TASK_APPROVAL == "owner",
             api_key=Config.OPENAI_API_KEY,
             model=Config.LIVE_MODEL,
@@ -189,6 +191,14 @@ TASK_INSTRUCTIONS = (
 )
 
 
+def project_rules(projects: tuple[str, ...]) -> str:
+    return (
+        "For a new coding task only, run_task can use an optional project: "
+        + ", ".join(projects)
+        + ". Only set it if explicitly named. If unclear, ask first; never guess."
+    )
+
+
 def effective_instructions(settings: OpenAILiveSettings) -> str:
     local = settings.delegation_mode == "local"
     tools = [
@@ -199,6 +209,8 @@ def effective_instructions(settings: OpenAILiveSettings) -> str:
         tools.append(SEARCH_LINE)
     if local:
         tools.append(RUN_LINE)
+        if settings.projects:
+            tools.append(project_rules(settings.projects))
         tools.append(
             "- tell_task: request a continuation of a finished task."
             if settings.owner_approval
@@ -249,6 +261,17 @@ def build_delegation_param(settings: OpenAILiveSettings) -> dict[str, Any]:
         else:
             tools.extend(dict(tool) for tool in LOCAL_TOOLS)
             responses["instructions"] += "\n" + TASK_INSTRUCTIONS
+        if settings.projects:
+            responses["instructions"] += "\n" + project_rules(settings.projects)
+            run = next(t for t in tools if t["name"] == "run_task")
+            params = run["parameters"]
+            run["parameters"] = {
+                **params,
+                "properties": {
+                    **params["properties"],
+                    "project": {"type": "string", "enum": list(settings.projects)},
+                },
+            }
     if settings.enable_web_search:
         tools.append({"type": "web_search"})
     return {

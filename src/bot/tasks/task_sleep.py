@@ -94,6 +94,8 @@ class Continue(TaskView):
         action = "stop" if saved.kept else "keep"
         self.keep.custom_id = f"task:{action}:{suffix}"
         self.keep.label = "Stop keeping" if saved.kept else "Keep"
+        if saved.project:
+            self.remove_item(self.keep)
         if not saved.continuable:
             self.remove_item(self.resume)
         self.dynamic()
@@ -232,7 +234,12 @@ class TaskSleep:
     async def toggle(self, view: Continue, interaction: discord.Interaction) -> None:
         access = view.route.access
         key = view.saved.job_id
-        if not view.matches(interaction) or self.closed or key in self.busy:
+        if (
+            view.saved.project
+            or not view.matches(interaction)
+            or self.closed
+            or key in self.busy
+        ):
             text = CHANGED
         elif not access.available() or not access.allowed((interaction.user.id,)):
             text = "Not allowed."
@@ -323,6 +330,7 @@ class TaskSleep:
                 channel.id,
                 int(time.time()),
                 pending=job.view.token,
+                project=workspace.project,
             )
             await self.store.create(workspace, saved)
 
@@ -334,6 +342,7 @@ class TaskSleep:
                 replace(
                     old,
                     phase=phase,
+                    project=job.request.workspace.project,
                     card=job.view.message.id,
                     thread=job.view.route.thread_id or 0,
                     used=int(time.time()) if phase == "running" else old.used,
@@ -370,6 +379,18 @@ class TaskSleep:
             log_unexpected(logger, "Task settlement failed", exc=exc)
         finally:
             workspace.release()
+        if (project := job.view.project) and not (old and job.unchanged):
+            if project.verified:
+                try:
+                    job.view.summary = await disk(project.summary, workspace.workdir)
+                except Exception as exc:
+                    log_unexpected(logger, "Project status unavailable", exc=exc)
+                    job.view.summary = "Worktree status unknown. Check the host."
+                else:
+                    try:
+                        size += await disk(workspace.bytes_used, workspace.cwd)
+                    except Exception as exc:
+                        log_unexpected(logger, "Worktree size unavailable", exc=exc)
         if old and not job.unchanged:
             self.views.pop(workspace.job_id, None)
             old.view.stop()
@@ -395,6 +416,7 @@ class TaskSleep:
         saved = replace(
             saved,
             phase="settled",
+            project=job.view.project,
             attempt=job.view.token,
             pending="",
             round=job.view.follow_up,
@@ -410,11 +432,7 @@ class TaskSleep:
         if self.store:
             await self.store.save(saved)
             self.store.warn_size()
-        view = (
-            Continue(saved, job.view.route, self)
-            if saved.success or saved.kept
-            else None
-        )
+        view = Continue(saved, job.view.route, self) if saved.buttons else None
         task = Sleeper(workspace, job.record(), view) if can_continue and view else None
         return task, view, saved
 
@@ -473,11 +491,7 @@ class TaskSleep:
                     if self.closed:
                         return
                     updated = replace(saved, repair=False, result=saved.card)
-                    button = (
-                        Continue(updated, route, self)
-                        if updated.success or updated.kept
-                        else None
-                    )
+                    button = Continue(updated, route, self) if updated.buttons else None
                     content = f"**Pi · {task_label(saved.number, saved.round)} · {saved.terminal}**\n-# {saved.notice}\n{visible(scrub(saved.preview))}"
                     route.card = await route.card.edit(
                         content=content,
@@ -488,12 +502,13 @@ class TaskSleep:
                 saved = updated
             except Exception as exc:
                 log_unexpected(logger, "Task card recovery failed", exc=exc)
-        if self.closed or not (saved.success or saved.kept):
+        if self.closed or not saved.buttons:
             return
         view = Continue(saved, route, self)
         self.views[saved.job_id] = view
         if saved.continuable:
             workspace = PiWorkspace(self.store.root, saved.job_id, reopen=True)
+            workspace.project = saved.project
             guard = max(0, min(GUARD_S, saved.used + GUARD_S - time.time()))
             self.tasks[saved.number] = Sleeper(
                 workspace, record_of(saved), view, ready_at=self.clock() + guard
@@ -509,4 +524,5 @@ def record_of(saved: Saved) -> TaskRecord:
         scrub(saved.preview),
         "",
         saved.round,
+        saved.project.label if saved.project else "",
     )

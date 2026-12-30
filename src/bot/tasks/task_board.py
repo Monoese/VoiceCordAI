@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from time import monotonic
 from typing import NamedTuple, TYPE_CHECKING
@@ -13,6 +13,13 @@ import discord
 
 from src.ai_services.harness.pi_rpc import DialogAnswer, PiJob, PiLaunch, PiSupervisor
 from src.ai_services.harness.pi_workspace import PiInputs, MemoryLost
+from src.ai_services.harness.pi_projects import (
+    Project,
+    ProjectError,
+    CreationUnknown,
+    CHECK_HOST,
+    LOOK,
+)
 from src.ai_services.events import ToolCall
 from src.ai_services.local_tools import (
     NOT_AVAILABLE,
@@ -20,6 +27,7 @@ from src.ai_services.local_tools import (
     parse_cancel,
     parse_read,
     parse_task,
+    UnknownProject,
     parse_tell,
 )
 from src.bot.session.announcements import Announcements, Updates
@@ -28,7 +36,7 @@ from src.storage import joined
 from src.bot.session.conversation_memory import ConversationMemory
 from src.bot.tasks.task_access import TaskAccess
 from src.bot.tasks.task_buttons import expired
-from src.bot.tasks.task_store import Saved, TaskStore
+from src.bot.tasks.task_store import Saved, TaskStore, disk
 from src.bot.tasks.task_route import Calls, Recent, TaskRoute
 from src.exceptions import ConfigurationError
 from src.bot.session.notices import discord_length, escape_inline
@@ -78,6 +86,11 @@ class TaskDecision:
     text: str = field(repr=False)
     accepted: bool = False
     spends_speech: bool = False
+
+
+def project_choices() -> str:
+    names = ", ".join(Config.PROJECTS)
+    return "Available projects: " + names[:1700] if names else "No projects registered."
 
 
 def _refuse(code: str, answer: str) -> tuple[bool, str]:
@@ -509,14 +522,21 @@ class TaskBoard:
                 )
             if call.name != "run_task":
                 return TaskDecision(NOT_AVAILABLE)
-            text = parse_task(call.arguments_json)
+            text, project = parse_task(call.arguments_json, tuple(Config.PROJECTS))
+        except UnknownProject:
+            self._calls.seen(call.call_id)
+            return TaskDecision(project_choices())
         except ValueError:
             self._calls.seen(call.call_id)
             return TaskDecision(
                 "Check the tool arguments. Use at most 1,900 characters of text."
             )
         accepted, reply = self.submit(
-            call.call_id, text, fresh_speech=fresh_speech, voice_users=voice_users
+            call.call_id,
+            text,
+            project=project,
+            fresh_speech=fresh_speech,
+            voice_users=voice_users,
         )
         return TaskDecision(reply, accepted=accepted, spends_speech=accepted)
 
@@ -797,6 +817,7 @@ class TaskBoard:
         text: str,
         *,
         fresh_speech: bool,
+        project: str | None = None,
         materials: Materials | None = None,
         by: discord.Member | discord.User | None = None,
         channel: discord.abc.Messageable | None = None,
@@ -811,6 +832,7 @@ class TaskBoard:
             text,
             by,
             replay=replay,
+            project=project,
             fresh=fresh_speech,
             materials=materials,
             voice_users=voice_users,
@@ -852,6 +874,7 @@ class TaskBoard:
         by: discord.Member | discord.User | None,
         *,
         previous: Sleeper | None = None,
+        project: str | None = None,
         materials: Materials | None = None,
         channel: discord.abc.Messageable | None = None,
         voice_users: tuple[int, ...] = (),
@@ -872,6 +895,20 @@ class TaskBoard:
         if not self.access.allowed(users):
             return _refuse("access", "Not allowed.")
         text = normalize(text)
+        if previous:
+            if previous.view.saved.project:
+                project = previous.view.saved.project.name
+        else:
+            if by and Config.PROJECTS and text.lstrip().startswith("#"):
+                first, *rest = text.split(maxsplit=1)
+                if project is not None and project != first[1:]:
+                    return _refuse("conflict", "Choose just one project.")
+                project = first[1:]
+                text = rest[0] if rest else ""
+            if project is not None and project not in Config.PROJECTS:
+                return _refuse("project", project_choices())
+            if project and not self.store:
+                return _refuse("storage", PI_UNAVAILABLE)
         if reason := refusal(text, prompt=True):
             return _refuse(*reason)
         if by and (reason := credentials(by.display_name)):
@@ -879,6 +916,8 @@ class TaskBoard:
         key = text.strip()
         if materials:
             key += "\0" + materials.identity
+        if project:
+            key += "\0project:" + project
         if not previous and (repeat := self._repeat(key, by, replay, fresh)):
             return repeat
         # Reserve even before posting. Approval can never overbook a slot.
@@ -927,8 +966,14 @@ class TaskBoard:
             previous.record.follow_up + 1 if previous else 0,
             job_id=workspace.job_id,
             materials=materials,
+            project_workspace=workspace if project else None,
         )
-        if discord_length(card.opening()) > 2000:
+        extra = (
+            len(f"\n#{project} · 000000000000 · Could not check local changes.")
+            if project and not previous
+            else 0
+        )
+        if discord_length(card.opening()) + extra > 2000:
             card.stop()
             return _refuse("too_long", TOO_LONG)
         updates = Updates(number)
@@ -966,7 +1011,7 @@ class TaskBoard:
             self._finished(worker)
 
         worker = self._loop.create_task(
-            self._run(job, self.runner, users, self._admission)
+            self._run(job, self.runner, users, self._admission, project)
         )
         self._work.add(worker)
         worker.add_done_callback(settle)
@@ -1127,7 +1172,10 @@ class TaskBoard:
         runner: PiSupervisor,
         users: tuple[int, ...],
         admission: object,
+        project_name: str | None,
     ) -> None:
+        workspace = job.request.workspace
+
         def needed() -> bool:
             return (
                 not job.result
@@ -1148,10 +1196,36 @@ class TaskBoard:
             if not needed():
                 return False
             await self._sleep.stage(job, "running")
+            if job.view.project:
+                if not await allowed():
+                    return False
+                try:
+                    await disk(job.view.project.open, workspace.workdir)
+                except Exception as exc:
+                    log_unexpected(logger, "Project changed before prompt", exc=exc)
+                    job.result, job.terminal = CHECK_HOST, "Not started"
+                    return False
+                if not self.access.available():
+                    return False
             return await allowed()
 
         if not needed():
             return
+        if project_name and not job.previous:
+            try:
+                workspace.project = await disk(
+                    Project.plan,
+                    project_name,
+                    workspace.workdir,
+                    job.number,
+                    workspace.job_id,
+                )
+            except Exception as exc:
+                log_unexpected(logger, "Project unavailable", exc=exc)
+                job.terminal, job.result = "Not started", CHECK_HOST
+                return
+            if not needed():
+                return
         await self._sleep.posting(job)
         if not needed():
             return
@@ -1183,7 +1257,9 @@ class TaskBoard:
                     job.result = "Nobody approved it in time."
         if job.result:
             return
-        if (job.request.inputs or self.access.available()) and not await allowed():
+        if (
+            project_name or job.request.inputs or self.access.available()
+        ) and not await allowed():
             return
         if job.request.inputs and job.view.materials:
             job.download = asyncio.create_task(
@@ -1206,9 +1282,49 @@ class TaskBoard:
                 return
             if not await allowed():
                 return
+        if job.view.project and not await self._open_project(job, allowed):
+            return
         await job.execute(
             runner, before_prompt, lambda tool, args: self._request(job, tool, args)
         )
+
+    async def _open_project(
+        self, job: Job, allowed: Callable[[], Awaitable[bool]]
+    ) -> bool:
+        """Persist intent before add. A re-open must never enter that path."""
+        workspace = job.request.workspace
+        project = workspace.project
+        assert project
+        if not job.previous:
+            project = replace(project, tree="?")
+            workspace.project = project
+            await self._sleep.stage(job, "waiting")
+            if not await allowed():
+                return False
+        try:
+            workspace.project = await disk(
+                project.open, workspace.workdir, not job.previous
+            )
+        except Exception as exc:
+            log_unexpected(logger, "Could not open project", exc=exc)
+            job.terminal = "Not started"
+            job.result = (
+                exc.notice
+                if not job.previous and isinstance(exc, ProjectError)
+                else CHECK_HOST
+            )
+            if isinstance(exc, CreationUnknown):
+                job.terminal, job.result = "Interrupted", LOOK
+            elif not job.previous:
+                workspace.project = replace(project, tree="")
+            return False
+        try:
+            await self._sleep.stage(job, "waiting")
+        except Exception:
+            if not job.previous:
+                job.terminal, job.result = "Interrupted", LOOK
+            raise
+        return await allowed()
 
     def _file_limit(self) -> int:
         guild = self.access.guild
@@ -1232,6 +1348,14 @@ class TaskBoard:
                 if job.prompted
                 else "Task did not start."
             )
+        if (
+            card.project
+            and card.project.tree
+            and not job.previous
+            and job.terminal == "Not started"
+        ):
+            job.terminal = "Interrupted"
+            job.result = job.full_result = LOOK
         task = None
         storage_failed = False
         view: Continue | None = None
@@ -1271,7 +1395,9 @@ class TaskBoard:
             posted = await card.finish(
                 job.first_line,
                 job.terminal,
-                "Storage unavailable. Check the host before repeating this task."
+                LOOK
+                if storage_failed and card.project and not job.prompted
+                else "Storage unavailable. Check the host before repeating this task."
                 if storage_failed
                 else job.full_result or job.result,
                 truncated=job.truncated,
@@ -1279,6 +1405,13 @@ class TaskBoard:
                 verified=job.card is not None and not storage_failed,
                 author_id=job.user_id,
                 continuation=view,
+                # A repaired/fallback card can itself be the old result message.
+                restore=task.view
+                if task
+                and task is job.previous
+                and card.project
+                and task.view.saved.result == task.view.saved.card
+                else None,
                 saved=saved,
             )
             if posted:
@@ -1288,6 +1421,8 @@ class TaskBoard:
                 if card.message
                 else f"Task {job.number}: no card. Pi didn’t start."
             )
+            if job.result == CHECK_HOST and not job.card:
+                text = f"Task {job.number} · Not started. {CHECK_HOST}"
             if job.result == PI_TURNED_OFF and not job.prompted:
                 text = f"Task {job.number} · Not started. {PI_TURNED_OFF}"
             try:

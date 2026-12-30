@@ -1473,9 +1473,12 @@ class VoiceCog(commands.Cog):
     @commands.hybrid_command(name="task")
     @commands.guild_only()
     @app_commands.describe(
-        request="Public to people with access across this server, including by voice. No secrets."
+        request="Public to people with access across this server, including by voice. No secrets.",
+        project="Optional registered repository. Each task gets its own worktree.",
     )
-    async def task_command(self, ctx: commands.Context, *, request: str) -> None:
+    async def task_command(
+        self, ctx: commands.Context, *, request: str, project: str | None = None
+    ) -> None:
         """Give Pi a public task, even without voice."""
         assert ctx.guild
         board = self.board_for(ctx.guild.id)
@@ -1484,11 +1487,33 @@ class VoiceCog(commands.Cog):
             _, reply = board.submit(
                 source.id,
                 request,
+                project=project,
                 fresh_speech=True,
                 by=ctx.author,
                 channel=ctx.channel,
             )
         await receipt(ctx, reply)
+
+    @task_command.autocomplete("project")
+    async def project_choices(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        guild = interaction.guild
+        board = self._boards.get(guild.id) if guild else None
+        if (
+            self._closing
+            or not board
+            or not board.access.available()
+            or board.access.guild is not guild
+            or not board.settings.pi_allowed
+            or not board.access.allowed((interaction.user.id,))
+        ):
+            return []
+        return [
+            app_commands.Choice(name=name, value=name)
+            for name in Config.PROJECTS
+            if current.lower() in name
+        ][:25]
 
     @commands.hybrid_command(name="say")
     @commands.guild_only()
@@ -1715,6 +1740,13 @@ class VoiceCog(commands.Cog):
                 else f"In chat, replace `/` with `{prefix}`."
             )
         ear, word = Config.REACTION_GRANT_CONSENT, wake_word_name()
+        projects = ""
+        if Config.PROJECTS:
+            projects = (
+                "新建代码任务：菜单选 project，或文字要求开头写 `#项目名`。项目任务独立分支，永久保留；其他任务：\n"
+                if zh
+                else "Select project or type `#name` first. Own branch, no expiry. Otherwise:\n"
+            )
         if zh:
             specs = (
                 session.ai_coordinator.provider_specs
@@ -1744,7 +1776,7 @@ class VoiceCog(commands.Cog):
 在任务帖子里，开头 @我 可以修改、回答或续做。普通聊天不会发给 Pi。编辑或删除不会撤回。
 任务进行中，回复任务卡、修改记录或发 `/tell 3 改成素食` 就能修改。有问题时，这算作回答，也可回复问题、点选项或 **Answer publicly**。
 任务完成后，点 **Continue**、用 `/tell` 或在 OpenAI Live 里直接说就能接着做。Pi 还能用之前的文件和对话。只回复消息不会重启任务。
-语音对话只在内存。任务文件和 Pi 记忆在 bot 电脑上从最后使用起保留 7 天。点 **Keep** 一直保留，**Stop keeping** 后重新计时。
+{projects}语音对话只在内存。任务文件和 Pi 记忆在 bot 电脑上从最后使用起保留 7 天。点 **Keep** 一直保留，**Stop keeping** 后重新计时。
 `/cancel` 或对 OpenAI Live 说“停掉任务 3”，`/cancel all` 全部停止。即使没人说话，OpenAI Live 也可能回来播报。
 
 **影响所有人**
@@ -1770,7 +1802,7 @@ Apps → **Give to Pi** or start with @me + a request. Reply to include a messag
 In task threads start with @me to change, answer or continue. Chat is ignored. Edits and deletions don't undo input.
 Reply to the card or change note, or use `/tell 3 Make it vegan` to change a task or answer an open question. Or reply to the question, pick an option or use **Answer publicly**.
 To reuse files and memory, ask OpenAI Live, use `/tell` or press **Continue**. A reply alone won’t restart work.
-Voice history stays in RAM. Task files and Pi memory stay on the bot’s computer for 7 days after use. **Keep** saves indefinitely; **Stop keeping** restarts 7 days.
+{projects}Voice history stays in RAM. Task files and Pi memory stay on the bot’s computer for 7 days after use. **Keep** saves indefinitely; **Stop keeping** restarts 7 days.
 `/cancel` or tell OpenAI Live “stop task 3” · `/cancel all` stop all
 OpenAI Live may announce updates even after silence.
 

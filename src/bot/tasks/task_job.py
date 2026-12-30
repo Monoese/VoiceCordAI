@@ -86,9 +86,12 @@ class TaskRecord:
     question: str = field(repr=False)
 
     follow_up: int
+    project: str = ""
 
     def describe(self, *, brief: bool, continuable: bool) -> str:
         head = f"{task_label(self.number, self.follow_up)} · {self.state}"
+        if self.project:
+            head += " · " + self.project
         if continuable:
             head += " · can continue"
         if brief:
@@ -211,6 +214,7 @@ class Job:
             if self.question and self.question.open
             else "",
             self.view.follow_up,
+            self.view.project.label if self.view.project else "",
         )
 
     async def reap(self) -> None:
@@ -391,7 +395,7 @@ class Job:
                 self.view.end_progress()
             if self.question:
                 self.question.close()
-            self.lost_memory = result.detail == MEMORY_LOST
+            self.lost_memory |= result.detail == MEMORY_LOST
             self.completed = not self.result and not result.detail
             if not self.result:
                 if not self.prompted:

@@ -1,10 +1,13 @@
 """One task directory. Only active rounds hold directory descriptors."""
 
 import fcntl
+import json
 import os
 import re
 import stat
 from pathlib import Path
+
+from src.ai_services.harness.pi_projects import Project, ProjectError
 
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -39,6 +42,8 @@ class PiWorkspace:
         if not re.fullmatch("[a-zA-Z0-9_-]{1,64}", job_id):
             raise ValueError("Invalid job id")
         self.job_id = job_id
+        self.project: Project | None = None
+        self.workdir = workdir
         self.root = workdir / "jobs" / job_id
         self.work = self.root / "work"
         self.session = self.root / "session"
@@ -46,6 +51,10 @@ class PiWorkspace:
         self._reopen = reopen
         self._root: int | None = None
         self._work: int | None = None
+
+    @property
+    def cwd(self) -> Path:
+        return self.workdir / self.project.relative if self.project else self.work
 
     def _acquire(self) -> None:
         self._root = os.open(self.root, _DIR)
@@ -100,8 +109,29 @@ class PiWorkspace:
                 or not info.st_size
             ):
                 raise MemoryLost
+            if self.project:
+                with open(
+                    file,
+                    "rb",
+                    opener=lambda p, flags: os.open(
+                        p, flags | os.O_NOFOLLOW | os.O_NONBLOCK
+                    ),
+                ) as stream:
+                    if not os.path.samestat(info, os.fstat(stream.fileno())):
+                        raise MemoryLost
+                    line = stream.readline(65536)
+                    if len(line) == 65536:
+                        raise MemoryLost
+                    header = json.loads(line)
+                if not (
+                    isinstance(header, dict)
+                    and header.get("type") == "session"
+                    and header.get("id") == self.job_id
+                    and header.get("cwd") == str(self.cwd)
+                ):
+                    raise MemoryLost
             self.file = file
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             raise MemoryLost from exc
 
     def lock_inputs(self) -> int:
@@ -133,6 +163,11 @@ class PiWorkspace:
         return fd
 
     def prepare(self) -> tuple[str, ...]:
+        if self.project:
+            try:
+                self.project.open(self.workdir)
+            except (OSError, ValueError, ProjectError) as exc:
+                raise ProjectError() from exc
         storage = ("--session-dir", str(self.session))
         if not self._reopen:
             if self._root is None:
@@ -157,13 +192,13 @@ class PiWorkspace:
         self._verify()
         return self.bytes_used()
 
-    def bytes_used(self) -> int:
+    def bytes_used(self, root: Path | None = None) -> int:
         def fail(error: OSError) -> None:
             raise error
 
         return sum(
             os.stat(name, dir_fd=fd, follow_symlinks=False).st_size
-            for _, dirs, files, fd in os.fwalk(self.root, onerror=fail)
+            for _, dirs, files, fd in os.fwalk(root or self.root, onerror=fail)
             for name in (*dirs, *files)
         )
 

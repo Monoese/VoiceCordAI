@@ -2,6 +2,14 @@
 
 import asyncio
 import json
+from functools import partial
+from tests.support import sessions
+from tests.support.commands import Menu, text_command
+from tests.support.projects import repository
+from tests.support.inputs import fresh_speech
+from src.bot.tasks.task_board import TaskBoard
+from src.bot.tasks.task_store import TaskStore
+from src.config.config import Config
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -30,6 +38,88 @@ async def s(monkeypatch, tmp_path):
         yield server
     finally:
         await server.close()
+
+
+@pytest.mark.parametrize("entry", ["menu", "text", "mention", "modal", "voice"])
+@pytest.mark.parametrize("selection", ["app", "missing", None])
+async def test_new_task_project_selection(tmp_path, monkeypatch, entry, selection):
+    work = tmp_path / "state"
+    work.mkdir()
+    if selection:
+        repo = repository(tmp_path / "repo")
+        monkeypatch.setattr(Config, "PI_PROJECTS", f"app={repo}")
+    store = await TaskStore.open(work, tmp_path / "db")
+    monkeypatch.setattr(sessions, "TaskBoard", partial(TaskBoard, store=store))
+    server = await Server.open(monkeypatch)
+    server.board = board = server.session.board
+    await board.restore()
+    try:
+        user = server.room.people[ALICE]
+        board.runner = runner(work, "project" if selection else "plain")
+        text = f"#{selection or 'app'} Review"
+        args = {"project": selection} if selection else {}
+        if entry == "menu":
+            menu = Menu(user)
+            await menu.invoke(
+                server.bot,
+                server.guild,
+                "task",
+                request="Review" if selection else text,
+                **args,
+            )
+            answer = menu.answer
+        elif entry == "text":
+            sent = await text_command(server.bot, server.guild, user, "task", text)
+            answer = sent.await_args.args[0]
+        elif entry == "mention":
+            msg = await mention(server, "<@99> " + text)
+            answer = msg.reply.await_args.args[0] if msg.reply.called else ""
+        elif entry == "modal":
+            answer = await submit(
+                server, await give(server, source(server, "#not-a-project")), text
+            )
+        else:
+            await server.room.click(ALICE)
+            await fresh_speech(server)
+            await server.calls_a_tool(
+                "run_task", text="Review" if selection else text, **args
+            )
+            answer = server.room.vendor.sessions[-1].replies[-1]
+        await board.wait_settled()
+        if selection == "missing":
+            assert "app" in answer and not store.saved and not server.room.tasks
+        else:
+            (saved,) = store.saved.values()
+            if selection:
+                assert saved.project.name == "app" and saved.success
+                if entry == "modal":
+                    task = work / "jobs" / saved.job_id
+                    assert (task / "inputs" / saved.attempt / "message.txt").is_file()
+                    assert not (work / saved.project.relative / "inputs").exists()
+                if entry == "voice":
+                    await server.calls_a_tool("read_task", number=1)
+                    assert (
+                        saved.project.label
+                        in server.room.vendor.sessions[-1].replies[-1]
+                    )
+            else:
+                assert (
+                    saved.success
+                    and not saved.project
+                    and "#app Review" in server.room.tasks[0].content
+                )
+    finally:
+        await server.close()
+        await store.aclose()
+
+
+async def test_project_autocomplete_rechecks_access(s, monkeypatch):
+    monkeypatch.setattr(Config, "PROJECTS", {f"p{i}": None for i in range(30)})
+    for users, count in [({ALICE}, 25), ({BOB}, 0)]:
+        monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", users)
+        menu = Menu(s.room.people[ALICE])
+        await menu.invoke(s.bot, s.guild, "task", project="p", focused="project")
+        assert len(menu.response.autocomplete.await_args.args[0]) == count
 
 
 def attachment(name="budget.txt", data=b"abc", size=None, key=777):

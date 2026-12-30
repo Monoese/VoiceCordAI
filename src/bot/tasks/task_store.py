@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import json
 import os
 import re
 import sqlite3
@@ -14,7 +15,9 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from src.ai_services.harness.pi_projects import Project, register, LOOK
 from src.ai_services.harness.pi_workspace import PiWorkspace
+from src.config.config import Config
 from src.storage import Database, joined
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -68,6 +71,7 @@ MIGRATIONS = (
         "ALTER TABLE counters ADD COLUMN checked INTEGER NOT NULL DEFAULT 0 CHECK(checked>=0)",
     ),
     None,  # v4: settings.load on the first complete READY, even with zero guilds.
+    None,  # v5: projects, on attaching the task store after settings.load.
 )
 
 
@@ -124,6 +128,11 @@ class Saved:
     size: int = 0
     repair: bool = False
     deleting: str = ""
+    project: Project | None = None
+
+    @property
+    def buttons(self) -> bool:
+        return self.continuable if self.project else self.success or self.kept
 
     @property
     def success(self) -> bool:
@@ -131,6 +140,8 @@ class Saved:
 
     @property
     def notice(self) -> str:
+        if self.project:
+            return self.project.notice
         if self.success:
             return (
                 "Kept"
@@ -169,6 +180,10 @@ class Saved:
                 for v in (self.kept, self.continuable, self.approved, self.repair)
             )
         )
+        if self.project:
+            self.project.validate(self.number, self.job_id)
+            check(not self.kept and not self.deleting)
+            check(not self.continuable or self.project.verified)
         if self.deleting:
             check(
                 bool(re.fullmatch("[0-9]{1,20}:[0-9]{1,20}(:inputs)?", self.deleting))
@@ -220,6 +235,8 @@ class Saved:
         for key in ("kept", "continuable", "approved", "repair"):
             check(values[key] in (0, 1))
             values[key] = bool(values[key])
+        if values["project"] is not None:
+            values["project"] = Project(**json.loads(values["project"]))
         job = cls(**values)
         job.validate(job.job_id)
         return job
@@ -229,7 +246,12 @@ class Saved:
             return self
         if self.phase != "running" and self.attempt:
             return replace(self, phase="settled", pending="", repair=True)
-        ran = self.phase == "running"
+        uncertain = (
+            self.phase == "waiting"
+            and not self.attempt
+            and bool(self.project and self.project.tree)
+        )
+        ran = self.phase == "running" or uncertain
         return replace(
             self,
             phase="settled",
@@ -237,7 +259,11 @@ class Saved:
             pending="",
             round=self.round + int(bool(self.attempt)),
             terminal="Interrupted" if ran else "Not started",
-            preview=INTERRUPTED if ran else "Not started: the bot restarted.",
+            preview=LOOK
+            if uncertain
+            else INTERRUPTED
+            if ran
+            else "Not started: the bot restarted.",
             approved=ran,
             continuable=False,
             result=0,
@@ -248,6 +274,8 @@ class Saved:
 
 def persist(db: sqlite3.Connection, job: Saved) -> None:
     data = asdict(job)
+    if job.project:
+        data["project"] = json.dumps(data["project"])
     # The counters never move backwards, including out-of-order card posts.
     if job.phase == "posting" and not job.attempt and not job.card:
         db.execute(
@@ -313,7 +341,14 @@ class TaskStore:
         store.database = database
         try:
             await disk(store._lock)
+            Config.PROJECTS = await disk(register, root)
             await database.transaction(store._load)
+            for job in store.saved.values():
+                if job.project and job.continuable:
+                    try:
+                        await disk(job.project.open, root)
+                    except Exception as exc:
+                        log_unexpected(logger, "Project unavailable", exc=exc)
             store.valid = True
         except BaseException:
             await store.aclose()
@@ -333,6 +368,18 @@ class TaskStore:
         fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def _load(self, db: sqlite3.Connection) -> None:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version < 5:
+            # Standalone stores can open before READY. Never skip the v4 import.
+            if not any(
+                r["name"] == "project" for r in db.execute("PRAGMA table_info(tasks)")
+            ):
+                db.execute(
+                    "ALTER TABLE tasks ADD COLUMN project TEXT CHECK(project IS NULL OR (NOT kept AND deleting=''))"
+                )
+            if version == 4:
+                db.execute("PRAGMA user_version=5")
+        db.execute("SELECT project FROM tasks LIMIT 0")
         self.next = dict(db.execute("SELECT guild_id,next FROM counters"))
         self.checked = db.execute(
             "SELECT coalesce(max(checked),0) FROM counters"
@@ -386,6 +433,13 @@ class TaskStore:
         job.validate(job.job_id)
         old = self.saved.get(job.job_id)
         check(not job.deleting and not (old and old.deleting))
+        if old and old.project:
+            check(
+                bool(
+                    job.project
+                    and replace(job.project, tree=old.project.tree) == old.project
+                )
+            )
 
         def write(db: sqlite3.Connection) -> None:
             with directory(self.fd, job.job_id) as fd:
@@ -429,7 +483,7 @@ class TaskStore:
 
         def remove(db: sqlite3.Connection) -> None:
             changed = db.execute(
-                "DELETE FROM tasks WHERE job_id=? AND deleting=? AND NOT kept",
+                "DELETE FROM tasks WHERE job_id=? AND deleting=? AND NOT kept AND project IS NULL",
                 (job.job_id, job.deleting),
             )
             check(changed.rowcount == 1)

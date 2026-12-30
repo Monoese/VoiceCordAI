@@ -243,6 +243,9 @@ class Config:
     PI_COMMAND = os.getenv("PI_COMMAND", "pi")
     PI_MODEL = _name_env("PI_MODEL", "")
     PI_WORKDIR = _local_setting(_workdir, Path())
+    PI_PROJECTS = os.getenv("PI_PROJECTS", "")
+    # Populated once, off-loop, when the private task root is locked.
+    PROJECTS: dict[str, tuple[Path, Path, str]] = {}
     DATA_DIR = _local_setting(lambda: _workdir("DATA_DIR", "~/.voicecordai"), Path())
     PI_AGENT_DIR = _agent_dir()
     PI_CLEAN_CONTEXT = _local_setting(

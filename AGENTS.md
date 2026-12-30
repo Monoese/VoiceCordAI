@@ -184,7 +184,16 @@ new branch of a listener.
   previews, never raw input or voice history. Dynamic task buttons check guild,
   message, job, attempt and question. Keep lasts indefinitely; Stop keeping resets
   the 7 days after use. Failures retain files, not continuation rights.
-- Only Expiry deletes: hold the reservation and directory lease; require an
+- PI_PROJECTS is host-only. Parse a leading #name on new typed requests only,
+  never materials or follow-ups. Voice uses a per-connection enum. Freeze and
+  display the project and base before approval. Serialize management Git by
+  common directory. Persist intent before add and verified identity before Pi.
+  Never delete project records, worktrees or branches, even partial ones.
+  Recheck registration, linked checkout, branch and session cwd before reuse.
+  A failed Git check blocks this attempt, not future retries. Preserve the
+  sleeper and Continue button on a certain non-send unless Pi memory is lost.
+  Only cwd moves; inputs, session and public work/ stay in jobs/<id>.
+- Only Expiry deletes ordinary jobs: hold the reservation and directory lease; require an
   expired, idle, unkept SQLite record still identical at commit. Mark deleting
   before unlinking beneath the jobs fd; resume only the same physical tree.
   Never follow links, guess at orphaned files or delete through a clock jump.

@@ -107,6 +107,7 @@ def inspect_task(
     stack: ExitStack, store: TaskStore, job: Saved, now: float
 ) -> int | None:
     job.validate(job.job_id)
+    check(job.project is None)
     _same_root(store)
     try:
         fd = stack.enter_context(directory(store.fd, job.job_id))
@@ -132,6 +133,7 @@ def purge(store: TaskStore, fd: int, job: Saved, now: float) -> None:
     check(job.deleting.removesuffix(":inputs") == _identity(fd) and not job.kept)
     check(os.path.samestat(os.fstat(fd), _entry(store.fd, job.job_id)))
     check(job.job_id in os.listdir(store.fd) and _due(fd, job, now))
+    check(job.project is None)
     _tree(fd, remove=True)
     check(os.path.samestat(os.fstat(fd), _entry(store.fd, job.job_id)))
     os.rmdir(job.job_id, dir_fd=store.fd)
@@ -183,7 +185,7 @@ class Expiry:
         candidates = [
             job
             for job in self.store.saved.values()
-            if job.job_id not in self.store.busy
+            if not job.project and job.job_id not in self.store.busy
         ]
         if not candidates:
             return

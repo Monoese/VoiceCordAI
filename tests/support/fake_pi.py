@@ -10,7 +10,8 @@ import sys
 
 scenario = sys.argv[1]
 trace = Path(sys.argv[2])
-assert sys.argv[3:-4] == [
+project = scenario == "project"
+assert project or sys.argv[3:-4] == [
     "--mode",
     "rpc",
     "--offline",
@@ -30,8 +31,14 @@ assert sys.argv[3:-4] == [
 
 
 assert Path(sys.argv[10]).is_file()
-assert Path.cwd().name == "work"
-task = Path.cwd().parent
+if project:
+    task = Path(sys.argv[-3]).parent
+    assert Path.cwd().name.endswith("-" + task.name)
+    assert "--no-approve" in sys.argv
+    assert str(task / "work") in sys.argv[8] and str(task / "inputs") in sys.argv[8]
+else:
+    assert Path.cwd().name == "work"
+    task = Path.cwd().parent
 folder = task / "session"
 assert sys.argv[-4:-2] == ["--session-dir", str(folder)]
 session = folder / f"stamp_{task.name}.jsonl"
@@ -126,7 +133,23 @@ for line in sys.stdin.buffer:
     if kind == "prompt":
         assert verified == waking
         with session.open("a") as out:
+            if project and not waking:
+                print(
+                    json.dumps(dict(type="session", id=task.name, cwd=str(Path.cwd()))),
+                    file=out,
+                )
             print(json.dumps(cmd["message"]), file=out)
+        if project:
+            assert (task / "work").is_dir()
+            if waking:
+                assert cmd["message"] == "#other still here"
+            else:
+                assert cmd["message"].splitlines()[0] == "Review"
+                Path("added").write_text("changed")
+            emit("agent_start")
+            ack(cmd, "started")
+            finish()
+            continue
         if scenario in {"remember", "wrong_id", "wrong_file", "empty_state"}:
             if waking:
                 assert json.loads(history[0]) == Path("poem").read_text()
@@ -137,6 +160,11 @@ for line in sys.stdin.buffer:
                 record("remembered")
             else:
                 Path("poem").write_text(cmd["message"])
+            scenario = "normal"
+        elif scenario == "plain":
+            assert (
+                cmd["message"].partition("\n\nDiscord materials: ")[0] == "#app Review"
+            )
             scenario = "normal"
         elif scenario.startswith("board_"):
             assert cmd["message"] == "Count the files\n*literally*"

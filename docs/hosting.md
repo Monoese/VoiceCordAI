@@ -131,7 +131,7 @@ Good to know:
 - Pi gets the request, any supplied messages and attachments, changes and answers,
   not the voice conversation. Attachments aren’t checked for secrets. Approving
   a request allows Pi to download its files, which may have expired by then.
-- Voice history stays in RAM only. Task files and Pi's own session (including task
+- Voice history stays in RAM only. Non-project task files and Pi's own session (including task
   input) stay on this computer in `PI_WORKDIR/jobs/<id>` for 7 days after last
   use. **Keep** saves them indefinitely. **Stop keeping** starts a fresh 7 days.
   Anyone with access may continue a successful task up to 20 times. Cancelled,
@@ -161,6 +161,47 @@ Good to know:
   Everyone in the channel can hear it. **Leave** or `/hangup` opts only you out.
 - `PI_AGENT_DIR` gives Pi a profile of its own, `PI_CLEAN_CONTEXT=1` starts it without your
   extensions and skills. Neither is a sandbox.
+
+### Git projects
+
+Only register repositories you trust. **Everybody on any server’s access list
+can request work in every registered project.** Names go to the voice model.
+Consider requiring owner approval on every server. A worktree separates files,
+not permissions: it shares Git objects and refs. Pi runs as you. Its instructions
+to commit on the task branch and avoid pushes, merges and branch switches unless
+asked are not enforcement.
+
+Use Git with `--no-lazy-fetch`. Set `PI_PROJECTS` as shown in `.env.example` and
+restart. Use a normal, complete clone with a commit. The bot account must own
+the checkout and Git directories. Keep them separate from `PI_WORKDIR` (neither
+inside the other). You can register VoiceCordAI itself. No submodules, partial
+or shallow clones, local config includes, custom worktree settings, LFS or
+filters. Detection is best effort. Check startup warnings for ignored entries.
+
+The public commit is the starting point, not staged, untracked or ignored files
+such as a local `.env`. The bot disables hooks, fsmonitor and global Git config
+for its management commands. Pi's own Git can use your hooks, author, signing
+and credentials. `--no-approve` doesn't sandbox Pi; unless you set
+`PI_CLEAN_CONTEXT=1`, it can read repository and ancestor AGENTS.md / CLAUDE.md.
+
+Look under `PI_WORKDIR/worktrees/<project>/<number>-<id>` for branch
+`pi/<number>-<id>`. To see external worktrees in Orca, register the original
+repository in Orca, then run
+`orca repo set --repo path:/absolute/repo --external-worktree-visibility show`.
+Back up the original repository too. If a project check fails, restore the
+original registration, checkout and branch, then press **Continue** again.
+The bot never recreates them. Missing or mismatched Pi memory still ends continuation.
+
+Project tasks, including failed or interrupted attempts, never expire. To clean
+one up yourself, stop the bot and match the project and ID on its card:
+
+1. Check the worktree, including untracked and ignored files, and review commits.
+   Save anything you need, including task files and inputs. If creation failed,
+   inspect what exists; don't assume a directory belongs to the task.
+2. Remove the worktree with Orca or `git -C /absolute/repo worktree remove /absolute/worktree`.
+   If Git refuses, investigate. The branch stays available for review.
+3. Delete only its `PI_WORKDIR/jobs/<id>` directory, including Pi memory.
+   The task record remains in the database.
 
 ## When something fails
 

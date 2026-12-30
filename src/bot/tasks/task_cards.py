@@ -23,6 +23,8 @@ from src.bot.tasks.task_text import SIGNED_CDN
 from src.bot.tasks.task_route import TaskRoute
 from src.bot.tasks.task_store import Saved
 from src.config.config import Config
+from src.ai_services.harness.pi_projects import Project
+from src.ai_services.harness.pi_workspace import PiWorkspace
 from src.core.tasks import RESULT_LINE_BYTES
 from src.utils.logger import get_logger
 from src.utils.safe_log import log_unexpected
@@ -54,6 +56,13 @@ _SECRET = re.compile(
 def scrub(text: str, *, limit: int = 12_000) -> str:
     """Bound the input. Replacement can expand it; budget the output separately."""
     text = Config.safe_prefix(text, limit)
+    if Config.PROJECTS:
+        paths = {Config.PI_WORKDIR}
+        for root, common, _ in Config.PROJECTS.values():
+            paths.update((root, common))
+        for path in paths:
+            if path.is_absolute() and path.parent != path:
+                text = text.replace(str(path), "[host]")
     for value in sorted(Config.credential_values(), key=len, reverse=True):
         text = text.replace(value, "[redacted]")
     return _SECRET.sub("[redacted]", SIGNED_CDN.sub("[redacted]", text))
@@ -290,6 +299,7 @@ class BoardCard(TaskView):
         *,
         job_id: str,
         materials: Materials | None = None,
+        project_workspace: PiWorkspace | None = None,
     ):
         super().__init__(timeout=None)
         self.number = number
@@ -303,10 +313,12 @@ class BoardCard(TaskView):
         self.reply: discord.Message | None = None
         self.fallback: discord.Message | None = None
         self.author = author
-        self.request = f"\n```\n{text}\n```"
+        self.project_workspace = project_workspace
+        self.summary = ""
+        self._request = f"\n```\n{text}\n```"
         self.materials = materials
         if materials:
-            self.request += materials.notice(route.channel)
+            self._request += materials.notice(route.channel)
         self.owner_id = owner_id
         self.act = act
         self.message: discord.Message | None = None
@@ -318,6 +330,22 @@ class BoardCard(TaskView):
             self.remove_item(self.run)
             self.remove_item(self.reject)
         self.dynamic()
+
+    @property
+    def project(self) -> Project | None:
+        return self.project_workspace.project if self.project_workspace else None
+
+    @property
+    def request(self) -> str:
+        if not self.project:
+            return self._request
+        note = ""
+        if not self.follow_up:
+            if self.project.dirty is None:
+                note = " · Could not check local changes."
+            elif self.project.dirty:
+                note = " · Local changes not included."
+        return f"\n{self.project.label}{note}{self._request}"
 
     def _heading(self, status: str) -> str:
         return f"**Pi · {self.label} · {status}**"
@@ -352,10 +380,9 @@ class BoardCard(TaskView):
             content = f"{self.label}{body} Approve? {deadline}\n{_RESULT_NOTICE}"
         return content
 
-    @staticmethod
-    def _notice(content: str) -> str:
+    def _notice(self, content: str) -> str:
         # `/help` says it too, so the longest requests can do without.
-        line = content + "\n-# " + _RETENTION
+        line = content + "\n-# " + ("Kept on the host" if self.project else _RETENTION)
         return line if discord_length(line) <= 2000 else content
 
     async def placeholder(self) -> None:
@@ -516,6 +543,7 @@ class BoardCard(TaskView):
         truncated: bool,
         file_limit: int,
         continuation: discord.ui.View | None = None,
+        restore: discord.ui.View | None = None,
         saved: Saved | None = None,
     ) -> bool:
         self.end_progress()
@@ -525,9 +553,13 @@ class BoardCard(TaskView):
         if not self.message:
             return False
 
+        notice = saved.notice if saved else self.project.notice if self.project else ""
+
         def parts(header: str, attach: bool) -> tuple[str, discord.File | None]:
-            if saved and (saved.success or saved.kept):
-                header += "-# " + saved.notice + "\n"
+            if self.summary:
+                header += "-# " + self.summary + "\n"
+            if self.project or (saved and (saved.success or saved.kept)):
+                header += "-# " + notice + "\n"
             if status == "Result" and (not saved or not saved.continuable):
                 reason = (
                     "Follow-up limit reached."
@@ -566,30 +598,41 @@ class BoardCard(TaskView):
             async with asyncio.timeout(3):
                 if view:
                     content = self._content(status, finished=True)
-                    if self.route.thread_id:
+                    if self.route.thread_id or (
+                        self.project and status == "Not started"
+                    ):
                         preview = clip_markdown(visible(result), 350)
                         content = f"{self._heading(status)} · {self.author or 'voice'}\n{preview}"
                         if truncated or len(preview) < len(visible(result)):
                             content += "\nSee result for details."
-                    if saved and not saved.success:
-                        line = "\n-# " + saved.notice
+                    if self.project or (saved and not saved.success):
+                        line = "\n-# " + notice
                         if discord_length(content + line) > 2000:
                             content = self._heading(status)
                         content += line
-                    await self._settle(content, view)
+                    await self._settle(content, restore or view)
                 else:
                     header = f"{self._heading(status)} · {self.author or 'voice'}\n```\n{first_line}\n```\n{_RESULT_NOTICE}\n"
                     # The attempted reply may have consumed or closed its file.
-                    if saved and not saved.success and not saved.kept:
+                    if (
+                        saved
+                        and not saved.project
+                        and not saved.success
+                        and not saved.kept
+                    ):
                         header += "-# " + saved.notice + "\n"
                     content, file = parts(header, True)
                     try:
-                        self.fallback = await self._settle(content, continuation, file)
+                        self.fallback = await self._settle(
+                            content, restore or continuation, file
+                        )
                     except discord.Forbidden:
                         if not file:
                             raise
                         content, _ = parts(header, False)
-                        self.fallback = await self._settle(content, continuation)
+                        self.fallback = await self._settle(
+                            content, restore or continuation
+                        )
             return True
         except Exception as exc:
             log_unexpected(logger, "Task result card failed", exc=exc)
