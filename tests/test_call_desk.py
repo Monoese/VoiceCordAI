@@ -57,7 +57,7 @@ async def room(monkeypatch):
 async def local(room, monkeypatch, request):
     """Switch a real session to local work. Only Pi itself is a stand-in."""
     session = room.session
-    room.clock.now = time.monotonic()
+    room.clock.now = float(int(time.monotonic()))
     monkeypatch.setattr(Scenario, "ALLOWED_USER_IDS", frozenset({ALICE, BOB}))
     monkeypatch.setattr(session.board, "preflight", AsyncMock(return_value=object()))
     monkeypatch.setattr(task_board, "PiSupervisor", FakeRunner)

@@ -31,14 +31,14 @@ class FakeClock:
     """
 
     def __init__(self, start: float | None = None) -> None:
-        # Whole seconds, so that adding to it stays exact.
         self.now = float(int(time.monotonic())) if start is None else start
 
     def __call__(self) -> float:
         return self.now
 
     def advance(self, seconds: float) -> float:
-        self.now += seconds
+        # Use 2**-20 s ticks so whole-second deadlines stay exact after 20 ms frames.
+        self.now = round((self.now + seconds) * 2**20) / 2**20
         return self.now
 
 
